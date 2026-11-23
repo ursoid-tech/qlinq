@@ -36,6 +36,10 @@ typedef enum {
 #define MOQ_TRACK_FLAG_FEC_ENABLED (1 << 1)
 #define MOQ_TRACK_FLAG_FEC_RATELESS (1 << 2)
 
+typedef enum {
+  TRANSPORT_FLEXICAST_CC_MULTICAST = 0,
+  TRANSPORT_FLEXICAST_CC_MCBBR = 1
+} transport_flexicast_cc_mode_t;
 typedef struct {
   moq_track_type_t type;
   uint8_t flags;
