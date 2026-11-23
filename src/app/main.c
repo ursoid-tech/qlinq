@@ -103,6 +103,11 @@ typedef struct {
   bool multihome;
   qlinq_congestion_control_t congestion_control;
   bool experimental_cuback;
+  bool enable_flexicast;
+  const char *flexicast_group;
+  uint16_t flexicast_port;
+  const char *flexicast_interface;
+  qlinq_group_cc_t flexicast_cc_mode;
   uint32_t initial_cwnd_packets;
   size_t max_udp_payload_size;
   uint32_t jumpstart_packets;
@@ -203,6 +208,10 @@ static void show_help(FILE *out, const char *program) {
       "  --multihome                 auto-bind all active non-loopback "
       "interfaces\n"
       "  --cc cubic|cuback|bbr   congestion controller (default: cubic)\n"
+      "  --flexicast                 enable Flexicast group delivery\n"
+      "  --flexicast-group GROUP --flexicast-port PORT\n"
+      "  --flexicast-interface ADDRESS\n"
+      "  --flexicast-cc multicast|mcbbr (default: multicast)\n"
       "  --initial-cwnd N            initial window packets (default: 4096)\n"
       "  --udp-payload N             maximum UDP payload, 1200..1500 bytes "
       "(default: 1280; must fit the path MTU)\n"
@@ -839,6 +848,10 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       bridge_only = true;
       continue;
     }
+    if (strcmp(arg, "--flexicast") == 0) {
+      options->enable_flexicast = true;
+      continue;
+    }
     if (strcmp(arg, "--transfer") == 0) {
       options->transfer = true;
       bridge_incompatible = true;
@@ -943,6 +956,25 @@ static bool parse_options(int argc, char **argv, options_t *options) {
         options->congestion_control = QLINQ_CC_BBR;
       else
         goto invalid;
+    } else if (strcmp(arg, "--flexicast-group") == 0) {
+      options->flexicast_group = value;
+      options->enable_flexicast = true;
+    } else if (strcmp(arg, "--flexicast-port") == 0) {
+      if (!cli_parse_u64(value, UINT16_MAX, &parsed) || parsed == 0)
+        goto invalid;
+      options->flexicast_port = (uint16_t)parsed;
+      options->enable_flexicast = true;
+    } else if (strcmp(arg, "--flexicast-interface") == 0) {
+      options->flexicast_interface = value;
+      options->enable_flexicast = true;
+    } else if (strcmp(arg, "--flexicast-cc") == 0) {
+      if (strcmp(value, "multicast") == 0)
+        options->flexicast_cc_mode = QLINQ_GROUP_CC_CONSERVATIVE;
+      else if (strcmp(value, "mcbbr") == 0)
+        options->flexicast_cc_mode = QLINQ_GROUP_CC_MCBBR;
+      else
+        goto invalid;
+      options->enable_flexicast = true;
     } else if (strcmp(arg, "--initial-cwnd") == 0) {
       if (!cli_parse_u64(value, 65535, &parsed) || parsed == 0)
         goto invalid;
@@ -1500,6 +1532,11 @@ static int run_app(const options_t *options) {
   config.repair_mode = options->repair_mode;
   config.congestion_control = options->congestion_control;
   config.experimental_cuback = options->experimental_cuback;
+  config.group_delivery.enabled = options->enable_flexicast;
+  config.group_delivery.group_address = options->flexicast_group;
+  config.group_delivery.port = options->flexicast_port;
+  config.group_delivery.interface_address = options->flexicast_interface;
+  config.group_delivery.congestion_control = options->flexicast_cc_mode;
   populate_limits(&config.limits, options, true);
   /* A transfer has one connection. Return to ACK and file-worker service
    * after a short packet turn rather than draining the full default budget. */
