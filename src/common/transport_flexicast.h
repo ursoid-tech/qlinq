@@ -8,6 +8,7 @@
 #include "transport_wire.h"
 
 #if QUICLY_HAVE_FLEXICAST
+#include "flexicast_member_map.h"
 #include "quicly/flexicast.h"
 #include "quicly/flexicast_session.h"
 #endif
@@ -50,12 +51,6 @@ typedef struct transport_flexicast_member_t {
   uint64_t resolved_queue_tags[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS];
   int64_t dispatch_retry_at_ms;
 } transport_flexicast_member_t;
-
-typedef struct transport_flexicast_member_map_entry_t {
-  const transport_conn_t *conn;
-  size_t slot;
-  uint8_t state;
-} transport_flexicast_member_map_entry_t;
 
 typedef struct transport_flexicast_queued_payload_t {
   uint8_t *storage;
@@ -122,12 +117,11 @@ typedef struct transport_flexicast_flow_t {
   int64_t last_payload_sent_ms;
   quicly_flexicast_cc_config_t cc_config;
   transport_flexicast_member_t *members;
-  transport_flexicast_member_map_entry_t *member_map;
+  flexicast_member_map_t member_map;
   size_t member_count;
   size_t listening_count;
   size_t feedback_outstanding_count;
   size_t member_capacity;
-  size_t member_map_capacity;
   uint64_t delivery_epoch;
   transport_parity_credit_t parity_credit;
   struct transport_flexicast_flow_t *hash_next;
