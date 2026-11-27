@@ -176,6 +176,16 @@ COMMON_OBJS = $(TRANSPORT_OBJS)
 
 APP_OBJS = src/app/bridge.o src/app/main.o src/app/xfer.o src/app/xfer_file.o
 
+EMCON_OBJS = src/common/emcon_activation.o \
+             src/common/emcon_manifest.o \
+             src/common/emcon_metadata.o \
+             src/common/emcon_rateless.o \
+             src/common/emcon_receive_socket.o \
+             src/common/emcon_send_socket.o \
+             src/common/emcon_session.o \
+             src/common/transport_wire.o \
+             $(FEC_OBJS) $(QUICLY_OBJS) deps/quicly/lib/flexicast.o
+
 FEC_OBJS = src/common/fec.o \
            deps/nanors/rs.o \
            $(NANORQ_CODEC_OBJS)
@@ -225,7 +235,7 @@ deps/nanors/%.o deps/nanorq/%.o: private CODEC_CFLAGS = $(FEC_CFLAGS) $(FEC_NATI
 deps/%.o: deps/%.c .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) $(CODEC_CFLAGS) -w -c $< -o $@
 
-all: qlinq-app qlinq-tun
+all: qlinq-app qlinq-emcon qlinq-tun
 
 src/common/transport_tls.o t/00util/test_crypto_backend.o: .build-config Makefile
 
@@ -247,6 +257,9 @@ libqlinq_unicast.a: $(TRANSPORT_UNICAST_OBJS) .build-config
 
 qlinq-app: $(APP_OBJS) libqlinq.a
 	$(CC) -o $@ $(APP_OBJS) libqlinq.a $(LDFLAGS)
+
+qlinq-emcon: src/emcon/main.o src/emcon/manifest_create.o $(EMCON_OBJS)
+	$(CC) -o $@ $^ $(LDFLAGS)
 
 TUN_WORKER_OBJS = src/host/linux/tun_config.o src/host/linux/tun_json.o \
 	src/host/linux/tun_device.o src/host/linux/tun_policy.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o \
@@ -509,7 +522,11 @@ t/00util/test_publication_deadlines: t/00util/test_publication_deadlines.o $(ENG
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 CHECK_BINARIES = $(TRANSPORT_TESTS) $(API_TESTS) $(TUN_UNIT_TESTS) \
-	$(TUN_PBR_OBSERVER) $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) \
+	$(TUN_PBR_OBSERVER) $(FLEXICAST_CHECK_BINARIES) \
+	t/00util/test_emcon_activation t/00util/test_emcon_manifest \
+	t/00util/test_emcon_metadata t/00util/test_emcon_rateless \
+	t/00util/test_emcon_receive_socket t/00util/test_emcon_session \
+	$(TLS_BARRIER_TEST) \
 	t/00util/test_tls_groups t/00util/test_recovery_latency \
 	t/00util/test_transport_engine t/00util/test_transport_drive \
 	t/00util/test_repair_policy t/00util/test_xfer_file \
@@ -531,6 +548,31 @@ t/00util/test_tls_barrier: t/00util/test_tls_barrier.o $(COMMON_OBJS)
 
 t/00util/test_flexicast_transport: t/00util/test_flexicast_transport.o libqlinq.a
 	$(CC) -o $@ $< libqlinq.a $(LDFLAGS)
+
+t/00util/test_emcon_activation: t/00util/test_emcon_activation.o src/common/emcon_activation.o src/common/emcon_manifest.o
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+t/00util/test_emcon_manifest: t/00util/test_emcon_manifest.o src/common/emcon_manifest.o
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+t/00util/test_emcon_metadata: t/00util/test_emcon_metadata.o $(EMCON_OBJS)
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+t/00util/test_emcon_rateless: t/00util/test_emcon_rateless.o $(EMCON_OBJS)
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+t/00util/test_emcon_receive_socket: t/00util/test_emcon_receive_socket.o src/common/emcon_receive_socket.o
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+t/00util/test_emcon_session: t/00util/test_emcon_session.o $(EMCON_OBJS)
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+t/00util/test_emcon_netns: t/00util/test_emcon_netns.o $(EMCON_OBJS)
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+.PHONY: check-emcon-netns
+check-emcon-netns: t/00util/test_emcon_netns
+	./t/netns_emcon_silence.sh
 
 t/00util/test_multipath_failover: t/00util/test_multipath_failover.o $(filter-out src/common/transport_udp.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
@@ -566,8 +608,8 @@ check: all $(CHECK_BINARIES) gencerts check-reports
 	WITH_FLEXICAST=$(WITH_FLEXICAST) prove -I. -v $(CHECK_TESTS)
 
 clean:
-	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp libqlinq_unicast.a libqlinq_unicast.a.tmp .build-config .build-config.tmp
-	rm -f $(CHECK_BINARIES) t/00util/test_flexicast_transport
+	rm -f qlinq-app qlinq-emcon qlinq-tun libqlinq.a libqlinq.a.tmp libqlinq_unicast.a libqlinq_unicast.a.tmp .build-config .build-config.tmp
+	rm -f $(CHECK_BINARIES) t/00util/test_flexicast_transport t/00util/test_emcon_netns
 	rm -f t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel t/00util/fuzz_transport_wire
 	rm -f t/00util/test_transport_engine.map t/00util/test_recovery_latency.map
 	rm -f examples/transit_benchmark examples/transit_udp_calibration
