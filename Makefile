@@ -168,6 +168,14 @@ COMMON_OBJS = $(TRANSPORT_OBJS)
 
 APP_OBJS = src/app/bridge.o src/app/main.o src/app/xfer.o src/app/xfer_file.o
 
+NANOAMT_SRCS = deps/nanoamt/lib/gateway.c deps/nanoamt/lib/packet.c \
+               deps/nanoamt/lib/igmp.c deps/nanoamt/lib/reassembly.c \
+               deps/nanoamt/lib/membership.c deps/nanoamt/lib/relay.c \
+               deps/nanoamt/lib/posix.c deps/nanoamt/lib/relay_posix.c \
+               deps/nanoamt/lib/openssl.c
+NANOAMT_OBJS = $(patsubst deps/nanoamt/%.c,tmp/nanoamt/%.o,$(NANOAMT_SRCS))
+AMT_OBJS = src/amt/qlinq_amt.o $(NANOAMT_OBJS)
+
 FEC_OBJS = src/common/fec.o \
            deps/nanors/rs.o \
            $(NANORQ_CODEC_OBJS)
@@ -205,8 +213,14 @@ prepare-picotls:
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 # Rules to compile our source files with full warnings
+src/amt/%.o t/00util/test_qlinq_amt.o: private INCLUDES += -Isrc/amt -Ideps/nanoamt/include
+
 src/%.o: src/%.c .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) -c $< -o $@
+
+tmp/nanoamt/%.o: deps/nanoamt/%.c .build-config
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) -Ideps/nanoamt/include $(CFLAGS) -w -c $< -o $@
 
 examples/%.o: examples/%.c .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) -c $< -o $@
@@ -221,7 +235,7 @@ deps/nanors/%.o deps/nanorq/%.o: private CODEC_CFLAGS = $(FEC_CFLAGS) $(FEC_NATI
 deps/%.o: deps/%.c .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) $(CODEC_CFLAGS) -w -c $< -o $@
 
-all: qlinq-app qlinq-tun
+all: qlinq-app qlinq-tun qlinq-amt
 
 src/common/transport_tls.o t/00util/test_crypto_backend.o: .build-config Makefile
 
@@ -240,6 +254,14 @@ libqlinq_unicast.a: $(TRANSPORT_UNICAST_OBJS) .build-config
 	rm -f $@.tmp
 	$(AR) rcs $@.tmp $(TRANSPORT_UNICAST_OBJS)
 	mv $@.tmp $@
+
+libqlinq_amt.a: $(AMT_OBJS) .build-config
+	rm -f $@.tmp
+	$(AR) rcs $@.tmp $(AMT_OBJS)
+	mv $@.tmp $@
+
+qlinq-amt: src/amt/main.o libqlinq_amt.a libqlinq.a
+	$(CC) -o $@ src/amt/main.o libqlinq_amt.a libqlinq.a $(LDFLAGS)
 
 qlinq-app: $(APP_OBJS) libqlinq.a
 	$(CC) -o $@ $(APP_OBJS) libqlinq.a $(LDFLAGS)
@@ -398,6 +420,9 @@ API_TESTS = t/00util/test_qlinq_policy \
 $(API_TESTS): %: %.o libqlinq.a
 	$(CC) -o $@ $< libqlinq.a $(LDFLAGS)
 
+t/00util/test_qlinq_amt: t/00util/test_qlinq_amt.o libqlinq_amt.a libqlinq.a
+	$(CC) -o $@ $^ $(LDFLAGS)
+
 t/00util/test_transport_wire: t/00util/test_transport_wire.o src/common/transport_wire.o
 	$(CC) -o $@ t/00util/test_transport_wire.o src/common/transport_wire.o $(LDFLAGS)
 
@@ -484,6 +509,7 @@ CHECK_BINARIES = $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) t/00util/test_t
 	t/00util/test_crypto_backend \
 	t/00util/test_qlinq_policy \
 	t/00util/test_qlinq_bridge \
+	t/00util/test_qlinq_amt \
 	t/00util/test_egress_errors t/00util/test_transport_bind t/00util/test_transport_poll t/00util/test_transport_ifmon \
 	t/00util/test_interleaved_receive t/00util/test_publication_limits \
 	t/00util/test_directional_subscriptions \
@@ -537,7 +563,8 @@ check: all $(CHECK_BINARIES) gencerts check-reports
 	WITH_FLEXICAST=$(WITH_FLEXICAST) prove -I. -v $(CHECK_TESTS)
 
 clean:
-	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp libqlinq_unicast.a libqlinq_unicast.a.tmp libqlinq_flexicast.a libqlinq_flexicast.a.tmp .build-config .build-config.tmp tmp/fusion-config
+	rm -f qlinq-app qlinq-tun qlinq-amt libqlinq.a libqlinq.a.tmp libqlinq_unicast.a libqlinq_unicast.a.tmp libqlinq_flexicast.a libqlinq_flexicast.a.tmp libqlinq_amt.a libqlinq_amt.a.tmp .build-config .build-config.tmp tmp/fusion-config
+	rm -rf tmp/nanoamt
 	rm -f $(CHECK_BINARIES) $(TRANSPORT_TESTS) $(API_TESTS)
 	rm -f t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel t/00util/fuzz_transport_wire
 	rm -f t/00util/test_transport_engine.map t/00util/test_recovery_latency.map
@@ -589,7 +616,7 @@ indent:
 .PHONY: install-tun check-tun-tool check-tun-real package-tun
 
 -include $(shell find src t examples -name "*.d" -print 2>/dev/null) \
-         $(QUICLY_OBJS:.o=.d) $(FLEXICAST_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
+         $(QUICLY_OBJS:.o=.d) $(FLEXICAST_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) $(NANOAMT_OBJS:.o=.d) deps/nanors/rs.d
 
 # Compile the real policy code without hybrid references, even on modern hosts.
 t/00util/transport_tls_groups_legacy.o: src/common/transport_tls_groups.c t/00util/tls_groups_legacy.h .build-config

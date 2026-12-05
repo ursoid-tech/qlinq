@@ -1,10 +1,13 @@
 # Compiled binaries and intermediate build files
 qlinq-app
 qlinq-tun
+qlinq-amt
 libqlinq.a
+libqlinq_amt.a
 /.build-config
 /.build-config.tmp
 /libqlinq.a.tmp
+/libqlinq_amt.a.tmp
 *.o
 *.d
 *.a
@@ -33,6 +36,7 @@ t/assets/
 /t/00util/test_path_probe
 /t/00util/test_publication_deadlines
 /t/00util/test_publication_limits
+/t/00util/test_qlinq_amt
 /t/00util/test_qlinq_api
 /t/00util/test_qlinq_bridge
 /t/00util/test_qlinq_compat
