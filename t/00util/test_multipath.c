@@ -198,7 +198,8 @@ static bool test_single_remote_fanout(void) {
   bool ok = server_state.connected && client_state.connected &&
             client_state.conn &&
             transport_get_conn_stats(client, client_state.conn, &stats) &&
-            stats.quic_paths_created >= 2 && stats.quic_paths_validated >= 2 &&
+            stats.multipath_negotiated && stats.quic_paths_created >= 2 &&
+            stats.quic_paths_validated >= 2 &&
             stats.quic_paths_validation_failed == 0;
   if (!ok)
     fprintf(stderr,

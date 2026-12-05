@@ -2,6 +2,7 @@
 #include "transport_internal.h"
 #include "quicly/defaults.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -372,27 +374,10 @@ static int load_certificate_chain_fp(ptls_context_t *tls, FILE *fp) {
   return rc == 0 ? 0 : -1;
 }
 
-int transport_tls_load_certificate_and_key(
-    ptls_context_t *tls, ptls_openssl_sign_certificate_t *signer,
-    const char *certificate_file, const char *key_file) {
-  if (!tls || !signer || !certificate_file || !key_file)
-    return -1;
-
-  FILE *cert_fp = open_credential_file(certificate_file, false);
-  if (!cert_fp)
-    return -1;
-  int cert_rc = load_certificate_chain_fp(tls, cert_fp);
-  fclose(cert_fp);
-  if (cert_rc != 0)
-    return -1;
-
-  FILE *key_fp = open_credential_file(key_file, true);
-  if (!key_fp) {
-    free_loaded_certificates(tls);
-    return -1;
-  }
-  EVP_PKEY *key = PEM_read_PrivateKey(key_fp, NULL, NULL, NULL);
-  fclose(key_fp);
+/* takes ownership of key; on failure caller may reuse the TLS context */
+static int install_signing_key(ptls_context_t *tls,
+                               ptls_openssl_sign_certificate_t *signer,
+                               EVP_PKEY *key) {
   if (!key) {
     ERR_clear_error();
     free_loaded_certificates(tls);
@@ -418,6 +403,300 @@ int transport_tls_load_certificate_and_key(
   EVP_PKEY_free(key);
   tls->sign_certificate = &signer->super;
   return 0;
+}
+
+int transport_tls_load_certificate_and_key(
+    ptls_context_t *tls, ptls_openssl_sign_certificate_t *signer,
+    const char *certificate_file, const char *key_file) {
+  if (!tls || !signer || !certificate_file || !key_file)
+    return -1;
+
+  FILE *cert_fp = open_credential_file(certificate_file, false);
+  if (!cert_fp)
+    return -1;
+  int cert_rc = load_certificate_chain_fp(tls, cert_fp);
+  fclose(cert_fp);
+  if (cert_rc != 0)
+    return -1;
+
+  FILE *key_fp = open_credential_file(key_file, true);
+  if (!key_fp) {
+    free_loaded_certificates(tls);
+    return -1;
+  }
+  EVP_PKEY *key = PEM_read_PrivateKey(key_fp, NULL, NULL, NULL);
+  fclose(key_fp);
+  return install_signing_key(tls, signer, key);
+}
+
+static bool valid_span(qlinq_bytes_t bytes) {
+  return (bytes.data != NULL) == (bytes.size != 0) && bytes.size <= INT_MAX;
+}
+
+static bool ascii_alnum(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9');
+}
+
+static bool ascii_space(unsigned char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+         c == '\v';
+}
+
+/* accept IP literals or strict ASCII DNS hostnames (<= 253 bytes); reject
+ * leading/trailing dots and wildcards so OpenSSL never suffix-matches */
+static bool valid_tls_server_name(const char *name) {
+  if (!name || !*name)
+    return false;
+  size_t len = strlen(name);
+  if (len >= sizeof(((transport_t *)0)->server_name))
+    return false;
+  if (ptls_server_name_is_ipaddr(name))
+    return true;
+  if (len > 253 || name[0] == '.' || name[len - 1] == '.')
+    return false;
+  size_t label_len = 0;
+  for (size_t i = 0; i < len; ++i) {
+    unsigned char c = (unsigned char)name[i];
+    if (c == '.') {
+      if (label_len == 0 || name[i - 1] == '-')
+        return false;
+      label_len = 0;
+      continue;
+    }
+    if (!(ascii_alnum(c) || (c == '-' && label_len != 0)) || ++label_len > 63)
+      return false;
+  }
+  return label_len != 0 && name[len - 1] != '-';
+}
+
+bool transport_tls_credentials_valid(const transport_config_t *config) {
+  if (!valid_span(config->certificate_pem) ||
+      !valid_span(config->private_key_pem) ||
+      !valid_span(config->trust_store_pem) ||
+      !valid_span(config->peer_spki_sha256))
+    return false;
+  bool pem_identity = config->certificate_pem.data != NULL;
+  if (pem_identity != (config->private_key_pem.data != NULL) ||
+      (pem_identity && (config->cert_file || config->key_file)) ||
+      ((config->cert_file != NULL) != (config->key_file != NULL)) ||
+      (config->num_remote_hosts == 0 && !pem_identity && !config->cert_file))
+    return false;
+  if (config->trust_store_pem.data && (config->ca_file || !config->verify_peer))
+    return false;
+  if (config->peer_spki_sha256.data &&
+      (config->peer_spki_sha256.size != 32 || !config->verify_peer))
+    return false;
+  return !config->tls_server_name ||
+         (config->num_remote_hosts && config->verify_peer &&
+          valid_tls_server_name(config->tls_server_name));
+}
+
+static int reject_password(char *buf, int size, int rwflag, void *data) {
+  (void)buf;
+  (void)size;
+  (void)rwflag;
+  (void)data;
+  return -1;
+}
+
+static qlinq_bytes_t skip_pem_space(qlinq_bytes_t input, bool allow_comments) {
+  while (input.size) {
+    if (ascii_space(*input.data)) {
+      ++input.data;
+      --input.size;
+      continue;
+    }
+    if (allow_comments && *input.data == '#') {
+      while (input.size && *input.data != '\n') {
+        if (*input.data == '\0')
+          return input;
+        ++input.data;
+        --input.size;
+      }
+      continue;
+    }
+    break;
+  }
+  return input;
+}
+
+static bool has_pem_armor_prefix(qlinq_bytes_t input) {
+  static const char begin_prefix[] = "-----BEGIN ";
+  static const char end_prefix[] = "-----END ";
+  return (input.size >= sizeof(begin_prefix) - 1 &&
+          memcmp(input.data, begin_prefix, sizeof(begin_prefix) - 1) == 0) ||
+         (input.size >= sizeof(end_prefix) - 1 &&
+          memcmp(input.data, end_prefix, sizeof(end_prefix) - 1) == 0);
+}
+
+/* consume bounded PEM input and fail on truncated or trailing material */
+static STACK_OF(X509) *
+    read_pem_certificates(qlinq_bytes_t input, bool trust_bundle) {
+  static const char begin_cert[] = "-----BEGIN CERTIFICATE-----";
+  static const char begin_trusted[] = "-----BEGIN TRUSTED CERTIFICATE-----";
+  STACK_OF(X509) *certs = sk_X509_new_null();
+  if (!certs)
+    return NULL;
+  for (input = skip_pem_space(input, true); input.size;
+       input = skip_pem_space(input, true)) {
+    while (input.size && !has_pem_armor_prefix(input)) {
+      while (input.size && *input.data != '\n') {
+        if (*input.data == '\0')
+          goto Fail;
+        ++input.data;
+        --input.size;
+      }
+      input = skip_pem_space(input, true);
+    }
+    bool is_cert = input.size >= sizeof(begin_cert) - 1 &&
+                   memcmp(input.data, begin_cert, sizeof(begin_cert) - 1) == 0;
+    bool is_trusted =
+        trust_bundle && input.size >= sizeof(begin_trusted) - 1 &&
+        memcmp(input.data, begin_trusted, sizeof(begin_trusted) - 1) == 0;
+    if (!is_cert && !is_trusted)
+      goto Fail;
+    BIO *bio = BIO_new_mem_buf(input.data, (int)input.size);
+    if (!bio)
+      goto Fail;
+    X509 *cert = trust_bundle
+                     ? PEM_read_bio_X509_AUX(bio, NULL, reject_password, NULL)
+                     : PEM_read_bio_X509(bio, NULL, reject_password, NULL);
+    size_t remaining = BIO_ctrl_pending(bio);
+    BIO_free(bio);
+    if (!cert || !sk_X509_push(certs, cert)) {
+      X509_free(cert);
+      goto Fail;
+    }
+    input.data += input.size - remaining;
+    input.size = remaining;
+  }
+  if (sk_X509_num(certs))
+    return certs;
+Fail:
+  sk_X509_pop_free(certs, X509_free);
+  ERR_clear_error();
+  return NULL;
+}
+
+int transport_tls_load_pem_identity(ptls_context_t *tls,
+                                    ptls_openssl_sign_certificate_t *signer,
+                                    qlinq_bytes_t cert, qlinq_bytes_t key) {
+  STACK_OF(X509) *chain = read_pem_certificates(cert, false);
+  if (!chain)
+    return -1;
+  X509 *leaf = sk_X509_shift(chain);
+  int rc = ptls_openssl_load_certificates(tls, leaf, chain);
+  X509_free(leaf);
+  sk_X509_pop_free(chain, X509_free);
+  if (rc != 0) {
+    ERR_clear_error();
+    return -1;
+  }
+
+  BIO *bio = memchr(key.data, '\0', key.size)
+                 ? NULL
+                 : BIO_new_mem_buf(key.data, (int)key.size);
+  EVP_PKEY *sign_key =
+      bio ? PEM_read_bio_PrivateKey(bio, NULL, reject_password, NULL) : NULL;
+  if (sign_key) {
+    size_t remaining = BIO_ctrl_pending(bio);
+    qlinq_bytes_t tail = {key.data + key.size - remaining, remaining};
+    if (skip_pem_space(tail, true).size) {
+      EVP_PKEY_free(sign_key);
+      sign_key = NULL;
+    }
+  }
+  BIO_free(bio);
+  return install_signing_key(tls, signer, sign_key);
+}
+
+static bool same_x509_aux(X509 *a, X509 *b) {
+  unsigned char *der_a = NULL, *der_b = NULL;
+  int len_a = i2d_X509_AUX(a, &der_a);
+  int len_b = i2d_X509_AUX(b, &der_b);
+  bool same =
+      len_a > 0 && len_a == len_b && memcmp(der_a, der_b, (size_t)len_a) == 0;
+  OPENSSL_free(der_a);
+  OPENSSL_free(der_b);
+  return same;
+}
+
+X509_STORE *transport_tls_load_pem_trust(qlinq_bytes_t pem) {
+  STACK_OF(X509) *certs = read_pem_certificates(pem, true);
+  if (!certs)
+    return NULL;
+  X509_STORE *store = X509_STORE_new();
+  for (int i = 0; store && i < sk_X509_num(certs); ++i) {
+    X509 *cert = sk_X509_value(certs, i);
+    bool skip_dup = false;
+    for (int j = 0; j < i; ++j) {
+      if (X509_cmp(sk_X509_value(certs, j), cert) == 0) {
+        if (!same_x509_aux(sk_X509_value(certs, j), cert)) {
+          X509_STORE_free(store);
+          store = NULL;
+        }
+        skip_dup = true;
+        break;
+      }
+    }
+    if (!store || skip_dup)
+      continue;
+    if (X509_STORE_add_cert(store, cert) != 1) {
+      X509_STORE_free(store);
+      store = NULL;
+    }
+  }
+  if (!store)
+    ERR_clear_error();
+  sk_X509_pop_free(certs, X509_free);
+  return store;
+}
+
+static int check_peer_pin(ptls_openssl_override_verify_certificate_t *self,
+                          ptls_t *tls, int ret, int verify_error, X509 *cert,
+                          STACK_OF(X509) * chain) {
+  (void)tls;
+  (void)verify_error;
+  (void)chain;
+  if (ret != 0)
+    return ret;
+  transport_t *t =
+      (transport_t *)((char *)self - offsetof(transport_t, peer_pin.callback));
+  if (!cert)
+    return PTLS_ALERT_BAD_CERTIFICATE;
+  /* require a dNSName SAN for DNS identities; never fall back to subject CN */
+  if (!t->is_server && t->server_name[0] &&
+      !ptls_server_name_is_ipaddr(t->server_name) &&
+      X509_check_host(cert, t->server_name, strlen(t->server_name),
+                      X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
+                          X509_CHECK_FLAG_NEVER_CHECK_SUBJECT,
+                      NULL) != 1) {
+    ERR_clear_error();
+    return PTLS_ALERT_BAD_CERTIFICATE;
+  }
+  if (!t->peer_pin.has_pin)
+    return 0;
+  X509_PUBKEY *spki = X509_get_X509_PUBKEY(cert);
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int len = 0;
+  if (!spki ||
+      !ASN1_item_digest(ASN1_ITEM_rptr(X509_PUBKEY), EVP_sha256(), spki, digest,
+                        &len) ||
+      len != sizeof(t->peer_pin.digest) ||
+      CRYPTO_memcmp(t->peer_pin.digest, digest, len) != 0) {
+    ERR_clear_error();
+    return PTLS_ALERT_BAD_CERTIFICATE;
+  }
+  return 0;
+}
+
+void transport_tls_set_peer_pin(transport_t *t, qlinq_bytes_t pin) {
+  t->peer_pin.has_pin = pin.data != NULL;
+  if (pin.data)
+    memcpy(t->peer_pin.digest, pin.data, sizeof(t->peer_pin.digest));
+  t->peer_pin.callback.cb = check_peer_pin;
+  t->verifier.override_callback = &t->peer_pin.callback;
 }
 
 void transport_tls_init_insecure_verifier(

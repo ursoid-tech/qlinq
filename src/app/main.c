@@ -530,9 +530,8 @@ static void on_event(void *user_data, const transport_event_t *event) {
               " raw=%" PRId64 " reason=%s\n",
               event->disconnect.remote ? "remote" : "local",
               event->disconnect.application_error ? "application"
-              : QUICLY_ERROR_IS_QUIC_TRANSPORT(event->disconnect.raw_error)
-                  ? "transport"
-                  : "internal",
+              : event->disconnect.quic_error      ? "transport"
+                                                  : "internal",
               event->disconnect.error_code, event->disconnect.raw_error,
               event->disconnect.reason && event->disconnect.reason[0]
                   ? event->disconnect.reason

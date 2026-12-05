@@ -192,6 +192,11 @@ struct transport_t {
   transport_conn_t *connection_cache[QLINQ_CONNECTION_CACHE_SLOTS];
 
   quicly_stream_open_t stream_open;
+  struct {
+    ptls_openssl_override_verify_certificate_t callback;
+    uint8_t digest[32];
+    bool has_pin;
+  } peer_pin;
   ptls_openssl_verify_certificate_t verifier;
   bool verifier_initialized;
   quicly_receive_datagram_frame_t receive_datagram;
