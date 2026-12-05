@@ -3,7 +3,6 @@
 #endif
 
 #include "bridge.h"
-#include "transport.h"
 
 #include <errno.h>
 #include <inttypes.h>

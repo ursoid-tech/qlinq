@@ -25,6 +25,9 @@ extern "C" {
 #endif
 
 #define QLINQ_MAX_PATHS 4U
+#define QLINQ_MAX_CONNECTIONS 1024U
+#define QLINQ_MAX_FEC_OBJECT_BYTES (1024U * 1024U)
+#define QLINQ_MAX_FEC_RECORD_BYTES UINT16_MAX
 #define QLINQ_STREAM_NAME_CAPACITY 64U
 #define QLINQ_MAX_INITIAL_CWND_PACKETS 65535U
 
@@ -287,6 +290,10 @@ typedef struct {
   void *interface_user_data;
   /* default repair policy for FEC streams on this endpoint */
   qlinq_repair_policy_t repair_policy;
+  /* test-only packet loss simulation percentage (0..100; 0 disables) */
+  uint8_t simulated_loss_rate;
+  /* opt into the experimental internal Cuback congestion controller */
+  bool experimental_cuback;
 } qlinq_endpoint_config_t;
 
 typedef struct {
@@ -308,6 +315,8 @@ typedef struct {
   const char *name;
   /* optional per-stream repair policy override */
   qlinq_repair_policy_t repair_policy;
+  /* reorder FEC coding objects before delivery on subscribed DATA streams */
+  bool ordered_delivery;
 } qlinq_stream_config_t;
 
 /* Payload bytes retain transport.h wire compatibility. FEC DATA records are
@@ -487,6 +496,8 @@ typedef struct {
   uint64_t malformed_datagrams;
   uint64_t datagrams_received;
   uint64_t stream_frames_received;
+  uint64_t track_ends_sent;
+  uint64_t track_ends_received;
 } qlinq_endpoint_stats_t;
 
 typedef struct {
@@ -521,6 +532,21 @@ typedef struct {
    */
   uint64_t paths_validated;
   uint64_t paths_validation_failed;
+  char congestion_control[24];
+  uint64_t jumpstart_applicable;
+  uint32_t primary_jumpstart_cwnd;
+  uint64_t quic_packets_sent;
+  uint64_t quic_packets_lost;
+  uint64_t quic_packets_lost_time_threshold;
+  uint64_t quic_packets_late_acked;
+  uint64_t quic_send_permitted;
+  uint64_t quic_stream_bytes_sent;
+  uint64_t quic_data_blocked_frames;
+  uint64_t quic_stream_data_blocked_frames;
+  uint64_t track_unsent_bytes;
+  uint64_t track_retained_bytes;
+  size_t track_streams;
+  size_t track_flow_limited_streams;
 } qlinq_peer_info_t;
 
 bool qlinq_endpoint_get_peer(qlinq_endpoint_t *endpoint, uint32_t peer_id,
