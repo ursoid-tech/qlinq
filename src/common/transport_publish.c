@@ -130,11 +130,11 @@ static size_t publication_fec_limit(const transport_t *t,
   return limit;
 }
 
-static void note_admission_retry(transport_conn_t *conn, size_t physical,
+static void note_admission_retry(transport_conn_t *conn,
+                                 const transport_conn_path_t *slot,
                                  size_t burst, size_t symbols,
                                  uint64_t now_ns) {
-  uint64_t wait =
-      transport_path_budget_wait(&conn->paths[physical].budget, burst, symbols);
+  uint64_t wait = transport_path_budget_wait(&slot->budget, burst, symbols);
   if (wait == 0 || wait == UINT64_MAX)
     return;
   uint64_t at = wait > UINT64_MAX - now_ns ? UINT64_MAX : now_ns + wait;
@@ -189,7 +189,8 @@ static size_t collect_publication_paths(transport_t *t, transport_conn_t *conn,
         return active_paths;
       size_t mapped = native;
       transport_publication_path_t *candidate = &paths[active_paths];
-      transport_conn_path_t *path = &conn->paths[physical];
+      transport_conn_path_t *path =
+          transport_conn_slot_for_native(conn, physical, mapped);
       /* Publications can precede the first periodic measurement. Establish its
        * native owner now so the sampled state and queue remain available to the
        * next publication; an unowned automatic EWMA is not usable history. */
@@ -267,12 +268,53 @@ static size_t collect_publication_paths(transport_t *t, transport_conn_t *conn,
   return active_paths;
 }
 
+static fp_t candidate_single_finish(const transport_publication_path_t *cand) {
+  path_t defaults = transport_path_default_sample();
+  fp_t b = cand->state.b_ewma > 0 ? cand->state.b_ewma : defaults.b;
+  fp_t l = cand->state.initialized ? cand->state.l_ewma : defaults.l;
+  fp_t p = cand->state.initialized ? cand->state.p_ewma : defaults.p;
+  if (b <= 0 || p >= FP_ONE)
+    return FP_MAX;
+  return FP_ADD(l, FP_DIV(FP_ADD(FP_FROM_INT(cand->state.q_ewma), FP_ONE), b));
+}
+
 size_t transport_publish_collect_paths(
     transport_t *t, transport_conn_t *conn, size_t estimate_symbol_size,
     size_t payload_bytes, uint64_t admission_now,
     transport_publication_path_t paths[TRANSPORT_POLICY_PATHS]) {
-  return collect_publication_paths(t, conn, estimate_symbol_size, payload_bytes,
-                                   admission_now, paths, false);
+  transport_publication_path_t all[TRANSPORT_MAX_QUIC_PATHS];
+  size_t count = collect_publication_paths(
+      t, conn, estimate_symbol_size, payload_bytes, admission_now, all, true);
+  if (count <= TRANSPORT_POLICY_PATHS) {
+    if (count > 0)
+      memcpy(paths, all, count * sizeof(all[0]));
+    return count;
+  }
+  transport_path_mask_t chosen_mask = {0};
+  size_t start = conn->round_robin_path % count;
+  for (size_t pick = 0; pick < TRANSPORT_POLICY_PATHS; pick++) {
+    size_t best_idx = SIZE_MAX;
+    fp_t best_finish = FP_MAX;
+    for (size_t off = 0; off < count; off++) {
+      size_t idx = (start + off) % count;
+      if (transport_path_mask_test(&chosen_mask, idx))
+        continue;
+      fp_t fin = candidate_single_finish(&all[idx]);
+      if (best_idx == SIZE_MAX || fin < best_finish) {
+        best_idx = idx;
+        best_finish = fin;
+      }
+    }
+    if (best_idx == SIZE_MAX)
+      break;
+    transport_path_mask_set(&chosen_mask, best_idx);
+  }
+  size_t out_n = 0;
+  for (size_t i = 0; i < count && out_n < TRANSPORT_POLICY_PATHS; i++) {
+    if (transport_path_mask_test(&chosen_mask, i))
+      paths[out_n++] = all[i];
+  }
+  return out_n;
 }
 
 size_t transport_publish_collect_native_paths(
@@ -286,16 +328,18 @@ size_t transport_publish_collect_native_paths(
 size_t transport_publish_path_capacity(transport_conn_t *conn,
                                        const transport_publication_path_t *path,
                                        uint64_t now_ns) {
-  if (conn->paths[path->physical].state_overridden)
+  const transport_conn_path_t *slot =
+      transport_conn_slot_for_native(conn, path->physical, path->quic);
+  if (slot->state_overridden)
     return path->available;
-  const transport_path_budget_t *budget = &conn->paths[path->physical].budget;
+  const transport_path_budget_t *budget = &slot->budget;
   size_t burst = transport_path_budget_burst(budget->rate);
   for (size_t count = path->available; count > 0; count--) {
     size_t allowance = burst > count ? burst : count;
     if (transport_path_budget_wait(budget, allowance, count) == 0)
       return count;
   }
-  note_admission_retry(conn, path->physical, burst, 1, now_ns);
+  note_admission_retry(conn, slot, burst, 1, now_ns);
   return 0;
 }
 
@@ -367,10 +411,12 @@ static bool resize_schedule_parity(transport_schedule_t *schedule,
 }
 
 static fp_t
-publication_deadline_latency(const transport_conn_t *conn,
+publication_deadline_latency(transport_conn_t *conn,
                              const transport_publication_path_t *path,
                              fp_t horizon) {
-  if (horizon != FP_MAX && !conn->paths[path->physical].state_overridden)
+  const transport_conn_path_t *slot =
+      transport_conn_slot_for_native(conn, path->physical, path->quic);
+  if (horizon != FP_MAX && !slot->state_overridden)
     return path->rate_known ? path->sample.l : 0;
   return path->state.l_ewma;
 }
@@ -456,15 +502,15 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       size_t symbols = plan->schedule.paths[i].x;
       if (symbols == 0)
         continue;
-      size_t physical = paths[i].physical;
-      if (!conn->paths[physical].state_overridden &&
-          symbols <= paths[i].available && symbols > capacities[i]) {
+      const transport_conn_path_t *slot = transport_conn_slot_for_native(
+          conn, paths[i].physical, paths[i].quic);
+      if (!slot->state_overridden && symbols <= paths[i].available &&
+          symbols > capacities[i]) {
         /* admit one whole allocation once prior debt is repaid */
-        size_t burst =
-            transport_path_budget_burst(conn->paths[physical].budget.rate);
+        size_t burst = transport_path_budget_burst(slot->budget.rate);
         if (burst < symbols)
           burst = symbols;
-        note_admission_retry(conn, physical, burst, symbols, admission_now);
+        note_admission_retry(conn, slot, burst, symbols, admission_now);
       }
       bool over_deadline =
           horizon != FP_MAX &&
@@ -518,7 +564,8 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
           !use_fec           ? "completion"
           : data_symbols > 1 ? "greedy"
                              : "round_robin",
-          conn->paths[paths[i].physical].state_overridden
+          transport_conn_slot_for_native(conn, paths[i].physical, paths[i].quic)
+                  ->state_overridden
               ? "override"
               : (paths[i].rate_known ? "cwnd_rtt" : "default"),
           estimate_symbol_size, (double)FP_TO_FLOAT(raw->b),
@@ -667,9 +714,10 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
             conn, mapped, paths[scheduled].payload_limit, datagram))
       return queued > 0 ? TRANSPORT_PUBLISH_PARTIAL
                         : TRANSPORT_PUBLISH_BACKPRESSURE;
-    size_t physical = paths[scheduled].physical;
-    if (!conn->paths[physical].state_overridden)
-      transport_path_budget_charge(&conn->paths[physical].budget);
+    transport_conn_path_t *slot =
+        transport_conn_slot_for_native(conn, paths[scheduled].physical, mapped);
+    if (!slot->state_overridden)
+      transport_path_budget_charge(&slot->budget);
     queued++;
   }
   return TRANSPORT_PUBLISH_DELIVERED;
@@ -763,38 +811,47 @@ static transport_publish_result_t publish_datagram_to_flexicast(
           (fp_wide_t)shared.delivered_packets + shared.lost_packets;
       shared_loss = (fp_t)((fp_wide_t)shared.lost_packets * FP_ONE / total);
     }
+    struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+    for (size_t i = 0; i < t->socket_count; i++)
+      local_addrs[i] = t->sockets[i].local_addr;
     for (size_t physical = 0; physical < t->socket_count; physical++) {
-      quicly_path_stats_t stats;
-      size_t mapped = transport_path_get_eligible_by_local(
-          member->quic, &t->sockets[physical].local_addr, &stats);
-      if (mapped >= TRANSPORT_MAX_QUIC_PATHS ||
-          !quicly_is_path_available(member->quic, mapped))
-        continue;
-      transport_conn_path_t *live = &member->paths[physical];
-      path_state_t state = live->state;
-      if (!live->state_overridden) {
-        path_t sample = transport_path_estimate(
-            &stats, quicly_get_num_datagram_frames_path(member->quic, mapped),
-            t->sockets[physical].egress.bytes, symbol_size,
-            live->owd_initialized && live->telemetry_path == mapped
-                ? live->latest_owd_fp
-                : 0);
-        if (live->measurement.quic_path != mapped)
-          memset(&state, 0, sizeof(state));
-        transport_path_update_state(&state, &sample, false);
-        if (horizon != FP_MAX)
-          state.l_ewma =
-              isfinite(stats.rtt.smoothed) && stats.rtt.smoothed > 0.0f
-                  ? sample.l
-                  : 0;
-      }
-      if (shared_loss > state.p_ewma)
-        state.p_ewma = shared_loss;
-      if (!member_has_path || state.p_ewma < best_member_state.p_ewma ||
-          (state.p_ewma == best_member_state.p_ewma &&
-           state.b_ewma > best_member_state.b_ewma)) {
-        best_member_state = state;
-        member_has_path = true;
+      for (size_t mapped = 0; mapped < TRANSPORT_MAX_QUIC_PATHS; mapped++) {
+        quicly_path_stats_t stats;
+        if (quicly_get_path_stats(member->quic, mapped, &stats) != 0 ||
+            !transport_path_matches_local(&stats,
+                                          &t->sockets[physical].local_addr) ||
+            transport_path_socket_for_source(local_addrs, t->socket_count,
+                                             &stats.local.sa) != physical ||
+            !quicly_is_path_available(member->quic, mapped) ||
+            transport_path_is_suspect(&stats))
+          continue;
+        transport_conn_path_t *live =
+            transport_conn_slot_for_native(member, physical, mapped);
+        path_state_t state = live->state;
+        if (!live->state_overridden) {
+          path_t sample = transport_path_estimate(
+              &stats, quicly_get_num_datagram_frames_path(member->quic, mapped),
+              t->sockets[physical].egress.bytes, symbol_size,
+              live->owd_initialized && live->telemetry_path == mapped
+                  ? live->latest_owd_fp
+                  : 0);
+          if (live->measurement.quic_path != mapped)
+            memset(&state, 0, sizeof(state));
+          transport_path_update_state(&state, &sample, false);
+          if (horizon != FP_MAX)
+            state.l_ewma =
+                isfinite(stats.rtt.smoothed) && stats.rtt.smoothed > 0.0f
+                    ? sample.l
+                    : 0;
+        }
+        if (shared_loss > state.p_ewma)
+          state.p_ewma = shared_loss;
+        if (!member_has_path || state.p_ewma < best_member_state.p_ewma ||
+            (state.p_ewma == best_member_state.p_ewma &&
+             state.b_ewma > best_member_state.b_ewma)) {
+          best_member_state = state;
+          member_has_path = true;
+        }
       }
     }
     if (!member_has_path)

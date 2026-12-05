@@ -269,6 +269,7 @@ struct transport_conn_t {
   size_t completed_cursor;
   uint16_t completed_buckets[QLINQ_ASSEMBLER_BUCKETS];
   transport_conn_path_t paths[TRANSPORT_MAX_PATHS];
+  transport_conn_path_t native_paths[TRANSPORT_MAX_QUIC_PATHS];
   transport_probe_state_t path_probes[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t admission_retry_at_ns;
   uint64_t abandoned_interface_generation;
@@ -287,6 +288,24 @@ struct transport_conn_t {
 
 _Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,
                "scheduler socket index must fit uint8_t");
+
+static inline transport_conn_path_t *
+transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
+                               size_t native) {
+  if (native < TRANSPORT_MAX_QUIC_PATHS &&
+      conn->native_paths[native].state_overridden)
+    return &conn->native_paths[native];
+  transport_conn_path_t *primary = &conn->paths[physical];
+  if (primary->state_overridden)
+    return primary;
+  quicly_path_stats_t primary_stats;
+  size_t owner = transport_path_get_eligible_by_local(
+      conn->quic, &conn->transport->sockets[physical].local_addr,
+      &primary_stats);
+  if (owner == SIZE_MAX || owner == native)
+    return primary;
+  return &conn->native_paths[native];
+}
 
 static inline size_t transport_connection_count(const transport_t *t) {
   return t->is_server ? t->conn_count : (t->client_conn ? 1U : 0U);

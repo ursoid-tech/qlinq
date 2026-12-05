@@ -608,6 +608,10 @@ void transport_mock_iface_remove(transport_t *t, const char *ip_addr);
 bool transport_mock_path_state(transport_t *t, size_t path_idx,
                                uint32_t packets_per_second, double latency_ms,
                                double loss_rate);
+bool transport_mock_native_path_state(transport_t *t, transport_conn_t *conn,
+                                      size_t quic_path,
+                                      uint32_t packets_per_second,
+                                      double latency_ms, double loss_rate);
 
 /* Current common FEC symbol capacity of usable native paths. Zero means no
  * path can presently accept a DATAGRAM (including queue backpressure). */

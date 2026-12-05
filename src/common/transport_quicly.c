@@ -631,7 +631,8 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
     }
     if (!have_stats)
       continue;
-    const transport_conn_path_t *physical_path = &conn->paths[physical];
+    const transport_conn_path_t *physical_path =
+        transport_conn_slot_for_native(conn, physical, path);
     fp_t relative_owd =
         physical_path->owd_initialized && physical_path->telemetry_path == path
             ? physical_path->latest_owd_fp
@@ -1936,6 +1937,9 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
       symbol_size =
           1200; /* measurement units while every native queue is full */
 
+    struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+    for (size_t i = 0; i < t->socket_count; i++)
+      local_addrs[i] = t->sockets[i].local_addr;
     size_t update_count = transport_connection_count(t);
     for (size_t c = 0; c < update_count; c++) {
       transport_conn_t *target = transport_connection_at(t, c);
@@ -1949,34 +1953,62 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
             target->quic, &t->sockets[i].local_addr, &stats);
         if (mapped == SIZE_MAX ||
             !quicly_is_path_available(target->quic, mapped)) {
-          /* A newly available path must start from its own measurements. */
+          /* a newly available path must start from its own measurements */
           memset(&target->paths[i].state, 0, sizeof(target->paths[i].state));
           memset(&target->paths[i].measurement, 0,
                  sizeof(target->paths[i].measurement));
           memset(&target->paths[i].budget, 0, sizeof(target->paths[i].budget));
+        }
+      }
+      for (size_t mapped = 0; mapped < TRANSPORT_MAX_QUIC_PATHS; mapped++) {
+        quicly_path_stats_t stats;
+        size_t physical = SIZE_MAX;
+        if (quicly_get_path_stats(target->quic, mapped, &stats) == 0 &&
+            quicly_is_path_available(target->quic, mapped) &&
+            !transport_path_is_suspect(&stats)) {
+          physical = transport_path_socket_for_source(
+              local_addrs, t->socket_count, &stats.local.sa);
+          if (physical < t->socket_count &&
+              !transport_path_matches_local(&stats,
+                                            &t->sockets[physical].local_addr))
+            physical = SIZE_MAX;
+        }
+        if (physical == SIZE_MAX) {
+          if (!target->native_paths[mapped].state_overridden) {
+            memset(&target->native_paths[mapped], 0,
+                   sizeof(target->native_paths[mapped]));
+          }
           continue;
         }
+        transport_conn_path_t *slot =
+            transport_conn_slot_for_native(target, physical, mapped);
+        if (slot != &target->native_paths[mapped] &&
+            !target->native_paths[mapped].state_overridden) {
+          memset(&target->native_paths[mapped], 0,
+                 sizeof(target->native_paths[mapped]));
+        }
+        if (slot->state_overridden)
+          continue;
         size_t queued =
             quicly_get_num_datagram_frames_path(target->quic, mapped);
-        if (transport_path_measure_on_path(&target->paths[i].measurement,
-                                           target->quic, &stats, mapped, queued,
-                                           now)) {
-          memset(&target->paths[i].state, 0, sizeof(target->paths[i].state));
-          memset(&target->paths[i].budget, 0, sizeof(target->paths[i].budget));
+        if (transport_path_measure_on_path(&slot->measurement, target->quic,
+                                           &stats, mapped, queued, now)) {
+          memset(&slot->state, 0, sizeof(slot->state));
+          memset(&slot->budget, 0, sizeof(slot->budget));
         }
-        fp_t relative_owd = target->paths[i].owd_initialized &&
-                                    target->paths[i].telemetry_path == mapped
-                                ? target->paths[i].latest_owd_fp
-                                : 0;
-        path_t sample =
-            transport_path_estimate(&stats, queued, t->sockets[i].egress.bytes,
-                                    symbol_size, relative_owd);
-        sample.p = transport_path_recent_loss(&target->paths[i].measurement);
-        fp_t cap = transport_path_probe_cap(&target->paths[i].measurement,
-                                            &stats, symbol_size, now);
+        fp_t relative_owd =
+            slot->owd_initialized && slot->telemetry_path == mapped
+                ? slot->latest_owd_fp
+                : 0;
+        path_t sample = transport_path_estimate(
+            &stats, queued, t->sockets[physical].egress.bytes, symbol_size,
+            relative_owd);
+        sample.p = transport_path_recent_loss(&slot->measurement);
+        fp_t cap = transport_path_probe_cap(&slot->measurement, &stats,
+                                            symbol_size, now);
         if (sample.b > cap)
           sample.b = cap;
-        transport_path_update_state(&target->paths[i].state, &sample, true);
+        transport_path_update_state(&slot->state, &sample, true);
       }
     }
   }
@@ -2763,6 +2795,27 @@ bool transport_mock_path_state(transport_t *t, size_t path_idx,
   return true;
 }
 
+bool transport_mock_native_path_state(transport_t *t, transport_conn_t *conn,
+                                      size_t quic_path,
+                                      uint32_t packets_per_second,
+                                      double latency_ms, double loss_rate) {
+  if (!transport_owner_ok(t) || !transport_has_connection(t, conn) ||
+      quic_path >= TRANSPORT_MAX_QUIC_PATHS || packets_per_second == 0 ||
+      !isfinite(latency_ms) || !isfinite(loss_rate) || latency_ms < 0.0 ||
+      loss_rate < 0.0 || loss_rate > 1.0)
+    return false;
+  transport_conn_path_t *slot = &conn->native_paths[quic_path];
+  slot->state.initialized = 1;
+  slot->state.b_ewma = FP_FROM_INT(packets_per_second);
+  slot->state.l_ewma = FP_FROM_FLOAT((float)(latency_ms / 1000.0));
+  slot->state.p_ewma = FP_FROM_FLOAT((float)loss_rate);
+  slot->state.q_ewma = 0;
+  slot->state_overridden = true;
+  memset(&slot->budget, 0, sizeof(slot->budget));
+  conn->admission_retry_at_ns = 0;
+  return true;
+}
+
 size_t transport_connection_datagram_symbol_size(transport_conn_t *conn) {
   size_t symbol_size = 0;
   for (size_t path = 0; path < TRANSPORT_MAX_QUIC_PATHS; path++) {
@@ -2935,9 +2988,11 @@ int64_t transport_get_first_timeout(transport_t *t) {
          !needs_measurement_tick && path != SIZE_MAX;
          path = transport_path_mask_next(&conn->scheduler_paths, path + 1U)) {
       size_t physical = conn->scheduler_sockets[path];
-      if (physical < t->socket_count &&
-          !conn->paths[physical].state_overridden &&
-          !conn->paths[physical].state.initialized) {
+      const transport_conn_path_t *slot =
+          physical < t->socket_count
+              ? transport_conn_slot_for_native(conn, physical, path)
+              : NULL;
+      if (slot && !slot->state_overridden && !slot->state.initialized) {
         needs_measurement_tick = true;
         break;
       }

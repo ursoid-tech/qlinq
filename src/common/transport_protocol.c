@@ -240,7 +240,7 @@ typedef struct {
   transport_publication_path_t native[TRANSPORT_MAX_QUIC_PATHS];
   path_t paths[TRANSPORT_MAX_QUIC_PATHS];
   size_t count;
-  size_t capacity[TRANSPORT_MAX_PATHS], queued[TRANSPORT_MAX_PATHS];
+  size_t capacity[TRANSPORT_MAX_QUIC_PATHS], queued[TRANSPORT_MAX_QUIC_PATHS];
 } repair_placement_t;
 
 static void collect_repair_paths(transport_conn_t *conn, size_t packet_len,
@@ -252,23 +252,21 @@ static void collect_repair_paths(transport_conn_t *conn, size_t packet_len,
       plan->native);
   for (size_t i = 0; i < plan->count; i++) {
     const transport_publication_path_t *native = &plan->native[i];
+    const transport_conn_path_t *slot =
+        transport_conn_slot_for_native(conn, native->physical, native->quic);
     fp_t success = FP_ONE - native->state.p_ewma;
     fp_t usable_b = success > 0 ? FP_MUL(native->state.b_ewma, success) : 0;
     fp_t latency = native->state.l_ewma;
-    if (horizon != FP_MAX && !conn->paths[native->physical].state_overridden)
+    if (horizon != FP_MAX && !slot->state_overridden)
       latency = native->rate_known ? native->sample.l : 0;
     plan->paths[i] = (path_t){.b = usable_b,
                               .l = latency,
                               .p = native->state.p_ewma,
                               .q = native->state.q_ewma};
-    size_t capacity =
+    plan->capacity[native->quic] =
         horizon == FP_MAX
             ? TRANSPORT_REPAIR_MAX_SYMBOLS
             : transport_publish_path_capacity(conn, native, admission_ns);
-    /* Sibling native paths share one admission budget. Taking its maximum
-     * usable allowance lets them cooperate without multiplying that budget. */
-    if (capacity > plan->capacity[native->physical])
-      plan->capacity[native->physical] = capacity;
   }
 }
 
@@ -279,7 +277,7 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
     const transport_publication_path_t *native = &plan->native[i];
     const path_t *path = &plan->paths[i];
     if (path->x >= native->available ||
-        plan->queued[native->physical] >= plan->capacity[native->physical])
+        plan->queued[native->quic] >= plan->capacity[native->quic])
       continue;
     if (fallback == SIZE_MAX ||
         native->sample.q < plan->native[fallback].sample.q ||
@@ -288,13 +286,11 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
       fallback = i;
     if (path->b <= 0 || path->p >= FP_ONE)
       continue;
-    /* Include all work admitted on the shared socket in every sibling's
-     * finish estimate, while retaining each native path's RTT and queue. */
-    fp_t finish =
-        FP_ADD(path->l,
-               FP_DIV(FP_ADD(FP_FROM_INT(path->q),
-                             FP_FROM_INT(plan->queued[native->physical] + 1U)),
-                      path->b));
+    /* include repairs already placed on this native path in its finish time */
+    fp_t finish = FP_ADD(
+        path->l, FP_DIV(FP_ADD(FP_FROM_INT(path->q),
+                               FP_FROM_INT(plan->queued[native->quic] + 1U)),
+                        path->b));
     if (finish <= horizon && finish < earliest) {
       earliest = finish;
       best = i;
@@ -342,10 +338,11 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
             ptls_iovec_init(packet, wire_len)))
       break;
     plan->paths[slot].x++;
-    size_t physical = plan->native[slot].physical;
-    plan->queued[physical]++;
-    if (horizon != FP_MAX && !conn->paths[physical].state_overridden)
-      transport_path_budget_charge(&conn->paths[physical].budget);
+    plan->queued[path]++;
+    transport_conn_path_t *target =
+        transport_conn_slot_for_native(conn, plan->native[slot].physical, path);
+    if (horizon != FP_MAX && !target->state_overridden)
+      transport_path_budget_charge(&target->budget);
     queued++;
   }
   return queued;
@@ -1054,9 +1051,11 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     /* The wire carries a QUIC path index, while scheduling state follows
      * physical sockets (which can be compacted after interface removal). */
     size_t pid = SIZE_MAX;
+    size_t telemetry_path = telemetry.path_id;
     quicly_path_stats_t path;
-    if (quicly_get_path_stats(tconn->quic, telemetry.path_id, &path) == 0 &&
-        quicly_is_path_available(tconn->quic, telemetry.path_id)) {
+    if (telemetry_path < TRANSPORT_MAX_QUIC_PATHS &&
+        quicly_get_path_stats(tconn->quic, telemetry_path, &path) == 0 &&
+        quicly_is_path_available(tconn->quic, telemetry_path)) {
       for (size_t i = 0; i < t->socket_count; i++) {
         if (transport_path_matches_local(&path, &t->sockets[i].local_addr)) {
           pid = i;
@@ -1069,7 +1068,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     uint64_t s_ns = telemetry.send_time_ns, r_ns = telemetry.recv_time_ns;
     if (s_ns > INT64_MAX || r_ns > INT64_MAX)
       goto malformed_datagram;
-    transport_conn_path_t *physical = &tconn->paths[pid];
+    transport_conn_path_t *physical =
+        transport_conn_slot_for_native(tconn, pid, telemetry_path);
     if (physical->owd_initialized &&
         physical->telemetry_path == telemetry.path_id &&
         s_ns <= physical->last_telemetry_s_ns)
@@ -1137,9 +1137,10 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
    * Bound feedback per wire path, and reserve queue space for application data.
    */
   uint64_t now_ns = transport_now_ns(t);
-  if (allow_telemetry && hdr.path_id < TRANSPORT_MAX_QUIC_PATHS &&
-      now_ns >= tconn->telemetry_reply_at_ns[hdr.path_id]) {
-    tconn->telemetry_reply_at_ns[hdr.path_id] = now_ns + 10000000U;
+  size_t wire_path = hdr.path_id;
+  if (allow_telemetry && wire_path < TRANSPORT_MAX_QUIC_PATHS &&
+      now_ns >= tconn->telemetry_reply_at_ns[wire_path]) {
+    tconn->telemetry_reply_at_ns[wire_path] = now_ns + 10000000U;
     size_t reply_path = transport_select_datagram_path_for_size(
         tconn, QLINQ_WIRE_TELEMETRY_SIZE);
     if (reply_path != SIZE_MAX &&

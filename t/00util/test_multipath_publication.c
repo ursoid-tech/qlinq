@@ -298,14 +298,17 @@ static void check_shared_socket_repair_deadline(void) {
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1]) ==
          alternate_before + 2U);
   assert(cached->remaining_repair_symbols == 1 &&
-         physical->budget.debt == 2 * FP_ONE);
+         conn->native_paths[paths[1]].budget.debt == 2 * FP_ONE);
   assert(physical->measurement.quic_path == paths[0] &&
          physical->state.l_ewma == FP_FROM_INT(2) &&
          physical->state.p_ewma == FP_FROM_FLOAT(0.25f) &&
          physical->telemetry_path == paths[0]);
 
-  /* Swapping the delayed native must select the first path independently. */
-  physical->telemetry_path = paths[1];
+  /* swapping the delayed native must select the first path independently */
+  physical->owd_initialized = false;
+  conn->native_paths[paths[1]].owd_initialized = true;
+  conn->native_paths[paths[1]].telemetry_path = paths[1];
+  conn->native_paths[paths[1]].latest_owd_fp = FP_FROM_INT(2);
   inject_nack(conn->stream, alias, 1, 0, missing, 1);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0]) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
@@ -638,6 +641,66 @@ int main(void) {
          memcmp(f.client.payload, payload, sizeof(payload)) == 0);
   fixture_destroy(&f);
   check_constrained_multipath();
+  {
+    transport_fixture_t sf;
+    size_t spaths[2];
+    create_shared_socket(&sf, spaths);
+    moq_track_id_t strack = {.type = MOQ_TRACK_VIDEO,
+                             .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                             .name = "shared-socket-striping"};
+    fixture_subscribe(&sf, &sf.client, strack);
+    for (size_t i = 0; i < 100; i++)
+      fixture_tick(&sf);
+    transport_t *st = sf.server.transport;
+    transport_conn_t *sconn = sf.server.conn;
+    qlinq_repair_policy_t spolicy = {.present = QLINQ_REPAIR_REACTIVE,
+                                     .reactive_repair = true};
+    assert(transport_set_track_repair_policy(st, &strack, &spolicy));
+    transport_publication_path_t collected[TRANSPORT_POLICY_PATHS];
+    size_t n = transport_publish_collect_paths(
+        st, sconn, 1200, 0, transport_get_monotonic_ns(), collected);
+    assert(n == 2 && collected[0].quic == spaths[0] &&
+           collected[1].quic == spaths[1]);
+    assert(transport_mock_native_path_state(st, sconn, spaths[0], 50000, 10.0,
+                                            0.0));
+    assert(transport_mock_native_path_state(st, sconn, spaths[1], 50000, 10.0,
+                                            0.0));
+    size_t q0_before =
+        quicly_get_num_datagram_frames_path(sconn->quic, spaths[0]);
+    size_t q1_before =
+        quicly_get_num_datagram_frames_path(sconn->quic, spaths[1]);
+    uint8_t spayload[2000];
+    memset(spayload, 0x5a, sizeof(spayload));
+    moq_object_t sobj = {.track_id = strack,
+                         .group_id = 1,
+                         .object_id = 0,
+                         .data = spayload,
+                         .size = sizeof(spayload)};
+    assert(transport_publish_ex(st, &sobj) == TRANSPORT_PUBLISH_DELIVERED);
+    assert(quicly_get_num_datagram_frames_path(sconn->quic, spaths[0]) >
+           q0_before);
+    assert(quicly_get_num_datagram_frames_path(sconn->quic, spaths[1]) >
+           q1_before);
+    fixture_receive(&sf, &sf.client, 1);
+    assert(sf.client.payload_size == sizeof(spayload) &&
+           memcmp(sf.client.payload, spayload, sizeof(spayload)) == 0);
+
+    /* equal sibling native paths also stripe multi-symbol reactive repairs */
+    uint8_t salias;
+    assert(transport_subscriptions_find_alias(&sconn->send_subscriptions,
+                                              &strack, &salias) == 0);
+    size_t r0_before =
+        quicly_get_num_datagram_frames_path(sconn->quic, spaths[0]);
+    size_t r1_before =
+        quicly_get_num_datagram_frames_path(sconn->quic, spaths[1]);
+    uint16_t smissing[] = {0, 1};
+    inject_nack(sconn->stream, salias, 1, 0, smissing, 2);
+    assert(quicly_get_num_datagram_frames_path(sconn->quic, spaths[0]) ==
+           r0_before + 1U);
+    assert(quicly_get_num_datagram_frames_path(sconn->quic, spaths[1]) ==
+           r1_before + 1U);
+    fixture_destroy(&sf);
+  }
   puts("===MULTIPATH PUBLICATION OK===");
   return 0;
 }
