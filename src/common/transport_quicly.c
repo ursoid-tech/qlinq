@@ -1754,6 +1754,9 @@ static transport_disconnect_t describe_disconnect(transport_conn_t *conn,
   if (error == QUICLY_ERROR_FREE_CONNECTION)
     error = quicly_get_close_reason(conn->quic, &frame_type, &reason, &remote);
   bool quic = QUICLY_ERROR_IS_QUIC(error);
+  /* quicly maps peer QUIC CRYPTO_ERROR (0x100..0x1ff) to picotls peer alerts */
+  bool peer_alert =
+      remote != 0 && PTLS_ERROR_GET_CLASS(error) == PTLS_ERROR_CLASS_PEER_ALERT;
   return (transport_disconnect_t){
       .error_code = quic ? QUICLY_ERROR_GET_ERROR_CODE(error) : (uint64_t)error,
       .raw_error = (int64_t)error,
@@ -1761,7 +1764,7 @@ static transport_disconnect_t describe_disconnect(transport_conn_t *conn,
       .offending_frame_type = frame_type,
       .remote = remote != 0,
       .reason = reason ? reason : "",
-      .quic_error = quic};
+      .quic_error = quic || peer_alert};
 }
 
 bool transport_get_client_close(transport_t *t, transport_disconnect_t *info) {

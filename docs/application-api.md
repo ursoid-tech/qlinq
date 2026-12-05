@@ -21,13 +21,14 @@ by its issuing intermediates and `private_key_pem` to its unencrypted key. Leave
 the identity paths unset. Supply trust anchors through either `trust_store_pem`
 or `trust_store_file`. Omitting both selects the system trust store. A PEM buffer
 contains its exact byte count, excluding any C string terminator. The caller
-may release all inputs as soon as endpoint creation returns.
+may release these PEM buffers as soon as endpoint creation returns.
 
 Set `tls_server_name` on a connecting endpoint to verify a DNS or IP identity
 independently of the address it dials. The default is its first remote address.
 Either peer can additionally set `peer_spki_sha256` to the 32-byte SHA-256 digest
 of its expected peer's DER-encoded SubjectPublicKeyInfo. A pin requires ordinary
 certificate verification to succeed, including name verification on the client.
+Both `tls_server_name` and `peer_spki_sha256` are copied during endpoint creation.
 
 `path_interface_names` / `path_interface_count` restrict hot-added paths to
 selected interfaces. Match initial bind addresses to the same interfaces;

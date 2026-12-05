@@ -433,6 +433,33 @@ static bool valid_span(qlinq_bytes_t bytes) {
   return (bytes.data != NULL) == (bytes.size != 0) && bytes.size <= INT_MAX;
 }
 
+/* accept IP literals or strict DNS hostnames; reject leading/trailing dots and
+ * wildcards so OpenSSL never enables domain-suffix matching */
+static bool valid_tls_server_name(const char *name) {
+  if (!name || !*name)
+    return false;
+  size_t len = strlen(name);
+  if (len >= sizeof(((transport_t *)0)->server_name))
+    return false;
+  if (ptls_server_name_is_ipaddr(name))
+    return true;
+  if (name[0] == '.' || name[len - 1] == '.')
+    return false;
+  size_t label_len = 0;
+  for (size_t i = 0; i < len; ++i) {
+    unsigned char c = (unsigned char)name[i];
+    if (c == '.') {
+      if (label_len == 0 || name[i - 1] == '-')
+        return false;
+      label_len = 0;
+      continue;
+    }
+    if (!(isalnum(c) || (c == '-' && label_len != 0)) || ++label_len > 63)
+      return false;
+  }
+  return label_len != 0 && name[len - 1] != '-';
+}
+
 bool transport_tls_credentials_valid(const transport_config_t *config) {
   if (!valid_span(config->certificate_pem) ||
       !valid_span(config->private_key_pem) ||
@@ -452,9 +479,7 @@ bool transport_tls_credentials_valid(const transport_config_t *config) {
     return false;
   return !config->tls_server_name ||
          (config->num_remote_hosts && config->verify_peer &&
-          *config->tls_server_name &&
-          strlen(config->tls_server_name) <
-              sizeof(((transport_t *)0)->server_name));
+          valid_tls_server_name(config->tls_server_name));
 }
 
 static int reject_password(char *buf, int size, int rwflag, void *data) {
@@ -465,22 +490,46 @@ static int reject_password(char *buf, int size, int rwflag, void *data) {
   return -1;
 }
 
-static qlinq_bytes_t skip_pem_space(qlinq_bytes_t input) {
-  while (input.size && isspace((unsigned char)*input.data)) {
-    ++input.data;
-    --input.size;
+static qlinq_bytes_t skip_pem_space(qlinq_bytes_t input, bool allow_comments) {
+  while (input.size) {
+    if (isspace((unsigned char)*input.data)) {
+      ++input.data;
+      --input.size;
+      continue;
+    }
+    if (allow_comments && *input.data == '#') {
+      while (input.size && *input.data != '\n') {
+        if (*input.data == '\0')
+          return input;
+        ++input.data;
+        --input.size;
+      }
+      continue;
+    }
+    break;
   }
   return input;
 }
 
 /* consume bounded PEM input and fail on truncated or trailing material */
-static STACK_OF(X509) * read_pem_certificates(qlinq_bytes_t input) {
+static STACK_OF(X509) *
+    read_pem_certificates(qlinq_bytes_t input, bool allow_comments) {
   static const char begin[] = "-----BEGIN CERTIFICATE-----";
   STACK_OF(X509) *certs = sk_X509_new_null();
   if (!certs)
     return NULL;
-  for (input = skip_pem_space(input); input.size;
-       input = skip_pem_space(input)) {
+  for (input = skip_pem_space(input, allow_comments); input.size;
+       input = skip_pem_space(input, allow_comments)) {
+    while (allow_comments && input.size &&
+           (input.size < 5 || memcmp(input.data, "-----", 5) != 0)) {
+      while (input.size && *input.data != '\n') {
+        if (*input.data == '\0')
+          goto Fail;
+        ++input.data;
+        --input.size;
+      }
+      input = skip_pem_space(input, true);
+    }
     if (input.size < sizeof(begin) - 1 ||
         memcmp(input.data, begin, sizeof(begin) - 1) != 0)
       goto Fail;
@@ -508,7 +557,7 @@ Fail:
 int transport_tls_load_pem_identity(ptls_context_t *tls,
                                     ptls_openssl_sign_certificate_t *signer,
                                     qlinq_bytes_t cert, qlinq_bytes_t key) {
-  STACK_OF(X509) *chain = read_pem_certificates(cert);
+  STACK_OF(X509) *chain = read_pem_certificates(cert, false);
   if (!chain)
     return -1;
   X509 *leaf = sk_X509_shift(chain);
@@ -526,7 +575,7 @@ int transport_tls_load_pem_identity(ptls_context_t *tls,
   if (sign_key) {
     size_t remaining = BIO_ctrl_pending(bio);
     qlinq_bytes_t tail = {key.data + key.size - remaining, remaining};
-    if (skip_pem_space(tail).size) {
+    if (skip_pem_space(tail, false).size) {
       EVP_PKEY_free(sign_key);
       sign_key = NULL;
     }
@@ -536,7 +585,7 @@ int transport_tls_load_pem_identity(ptls_context_t *tls,
 }
 
 X509_STORE *transport_tls_load_pem_trust(qlinq_bytes_t pem) {
-  STACK_OF(X509) *certs = read_pem_certificates(pem);
+  STACK_OF(X509) *certs = read_pem_certificates(pem, true);
   if (!certs)
     return NULL;
   X509_STORE *store = X509_STORE_new();

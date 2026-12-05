@@ -48,11 +48,19 @@ test_default_cid_constructor(ptls_cipher_algorithm_t *cid_cipher,
 #define transport_tls_cid_cipher unsupported_cpu_cid_cipher
 #define transport_tls_new_cid_encryptor test_new_cid_encryptor
 #define transport_tls_free_cid_encryptor test_free_cid_encryptor
+#define transport_tls_credentials_valid unused_credentials_valid
+#define transport_tls_load_pem_identity unused_load_pem_identity
+#define transport_tls_load_pem_trust unused_load_pem_trust
+#define transport_tls_set_peer_pin unused_set_peer_pin
 #define transport_tls_load_certificate_and_key unused_load_certificate
 #define transport_tls_init_insecure_verifier unused_init_verifier
 #include "../../src/common/transport_tls.c"
 #undef transport_tls_init_insecure_verifier
 #undef transport_tls_load_certificate_and_key
+#undef transport_tls_set_peer_pin
+#undef transport_tls_load_pem_trust
+#undef transport_tls_load_pem_identity
+#undef transport_tls_credentials_valid
 #undef transport_tls_configure_crypto_backend
 #undef transport_tls_cid_cipher
 #undef transport_tls_new_cid_encryptor

@@ -100,7 +100,7 @@ typedef struct {
   bool application_error;
   uint64_t offending_frame_type;
   bool remote;
-  /* borrowed during callback or until next transport call; see query below */
+  /* borrowed for the callback duration, or as specified by the query below */
   const char *reason;
   bool quic_error; /* error_code is a QUIC transport or application code */
 } transport_disconnect_t;
@@ -582,7 +582,8 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
                               transport_conn_stats_t *stats);
 /* inspect closing or draining outgoing connection, including before
  * TRANSPORT_EVENT_CONNECTED; returns false for listeners or open connections;
- * info->reason is borrowed until next transport call or destruction */
+ * info->reason is borrowed until the current callback returns, or outside a
+ * callback until the next transport call or destruction */
 bool transport_get_client_close(transport_t *t, transport_disconnect_t *info);
 uint32_t transport_get_conn_id(transport_t *t, transport_conn_t *conn);
 
