@@ -204,7 +204,8 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
                    "protocol error: too many tracks");
       return false;
     }
-    if (!transport_flexicast_offer(t, conn, &parsed_track, alias) &&
+    const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+    if ((!fc || !fc->offer(t, conn, &parsed_track, alias)) &&
         !already_same_alias)
       transport_publish_checkpoint_member_added(t, conn, &parsed_track, alias);
   } else if (type == QLINQ_WIRE_UNSUBSCRIBE) {
@@ -215,7 +216,9 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
     if (existing->alias != alias)
       return close_protocol_error(conn, "protocol error: track alias mismatch");
     uint8_t existing_alias = existing->alias;
-    transport_flexicast_remove_member(t, conn, &parsed_track);
+    const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+    if (fc)
+      fc->remove_member(t, conn, &parsed_track);
     transport_subscriptions_remove(&conn->send_subscriptions,
                                    (moq_track_type_t)track_type,
                                    wire_track.name);
@@ -733,11 +736,12 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     return receive_nack(t, conn, input);
   case QLINQ_WIRE_FLEXICAST_BIND: {
     qlinq_wire_flexicast_bind_t bind;
-    if (!conn->authenticated ||
+    const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+    if (!conn->authenticated || !fc ||
         (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM) == 0 ||
         qlinq_wire_decode_flexicast_bind(input.base, input.len, &bind) !=
             QLINQ_WIRE_OK ||
-        !transport_flexicast_receive_bind(t, conn, &bind)) {
+        !fc->receive_bind(t, conn, &bind)) {
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_PROTOCOL,
                    "protocol error: invalid Flexicast binding");
       return false;
@@ -1471,14 +1475,16 @@ static void on_receive_datagram_frame(quicly_receive_datagram_frame_t *self,
   transport_protocol_receive_datagram(*quicly_get_data(conn), payload, true);
 }
 
+#if QUICLY_HAVE_FLEXICAST
 static quicly_error_t
 on_receive_flexicast_frame(quicly_receive_flexicast_frame_t *self,
                            quicly_conn_t *conn,
                            const quicly_flexicast_frame_t *frame) {
   (void)self;
   transport_conn_t *tconn = *quicly_get_data(conn);
-  if (!tconn || !tconn->authenticated ||
-      !transport_flexicast_receive_quic_frame(tconn->transport, tconn, frame))
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (!tconn || !tconn->authenticated || !fc ||
+      !fc->receive_quic_frame(tconn->transport, tconn, frame))
     return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
   return 0;
 }
@@ -1491,18 +1497,21 @@ on_receive_flexicast_ack(quicly_receive_flexicast_ack_t *self,
   (void)self;
   (void)ack_path_id;
   transport_conn_t *tconn = *quicly_get_data(conn);
-  if (!tconn || !tconn->authenticated ||
-      !transport_flexicast_receive_path_ack(tconn->transport, tconn, flow_id,
-                                            ack))
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (!tconn || !tconn->authenticated || !fc ||
+      !fc->receive_path_ack(tconn->transport, tconn, flow_id, ack))
     return QUICLY_TRANSPORT_ERROR_PROTOCOL_VIOLATION;
   return 0;
 }
+#endif
 
 void transport_protocol_setup(transport_t *t) {
   if (!t)
     return;
   t->stream_open.cb = on_stream_open;
   t->receive_datagram.cb = on_receive_datagram_frame;
+#if QUICLY_HAVE_FLEXICAST
   t->receive_flexicast.cb = on_receive_flexicast_frame;
   t->receive_flexicast_ack.cb = on_receive_flexicast_ack;
+#endif
 }

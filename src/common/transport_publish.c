@@ -674,6 +674,7 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   return QLINQ_SEND_SENT;
 }
 
+#if QUICLY_HAVE_FLEXICAST
 static bool
 flexicast_group_needs_admission(const transport_t *t,
                                 const transport_flexicast_flow_t *flow,
@@ -695,12 +696,12 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
     size_t *cached_total_symbols, uint16_t *sent_total_symbols, bool grouped) {
   /* A blocked independent subscriber can keep a group pending after the
    * entire listening cohort accepted it, including packets still paced. */
-  if (flow->listening_count == 0 ||
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (!fc || flow->listening_count == 0 ||
       (grouped && !flexicast_group_needs_admission(t, flow, &obj->track_id)))
     return QLINQ_SEND_NO_SUBSCRIBERS;
   size_t packet_size = QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size;
-  size_t protected_size =
-      quicly_flexicast_datagram_size(flow->crypto, packet_size);
+  size_t protected_size = fc->datagram_size(flow, packet_size);
   if (protected_size == 0 || protected_size > t->limits.max_udp_payload_bytes)
     return QLINQ_SEND_INVALID;
 
@@ -753,15 +754,7 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
     }
     path_state_t best_member_state = {0};
     bool member_has_path = false;
-    fp_t shared_loss = 0;
-    quicly_flexicast_member_stats_t shared;
-    if (quicly_flexicast_get_member_stats(flow->crypto, member->id, &shared) ==
-            QUICLY_FLEXICAST_OK &&
-        (shared.delivered_packets || shared.lost_packets)) {
-      fp_wide_t total =
-          (fp_wide_t)shared.delivered_packets + shared.lost_packets;
-      shared_loss = (fp_t)((fp_wide_t)shared.lost_packets * FP_ONE / total);
-    }
+    fp_t shared_loss = fc->member_loss_fp(flow, member->id);
     struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
     for (size_t i = 0; i < t->socket_count; i++)
       local_addrs[i] = t->sockets[i].local_addr;
@@ -846,14 +839,13 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
   /* preserve per-publication backpressure bound and atomic object admission */
   if (total_symbols > QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY ||
       packet_size > SIZE_MAX / total_symbols ||
-      !transport_flexicast_can_queue(t, flow, total_symbols,
-                                     packet_size * total_symbols)) {
+      !fc->can_queue(t, flow, total_symbols, packet_size * total_symbols)) {
     t->stats.flexicast_pacing_backpressure++;
     return QLINQ_SEND_WOULD_BLOCK;
   }
   if (packet_size > SIZE_MAX - protected_size ||
-      !tf_reserve_queue_slots(flow, total_symbols,
-                              packet_size + protected_size))
+      !fc->reserve_queue_slots(flow, total_symbols,
+                               packet_size + protected_size))
     return QLINQ_SEND_FAILED;
 
   if (!ensure_encoded_symbols(t, obj, profile, symbol_size, data_symbols,
@@ -886,18 +878,19 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
     size_t payload_size = qlinq_wire_fec_payload_size(&header);
     memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, symbol, payload_size);
     size_t encoded_size = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
-    if (!tf_enqueue_payload(t, flow, ptls_iovec_init(packet, encoded_size)))
+    if (!fc->enqueue_payload(t, flow, ptls_iovec_init(packet, encoded_size)))
       break;
     sent++;
   }
   /* drain once after enqueuing all symbols of the object */
-  tf_drain_paced_payloads(t, flow);
+  fc->drain_paced_payloads(t, flow);
   if (flow->data_queue.count != 0)
     t->stats.flexicast_pacing_delays++;
   if (sent == total_symbols)
     return QLINQ_SEND_SENT;
   return sent > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
 }
+#endif /* QUICLY_HAVE_FLEXICAST */
 
 static qlinq_send_result_t publish_datagram_to_conn(
     transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
@@ -1701,6 +1694,7 @@ static qlinq_send_result_t publish_object(transport_t *t,
   size_t cached_total_symbols = 0;
   uint16_t recipient_totals[TRANSPORT_HARD_MAX_CONNECTIONS] = {0};
 
+#if QUICLY_HAVE_FLEXICAST
   struct {
     transport_flexicast_flow_t *flow;
     uint16_t total_symbols;
@@ -1708,12 +1702,13 @@ static qlinq_send_result_t publish_object(transport_t *t,
   } sent_flows[TRANSPORT_FLEXICAST_MAX_FLOWS];
   size_t sent_flow_count = 0;
   bool flexicast_backpressure = false;
-  if (t->flexicast_enabled && t->is_server) {
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (t->flexicast_enabled && t->is_server && fc) {
     for (size_t f = 0; f < t->flexicast.capacity; f++) {
       transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
       if (!flow->active || !flow->source ||
           !transport_track_id_equal(&flow->track_id, &obj->track_id) ||
-          transport_flexicast_listening_members(flow) == 0)
+          fc->listening_members(flow) == 0)
         continue;
       uint16_t sent_symbols = 0;
       qlinq_send_result_t result = publish_datagram_to_flexicast(
@@ -1733,6 +1728,7 @@ static qlinq_send_result_t publish_object(transport_t *t,
       }
     }
   }
+#endif
 
   for (size_t c = 0; c < active_count; c++) {
     transport_conn_t *conn = transport_connection_at(t, c);
@@ -1743,9 +1739,10 @@ static qlinq_send_result_t publish_object(transport_t *t,
       delivered++;
       continue;
     }
+#if QUICLY_HAVE_FLEXICAST
     bool flexicast_delivered = false;
     for (size_t f = 0; f < sent_flow_count; f++) {
-      if (transport_flexicast_member_is_listening(sent_flows[f].flow, conn)) {
+      if (fc && fc->member_is_listening(sent_flows[f].flow, conn)) {
         recipient_totals[c] = sent_flows[f].total_symbols;
         flexicast_delivered = sent_flows[f].complete;
         break;
@@ -1761,6 +1758,7 @@ static qlinq_send_result_t publish_object(transport_t *t,
      * blocked shared queue by admitting this publication over unicast. */
     if (flexicast_backpressure)
       continue;
+#endif
     if (obj->size > conn->negotiated_limits.max_fec_record_bytes) {
       failure = QLINQ_SEND_INVALID;
       continue;

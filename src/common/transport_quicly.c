@@ -26,6 +26,22 @@
 #include <string.h>
 #include <time.h>
 
+static const qlinq_fc_ops_t *g_fc_ops = NULL;
+static const transport_flexicast_io_t *g_fc_poll_io = NULL;
+
+void qlinq_fc_register_ops(const qlinq_fc_ops_t *ops) {
+  g_fc_ops = ops;
+}
+const qlinq_fc_ops_t *qlinq_fc_get_ops(void) {
+  return g_fc_ops;
+}
+void qlinq_fc_register_poll_io(const transport_flexicast_io_t *io) {
+  g_fc_poll_io = io;
+}
+const transport_flexicast_io_t *qlinq_fc_get_poll_io(void) {
+  return g_fc_poll_io;
+}
+
 #include "picotls.h"
 #include "picotls/openssl.h"
 #include "quicly.h"
@@ -1206,9 +1222,10 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   t->conns = calloc(t->limits.max_connections, sizeof(*t->conns));
   if (!t->conns)
     goto Fail;
-  if (t->flexicast_enabled && !transport_flexicast_registry_init(
-                                  &t->flexicast, TRANSPORT_FLEXICAST_MAX_FLOWS,
-                                  t->limits.max_connections))
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (t->flexicast_enabled &&
+      (!fc || !fc->registry_init(&t->flexicast, TRANSPORT_FLEXICAST_MAX_FLOWS,
+                                 t->limits.max_connections)))
     goto Fail;
   size_t arena_capacity =
       t->limits.max_fec_record_bytes > (SIZE_MAX - 65536U) / 2U
@@ -1318,8 +1335,10 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   quicly_amend_ptls_context(t->quic_ctx.tls);
   t->quic_ctx.stream_open = &t->stream_open;
   t->quic_ctx.receive_datagram_frame = &t->receive_datagram;
+#if QUICLY_HAVE_FLEXICAST
   t->quic_ctx.receive_flexicast_frame = &t->receive_flexicast;
   t->quic_ctx.receive_flexicast_ack = &t->receive_flexicast_ack;
+#endif
 
   /* Never select a validated QUIC path after its owning physical socket has
    * been removed. Datagram scheduling applies the same invariant. */
@@ -1382,8 +1401,10 @@ transport_t *transport_drive_create(const transport_config_t *config) {
       multipath_capable || t->flexicast_enabled;
   t->quic_ctx.transport_params.initial_max_path_id =
       multipath_capable ? TRANSPORT_INITIAL_MAX_PATH_ID : 0;
+#if QUICLY_HAVE_FLEXICAST
   t->quic_ctx.transport_params.flexicast_support.ipv4 = t->flexicast_enabled;
   t->quic_ctx.transport_params.flexicast_support.ipv6 = t->flexicast_enabled;
+#endif
 
   t->num_remote_addrs = config->num_remote_hosts;
   for (size_t i = 0; i < config->num_bind_hosts; i++) {
@@ -1408,9 +1429,14 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     t->interface_generation++;
   }
 
-  if (!transport_flexicast_configure(t, config->flexicast_group,
-                                     config->flexicast_group_port,
-                                     config->flexicast_interface)) {
+  if (fc) {
+    if (!fc->configure(t, config->flexicast_group, config->flexicast_group_port,
+                       config->flexicast_interface)) {
+      transport_destroy(t);
+      return NULL;
+    }
+  } else if (config->flexicast_group || config->flexicast_group_port != 0 ||
+             config->flexicast_interface) {
     transport_destroy(t);
     return NULL;
   }
@@ -1574,10 +1600,13 @@ void transport_destroy(transport_t *t) {
     return;
   }
 
-  transport_flexicast_dispose(t);
-  for (size_t i = 0; i < 2; i++)
-    if (t->flexicast_fds[i] >= 0)
-      transport_flexicast_close_socket(t, t->flexicast_fds[i]);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc) {
+    fc->dispose(t);
+    for (size_t i = 0; i < 2; i++)
+      if (t->flexicast_fds[i] >= 0)
+        fc->close_socket(t, t->flexicast_fds[i]);
+  }
   for (size_t i = 0; i < TRANSPORT_MAX_PATHS; i++)
     close_local_path(&t->sockets[i]);
   t->socket_count = 0;
@@ -1739,10 +1768,13 @@ void transport_drive_interface_event(transport_t *t, bool added,
       : address->ss_family == AF_INET6
           ? (const uint8_t *)&((const struct sockaddr_in6 *)address)->sin6_addr
           : NULL;
-  if (added)
-    transport_flexicast_interface_added(t, version, bytes, index);
-  else
-    transport_flexicast_interface_removed(t, version, bytes, index);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc) {
+    if (added)
+      fc->interface_added(t, version, bytes, index);
+    else
+      fc->interface_removed(t, version, bytes, index);
+  }
   if (added)
     add_interface(t, &msg);
   else
@@ -1814,7 +1846,9 @@ static void discard_connection(transport_conn_t *conn, quicly_error_t error,
   transport_emit_event(t, &ev);
   t->stats.connections_closed++;
 
-  transport_flexicast_remove_connection(t, conn);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->remove_connection(t, conn);
   transport_publish_checkpoint_connection_removed(t, conn);
   transport_connection_cache_forget(t, conn);
   destroy_connection(conn);
@@ -1837,9 +1871,10 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
 
   transport_conn_t *flexicast_source = NULL;
   ptls_iovec_t flexicast_payload = ptls_iovec_init(NULL, 0);
-  if (transport_flexicast_receive_unicast_ecn(
-          t, buf, len, (struct sockaddr *)source, &flexicast_source,
-          &flexicast_payload, ecn)) {
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc &&
+      fc->receive_unicast_ecn(t, buf, len, (struct sockaddr *)source,
+                              &flexicast_source, &flexicast_payload, ecn)) {
     if (flexicast_source && flexicast_payload.base &&
         !(flexicast_source->authenticated &&
           transport_simulated_loss(t, t->simulated_loss_rate)))
@@ -2309,7 +2344,9 @@ void transport_engine_end_turn(transport_t *t) {
       t->pending_group.flush_retry_cache_releases !=
           t->stats.recovery_cache_releases)
     flush_group_on_timer(t);
-  transport_flexicast_tick(t);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->tick(t);
   uint64_t now = transport_now_ms(t);
   update_path_measurements(t, now);
   service_connections(t, now);
@@ -2416,7 +2453,9 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
                                           alias, &subscribed_track))
     return false;
 
-  transport_flexicast_unsubscribe(t, conn, &subscribed_track);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->unsubscribe(t, conn, &subscribed_track);
   memset(transport_object_gap(conn, alias), 0,
          sizeof(*transport_object_gap(conn, alias)));
   for (size_t i = transport_next_assembler(conn, 0);
@@ -2719,24 +2758,9 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
             (uint64_t)(now_ms - ack->oldest_unacked_sent_at_ms);
     }
   }
-  for (size_t f = 0; f < t->flexicast.capacity; f++) {
-    const transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
-    if (!flow->active)
-      continue;
-    stats->flexicast_active_flows++;
-    if (flow->source)
-      stats->flexicast_active_members +=
-          transport_flexicast_listening_members(flow);
-    stats->flexicast_queued_packets += flow->data_queue.count;
-    if (flow->pacing_rate_bytes_per_second != 0 &&
-        (stats->flexicast_pacing_rate_bytes_per_second == 0 ||
-         flow->pacing_rate_bytes_per_second <
-             stats->flexicast_pacing_rate_bytes_per_second))
-      stats->flexicast_pacing_rate_bytes_per_second =
-          flow->pacing_rate_bytes_per_second;
-  }
-  for (size_t m = 0; m < t->flexicast.capacity; m++)
-    stats->flexicast_active_memberships += t->flexicast.memberships[m].active;
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->collect_stats(t, stats);
   for (size_t i = 0; i < t->socket_count; i++) {
     const transport_egress_t *egress = &t->sockets[i].egress;
     accumulate_egress_stats(stats, egress, false);
@@ -3011,8 +3035,9 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
         return false;
     }
   }
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
   if (!profile.reliable && t->is_server && t->flexicast_enabled &&
-      !transport_flexicast_track_ready(t, track_id))
+      (!fc || !fc->track_ready(t, track_id)))
     return false;
 
   size_t active_count = transport_connection_count(t);
@@ -3187,9 +3212,12 @@ int64_t transport_get_first_timeout(transport_t *t) {
     }
   }
 
-  int64_t flexicast_timeout = transport_flexicast_get_first_timeout(t);
-  if (flexicast_timeout < first_timeout)
-    first_timeout = flexicast_timeout;
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc) {
+    int64_t flexicast_timeout = fc->get_first_timeout(t);
+    if (flexicast_timeout < first_timeout)
+      first_timeout = flexicast_timeout;
+  }
 
   return first_timeout;
 }

@@ -2,7 +2,6 @@
 #include "transport_poll_host.h"
 #include "transport_flexicast.h"
 #include "transport_internal.h"
-extern const transport_flexicast_io_t transport_poll_flexicast_io;
 #include "portable_sockets.h"
 #include "quicly/sendstate.h"
 #include <assert.h>
@@ -417,7 +416,7 @@ static void host_dispose(void *context) {
 transport_drive_host_t
 transport_poll_host_adapter(transport_poll_host_t *host) {
   return (transport_drive_host_t){.context = host,
-                                  .flexicast_io = &transport_poll_flexicast_io,
+                                  .flexicast_io = qlinq_fc_get_poll_io(),
                                   .initial_time_ns = host_now(host),
                                   .open = host_open,
                                   .close = host_close,
@@ -489,8 +488,11 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
       uint8_t packet[2048];
       transport_conn_t *source = NULL;
       ptls_iovec_t payload = ptls_iovec_init(NULL, 0);
-      ssize_t received = transport_flexicast_receive_native(
-          t, slot, packet, sizeof(packet), &source, &payload);
+      const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+      ssize_t received =
+          fc ? fc->receive_native(t, slot, packet, sizeof(packet), &source,
+                                  &payload)
+             : -1;
       if (received < 0) {
         if (errno == EINTR)
           continue;

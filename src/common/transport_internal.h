@@ -207,8 +207,10 @@ struct transport_t {
   ptls_openssl_verify_certificate_t verifier;
   bool verifier_initialized;
   quicly_receive_datagram_frame_t receive_datagram;
+#if QUICLY_HAVE_FLEXICAST
   quicly_receive_flexicast_frame_t receive_flexicast;
   quicly_receive_flexicast_ack_t receive_flexicast_ack;
+#endif
 
   transport_sent_cache_t sent_cache;
   qlinq_repair_mode_t repair_mode;

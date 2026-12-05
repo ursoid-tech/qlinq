@@ -21,9 +21,16 @@ else
   LDFLAGS = -lpthread -lrt -ldl -lm $(OPENSSL_LIBS)
 endif
 
+WITH_FLEXICAST ?= 1
+ifneq ($(WITH_FLEXICAST),0)
+ifneq ($(WITH_FLEXICAST),1)
+$(error WITH_FLEXICAST must be 0 or 1)
+endif
+endif
+
 # Default CFLAGS for our code
 CFLAGS ?= -O2
-CFLAGS_COMMON = -Wvla -Wall -Wextra -std=c11 -g -D_GNU_SOURCE -D_DEFAULT_SOURCE -DQUICLY_HAVE_FLEXICAST=1 -DQUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT=8
+CFLAGS_COMMON = -Wvla -Wall -Wextra -std=c11 -g -D_GNU_SOURCE -D_DEFAULT_SOURCE -DQUICLY_HAVE_FLEXICAST=$(WITH_FLEXICAST) -DQUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT=8
 # CODEC_TARGET=portable disables native nanorq/shared OBL targeting.
 # Keep explicit FEC_NATIVE_CFLAGS and NANORQ_NATIVE_CFLAGS overrides supported.
 CODEC_TARGET ?= native
@@ -61,8 +68,6 @@ endif
 INCLUDES = -Isrc/common -Ideps/nanors -Ideps/nanorq/deps/obl -Ideps/nanorq/include -Ideps/nanorq/deps -isystem deps/quicly/include -isystem deps/quicly/deps/picotls/include -Ideps/quicly/deps/klib $(INCLUDES_OPENSSL)
 
 QUICLY_SRCS = deps/quicly/lib/quicly.c \
-              deps/quicly/lib/flexicast.c \
-              deps/quicly/lib/flexicast_cc_multicast.c \
               deps/quicly/lib/bplus_ranges.c \
               deps/quicly/lib/defaults.c \
               deps/quicly/lib/frame.c \
@@ -111,9 +116,7 @@ IFMON_OBJS = $(IFMON_SRCS:.c=.o)
 
 # The protocol engine has an independent positive object list. Native network
 # I/O and the application polling loop are composed only into the public host.
-ENGINE_OBJS = src/common/transport_flexicast.o \
-              src/common/transport_flexicast_dispatch.o \
-              src/common/transport_repair_policy.o \
+ENGINE_OBJS = src/common/transport_repair_policy.o \
               src/common/transport_policy_scheduler.o \
               src/common/cli_parse.o \
               src/common/transport_config.o \
@@ -140,8 +143,26 @@ ENGINE_OBJS = src/common/transport_flexicast.o \
               $(NANORQ_CODEC_OBJS)
 
 
-POLL_HOST_OBJS = src/common/transport_flexicast_host.o src/common/transport_poll_host.o src/common/transport_udp.o $(IFMON_OBJS)
+POLL_HOST_OBJS = src/common/transport_poll_host.o src/common/transport_udp.o $(IFMON_OBJS)
 TRANSPORT_OBJS = src/common/qlinq.o src/common/qlinq_bridge.o src/common/qlinq_reorder.o $(ENGINE_OBJS) $(POLL_HOST_OBJS)
+
+ifeq ($(WITH_FLEXICAST),1)
+FLEXICAST_OBJS = src/common/transport_flexicast.o \
+                 src/common/transport_flexicast_dispatch.o \
+                 src/common/transport_flexicast_host.o \
+                 deps/quicly/lib/flexicast.o \
+                 deps/quicly/lib/flexicast_cc_multicast.o
+FLEXICAST_DEPS = libqlinq_flexicast.a
+ifeq ($(UNAME_S),Darwin)
+FLEXICAST_LINK = -Wl,-force_load,libqlinq_flexicast.a
+else
+FLEXICAST_LINK = -Wl,--whole-archive libqlinq_flexicast.a -Wl,--no-whole-archive
+endif
+else
+FLEXICAST_OBJS =
+FLEXICAST_DEPS =
+FLEXICAST_LINK =
+endif
 
 COMMON_OBJS = $(TRANSPORT_OBJS)
 
@@ -166,11 +187,13 @@ FEC_CFLAGS=$(FEC_CFLAGS)
 FEC_NATIVE_CFLAGS=$(FEC_NATIVE_CFLAGS)
 NANORQ_NATIVE_CFLAGS=$(NANORQ_NATIVE_CFLAGS)
 WITH_FUSION=$(WITH_FUSION)
+WITH_FLEXICAST=$(WITH_FLEXICAST)
 FUSION_CFLAGS=$(FUSION_CFLAGS)
 LDFLAGS=$(LDFLAGS)
 ENGINE_OBJS=$(ENGINE_OBJS)
 POLL_HOST_OBJS=$(POLL_HOST_OBJS)
 TRANSPORT_OBJS=$(TRANSPORT_OBJS)
+FLEXICAST_OBJS=$(FLEXICAST_OBJS)
 endef
 
 .PHONY: prepare-picotls
@@ -213,8 +236,13 @@ libqlinq.a: $(TRANSPORT_OBJS) .build-config
 	$(AR) rcs $@.tmp $(TRANSPORT_OBJS)
 	mv $@.tmp $@
 
-qlinq-app: $(APP_OBJS) libqlinq.a
-	$(CC) -o $@ $(APP_OBJS) libqlinq.a $(LDFLAGS)
+libqlinq_flexicast.a: $(FLEXICAST_OBJS) .build-config
+	rm -f $@.tmp
+	$(AR) rcs $@.tmp $(FLEXICAST_OBJS)
+	mv $@.tmp $@
+
+qlinq-app: $(APP_OBJS) libqlinq.a $(FLEXICAST_DEPS)
+	$(CC) -o $@ $(APP_OBJS) libqlinq.a $(FLEXICAST_LINK) $(LDFLAGS)
 
 qlinq-tun: src/host/linux/tun_metrics.o src/host/linux/tun_control.o src/host/linux/tun_config.o src/host/linux/tun_json.o src/host/linux/tun_direct.o src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
 	$(CC) -o $@ $^ $(LDFLAGS)
@@ -373,8 +401,8 @@ API_TESTS = t/00util/test_qlinq_policy \
 	t/00util/test_qlinq_delivery \
 	t/00util/test_qlinq_event_ownership
 
-$(API_TESTS): %: %.o libqlinq.a
-	$(CC) -o $@ $^ $(LDFLAGS)
+$(API_TESTS): %: %.o libqlinq.a $(FLEXICAST_DEPS)
+	$(CC) -o $@ $< libqlinq.a $(FLEXICAST_LINK) $(LDFLAGS)
 
 t/00util/test_transport_wire: t/00util/test_transport_wire.o src/common/transport_wire.o
 	$(CC) -o $@ t/00util/test_transport_wire.o src/common/transport_wire.o $(LDFLAGS)
@@ -538,7 +566,7 @@ check: all $(CHECK_BINARIES) gencerts check-reports
 	prove -I. -v t/*.t
 
 clean:
-	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp .build-config .build-config.tmp tmp/fusion-config
+	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp libqlinq_flexicast.a libqlinq_flexicast.a.tmp .build-config .build-config.tmp tmp/fusion-config
 	rm -f $(CHECK_BINARIES) $(TRANSPORT_TESTS) $(API_TESTS)
 	rm -f t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel t/00util/fuzz_transport_wire
 	rm -f t/00util/test_transport_engine.map t/00util/test_recovery_latency.map
@@ -603,5 +631,5 @@ t/00util/test_tls_barrier: t/00util/test_tls_barrier.o $(COMMON_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=ptls_handshake_is_complete,--wrap=ptls_get_negotiated_group,--wrap=ptls_is_psk_handshake,--wrap=transport_stream_write_frame,--wrap=quicly_receive
 .PHONY: check-tun-offloads
 
-t/00util/test_flexicast_transport: t/00util/test_flexicast_transport.o $(COMMON_OBJS)
-	$(CC) -o $@ $^ $(LDFLAGS)
+t/00util/test_flexicast_transport: t/00util/test_flexicast_transport.o $(COMMON_OBJS) $(FLEXICAST_DEPS)
+	$(CC) -o $@ t/00util/test_flexicast_transport.o $(COMMON_OBJS) $(FLEXICAST_LINK) $(LDFLAGS)

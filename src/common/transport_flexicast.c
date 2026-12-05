@@ -1953,3 +1953,74 @@ void transport_flexicast_tick(transport_t *t) {
     tf_drain_paced_payloads(t, flow);
   }
 }
+
+static size_t fc_datagram_size(const transport_flexicast_flow_t *flow,
+                               size_t payload_size) {
+  return quicly_flexicast_datagram_size(flow->crypto, payload_size);
+}
+
+static int32_t fc_member_loss_fp(const transport_flexicast_flow_t *flow,
+                                 uint32_t member_id) {
+  quicly_flexicast_member_stats_t shared;
+  if (quicly_flexicast_get_member_stats(flow->crypto, member_id, &shared) ==
+          QUICLY_FLEXICAST_OK &&
+      (shared.delivered_packets || shared.lost_packets)) {
+    fp_wide_t total = (fp_wide_t)shared.delivered_packets + shared.lost_packets;
+    return (fp_t)((fp_wide_t)shared.lost_packets * FP_ONE / total);
+  }
+  return 0;
+}
+
+static void fc_collect_stats(transport_t *t, transport_stats_t *stats) {
+  for (size_t f = 0; f < t->flexicast.capacity; f++) {
+    const transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
+    if (!flow->active)
+      continue;
+    stats->flexicast_active_flows++;
+    if (flow->source)
+      stats->flexicast_active_members +=
+          transport_flexicast_listening_members(flow);
+    stats->flexicast_queued_packets += flow->data_queue.count;
+    if (flow->pacing_rate_bytes_per_second != 0 &&
+        (stats->flexicast_pacing_rate_bytes_per_second == 0 ||
+         flow->pacing_rate_bytes_per_second <
+             stats->flexicast_pacing_rate_bytes_per_second))
+      stats->flexicast_pacing_rate_bytes_per_second =
+          flow->pacing_rate_bytes_per_second;
+  }
+  for (size_t m = 0; m < t->flexicast.capacity; m++)
+    stats->flexicast_active_memberships += t->flexicast.memberships[m].active;
+}
+
+static const qlinq_fc_ops_t fc_ops = {
+    .registry_init = transport_flexicast_registry_init,
+    .dispose = transport_flexicast_dispose,
+    .configure = transport_flexicast_configure,
+    .offer = transport_flexicast_offer,
+    .remove_member = transport_flexicast_remove_member,
+    .unsubscribe = transport_flexicast_unsubscribe,
+    .remove_connection = transport_flexicast_remove_connection,
+    .interface_added = transport_flexicast_interface_added,
+    .interface_removed = transport_flexicast_interface_removed,
+    .receive_bind = transport_flexicast_receive_bind,
+    .receive_quic_frame = transport_flexicast_receive_quic_frame,
+    .receive_path_ack = transport_flexicast_receive_path_ack,
+    .receive_native = transport_flexicast_receive_native,
+    .receive_unicast_ecn = transport_flexicast_receive_unicast_ecn,
+    .listening_members = transport_flexicast_listening_members,
+    .member_is_listening = transport_flexicast_member_is_listening,
+    .can_queue = transport_flexicast_can_queue,
+    .datagram_size = fc_datagram_size,
+    .member_loss_fp = fc_member_loss_fp,
+    .reserve_queue_slots = tf_reserve_queue_slots,
+    .enqueue_payload = tf_enqueue_payload,
+    .drain_paced_payloads = tf_drain_paced_payloads,
+    .tick = transport_flexicast_tick,
+    .get_first_timeout = transport_flexicast_get_first_timeout,
+    .track_ready = transport_flexicast_track_ready,
+    .close_socket = transport_flexicast_close_socket,
+    .collect_stats = fc_collect_stats};
+
+static void __attribute__((constructor)) fc_module_register(void) {
+  qlinq_fc_register_ops(&fc_ops);
+}
