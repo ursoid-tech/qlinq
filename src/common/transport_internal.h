@@ -195,6 +195,7 @@ struct transport_t {
   struct {
     ptls_openssl_override_verify_certificate_t callback;
     uint8_t digest[32];
+    bool has_pin;
   } peer_pin;
   ptls_openssl_verify_certificate_t verifier;
   bool verifier_initialized;

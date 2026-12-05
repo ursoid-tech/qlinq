@@ -1478,8 +1478,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
 
     t->tls_ctx.verify_certificate = &t->verifier.super;
     t->verifier_initialized = true;
-    if (config->peer_spki_sha256.data)
-      transport_tls_set_peer_pin(t, config->peer_spki_sha256);
+    transport_tls_set_peer_pin(t, config->peer_spki_sha256);
 
     if (t->is_server) {
       t->tls_ctx.require_client_authentication = 1;
@@ -1761,17 +1760,24 @@ static transport_disconnect_t describe_disconnect(transport_conn_t *conn,
   if (error == QUICLY_ERROR_FREE_CONNECTION)
     error = quicly_get_close_reason(conn->quic, &frame_type, &reason, &remote);
   bool quic = QUICLY_ERROR_IS_QUIC(error);
-  /* quicly maps peer QUIC CRYPTO_ERROR (0x100..0x1ff) to picotls peer alerts */
-  bool peer_alert =
-      remote != 0 && PTLS_ERROR_GET_CLASS(error) == PTLS_ERROR_CLASS_PEER_ALERT;
-  return (transport_disconnect_t){
-      .error_code = quic ? QUICLY_ERROR_GET_ERROR_CODE(error) : (uint64_t)error,
-      .raw_error = (int64_t)error,
-      .application_error = QUICLY_ERROR_IS_QUIC_APPLICATION(error),
-      .offending_frame_type = frame_type,
-      .remote = remote != 0,
-      .reason = reason ? reason : "",
-      .quic_error = quic || peer_alert};
+  /* quicly stores local and peer QUIC CRYPTO_ERROR (0x100..0x1ff) as picotls
+   * alert codes */
+  bool tls_alert =
+      (remote == 0 && error > 0 &&
+       PTLS_ERROR_GET_CLASS(error) == PTLS_ERROR_CLASS_SELF_ALERT) ||
+      (remote != 0 &&
+       PTLS_ERROR_GET_CLASS(error) == PTLS_ERROR_CLASS_PEER_ALERT);
+  uint64_t code = quic        ? QUICLY_ERROR_GET_ERROR_CODE(error)
+                  : tls_alert ? 0x100U + (uint64_t)PTLS_ERROR_TO_ALERT(error)
+                              : (uint64_t)error;
+  return (transport_disconnect_t){.error_code = code,
+                                  .raw_error = (int64_t)error,
+                                  .application_error =
+                                      QUICLY_ERROR_IS_QUIC_APPLICATION(error),
+                                  .offending_frame_type = frame_type,
+                                  .remote = remote != 0,
+                                  .reason = reason ? reason : "",
+                                  .quic_error = quic || tls_alert};
 }
 
 bool transport_get_client_close(transport_t *t, transport_disconnect_t *info) {

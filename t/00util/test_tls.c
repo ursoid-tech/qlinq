@@ -3,6 +3,7 @@
 #include "transport.h"
 #include "transport_tls.h"
 
+#include <locale.h>
 #include <openssl/objects.h>
 #include <openssl/pem.h>
 #include <openssl/sha.h>
@@ -180,29 +181,80 @@ static size_t encode_trusted_ca(const uint8_t *cert_pem, size_t cert_len,
   return (size_t)len;
 }
 
+static size_t encode_openssl_cert_export(const uint8_t *cert_pem,
+                                         size_t cert_len, uint8_t *out,
+                                         size_t cap) {
+  static const char bag[] =
+      "Bag Attributes\n    friendlyName: client\n----------\n";
+  BIO *in = BIO_new_mem_buf(cert_pem, (int)cert_len);
+  BIO *mem = BIO_new(BIO_s_mem());
+  CHECK(in != NULL && mem != NULL);
+  X509 *cert = PEM_read_bio_X509(in, NULL, NULL, NULL);
+  CHECK(cert != NULL);
+  CHECK(BIO_write(mem, bag, (int)(sizeof(bag) - 1)) == (int)(sizeof(bag) - 1));
+  CHECK(X509_print(mem, cert) == 1);
+  CHECK(PEM_write_bio_X509(mem, cert) == 1);
+  char *data = NULL;
+  long len = BIO_get_mem_data(mem, &data);
+  CHECK(len > 0 && (size_t)len < cap);
+  memcpy(out, data, (size_t)len);
+  X509_free(cert);
+  BIO_free(mem);
+  BIO_free(in);
+  return (size_t)len;
+}
+
+static void fill_dns_name(char *buf, size_t total_len) {
+  size_t pos = 0;
+  while (pos < total_len) {
+    size_t rem = total_len - pos;
+    size_t label = rem > 64 ? 63 : rem;
+    if (rem == 64)
+      label = 32;
+    memset(buf + pos, 'a', label);
+    pos += label;
+    if (pos < total_len)
+      buf[pos++] = '.';
+  }
+  buf[total_len] = '\0';
+}
+
 static void test_pem_handshake(enum pin_case scenario) {
-  uint8_t srv_cert[8192], srv_key[8192], cli_cert[8192], cli_key[8192];
-  uint8_t other_ca[8192], srv_trusted[8192], trust[24576];
+  uint8_t srv_cert[8192], srv_key[8192], cli_raw[8192], cli_cert[24576];
+  uint8_t cli_key_raw[8192], cli_key[8192];
+  uint8_t other_ca[8192], srv_trusted[8192], trust[32768];
   uint8_t srv_digest[32], cli_digest[32];
   size_t srv_cert_len =
       fixture_bytes("t/assets/verified-v6.crt", srv_cert, sizeof(srv_cert));
   size_t srv_key_len =
       fixture_bytes("t/assets/verified-v6.key", srv_key, sizeof(srv_key));
-  size_t cli_cert_len =
-      fixture_bytes("t/assets/verified.crt", cli_cert, sizeof(cli_cert));
-  size_t cli_key_len =
-      fixture_bytes("t/assets/verified.key", cli_key, sizeof(cli_key));
+  size_t cli_raw_len =
+      fixture_bytes("t/assets/verified.crt", cli_raw, sizeof(cli_raw));
+  size_t cli_cert_len = encode_openssl_cert_export(cli_raw, cli_raw_len,
+                                                   cli_cert, sizeof(cli_cert));
+  size_t cli_key_raw_len =
+      fixture_bytes("t/assets/verified.key", cli_key_raw, sizeof(cli_key_raw));
+  static const char key_bag[] = "Bag Attributes\n    localKeyID: 01\n";
+  static const char key_tail[] = "# trailing key comment\n";
+  size_t cli_key_len = 0;
+  cli_key_len = append_span(cli_key, cli_key_len, sizeof(cli_key), key_bag,
+                            sizeof(key_bag) - 1);
+  cli_key_len = append_span(cli_key, cli_key_len, sizeof(cli_key), cli_key_raw,
+                            cli_key_raw_len);
+  cli_key_len = append_span(cli_key, cli_key_len, sizeof(cli_key), key_tail,
+                            sizeof(key_tail) - 1);
+  OPENSSL_cleanse(cli_key_raw, sizeof(cli_key_raw));
   size_t other_ca_len =
       fixture_bytes("t/assets/untrusted.crt", other_ca, sizeof(other_ca));
   size_t srv_trusted_len =
       encode_trusted_ca(srv_cert, srv_cert_len, scenario == BAD_AUX_REJECT,
                         srv_trusted, sizeof(srv_trusted));
   spki_digest(srv_cert, srv_cert_len, srv_digest);
-  spki_digest(cli_cert, cli_cert_len, cli_digest);
+  spki_digest(cli_raw, cli_raw_len, cli_digest);
   CHECK(memcmp(srv_digest, cli_digest, sizeof(srv_digest)) != 0);
 
-  static const char hdr1[] = "# bundle comment\nuntrusted ca\n============\n";
-  static const char hdr2[] = "# client ca\n";
+  static const char hdr1[] = "# bundle comment\nuntrusted ca\n------------\n";
+  static const char hdr2[] = "# client ca (duplicated verbatim below)\n";
   static const char hdr3[] = "# server trusted ca\n";
   static const char tail_comment[] = "  # trailing comment\n";
   size_t trust_len = 0;
@@ -214,7 +266,9 @@ static void test_pem_handshake(enum pin_case scenario) {
   trust_len =
       append_span(trust, trust_len, sizeof(trust), hdr2, sizeof(hdr2) - 1);
   trust_len =
-      append_span(trust, trust_len, sizeof(trust), cli_cert, cli_cert_len);
+      append_span(trust, trust_len, sizeof(trust), cli_raw, cli_raw_len);
+  trust_len =
+      append_span(trust, trust_len, sizeof(trust), cli_raw, cli_raw_len);
   trust_len =
       append_span(trust, trust_len, sizeof(trust), hdr3, sizeof(hdr3) - 1);
   trust_len = append_span(trust, trust_len, sizeof(trust), srv_trusted,
@@ -259,22 +313,53 @@ static void test_pem_handshake(enum pin_case scenario) {
         (qlinq_bytes_t){srv_trusted, srv_trusted_len};
     CHECK(!qlinq_listen(ctx, &invalid));
     invalid = srv_cfg;
+    uint8_t srv_reject[8192], conflict[16384];
+    size_t srv_reject_len = encode_trusted_ca(srv_cert, srv_cert_len, true,
+                                              srv_reject, sizeof(srv_reject));
+    size_t conflict_len =
+        append_span(conflict, 0, sizeof(conflict), srv_cert, srv_cert_len);
+    conflict_len = append_span(conflict, conflict_len, sizeof(conflict),
+                               srv_reject, srv_reject_len);
+    invalid.security.trust_store_pem = (qlinq_bytes_t){conflict, conflict_len};
+    CHECK(!qlinq_listen(ctx, &invalid));
+    conflict_len =
+        append_span(conflict, 0, sizeof(conflict), srv_reject, srv_reject_len);
+    conflict_len = append_span(conflict, conflict_len, sizeof(conflict),
+                               srv_cert, srv_cert_len);
+    invalid.security.trust_store_pem = (qlinq_bytes_t){conflict, conflict_len};
+    CHECK(!qlinq_listen(ctx, &invalid));
+    invalid = srv_cfg;
     uint8_t other_key[8192];
     invalid.security.private_key_pem =
         (qlinq_bytes_t){other_key, fixture_bytes("t/assets/untrusted.key",
                                                  other_key, sizeof(other_key))};
     CHECK(!qlinq_listen(ctx, &invalid));
 
+    char dns_253[256], dns_254[256];
+    fill_dns_name(dns_253, 253);
+    fill_dns_name(dns_254, 254);
+    (void)setlocale(LC_CTYPE, "en_US.ISO-8859-1");
     qlinq_endpoint_config_t bad_sni = srv_cfg;
     bad_sni.remote_addresses[0] = "127.0.0.1";
     bad_sni.remote_address_count = 1;
-    const char *bad_names[] = {".localhost", "localhost.", "*.localhost",
-                               "bad..host",  "-bad.host",  "bad-.host"};
+    const char *bad_names[] = {
+        ".localhost",   "localhost.",       "*.localhost",
+        "bad..host",    "-bad.host",        "bad-.host",
+        "loc\xe9lhost", "loc\xc3\xa4lhost", dns_254};
     for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); ++i) {
       bad_sni.security.tls_server_name = bad_names[i];
       CHECK(!qlinq_connect(ctx, &bad_sni) &&
             qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID);
     }
+    (void)setlocale(LC_CTYPE, "C");
+    transport_config_t ok_253 = {.bind_hosts = {"127.0.0.1"},
+                                 .num_bind_hosts = 1,
+                                 .remote_hosts = {"127.0.0.1"},
+                                 .num_remote_hosts = 1,
+                                 .port = srv_cfg.port,
+                                 .verify_peer = true,
+                                 .tls_server_name = dns_253};
+    CHECK(transport_tls_credentials_valid(&ok_253));
   }
 
   if (scenario == BAD_SERVER_PIN)
@@ -362,6 +447,44 @@ static void test_peer_alert_close_diagnostics(void) {
         PTLS_ALERT_TO_PEER_ERROR(PTLS_ALERT_CERTIFICATE_UNKNOWN));
   transport_destroy(cli.transport);
   transport_destroy(srv.transport);
+
+  /* server.crt has CN=localhost without a DNS SAN; client must reject CN
+   * fallback and report the local alert as a QUIC CRYPTO_ERROR */
+  tls_state_t cn_srv = {.server = true}, cn_cli = {0};
+  CHECK(create_endpoint(&cn_srv, 10941, "127.0.0.1", "t/assets/server.crt",
+                        "t/assets/server.key",
+                        "t/assets/verified.crt") != NULL);
+  transport_config_t cn_cli_cfg = {.bind_hosts = {"127.0.0.1"},
+                                   .num_bind_hosts = 1,
+                                   .remote_hosts = {"127.0.0.1"},
+                                   .num_remote_hosts = 1,
+                                   .port = 10941,
+                                   .cert_file = "t/assets/verified.crt",
+                                   .key_file = "t/assets/verified.key",
+                                   .ca_file = "t/assets/server.crt",
+                                   .tls_server_name = "localhost",
+                                   .verify_peer = true,
+                                   .quic_idle_timeout_ms = 500,
+                                   .callback = on_event,
+                                   .user_data = &cn_cli};
+  cn_cli.transport = transport_create(&cn_cli_cfg);
+  CHECK(cn_cli.transport != NULL);
+  close = (transport_disconnect_t){0};
+  observed = false;
+  for (int i = 0; i < 500 && !observed; ++i) {
+    transport_tick(cn_srv.transport);
+    transport_tick(cn_cli.transport);
+    if (transport_get_client_close(cn_cli.transport, &close))
+      observed = true;
+    usleep(2000);
+  }
+  CHECK(observed && cn_cli.connected == 0);
+  CHECK(!close.remote && close.quic_error && !close.application_error);
+  CHECK(close.error_code == 0x100U + PTLS_ALERT_BAD_CERTIFICATE);
+  CHECK(close.raw_error ==
+        PTLS_ALERT_TO_SELF_ERROR(PTLS_ALERT_BAD_CERTIFICATE));
+  transport_destroy(cn_cli.transport);
+  transport_destroy(cn_srv.transport);
 }
 
 int main(void) {

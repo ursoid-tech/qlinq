@@ -2,7 +2,6 @@
 #include "transport_internal.h"
 #include "quicly/defaults.h"
 
-#include <ctype.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -16,6 +15,7 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -433,8 +433,18 @@ static bool valid_span(qlinq_bytes_t bytes) {
   return (bytes.data != NULL) == (bytes.size != 0) && bytes.size <= INT_MAX;
 }
 
-/* accept IP literals or strict DNS hostnames; reject leading/trailing dots and
- * wildcards so OpenSSL never enables domain-suffix matching */
+static bool ascii_alnum(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9');
+}
+
+static bool ascii_space(unsigned char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+         c == '\v';
+}
+
+/* accept IP literals or strict ASCII DNS hostnames (<= 253 bytes); reject
+ * leading/trailing dots and wildcards so OpenSSL never suffix-matches */
 static bool valid_tls_server_name(const char *name) {
   if (!name || !*name)
     return false;
@@ -443,7 +453,7 @@ static bool valid_tls_server_name(const char *name) {
     return false;
   if (ptls_server_name_is_ipaddr(name))
     return true;
-  if (name[0] == '.' || name[len - 1] == '.')
+  if (len > 253 || name[0] == '.' || name[len - 1] == '.')
     return false;
   size_t label_len = 0;
   for (size_t i = 0; i < len; ++i) {
@@ -454,7 +464,7 @@ static bool valid_tls_server_name(const char *name) {
       label_len = 0;
       continue;
     }
-    if (!(isalnum(c) || (c == '-' && label_len != 0)) || ++label_len > 63)
+    if (!(ascii_alnum(c) || (c == '-' && label_len != 0)) || ++label_len > 63)
       return false;
   }
   return label_len != 0 && name[len - 1] != '-';
@@ -492,7 +502,7 @@ static int reject_password(char *buf, int size, int rwflag, void *data) {
 
 static qlinq_bytes_t skip_pem_space(qlinq_bytes_t input, bool allow_comments) {
   while (input.size) {
-    if (isspace((unsigned char)*input.data)) {
+    if (ascii_space(*input.data)) {
       ++input.data;
       --input.size;
       continue;
@@ -511,6 +521,15 @@ static qlinq_bytes_t skip_pem_space(qlinq_bytes_t input, bool allow_comments) {
   return input;
 }
 
+static bool has_pem_armor_prefix(qlinq_bytes_t input) {
+  static const char begin_prefix[] = "-----BEGIN ";
+  static const char end_prefix[] = "-----END ";
+  return (input.size >= sizeof(begin_prefix) - 1 &&
+          memcmp(input.data, begin_prefix, sizeof(begin_prefix) - 1) == 0) ||
+         (input.size >= sizeof(end_prefix) - 1 &&
+          memcmp(input.data, end_prefix, sizeof(end_prefix) - 1) == 0);
+}
+
 /* consume bounded PEM input and fail on truncated or trailing material */
 static STACK_OF(X509) *
     read_pem_certificates(qlinq_bytes_t input, bool trust_bundle) {
@@ -519,10 +538,9 @@ static STACK_OF(X509) *
   STACK_OF(X509) *certs = sk_X509_new_null();
   if (!certs)
     return NULL;
-  for (input = skip_pem_space(input, trust_bundle); input.size;
-       input = skip_pem_space(input, trust_bundle)) {
-    while (trust_bundle && input.size &&
-           (input.size < 5 || memcmp(input.data, "-----", 5) != 0)) {
+  for (input = skip_pem_space(input, true); input.size;
+       input = skip_pem_space(input, true)) {
+    while (input.size && !has_pem_armor_prefix(input)) {
       while (input.size && *input.data != '\n') {
         if (*input.data == '\0')
           goto Fail;
@@ -576,13 +594,15 @@ int transport_tls_load_pem_identity(ptls_context_t *tls,
     return -1;
   }
 
-  BIO *bio = BIO_new_mem_buf(key.data, (int)key.size);
+  BIO *bio = memchr(key.data, '\0', key.size)
+                 ? NULL
+                 : BIO_new_mem_buf(key.data, (int)key.size);
   EVP_PKEY *sign_key =
       bio ? PEM_read_bio_PrivateKey(bio, NULL, reject_password, NULL) : NULL;
   if (sign_key) {
     size_t remaining = BIO_ctrl_pending(bio);
     qlinq_bytes_t tail = {key.data + key.size - remaining, remaining};
-    if (skip_pem_space(tail, false).size) {
+    if (skip_pem_space(tail, true).size) {
       EVP_PKEY_free(sign_key);
       sign_key = NULL;
     }
@@ -591,19 +611,38 @@ int transport_tls_load_pem_identity(ptls_context_t *tls,
   return install_signing_key(tls, signer, sign_key);
 }
 
+static bool same_x509_aux(X509 *a, X509 *b) {
+  unsigned char *der_a = NULL, *der_b = NULL;
+  int len_a = i2d_X509_AUX(a, &der_a);
+  int len_b = i2d_X509_AUX(b, &der_b);
+  bool same =
+      len_a > 0 && len_a == len_b && memcmp(der_a, der_b, (size_t)len_a) == 0;
+  OPENSSL_free(der_a);
+  OPENSSL_free(der_b);
+  return same;
+}
+
 X509_STORE *transport_tls_load_pem_trust(qlinq_bytes_t pem) {
   STACK_OF(X509) *certs = read_pem_certificates(pem, true);
   if (!certs)
     return NULL;
   X509_STORE *store = X509_STORE_new();
   for (int i = 0; store && i < sk_X509_num(certs); ++i) {
-    if (X509_STORE_add_cert(store, sk_X509_value(certs, i)) != 1) {
-      unsigned long err = ERR_peek_last_error();
-      if (ERR_GET_LIB(err) == ERR_LIB_X509 &&
-          ERR_GET_REASON(err) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
-        ERR_clear_error();
-        continue;
+    X509 *cert = sk_X509_value(certs, i);
+    bool skip_dup = false;
+    for (int j = 0; j < i; ++j) {
+      if (X509_cmp(sk_X509_value(certs, j), cert) == 0) {
+        if (!same_x509_aux(sk_X509_value(certs, j), cert)) {
+          X509_STORE_free(store);
+          store = NULL;
+        }
+        skip_dup = true;
+        break;
       }
+    }
+    if (!store || skip_dup)
+      continue;
+    if (X509_STORE_add_cert(store, cert) != 1) {
       X509_STORE_free(store);
       store = NULL;
     }
@@ -624,7 +663,21 @@ static int check_peer_pin(ptls_openssl_override_verify_certificate_t *self,
     return ret;
   transport_t *t =
       (transport_t *)((char *)self - offsetof(transport_t, peer_pin.callback));
-  X509_PUBKEY *spki = cert ? X509_get_X509_PUBKEY(cert) : NULL;
+  if (!cert)
+    return PTLS_ALERT_BAD_CERTIFICATE;
+  /* require a dNSName SAN for DNS identities; never fall back to subject CN */
+  if (!t->is_server && t->server_name[0] &&
+      !ptls_server_name_is_ipaddr(t->server_name) &&
+      X509_check_host(cert, t->server_name, strlen(t->server_name),
+                      X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS |
+                          X509_CHECK_FLAG_NEVER_CHECK_SUBJECT,
+                      NULL) != 1) {
+    ERR_clear_error();
+    return PTLS_ALERT_BAD_CERTIFICATE;
+  }
+  if (!t->peer_pin.has_pin)
+    return 0;
+  X509_PUBKEY *spki = X509_get_X509_PUBKEY(cert);
   unsigned char digest[EVP_MAX_MD_SIZE];
   unsigned int len = 0;
   if (!spki ||
@@ -639,7 +692,9 @@ static int check_peer_pin(ptls_openssl_override_verify_certificate_t *self,
 }
 
 void transport_tls_set_peer_pin(transport_t *t, qlinq_bytes_t pin) {
-  memcpy(t->peer_pin.digest, pin.data, sizeof(t->peer_pin.digest));
+  t->peer_pin.has_pin = pin.data != NULL;
+  if (pin.data)
+    memcpy(t->peer_pin.digest, pin.data, sizeof(t->peer_pin.digest));
   t->peer_pin.callback.cb = check_peer_pin;
   t->verifier.override_callback = &t->peer_pin.callback;
 }
