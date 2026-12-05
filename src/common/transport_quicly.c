@@ -2303,13 +2303,6 @@ static bool subscribe_connection(transport_conn_t *conn,
     } else {
       int next_alias = transport_subscriptions_allocate_alias(
           &conn->receive_subscriptions, 8);
-      if (next_alias < 0 && conn->stream->recvstate.received.num_ranges <= 1 &&
-          transport_subscriptions_reclaim_acked(
-              &conn->receive_subscriptions, 8,
-              conn->stream->sendstate.acked.ranges[0].end)) {
-        next_alias = transport_subscriptions_allocate_alias(
-            &conn->receive_subscriptions, 8);
-      }
       if (next_alias < 0)
         return false;
       alias = (uint8_t)next_alias;
@@ -2399,12 +2392,8 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
       (t->flexicast_enabled && !t->is_server &&
        (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM) != 0 &&
        (subscribed_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0);
-  if (needs_control_retire) {
-    const transport_stream_ctx_t *sctx = conn->stream->data;
-    transport_subscriptions_retire_stream(&conn->receive_subscriptions, alias,
-                                          sctx ? sctx->control_end
-                                               : UINT64_MAX);
-  }
+  if (needs_control_retire)
+    transport_subscriptions_retire(&conn->receive_subscriptions, alias);
   transport_subscriptions_remove(&conn->receive_subscriptions,
                                  subscribed_track.type, subscribed_track.name);
   return true;

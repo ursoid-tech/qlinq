@@ -171,10 +171,11 @@ static bool advance_fixedrate_bounded(qlinq_reorder_t *r, const transport_t *t,
                                       const moq_track_id_t *track,
                                       int64_t now_ms, bool force_step,
                                       uint64_t max_object_id) {
-  if (!r->slots || !r->allow_fixedrate_heuristics || !r->initialized)
+  if (!r->slots || !r->allow_fixedrate_heuristics || !r->initialized ||
+      (!r->startup && r->active_count == 0))
     return true;
 
-  int64_t timeout = fixedrate_gap_timeout_ms(t, track);
+  int64_t timeout = force_step ? 0 : fixedrate_gap_timeout_ms(t, track);
   if (r->startup) {
     if (!force_step && now_ms - r->startup_at_ms < timeout)
       return true;

@@ -135,7 +135,6 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
         table->retired_type[entry->alias] = (uint8_t)entry->track_id.type;
         table->retired_flags[entry->alias] = entry->track_id.flags;
         table->retired_seq[entry->alias] = ++table->next_cmd_seq;
-        table->retired_unsub_end[entry->alias] = UINT64_MAX;
         table->states[alias] = table->states[entry->alias];
         table->states[entry->alias] = NULL;
         memset(table->states[alias], 0, sizeof(*table->states[alias]));
@@ -178,8 +177,8 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
   return false;
 }
 
-void transport_subscriptions_retire_stream(
-    transport_subscription_table_t *table, uint8_t alias, uint64_t unsub_end) {
+void transport_subscriptions_retire(transport_subscription_table_t *table,
+                                    uint8_t alias) {
   if (!table || table->alias_entry[alias] == 0)
     return;
   const track_subscription_t *entry =
@@ -188,12 +187,6 @@ void transport_subscriptions_retire_stream(
   table->retired_type[alias] = (uint8_t)entry->track_id.type;
   table->retired_flags[alias] = entry->track_id.flags;
   table->retired_seq[alias] = ++table->next_cmd_seq;
-  table->retired_unsub_end[alias] = unsub_end;
-}
-
-void transport_subscriptions_retire(transport_subscription_table_t *table,
-                                    uint8_t alias) {
-  transport_subscriptions_retire_stream(table, alias, UINT64_MAX);
 }
 
 /* reclaim retired aliases whose unsubscribe preceded an active peer frame */
@@ -207,33 +200,6 @@ void transport_subscriptions_confirm_peer_sync(
         table->retired_seq[i] < active_seq)
       table->retired_alias[i] = false;
   }
-}
-
-/* reclaim oldest retired alias whose UNSUBSCRIBE was ACKed on control stream */
-bool transport_subscriptions_reclaim_acked(
-    transport_subscription_table_t *table, int first_dynamic_alias,
-    uint64_t acked_end) {
-  if (!table || first_dynamic_alias < 0 || first_dynamic_alias > UINT8_MAX)
-    return false;
-  size_t oldest = SIZE_MAX;
-  for (size_t i = (size_t)first_dynamic_alias; i <= UINT8_MAX; i++) {
-    if (table->alias_entry[i] != 0 || table->states[i] != NULL ||
-        !table->retired_alias[i] || table->retired_unsub_end[i] > acked_end)
-      continue;
-    if (oldest == SIZE_MAX ||
-        table->retired_seq[i] < table->retired_seq[oldest])
-      oldest = i;
-  }
-  if (oldest == SIZE_MAX)
-    return false;
-  uint64_t seq = table->retired_seq[oldest];
-  for (size_t i = 0; i <= UINT8_MAX; i++) {
-    if (table->alias_entry[i] == 0 && !table->states[i] &&
-        table->retired_alias[i] && table->retired_unsub_end[i] <= acked_end &&
-        table->retired_seq[i] <= seq)
-      table->retired_alias[i] = false;
-  }
-  return true;
 }
 
 void transport_subscriptions_remove(transport_subscription_table_t *table,

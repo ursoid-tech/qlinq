@@ -1908,14 +1908,18 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
       pump_pair(u_rx.tp, src_state.tp, 10);
   }
 
-  /* 260 idle rateless subscribe/unsubscribe cycles also reclaim once ACKed */
+  /* idle rateless cycles keep aliases retired until peer confirmation;
+   * QUIC ACK alone must not reclaim them before the peer confirms sync
+   * (on_raw_rx holds alias 8 and u_alias2 retired alias 9, leaving 246) */
   moq_track_id_t idle_rl =
       make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "idle/rateless");
-  for (int c = 0; c < 260; c++) {
+  for (int c = 0; c < 246; c++) {
     assert(transport_subscribe(u_rx.tp, idle_rl));
     assert(transport_unsubscribe(u_rx.tp, idle_rl));
     pump_pair(u_rx.tp, src_state.tp, 6);
   }
+  pump_pair(u_rx.tp, src_state.tp, 10);
+  assert(!transport_subscribe(u_rx.tp, idle_rl));
   assert(transport_get_stats(u_rx.tp, &u_stats));
   assert(u_stats.protocol_errors == 0);
 

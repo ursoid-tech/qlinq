@@ -574,8 +574,17 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
   case TRANSPORT_EVENT_DISCONNECTED:
     if (leg->is_upstream) {
       maybe_latch_upstream_end(bridge);
-      if (ev->conn == bridge->upstream_end_conn)
+      if (ev->conn == bridge->upstream_end_conn) {
         bridge->upstream_end_conn = NULL;
+        if (bridge->propagate_track_end && bridge->upstream_end_received &&
+            !bridge->upstream_end_settled && !bridge->failed) {
+          bridge->failed = true;
+          bridge->failure_status = QLINQ_STATUS_IO;
+          bridge->upstream_subscribed = false;
+          qlinq_reorder_reset(&bridge->reorder);
+          break;
+        }
+      }
     }
     reconcile_subscriptions(bridge);
     break;
