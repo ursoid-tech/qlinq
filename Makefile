@@ -282,8 +282,7 @@ check-tun-tool: qlinq-tun t/00util/test_tun_json t/00util/test_tun_names t/00uti
 	./t/00util/test_tun_queue
 	./t/00util/test_tun_names
 	./t/00util/test_tun_json
-	python3 t/test_tun_tool.py
-	python3 t/test_tun_metrics.py
+	prove -I. t/82tun_tool.t t/84tun_metrics.t
 
 t/00util/test_tun_names.o: src/host/linux/tun_device.c
 
@@ -294,7 +293,7 @@ t/00util/test_tun_json: t/00util/test_tun_json.o src/host/linux/tun_json.o src/c
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check-tun-real: qlinq-tun
-	python3 t/test_tun_real.py
+	QLINQ_REQUIRE_REAL_TUN=1 prove -I. -v t/85tun_real.t
 
 package-tun: qlinq-tun
 	python3 scripts/package_tun.py
