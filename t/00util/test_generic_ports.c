@@ -369,8 +369,8 @@ static void transport_regressions(void) {
                          ptls_iovec_init(packet, sizeof(packet)));
   frame_assembler_t *assembler = NULL;
   for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
-    if (a->assemblers[i].total_symbols)
-      assembler = &a->assemblers[i];
+    if (a->receive->assemblers[i].total_symbols)
+      assembler = &a->receive->assemblers[i];
   assert(assembler && t->assembler_memory_bytes > 0);
   assembler->last_activity_time_ms = transport_get_time_ms() - 2001;
   transport_tick(t);

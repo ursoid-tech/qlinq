@@ -84,15 +84,16 @@ void transport_path_update_state(path_state_t *state, const path_t *sample,
   state->q_ewma = sample->q > FP_SAFE_WHOLE ? FP_SAFE_WHOLE : sample->q;
 }
 
-size_t transport_stream_select_path(const path_t *paths, size_t num_paths,
-                                    uint64_t excluded_paths) {
+size_t
+transport_stream_select_path(const path_t *paths, size_t num_paths,
+                             const transport_path_mask_t *excluded_paths) {
   if (!paths || num_paths > TRANSPORT_MAX_QUIC_PATHS)
     return SIZE_MAX;
 
   size_t selected = SIZE_MAX;
   fp_t earliest = FP_MAX;
   for (size_t i = 0; i < num_paths; i++) {
-    if ((excluded_paths & (UINT64_C(1) << i)) != 0)
+    if (excluded_paths && transport_path_mask_test(excluded_paths, i))
       continue;
     fp_t success = FP_ONE - paths[i].p;
     if (success <= 0)
@@ -388,25 +389,35 @@ transport_path_get_eligible_by_local(quicly_conn_t *quic,
   return SIZE_MAX;
 }
 
+static uint16_t sockaddr_port(const struct sockaddr *sa) {
+  if (!sa)
+    return 0;
+  if (sa->sa_family == AF_INET)
+    return ((const struct sockaddr_in *)sa)->sin_port;
+  if (sa->sa_family == AF_INET6)
+    return ((const struct sockaddr_in6 *)sa)->sin6_port;
+  return 0;
+}
+
 size_t
 transport_path_socket_for_source(const struct sockaddr_storage *local_addrs,
                                  size_t num_local_addrs,
                                  const struct sockaddr *source) {
-  if (!local_addrs || !source)
+  if (!local_addrs || !source ||
+      (source->sa_family != AF_INET && source->sa_family != AF_INET6))
     return SIZE_MAX;
+  uint16_t source_port = sockaddr_port(source);
   size_t wildcard = SIZE_MAX;
   for (size_t i = 0; i < num_local_addrs; i++) {
     const struct sockaddr *local = (const struct sockaddr *)&local_addrs[i];
-    if (transport_address_equal(local, source))
-      return i;
     if (local->sa_family != source->sa_family)
       continue;
-    if ((local->sa_family == AF_INET &&
-         ((const struct sockaddr_in *)local)->sin_addr.s_addr ==
-             htonl(INADDR_ANY)) ||
-        (local->sa_family == AF_INET6 &&
-         IN6_IS_ADDR_UNSPECIFIED(
-             &((const struct sockaddr_in6 *)local)->sin6_addr)))
+    uint16_t local_port = sockaddr_port(local);
+    if (local_port != 0 && source_port != 0 && local_port != source_port)
+      continue;
+    if (transport_address_equal(local, source))
+      return i;
+    if (wildcard == SIZE_MAX && transport_address_is_wildcard(local))
       wildcard = i;
   }
   return wildcard;

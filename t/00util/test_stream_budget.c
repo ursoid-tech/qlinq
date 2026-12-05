@@ -66,7 +66,7 @@ static transport_t *repair_fixture(transport_t **server) {
 }
 
 /* Invoke the actual QUIC stream destruction callbacks while the transport's
- * accounting still exists. These fixtures have no packet I/O or assemblers. */
+ * accounting still exists. Release synthetic receive state as well. */
 static bool dispose(transport_t *t) {
   if (!t)
     return false;
@@ -75,6 +75,11 @@ static bool dispose(transport_t *t) {
     quicly_free(conn->quic);
     transport_subscriptions_destroy(&conn->send_subscriptions);
     transport_subscriptions_destroy(&conn->receive_subscriptions);
+    if (conn->receive) {
+      for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+        transport_release_assembler(t, &conn->receive->assemblers[i]);
+      free(conn->receive);
+    }
     free(conn);
     t->client_conn = NULL;
   }
@@ -1167,6 +1172,9 @@ static int checkpoint_retires_redundant_recovery(void) {
   transport_t *t = fixture();
   CHECK(t && t->client_conn && t->client_conn->stream);
   transport_conn_t *conn = t->client_conn;
+  CHECK(!conn->receive);
+  conn->receive = calloc(1, sizeof(*conn->receive));
+  CHECK(conn->receive);
   conn->authenticated = conn->protocol_ready = true;
   conn->negotiated_limits = t->limits;
   conn->hello_received = true;
@@ -1183,7 +1191,7 @@ static int checkpoint_retires_redundant_recovery(void) {
   gap->delivered_mask[0] = 3;
   /* Covered, future, other-track and other-group partial objects coexist. */
   for (unsigned i = 0; i < 4; i++) {
-    frame_assembler_t *a = &conn->assemblers[i];
+    frame_assembler_t *a = &conn->receive->assemblers[i];
     CHECK(transport_grow_assembler(t, a, 2, 32));
     a->track_id = i == 2 ? 8 : 7;
     a->group_id = i == 3 ? 4 : 3;
@@ -1200,19 +1208,19 @@ static int checkpoint_retires_redundant_recovery(void) {
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT, payload,
                         sizeof(payload)));
   CHECK(t->stats.recovery_checkpoint_acks_sent == 1 && gap->pending_mask == 4);
-  CHECK(conn->assemblers[0].total_symbols == 0 &&
+  CHECK(conn->receive->assemblers[0].total_symbols == 0 &&
         t->assembler_memory_bytes < memory);
   for (unsigned i = 1; i < 4; i++)
-    CHECK(conn->assemblers[i].total_symbols == 2);
+    CHECK(conn->receive->assemblers[i].total_symbols == 2);
   /* A repeated completion also retires stale duplicates behind its watermark.
    */
   gap->pending_mask = 7;
-  CHECK(transport_grow_assembler(t, &conn->assemblers[0], 2, 32));
-  conn->assemblers[0].track_id = 7;
-  conn->assemblers[0].group_id = 3;
-  conn->assemblers[0].object_id = 11;
-  conn->assemblers[0].total_symbols = 2;
-  transport_index_assembler(conn, &conn->assemblers[0]);
+  CHECK(transport_grow_assembler(t, &conn->receive->assemblers[0], 2, 32));
+  conn->receive->assemblers[0].track_id = 7;
+  conn->receive->assemblers[0].group_id = 3;
+  conn->receive->assemblers[0].object_id = 11;
+  conn->receive->assemblers[0].total_symbols = 2;
+  transport_index_assembler(conn, &conn->receive->assemblers[0]);
   uint8_t end_payload[QLINQ_WIRE_TRACK_END_SIZE];
   qlinq_wire_track_end_t end = {
       .alias = 7, .group_id = 3, .final_object_id = 11};
@@ -1221,7 +1229,7 @@ static int checkpoint_retires_redundant_recovery(void) {
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_END, end_payload,
                         sizeof(end_payload)));
   CHECK(t->stats.recovery_checkpoint_acks_sent == 2 && gap->pending_mask == 4 &&
-        conn->assemblers[0].total_symbols == 0);
+        conn->receive->assemblers[0].total_symbols == 0);
   /* An incomplete next window retains recovery until the actual data arrives.
    */
   checkpoint.first_object_id = checkpoint.final_object_id = 12;
@@ -1246,11 +1254,12 @@ static int checkpoint_retires_redundant_recovery(void) {
   CHECK(t->stats.recovery_checkpoint_acks_sent == 3 && gap->pending_mask == 0);
   CHECK(t->stats.fec_objects_recovered == 1);
   for (unsigned i = 1; i < 4; i++)
-    CHECK(conn->assemblers[i].total_symbols == 2);
+    CHECK(conn->receive->assemblers[i].total_symbols == 2);
 cleanup:
   if (t) {
-    for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
-      transport_release_assembler(t, &t->client_conn->assemblers[i]);
+    if (t->client_conn->receive)
+      for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+        transport_release_assembler(t, &t->client_conn->receive->assemblers[i]);
     if (t->assembler_memory_bytes != 0 || !dispose(t))
       failed = 1;
   }

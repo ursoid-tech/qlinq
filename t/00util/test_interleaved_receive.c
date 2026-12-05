@@ -9,6 +9,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool fail_receive_allocation;
+static size_t receive_allocation_attempts;
+
+/* Only this test's protocol object redirects calloc. Other transport and
+ * dependency allocations retain their normal behavior. */
+void *test_receive_calloc(size_t count, size_t size) {
+  if (count == 1 && size == sizeof(transport_receive_state_t)) {
+    receive_allocation_attempts++;
+    if (fail_receive_allocation)
+      return NULL;
+  }
+  return calloc(count, size);
+}
+
 static void count_record(void *data, const transport_event_t *event) {
   if (event->type == TRANSPORT_EVENT_OBJECT)
     ++*(unsigned *)data;
@@ -29,6 +43,110 @@ static void receive_symbol(transport_conn_t *conn, uint8_t alias, uint64_t id,
   conn->transport->receive_datagram.cb(&conn->transport->receive_datagram,
                                        conn->quic,
                                        ptls_iovec_init(packet, sizeof(packet)));
+}
+
+static int check_lazy_receive_state(void) {
+  unsigned records = 0;
+  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
+                               .num_bind_hosts = 1,
+                               .remote_hosts = {"127.0.0.1"},
+                               .num_remote_hosts = 1,
+                               .port = 19867,
+                               .allow_insecure_peer = true,
+                               .callback = count_record,
+                               .user_data = &records};
+  transport_t *t = transport_create(&config);
+  if (!t)
+    return 1;
+  int failed = 0;
+#define REQUIRE(test)                                                          \
+  do {                                                                         \
+    if (!(test)) {                                                             \
+      fprintf(stderr, "lazy receive line %d: %s\n", __LINE__, #test);          \
+      failed = 1;                                                              \
+      goto cleanup;                                                            \
+    }                                                                          \
+  } while (0)
+  transport_conn_t *conn = t->client_conn;
+  REQUIRE(conn && !conn->receive);
+  transport_tick(t);
+  REQUIRE(!conn->receive && !transport_find_assembler(conn, 8, 0, 0) &&
+          transport_next_assembler(conn, 0) == TRANSPORT_HARD_MAX_ASSEMBLERS);
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "lazy"};
+  REQUIRE(transport_subscriptions_add(&conn->receive_subscriptions, track.type,
+                                       track.flags, track.name, 8));
+  conn->negotiated_limits = t->limits;
+  conn->negotiated_limits.max_fec_object_size = 1024;
+  receive_symbol(conn, 8, 0, 0, 2); /* unauthenticated */
+  REQUIRE(!conn->receive);
+  conn->authenticated = conn->protocol_ready = true;
+  receive_symbol(conn, 9, 0, 0, 2); /* unknown alias */
+  REQUIRE(!conn->receive);
+
+  uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
+  qlinq_wire_fec_header_t header = {.alias = 8,
+                                    .total_symbols = 2,
+                                    .data_symbols = 2,
+                                    .symbol_size = 3,
+                                    .original_size = 6};
+  REQUIRE(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
+          QLINQ_WIRE_OK);
+  uint64_t malformed_before = t->stats.malformed_datagrams;
+  transport_protocol_receive_datagram(conn, ptls_iovec_init(packet, 1), false);
+  transport_protocol_receive_datagram(
+      conn, ptls_iovec_init(packet, sizeof(packet) - 1U), false);
+  conn->negotiated_limits.max_fec_object_size = 5;
+  transport_protocol_receive_datagram(
+      conn, ptls_iovec_init(packet, sizeof(packet)), false);
+  REQUIRE(!conn->receive &&
+          t->stats.malformed_datagrams == malformed_before + 3U);
+  conn->negotiated_limits.max_fec_object_size = 1024;
+
+  transport_object_gap_state_t *gap = transport_object_gap(conn, 8);
+  REQUIRE(gap && !gap->seen_initialized);
+  uint64_t refusals_before = t->stats.resource_limit_errors;
+  size_t attempts_before = receive_allocation_attempts;
+  fail_receive_allocation = true;
+  receive_symbol(conn, 8, 0, 0, 2);
+  fail_receive_allocation = false;
+  REQUIRE(!conn->receive &&
+          receive_allocation_attempts == attempts_before + 1U &&
+          t->stats.resource_limit_errors == refusals_before + 1U &&
+          !gap->seen_initialized && !records &&
+          !t->assembler_memory_bytes && !t->assembler_pool_bytes);
+
+  receive_symbol(conn, 8, 0, 0, 2); /* retry the same valid symbol */
+  transport_receive_state_t *receive = conn->receive;
+  frame_assembler_t *assembler = transport_find_assembler(conn, 8, 0, 0);
+  REQUIRE(receive && assembler && assembler->received_count == 1 &&
+          receive->assembler_count == 1 && t->assembler_memory_bytes > 0 &&
+          receive_allocation_attempts == attempts_before + 2U);
+  receive_symbol(conn, 8, 0, 0, 2);
+  REQUIRE(conn->receive == receive && assembler->received_count == 1);
+  receive_symbol(conn, 8, 0, 1, 2);
+  REQUIRE(records == 1 && t->stats.fec_objects_recovered == 1 &&
+          !receive->assembler_count && !t->assembler_memory_bytes);
+  uint64_t duplicates_before = t->stats.fec_duplicate_objects_suppressed;
+  receive_symbol(conn, 8, 0, 1, 2);
+  REQUIRE(conn->receive == receive && records == 1 &&
+          t->stats.fec_objects_recovered == 1 &&
+          t->stats.fec_duplicate_objects_suppressed == duplicates_before + 1U &&
+          receive_allocation_attempts == attempts_before + 2U);
+
+  receive_symbol(conn, 8, 1, 0, 2);
+  REQUIRE(conn->receive == receive && receive->assembler_count == 1 &&
+          t->assembler_memory_bytes > 0 &&
+          receive_allocation_attempts == attempts_before + 2U);
+  REQUIRE(transport_unsubscribe(t, track));
+  REQUIRE(conn->receive == receive && !receive->assembler_count &&
+          !t->assembler_memory_bytes);
+cleanup:
+  fail_receive_allocation = false;
+  transport_destroy(t);
+#undef REQUIRE
+  return failed;
 }
 
 /* A slowly arriving image must survive arbitrarily many completed small
@@ -113,7 +231,7 @@ static int check_stalled_object_eviction(void) {
   receive_symbol(conn, 8, 0, 1, 3);
   frame_assembler_t *progressing = NULL, *stalled = NULL;
   for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++) {
-    frame_assembler_t *slot = &conn->assemblers[i];
+    frame_assembler_t *slot = &conn->receive->assemblers[i];
     if (slot->total_symbols && slot->track_id == 8 && slot->group_id == 0) {
       if (slot->object_id == 0)
         progressing = slot;
@@ -132,8 +250,8 @@ static int check_stalled_object_eviction(void) {
   receive_symbol(conn, 8, 2, 0, 1);
   receive_symbol(conn, 8, 0, 2, 3);
   int failed = records != 2 || t->stats.fec_objects_lost != 1 ||
-               conn->assemblers[0].total_symbols != 0 ||
-               conn->assemblers[1].total_symbols != 0 ||
+               conn->receive->assemblers[0].total_symbols != 0 ||
+               conn->receive->assemblers[1].total_symbols != 0 ||
                t->assembler_memory_bytes != 0;
   if (!failed) {
     /* trickle symbols must not keep an incomplete object pinned forever */
@@ -323,7 +441,7 @@ static int check_callback_and_completion_lifetimes(void) {
       abort();
     if (mode >= 4) {
       receive_symbol(conn, 8, 0, 0, 2);
-      conn->assemblers[0].last_activity_time_ms =
+      conn->receive->assemblers[0].last_activity_time_ms =
           transport_get_time_ms() - 10000;
       transport_tick(t);
       if (state.losses != 1 || state.records != 0 ||
@@ -387,7 +505,7 @@ static int check_callback_and_completion_lifetimes(void) {
         t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                                ptls_iovec_init(packet, sizeof(packet)));
       }
-      if (state.records != 1 || conn->assemblers[0].total_symbols != 0)
+      if (state.records != 1 || conn->receive->assemblers[0].total_symbols != 0)
         abort();
       /* Equal object IDs in different groups and new subscriptions are new
        * objects. Completion history must not leak across either boundary. */
@@ -420,6 +538,8 @@ static int check_callback_and_completion_lifetimes(void) {
 }
 
 int main(void) {
+  if (check_lazy_receive_state())
+    return 1;
   if (check_stalled_object_eviction())
     return 1;
   if (check_callback_and_completion_lifetimes() || check_fec_loss_recovery())

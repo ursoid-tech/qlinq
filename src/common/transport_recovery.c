@@ -271,7 +271,7 @@ static void retire_recovery_through(transport_conn_t *conn, uint8_t alias,
   for (size_t i = transport_next_assembler(conn, 0);
        i < t->limits.max_assemblers_per_connection;
        i = transport_next_assembler(conn, i + 1)) {
-    frame_assembler_t *assembler = &conn->assemblers[i];
+    frame_assembler_t *assembler = &conn->receive->assemblers[i];
     if (assembler->total_symbols > 0 && assembler->track_id == alias &&
         assembler->group_id == group_id &&
         assembler->object_id <= final_object_id) {
@@ -774,7 +774,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
     for (size_t i = transport_next_assembler(conn, 0);
          i < t->limits.max_assemblers_per_connection;
          i = transport_next_assembler(conn, i + 1U)) {
-      frame_assembler_t *asm_slot = &conn->assemblers[i];
+      frame_assembler_t *asm_slot = &conn->receive->assemblers[i];
       if (asm_slot->total_symbols == 0)
         continue;
       if (now_nack_ms >= assembler_deadline_ms(t, asm_slot)) {
@@ -972,7 +972,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
     for (size_t i = transport_next_assembler(conn, 0);
          i < t->limits.max_assemblers_per_connection;
          i = transport_next_assembler(conn, i + 1U)) {
-      frame_assembler_t *asm_slot = &conn->assemblers[i];
+      frame_assembler_t *asm_slot = &conn->receive->assemblers[i];
       if (asm_slot->total_symbols == 0)
         continue;
 
@@ -1084,7 +1084,7 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
   for (size_t i = transport_next_assembler(conn, 0);
        i < t->limits.max_assemblers_per_connection;
        i = transport_next_assembler(conn, i + 1U)) {
-    const frame_assembler_t *assembler = &conn->assemblers[i];
+    const frame_assembler_t *assembler = &conn->receive->assemblers[i];
     if (assembler->total_symbols == 0)
       continue;
     int64_t expires = assembler_deadline_ms(t, assembler);

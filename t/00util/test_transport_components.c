@@ -484,17 +484,18 @@ static int test_path_pacing_inputs(void) {
           resolved.max_assemblers_per_connection == 64,
       "application can set a lower receive-object cap");
   transport_t receiver = {.limits = resolved};
+  transport_receive_state_t receive = {.assembler_rx_rate = 100000000};
   transport_conn_t receiver_conn = {.transport = &receiver,
-                                    .assembler_rx_rate = 100000000};
+                                    .receive = &receive};
   CHECK(transport_assembler_window(&receiver_conn, 8, 1000) == 64,
         "derived BDP receive window is clamped by configured cap");
   receiver.limits.max_assemblers_per_connection = 1024;
-  receiver_conn.assembler_limit = 0;
+  receive.assembler_limit = 0;
   CHECK(transport_assembler_window(&receiver_conn, 8, 1000) == 633,
         "derived receive window keeps two BDPs plus reorder floor");
 
-  receiver_conn.assembler_limit = 0;
-  receiver_conn.assembler_rx_rate = UINT64_MAX;
+  receive.assembler_limit = 0;
+  receive.assembler_rx_rate = UINT64_MAX;
   CHECK(
       transport_assembler_window(&receiver_conn, 1, 1) == 1024,
       "saturated receive BDP clamps to cap without wrapping the reorder floor");
@@ -598,61 +599,72 @@ static int test_stream_path_selection(void) {
        .q = 5},
       {.b = FP_FROM_INT(900), .l = FP_FROM_FLOAT(0.05f), .q = 5},
       {.b = FP_FROM_INT(2000), .l = FP_FROM_FLOAT(0.05f), .q = 5}};
-  CHECK(transport_stream_select_path(paths, 2, 0) == 0,
+  transport_path_mask_t skip_2 = {0}, skip_0_2 = {0}, skip_all_3 = {0};
+  transport_path_mask_set(&skip_2, 2);
+  skip_0_2 = skip_2;
+  transport_path_mask_set(&skip_0_2, 0);
+  skip_all_3 = skip_0_2;
+  transport_path_mask_set(&skip_all_3, 1);
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 0,
         "small loss does not charge reliable streams for FEC parity");
-  CHECK(transport_stream_select_path(paths, 3, 0) == 2 &&
-            transport_stream_select_path(paths, 3, 1U << 2) == 0 &&
-            transport_stream_select_path(paths, 3, (1U << 2) | 1U) == 1 &&
-            transport_stream_select_path(paths, 3, 7U) == SIZE_MAX,
+  CHECK(transport_stream_select_path(paths, 3, NULL) == 2 &&
+            transport_stream_select_path(paths, 3, &skip_2) == 0 &&
+            transport_stream_select_path(paths, 3, &skip_0_2) == 1 &&
+            transport_stream_select_path(paths, 3, &skip_all_3) == SIZE_MAX,
         "empty-send fallbacks retain completion ordering without retries");
 
   paths[0].p = FP_ONE / 2;
-  CHECK(transport_stream_select_path(paths, 2, 0) == 1 &&
-            transport_stream_select_path(paths, 3, 1U << 2) == 1,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 1 &&
+            transport_stream_select_path(paths, 3, &skip_2) == 1,
         "substantial retransmission cost affects first choice and fallback");
   paths[0].p = 0;
   paths[0].q = 100;
-  CHECK(transport_stream_select_path(paths, 2, 0) == 1,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 1,
         "queued and in-flight work can outweigh a faster stream path");
   paths[0].q = 5;
   paths[0].l = FP_FROM_FLOAT(0.06f);
-  CHECK(transport_stream_select_path(paths, 2, 0) == 1,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 1,
         "propagation latency participates in stream selection");
 
   paths[0] = paths[1];
-  CHECK(transport_stream_select_path(paths, 2, 0) == 0,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 0,
         "equal completion times preserve stable path order");
   paths[0].p = FP_ONE;
-  CHECK(transport_stream_select_path(paths, 2, 0) == 1,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 1,
         "total-loss paths are ineligible");
   paths[1].b = 0;
-  CHECK(transport_stream_select_path(paths, 2, 0) == SIZE_MAX,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == SIZE_MAX,
         "no positive delivery rate means no selected path");
   paths[0].b = 1;
   paths[0].p = FP_ONE / 2;
-  CHECK(transport_stream_select_path(paths, 2, 0) == SIZE_MAX,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == SIZE_MAX,
         "rounded-to-zero effective rate cannot cause division by zero");
   paths[0].b = FP_ONE / 2;
   paths[0].p = 0;
-  CHECK(transport_stream_select_path(paths, 2, 0) == 0,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 0,
         "positive fractional rates remain usable");
   paths[0].q = FP_SAFE_WHOLE;
   paths[1].b = FP_FROM_INT(1);
-  CHECK(transport_stream_select_path(paths, 2, 0) == 1,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 1,
         "maximum bounded queue does not wrap into an early completion");
-  CHECK(transport_stream_select_path(paths, 0, 0) == SIZE_MAX,
+  CHECK(transport_stream_select_path(paths, 0, NULL) == SIZE_MAX,
         "empty path list has no selection");
   path_t many[TRANSPORT_MAX_QUIC_PATHS] = {0};
+  size_t last_slot = TRANSPORT_MAX_QUIC_PATHS - 1U;
   many[0].b = FP_ONE;
-  many[63].b = 2 * FP_ONE;
-  CHECK(transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS, 0) == 63 &&
+  many[last_slot].b = 2 * FP_ONE;
+  transport_path_mask_t skip_last = {0}, skip_all = {0};
+  transport_path_mask_set(&skip_last, last_slot);
+  transport_path_mask_fill(&skip_all);
+  CHECK(transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS, NULL) ==
+                last_slot &&
             transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS,
-                                         UINT64_C(1) << 63) == 0 &&
+                                         &skip_last) == 0 &&
             transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS,
-                                         UINT64_MAX) == SIZE_MAX,
+                                         &skip_all) == SIZE_MAX,
         "all QUIC path slots participate in selection and exclusion");
-  CHECK(transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS + 1U, 0) ==
-            SIZE_MAX,
+  CHECK(transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS + 1U,
+                                     NULL) == SIZE_MAX,
         "out-of-range path count cannot overflow the exclusion mask");
   return 0;
 }
@@ -747,6 +759,48 @@ static int test_address_identity(void) {
   CHECK(!transport_address_equal(sa, NULL) &&
             !transport_endpoint_equal(NULL, sb),
         "absent addresses cannot identify a path");
+  struct sockaddr_storage striped[3] = {0}, wildcard_striped[3] = {0},
+                          mixed[2] = {0};
+  for (size_t i = 0; i < 3; i++) {
+    struct sockaddr_in *concrete = (struct sockaddr_in *)&striped[i];
+    concrete->sin_family = AF_INET;
+    concrete->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    concrete->sin_port = htons((uint16_t)(50001U + i));
+    struct sockaddr_in *wild = (struct sockaddr_in *)&wildcard_striped[i];
+    wild->sin_family = AF_INET;
+    wild->sin_addr.s_addr = htonl(INADDR_ANY);
+    wild->sin_port = htons((uint16_t)(50001U + i));
+  }
+  for (size_t i = 0; i < 3; i++) {
+    const struct sockaddr *src = (const struct sockaddr *)&striped[i];
+    CHECK(transport_path_socket_for_source(striped, 3, src) == i,
+          "concrete striped sockets match by IP and UDP port");
+    CHECK(transport_path_socket_for_source(wildcard_striped, 3, src) == i,
+          "wildcard striped sockets preserve ephemeral UDP port");
+  }
+  struct sockaddr_in unmatched = {.sin_family = AF_INET,
+                                  .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                                  .sin_port = htons(59999)};
+  CHECK(transport_path_socket_for_source(
+            striped, 3, (const struct sockaddr *)&unmatched) == SIZE_MAX &&
+            transport_path_socket_for_source(
+                wildcard_striped, 3, (const struct sockaddr *)&unmatched) ==
+                SIZE_MAX,
+        "unmatched source UDP port does not collide with another stripe");
+  unmatched.sin_port = 0;
+  CHECK(transport_path_socket_for_source(
+            striped, 3, (const struct sockaddr *)&unmatched) == 0,
+        "portless source lookup still matches bound interface IP");
+  mixed[0] = wildcard_striped[0];
+  mixed[1] = striped[0];
+  struct sockaddr_in other_ip = {.sin_family = AF_INET,
+                                 .sin_addr.s_addr = htonl(0x7f000002U),
+                                 .sin_port = htons(50001)};
+  CHECK(transport_path_socket_for_source(
+            mixed, 2, (const struct sockaddr *)&striped[0]) == 1 &&
+            transport_path_socket_for_source(
+                mixed, 2, (const struct sockaddr *)&other_ip) == 0,
+        "concrete IP+port socket takes precedence over wildcard on same port");
   return 0;
 }
 

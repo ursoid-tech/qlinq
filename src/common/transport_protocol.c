@@ -237,10 +237,10 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
 }
 
 typedef struct {
-  transport_publication_path_t native[TRANSPORT_MAX_QUIC_PATHS];
-  path_t paths[TRANSPORT_MAX_QUIC_PATHS];
+  transport_publication_path_t native[TRANSPORT_MAX_SEND_PATHS];
+  path_t paths[TRANSPORT_MAX_SEND_PATHS];
   size_t count;
-  size_t capacity[TRANSPORT_MAX_PATHS], queued[TRANSPORT_MAX_PATHS];
+  size_t capacity[TRANSPORT_MAX_SEND_PATHS], queued[TRANSPORT_MAX_SEND_PATHS];
 } repair_placement_t;
 
 static void collect_repair_paths(transport_conn_t *conn, size_t packet_len,
@@ -252,23 +252,21 @@ static void collect_repair_paths(transport_conn_t *conn, size_t packet_len,
       plan->native);
   for (size_t i = 0; i < plan->count; i++) {
     const transport_publication_path_t *native = &plan->native[i];
+    const transport_conn_path_t *slot =
+        transport_conn_slot_for_native(conn, native->physical, native->quic);
     fp_t success = FP_ONE - native->state.p_ewma;
     fp_t usable_b = success > 0 ? FP_MUL(native->state.b_ewma, success) : 0;
     fp_t latency = native->state.l_ewma;
-    if (horizon != FP_MAX && !conn->paths[native->physical].state_overridden)
+    if (horizon != FP_MAX && !slot->state_overridden)
       latency = native->rate_known ? native->sample.l : 0;
     plan->paths[i] = (path_t){.b = usable_b,
                               .l = latency,
                               .p = native->state.p_ewma,
                               .q = native->state.q_ewma};
-    size_t capacity =
+    plan->capacity[native->quic] =
         horizon == FP_MAX
             ? TRANSPORT_REPAIR_MAX_SYMBOLS
             : transport_publish_path_capacity(conn, native, admission_ns);
-    /* Sibling native paths share one admission budget. Taking its maximum
-     * usable allowance lets them cooperate without multiplying that budget. */
-    if (capacity > plan->capacity[native->physical])
-      plan->capacity[native->physical] = capacity;
   }
 }
 
@@ -279,7 +277,7 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
     const transport_publication_path_t *native = &plan->native[i];
     const path_t *path = &plan->paths[i];
     if (path->x >= native->available ||
-        plan->queued[native->physical] >= plan->capacity[native->physical])
+        plan->queued[native->quic] >= plan->capacity[native->quic])
       continue;
     if (fallback == SIZE_MAX ||
         native->sample.q < plan->native[fallback].sample.q ||
@@ -288,13 +286,11 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
       fallback = i;
     if (path->b <= 0 || path->p >= FP_ONE)
       continue;
-    /* Include all work admitted on the shared socket in every sibling's
-     * finish estimate, while retaining each native path's RTT and queue. */
-    fp_t finish =
-        FP_ADD(path->l,
-               FP_DIV(FP_ADD(FP_FROM_INT(path->q),
-                             FP_FROM_INT(plan->queued[native->physical] + 1U)),
-                      path->b));
+    /* include repairs already placed on this native path in its finish time */
+    fp_t finish = FP_ADD(
+        path->l, FP_DIV(FP_ADD(FP_FROM_INT(path->q),
+                               FP_FROM_INT(plan->queued[native->quic] + 1U)),
+                        path->b));
     if (finish <= horizon && finish < earliest) {
       earliest = finish;
       best = i;
@@ -342,10 +338,11 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
             ptls_iovec_init(packet, wire_len)))
       break;
     plan->paths[slot].x++;
-    size_t physical = plan->native[slot].physical;
-    plan->queued[physical]++;
-    if (horizon != FP_MAX && !conn->paths[physical].state_overridden)
-      transport_path_budget_charge(&conn->paths[physical].budget);
+    plan->queued[path]++;
+    transport_conn_path_t *target =
+        transport_conn_slot_for_native(conn, plan->native[slot].physical, path);
+    if (horizon != FP_MAX && !target->state_overridden)
+      transport_path_budget_charge(&target->budget);
     queued++;
   }
   return queued;
@@ -985,15 +982,17 @@ static quicly_error_t on_stream_open(quicly_stream_open_t *self,
 static bool completed_contains(const transport_conn_t *conn, uint8_t alias,
                                uint64_t generation, uint64_t group_id,
                                uint64_t object_id) {
+  if (!conn->receive)
+    return false;
   size_t bucket = transport_receive_bucket(alias, group_id, object_id);
-  for (uint16_t ref = conn->completed_buckets[bucket]; ref != 0;) {
+  for (uint16_t ref = conn->receive->completed_buckets[bucket]; ref != 0;) {
     size_t i = ref - 1U;
-    ref = conn->completed_objects[i].hash_next;
-    if (conn->completed_objects[i].active &&
-        conn->completed_objects[i].alias == alias &&
-        conn->completed_objects[i].generation == generation &&
-        conn->completed_objects[i].group_id == group_id &&
-        conn->completed_objects[i].object_id == object_id)
+    ref = conn->receive->completed_objects[i].hash_next;
+    if (conn->receive->completed_objects[i].active &&
+        conn->receive->completed_objects[i].alias == alias &&
+        conn->receive->completed_objects[i].generation == generation &&
+        conn->receive->completed_objects[i].group_id == group_id &&
+        conn->receive->completed_objects[i].object_id == object_id)
       return true;
   }
   return false;
@@ -1002,28 +1001,28 @@ static bool completed_contains(const transport_conn_t *conn, uint8_t alias,
 static void completed_remember(transport_conn_t *conn, uint8_t alias,
                                uint64_t generation, uint64_t group_id,
                                uint64_t object_id) {
-  size_t completed = conn->completed_cursor;
-  conn->completed_cursor = (completed + 1U) % QLINQ_COMPLETED_OBJECTS;
-  if (conn->completed_objects[completed].active) {
-    size_t bucket =
-        transport_receive_bucket(conn->completed_objects[completed].alias,
-                                 conn->completed_objects[completed].group_id,
-                                 conn->completed_objects[completed].object_id);
-    uint16_t *link = &conn->completed_buckets[bucket];
+  size_t completed = conn->receive->completed_cursor;
+  conn->receive->completed_cursor = (completed + 1U) % QLINQ_COMPLETED_OBJECTS;
+  if (conn->receive->completed_objects[completed].active) {
+    size_t bucket = transport_receive_bucket(
+        conn->receive->completed_objects[completed].alias,
+        conn->receive->completed_objects[completed].group_id,
+        conn->receive->completed_objects[completed].object_id);
+    uint16_t *link = &conn->receive->completed_buckets[bucket];
     while (*link != 0 && *link != completed + 1U)
-      link = &conn->completed_objects[*link - 1U].hash_next;
+      link = &conn->receive->completed_objects[*link - 1U].hash_next;
     if (*link != 0)
-      *link = conn->completed_objects[completed].hash_next;
+      *link = conn->receive->completed_objects[completed].hash_next;
   }
   size_t bucket = transport_receive_bucket(alias, group_id, object_id);
-  conn->completed_objects[completed].hash_next =
-      conn->completed_buckets[bucket];
-  conn->completed_buckets[bucket] = (uint16_t)(completed + 1U);
-  conn->completed_objects[completed].active = true;
-  conn->completed_objects[completed].alias = alias;
-  conn->completed_objects[completed].generation = generation;
-  conn->completed_objects[completed].group_id = group_id;
-  conn->completed_objects[completed].object_id = object_id;
+  conn->receive->completed_objects[completed].hash_next =
+      conn->receive->completed_buckets[bucket];
+  conn->receive->completed_buckets[bucket] = (uint16_t)(completed + 1U);
+  conn->receive->completed_objects[completed].active = true;
+  conn->receive->completed_objects[completed].alias = alias;
+  conn->receive->completed_objects[completed].generation = generation;
+  conn->receive->completed_objects[completed].group_id = group_id;
+  conn->receive->completed_objects[completed].object_id = object_id;
 }
 
 void transport_protocol_receive_datagram(transport_conn_t *tconn,
@@ -1054,22 +1053,24 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     /* The wire carries a QUIC path index, while scheduling state follows
      * physical sockets (which can be compacted after interface removal). */
     size_t pid = SIZE_MAX;
+    size_t telemetry_path = telemetry.path_id;
     quicly_path_stats_t path;
-    if (quicly_get_path_stats(tconn->quic, telemetry.path_id, &path) == 0 &&
-        quicly_is_path_available(tconn->quic, telemetry.path_id)) {
-      for (size_t i = 0; i < t->socket_count; i++) {
-        if (transport_path_matches_local(&path, &t->sockets[i].local_addr)) {
-          pid = i;
-          break;
-        }
-      }
+    if (telemetry_path < TRANSPORT_MAX_SEND_PATHS &&
+        quicly_get_path_stats(tconn->quic, telemetry_path, &path) == 0 &&
+        quicly_is_path_available(tconn->quic, telemetry_path)) {
+      struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+      for (size_t i = 0; i < t->socket_count; i++)
+        local_addrs[i] = t->sockets[i].local_addr;
+      pid = transport_path_socket_for_source(local_addrs, t->socket_count,
+                                             &path.local.sa);
     }
     if (pid == SIZE_MAX)
       return; /* A delayed reply may refer to a retired path. */
     uint64_t s_ns = telemetry.send_time_ns, r_ns = telemetry.recv_time_ns;
     if (s_ns > INT64_MAX || r_ns > INT64_MAX)
       goto malformed_datagram;
-    transport_conn_path_t *physical = &tconn->paths[pid];
+    transport_conn_path_t *physical =
+        transport_conn_slot_for_native(tconn, pid, telemetry_path);
     if (physical->owd_initialized &&
         physical->telemetry_path == telemetry.path_id &&
         s_ns <= physical->last_telemetry_s_ns)
@@ -1137,9 +1138,10 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
    * Bound feedback per wire path, and reserve queue space for application data.
    */
   uint64_t now_ns = transport_now_ns(t);
-  if (allow_telemetry && hdr.path_id < TRANSPORT_MAX_QUIC_PATHS &&
-      now_ns >= tconn->telemetry_reply_at_ns[hdr.path_id]) {
-    tconn->telemetry_reply_at_ns[hdr.path_id] = now_ns + 10000000U;
+  size_t wire_path = hdr.path_id;
+  if (allow_telemetry && wire_path < TRANSPORT_MAX_QUIC_PATHS &&
+      now_ns >= tconn->telemetry_reply_at_ns[wire_path]) {
+    tconn->telemetry_reply_at_ns[wire_path] = now_ns + 10000000U;
     size_t reply_path = transport_select_datagram_path_for_size(
         tconn, QLINQ_WIRE_TELEMETRY_SIZE);
     if (reply_path != SIZE_MAX &&
@@ -1165,6 +1167,16 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
                                         track_id);
   if (!subscription_state)
     return;
+  /* Only validated data for a live subscription needs receive metadata.
+   * Leave recovery and completion state untouched if allocation fails so a
+   * later symbol or repair can retry the object. */
+  if (!tconn->receive) {
+    tconn->receive = calloc(1, sizeof(*tconn->receive));
+    if (!tconn->receive) {
+      t->stats.resource_limit_errors++;
+      return;
+    }
+  }
   uint64_t generation = subscription_state->generation;
   transport_object_gap_state_t *object_state = &subscription_state->object_gap;
   transport_assembler_observe_receive(tconn, symbol_size);
@@ -1200,20 +1212,22 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
      * Equal timestamps retain the rotating cursor's tie-breaking order. */
     size_t assembler_limit =
         transport_assembler_window(tconn, total_symbols, symbol_size);
-    size_t selected = tconn->assembler_index % assembler_limit;
+    size_t selected = tconn->receive->assembler_index % assembler_limit;
     for (size_t offset = 0; offset < assembler_limit; offset++) {
-      size_t index = (tconn->assembler_index + offset) % assembler_limit;
-      if (tconn->assemblers[index].total_symbols == 0) {
+      size_t index =
+          (tconn->receive->assembler_index + offset) % assembler_limit;
+      if (tconn->receive->assemblers[index].total_symbols == 0) {
         selected = index;
         break;
       }
-      if (tconn->assemblers[index].last_activity_time_ms <
-          tconn->assemblers[selected].last_activity_time_ms)
+      if (tconn->receive->assemblers[index].last_activity_time_ms <
+          tconn->receive->assemblers[selected].last_activity_time_ms)
         selected = index;
     }
-    tconn->assembler_index = selected;
-    asm_slot = &tconn->assemblers[tconn->assembler_index];
-    tconn->assembler_index = (tconn->assembler_index + 1) % assembler_limit;
+    tconn->receive->assembler_index = selected;
+    asm_slot = &tconn->receive->assemblers[tconn->receive->assembler_index];
+    tconn->receive->assembler_index =
+        (tconn->receive->assembler_index + 1) % assembler_limit;
 
     transport_unindex_assembler(asm_slot);
     if (asm_slot->total_symbols > 0) {

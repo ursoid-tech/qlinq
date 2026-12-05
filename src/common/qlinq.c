@@ -104,6 +104,8 @@ struct qlinq_context {
   size_t poll_endpoint_capacity;
 };
 
+_Static_assert(TRANSPORT_MAX_PATHS == QLINQ_MAX_PATHS,
+               "public and transport local path limits must match");
 _Static_assert((int)QLINQ_CC_DEFAULT == TRANSPORT_CC_DEFAULT,
                "public and transport policy values must match");
 _Static_assert((int)QLINQ_CC_RENO == TRANSPORT_CC_RENO,

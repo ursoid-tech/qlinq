@@ -16,8 +16,8 @@ typedef struct {
 /* The test-specific transport object redirects only these native operations.
  * Ordinary integration traffic below always delegates to the pinned library. */
 static struct {
-  bool enabled;
-  uint64_t available, suspect, stats_unavailable, sendable;
+  bool enabled, delegate_stats;
+  transport_path_mask_t available, suspect, stats_unavailable, sendable;
   size_t stats_queries, attempted[TRANSPORT_MAX_QUIC_PATHS], attempts;
 } scheduler_check;
 
@@ -26,10 +26,17 @@ int test_quicly_get_path_stats(quicly_conn_t *conn, size_t path,
   if (!scheduler_check.enabled)
     return quicly_get_path_stats(conn, path, stats);
   scheduler_check.stats_queries++;
-  if (scheduler_check.stats_unavailable & (UINT64_C(1) << path))
+  if (transport_path_mask_test(&scheduler_check.stats_unavailable, path))
     return -1;
+  if (scheduler_check.delegate_stats) {
+    if (quicly_get_path_stats(conn, path, stats) != 0)
+      return -1;
+    if (transport_path_mask_test(&scheduler_check.suspect, path))
+      stats->pto_count = TRANSPORT_PATH_FAILOVER_PTO_THRESHOLD;
+    return 0;
+  }
   *stats = (quicly_path_stats_t){
-      .pto_count = (scheduler_check.suspect & (UINT64_C(1) << path))
+      .pto_count = transport_path_mask_test(&scheduler_check.suspect, path)
                        ? TRANSPORT_PATH_FAILOVER_PTO_THRESHOLD
                        : 0};
   return 0;
@@ -37,7 +44,7 @@ int test_quicly_get_path_stats(quicly_conn_t *conn, size_t path,
 
 int test_quicly_is_path_available(quicly_conn_t *conn, size_t path) {
   return scheduler_check.enabled
-             ? (scheduler_check.available & (UINT64_C(1) << path)) != 0
+             ? transport_path_mask_test(&scheduler_check.available, path)
              : quicly_is_path_available(conn, path);
 }
 
@@ -48,7 +55,7 @@ quicly_error_t test_quicly_send_on_path(quicly_conn_t *conn,
     return quicly_send_on_path(conn, context, path, packets_sent);
   assert(scheduler_check.attempts < TRANSPORT_MAX_QUIC_PATHS);
   scheduler_check.attempted[scheduler_check.attempts++] = path;
-  *packets_sent = (scheduler_check.sendable & (UINT64_C(1) << path)) != 0;
+  *packets_sent = transport_path_mask_test(&scheduler_check.sendable, path);
   return 0;
 }
 
@@ -59,15 +66,20 @@ static void check_feedback_selection(endpoint_t *server,
       server->transport->quic_ctx.path_scheduler;
   assert(!quicly_has_pending_stream_data(conn->quic));
   assert(!quicly_has_datagram_frames(conn->quic));
-  uint64_t owned = (UINT64_C(1) << paths[0]) | (UINT64_C(1) << paths[1]);
-  assert(conn->scheduler_paths == owned);
+  transport_path_mask_t owned = {0}, only_second = {0}, only_first = {0};
+  transport_path_mask_set(&owned, paths[0]);
+  transport_path_mask_set(&owned, paths[1]);
+  transport_path_mask_set(&only_first, paths[0]);
+  transport_path_mask_set(&only_second, paths[1]);
+  assert(transport_path_mask_equal(&conn->scheduler_paths, &owned));
   assert(conn->scheduler_sockets[paths[0]] == 0);
   assert(conn->scheduler_sockets[paths[1]] == 0);
   size_t saved_cursor = conn->feedback_path;
   conn->feedback_path = 0;
   scheduler_check.enabled = true;
-  /* Even an available native path outside the owned mask must be ignored. */
-  scheduler_check.available = scheduler_check.sendable = UINT64_MAX;
+  /* even an available native path outside the owned mask must be ignored */
+  transport_path_mask_fill(&scheduler_check.available);
+  scheduler_check.sendable = scheduler_check.available;
   for (size_t i = 0; i < 4; i++) {
     scheduler_check.attempts = 0;
     scheduler_check.stats_queries = 0;
@@ -77,19 +89,19 @@ static void check_feedback_selection(endpoint_t *server,
     assert(scheduler_check.stats_queries == 2);
   }
 
-  /* A pacing/cwnd-blocked first choice must fall through to the other path. */
+  /* a pacing/cwnd-blocked first choice must fall through to the other path */
   conn->feedback_path = 0;
-  scheduler_check.sendable = UINT64_C(1) << paths[1];
+  scheduler_check.sendable = only_second;
   scheduler_check.attempts = 0;
   assert(scheduler->do_send(scheduler, conn->quic, NULL) == 0);
   assert(scheduler_check.attempts == 2);
   assert(scheduler_check.attempted[0] == paths[0]);
   assert(scheduler_check.attempted[1] == paths[1]);
 
-  /* Availability and suspect state exclude paths before round-robin ranking. */
+  /* availability and suspect state exclude paths before round-robin ranking */
   for (size_t suspect = 0; suspect < 2; suspect++) {
-    scheduler_check.available = suspect ? owned : UINT64_C(1) << paths[1];
-    scheduler_check.suspect = suspect ? UINT64_C(1) << paths[0] : 0;
+    scheduler_check.available = suspect ? owned : only_second;
+    scheduler_check.suspect = suspect ? only_first : (transport_path_mask_t){0};
     scheduler_check.attempts = 0;
     assert(scheduler->do_send(scheduler, conn->quic, NULL) == 0);
     assert(scheduler_check.attempts == 1);
@@ -100,8 +112,8 @@ static void check_feedback_selection(endpoint_t *server,
   assert(scheduler->do_send(scheduler, conn->quic, NULL) == 0);
   assert(scheduler_check.attempts == 0);
 
-  /* Preserve the existing fallback when health information is unavailable. */
-  scheduler_check.suspect = 0;
+  /* preserve the existing fallback when health information is unavailable */
+  scheduler_check.suspect = (transport_path_mask_t){0};
   scheduler_check.stats_unavailable = owned;
   scheduler_check.sendable = owned;
   scheduler_check.attempts = 0;
@@ -329,6 +341,71 @@ int main(void) {
   }
   check_reliable_override(&server, &client, track, SIZE_MAX);
   check_reliable_override(&server, &client, track, paths[0]);
+
+  /* transient PTO suspicion or unavailability must keep sibling state intact */
+  server.transport->last_pathflow_update = 0;
+  transport_tick(server.transport);
+  assert(server.conn->paths[0].measurement.quic_path == paths[0]);
+  assert(server.conn->native_paths[paths[1]].measurement.quic_path == paths[1]);
+  server.conn->paths[0].owd_initialized = true;
+  server.conn->paths[0].telemetry_path = paths[0];
+  server.conn->paths[0].latest_owd_fp = FP_FROM_FLOAT(0.02f);
+  server.conn->paths[0].budget.debt = 2 * FP_ONE;
+  server.conn->native_paths[paths[1]].owd_initialized = true;
+  server.conn->native_paths[paths[1]].telemetry_path = paths[1];
+  server.conn->native_paths[paths[1]].latest_owd_fp = FP_FROM_FLOAT(0.07f);
+  server.conn->native_paths[paths[1]].budget.debt = 4 * FP_ONE;
+  transport_path_mask_t both_paths = {0}, only_first = {0}, only_second = {0};
+  transport_path_mask_set(&both_paths, paths[0]);
+  transport_path_mask_set(&both_paths, paths[1]);
+  transport_path_mask_set(&only_first, paths[0]);
+  transport_path_mask_set(&only_second, paths[1]);
+  memset(&scheduler_check, 0, sizeof(scheduler_check));
+  scheduler_check.enabled = true;
+  scheduler_check.delegate_stats = true;
+  scheduler_check.available = both_paths;
+  scheduler_check.suspect = only_second;
+  scheduler_check.sendable = both_paths;
+  server.transport->last_pathflow_update = 0;
+  transport_tick(server.transport);
+  assert(server.conn->native_paths[paths[1]].measurement.initialized &&
+         server.conn->native_paths[paths[1]].measurement.quic_path ==
+             paths[1] &&
+         server.conn->native_paths[paths[1]].owd_initialized &&
+         server.conn->native_paths[paths[1]].latest_owd_fp ==
+             FP_FROM_FLOAT(0.07f) &&
+         server.conn->native_paths[paths[1]].budget.debt == 4 * FP_ONE);
+  scheduler_check.available = only_first;
+  scheduler_check.suspect = (transport_path_mask_t){0};
+  server.transport->last_pathflow_update = 0;
+  transport_tick(server.transport);
+  assert(server.conn->native_paths[paths[1]].measurement.initialized &&
+         server.conn->native_paths[paths[1]].budget.debt == 4 * FP_ONE);
+
+  /* PTO failover promotes the sibling and failback restores both histories */
+  scheduler_check.available = both_paths;
+  scheduler_check.suspect = only_first;
+  server.transport->last_pathflow_update = 0;
+  transport_tick(server.transport);
+  assert(server.conn->paths[0].measurement.quic_path == paths[1] &&
+         server.conn->paths[0].latest_owd_fp == FP_FROM_FLOAT(0.07f) &&
+         server.conn->paths[0].budget.debt == 4 * FP_ONE);
+  assert(server.conn->native_paths[paths[0]].measurement.quic_path ==
+             paths[0] &&
+         server.conn->native_paths[paths[0]].latest_owd_fp ==
+             FP_FROM_FLOAT(0.02f) &&
+         server.conn->native_paths[paths[0]].budget.debt == 2 * FP_ONE);
+  memset(&scheduler_check, 0, sizeof(scheduler_check));
+  transport_conn_path_t *restored =
+      transport_conn_slot_for_native(server.conn, 0, paths[1]);
+  assert(restored == &server.conn->native_paths[paths[1]] &&
+         restored->measurement.quic_path == paths[1] &&
+         restored->latest_owd_fp == FP_FROM_FLOAT(0.07f) &&
+         restored->budget.debt == 4 * FP_ONE);
+  assert(server.conn->paths[0].measurement.quic_path == paths[0] &&
+         server.conn->paths[0].latest_owd_fp == FP_FROM_FLOAT(0.02f) &&
+         server.conn->paths[0].budget.debt == 2 * FP_ONE);
+
   transport_destroy(client.transport);
   transport_destroy(server.transport);
   puts("===MULTIPATH FEEDBACK OK===");

@@ -490,7 +490,7 @@ static void shared_socket_mtu(void) {
   assert(transport_mock_path_state(t, 0, 100000, 10, 0));
   /* The first path on this socket cannot fit the cached symbol. Selection
    * must continue to the alternate instead of dropping the physical socket. */
-  transport_publication_path_t candidates[TRANSPORT_MAX_PATHS];
+  transport_publication_path_t candidates[TRANSPORT_POLICY_PATHS];
   assert(transport_publish_collect_paths(t, conn, limits[1], limits[1],
                                          transport_now_ns(t), candidates) == 1);
   assert(candidates[0].physical == 0 && candidates[0].quic == paths[1]);
@@ -607,10 +607,13 @@ static void implicit_tail_recovery(void) {
     assert(fec && fec_encode(fec, sources, repairs));
     fec_destroy(fec);
     /* model a reused slot whose old tail must not reach the decoder */
-    assert(transport_grow_assembler(t, &conn->assemblers[0], 11, 700));
+    assert(!conn->receive);
+    conn->receive = calloc(1, sizeof(*conn->receive));
+    assert(conn->receive);
+    assert(transport_grow_assembler(t, &conn->receive->assemblers[0], 11, 700));
     for (size_t i = 0; i < 11; i++)
-      memset(conn->assemblers[0].buffers[i], 0xa5, 700);
-    conn->assembler_index = 0;
+      memset(conn->receive->assemblers[0].buffers[i], 0xa5, 700);
+    conn->receive->assembler_index = 0;
     uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 701] = {0};
     qlinq_wire_fec_header_t header = {.alias = alias,
                                       .group_id = 2000,
