@@ -289,6 +289,15 @@ struct transport_conn_t {
 _Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,
                "scheduler socket index must fit uint8_t");
 
+static inline size_t
+transport_conn_slot_owner(const transport_conn_path_t *slot) {
+  if (slot->measurement.initialized)
+    return slot->measurement.quic_path;
+  if (slot->owd_initialized)
+    return slot->telemetry_path;
+  return SIZE_MAX;
+}
+
 static inline transport_conn_path_t *
 transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
                                size_t native) {
@@ -298,13 +307,54 @@ transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
   transport_conn_path_t *primary = &conn->paths[physical];
   if (primary->state_overridden)
     return primary;
+  struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+  size_t socket_count = conn->transport->socket_count;
+  for (size_t i = 0; i < socket_count; i++)
+    local_addrs[i] = conn->transport->sockets[i].local_addr;
   quicly_path_stats_t primary_stats;
-  size_t owner = transport_path_get_eligible_by_local(
-      conn->quic, &conn->transport->sockets[physical].local_addr,
-      &primary_stats);
-  if (owner == SIZE_MAX || owner == native)
-    return primary;
-  return &conn->native_paths[native];
+  size_t owner = SIZE_MAX;
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    if (quicly_get_path_stats(conn->quic, p, &primary_stats) == 0 &&
+        quicly_is_path_available(conn->quic, p) &&
+        !transport_path_is_suspect(&primary_stats) &&
+        transport_path_socket_for_source(local_addrs, socket_count,
+                                         &primary_stats.local.sa) == physical) {
+      owner = p;
+      break;
+    }
+  }
+  if (owner == SIZE_MAX) {
+    size_t current = transport_conn_slot_owner(primary);
+    if (current == native ||
+        (current == SIZE_MAX &&
+         (native >= TRANSPORT_MAX_QUIC_PATHS ||
+          transport_conn_slot_owner(&conn->native_paths[native]) != native)))
+      return primary;
+    return &conn->native_paths[native];
+  }
+  /* preserve both siblings' independent history across shared-socket failover
+   */
+  size_t prev = transport_conn_slot_owner(primary);
+  if (prev != SIZE_MAX && prev != owner) {
+    if (prev < TRANSPORT_MAX_QUIC_PATHS &&
+        !conn->native_paths[prev].state_overridden &&
+        transport_conn_slot_owner(&conn->native_paths[prev]) == SIZE_MAX) {
+      quicly_path_stats_t prev_stats;
+      if (quicly_get_path_stats(conn->quic, prev, &prev_stats) == 0 &&
+          !prev_stats.abandoned &&
+          transport_path_socket_for_source(local_addrs, socket_count,
+                                           &prev_stats.local.sa) == physical)
+        conn->native_paths[prev] = *primary;
+    }
+    *primary = (transport_conn_path_t){0};
+  }
+  if (owner < TRANSPORT_MAX_QUIC_PATHS &&
+      !conn->native_paths[owner].state_overridden &&
+      transport_conn_slot_owner(&conn->native_paths[owner]) == owner) {
+    *primary = conn->native_paths[owner];
+    conn->native_paths[owner] = (transport_conn_path_t){0};
+  }
+  return owner == native ? primary : &conn->native_paths[native];
 }
 
 static inline size_t transport_connection_count(const transport_t *t) {

@@ -758,6 +758,48 @@ static int test_address_identity(void) {
   CHECK(!transport_address_equal(sa, NULL) &&
             !transport_endpoint_equal(NULL, sb),
         "absent addresses cannot identify a path");
+  struct sockaddr_storage striped[3] = {0}, wildcard_striped[3] = {0},
+                          mixed[2] = {0};
+  for (size_t i = 0; i < 3; i++) {
+    struct sockaddr_in *concrete = (struct sockaddr_in *)&striped[i];
+    concrete->sin_family = AF_INET;
+    concrete->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    concrete->sin_port = htons((uint16_t)(50001U + i));
+    struct sockaddr_in *wild = (struct sockaddr_in *)&wildcard_striped[i];
+    wild->sin_family = AF_INET;
+    wild->sin_addr.s_addr = htonl(INADDR_ANY);
+    wild->sin_port = htons((uint16_t)(50001U + i));
+  }
+  for (size_t i = 0; i < 3; i++) {
+    const struct sockaddr *src = (const struct sockaddr *)&striped[i];
+    CHECK(transport_path_socket_for_source(striped, 3, src) == i,
+          "concrete striped sockets match by IP and UDP port");
+    CHECK(transport_path_socket_for_source(wildcard_striped, 3, src) == i,
+          "wildcard striped sockets preserve ephemeral UDP port");
+  }
+  struct sockaddr_in unmatched = {.sin_family = AF_INET,
+                                  .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+                                  .sin_port = htons(59999)};
+  CHECK(transport_path_socket_for_source(
+            striped, 3, (const struct sockaddr *)&unmatched) == SIZE_MAX &&
+            transport_path_socket_for_source(
+                wildcard_striped, 3, (const struct sockaddr *)&unmatched) ==
+                SIZE_MAX,
+        "unmatched source UDP port does not collide with another stripe");
+  unmatched.sin_port = 0;
+  CHECK(transport_path_socket_for_source(
+            striped, 3, (const struct sockaddr *)&unmatched) == 0,
+        "portless source lookup still matches bound interface IP");
+  mixed[0] = wildcard_striped[0];
+  mixed[1] = striped[0];
+  struct sockaddr_in other_ip = {.sin_family = AF_INET,
+                                 .sin_addr.s_addr = htonl(0x7f000002U),
+                                 .sin_port = htons(50001)};
+  CHECK(transport_path_socket_for_source(
+            mixed, 2, (const struct sockaddr *)&striped[0]) == 1 &&
+            transport_path_socket_for_source(
+                mixed, 2, (const struct sockaddr *)&other_ip) == 0,
+        "concrete IP+port socket takes precedence over wildcard on same port");
   return 0;
 }
 

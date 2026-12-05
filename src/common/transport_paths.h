@@ -35,14 +35,19 @@ static inline path_t transport_path_default_sample(void) {
                   .p = FP_FROM_FLOAT(0.01f)};
 }
 
+/* active path spaces occupy flat indices below QUICLY_MAX_PATHS; higher slots
+ * hold migration candidates that promote into this range once validated */
+#define TRANSPORT_MAX_SEND_PATHS ((size_t)QUICLY_MAX_PATHS)
 /* derive flat QUIC path table bounds directly from quicly */
 #define TRANSPORT_MAX_QUIC_PATHS                                               \
-  ((size_t)QUICLY_MAX_PATHS * (size_t)QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT)
+  (TRANSPORT_MAX_SEND_PATHS * (size_t)QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT)
 #define TRANSPORT_INITIAL_MAX_PATH_ID                                          \
   ((uint32_t)QUICLY_MAX_PATHS * 2U <= (uint32_t)QUICLY_MAX_PATH_ID             \
        ? (uint32_t)QUICLY_MAX_PATHS * 2U                                       \
        : (uint32_t)QUICLY_MAX_PATH_ID)
-_Static_assert(TRANSPORT_MAX_QUIC_PATHS > 0, "invalid QUIC path limit");
+_Static_assert(TRANSPORT_MAX_SEND_PATHS > 0 &&
+                   TRANSPORT_MAX_SEND_PATHS <= TRANSPORT_MAX_QUIC_PATHS,
+               "invalid QUIC path limit");
 
 #define TRANSPORT_PATH_MASK_WORDS ((TRANSPORT_MAX_QUIC_PATHS + 63U) / 64U)
 
@@ -208,7 +213,7 @@ transport_path_get_eligible_by_local(quicly_conn_t *quic,
 /* SIZE_MAX means the symbol has no allocation; never fall back to path zero. */
 size_t transport_path_select_physical(const path_t *paths, size_t num_paths,
                                       size_t packet_index);
-/* prefer exact local source address, then wildcard socket of that family */
+/* prefer exact local source endpoint, then wildcard socket on matching port */
 size_t
 transport_path_socket_for_source(const struct sockaddr_storage *local_addrs,
                                  size_t num_local_addrs,

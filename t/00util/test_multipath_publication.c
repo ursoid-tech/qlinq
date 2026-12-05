@@ -330,12 +330,18 @@ static void check_feedback(transport_fixture_t *f,
   uint8_t alias;
   assert(transport_subscriptions_find_alias(&conn->receive_subscriptions, track,
                                             &alias) == 0);
+  size_t wire_limit = TRANSPORT_MAX_QUIC_PATHS <= (size_t)UINT8_MAX + 1U
+                          ? TRANSPORT_MAX_QUIC_PATHS
+                          : (size_t)UINT8_MAX + 1U;
+  assert(wire_limit >= 2U);
+  uint8_t last_id = (uint8_t)(wire_limit - 1U);
+  uint8_t prev_id = (uint8_t)(last_id - 1U);
   size_t path = transport_select_datagram_path_for_size(conn, 1);
-  assert(path != SIZE_MAX && path != 63);
+  assert(path != SIZE_MAX && path != last_id);
   size_t before = quicly_get_num_datagram_frames_path(conn->quic, path);
   uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
   qlinq_wire_fec_header_t header = {.alias = alias,
-                                    .path_id = 63,
+                                    .path_id = last_id,
                                     .group_id = 999,
                                     .object_id = 999,
                                     .total_symbols = 2,
@@ -347,19 +353,28 @@ static void check_feedback(transport_fixture_t *f,
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                          ptls_iovec_init(packet, sizeof(packet)));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
-  assert(quicly_get_num_datagram_frames_path(conn->quic, 63) == 0);
-  conn->telemetry_reply_at_ns[63] = transport_get_monotonic_ns() + 1000000000U;
+  assert(quicly_get_num_datagram_frames_path(conn->quic, last_id) == 0);
+  conn->telemetry_reply_at_ns[last_id] =
+      transport_get_monotonic_ns() + 1000000000U;
   for (size_t i = 0; i < 100; i++)
     t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                            ptls_iovec_init(packet, sizeof(packet)));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
+  if (TRANSPORT_MAX_QUIC_PATHS <= UINT8_MAX) {
+    header.path_id = (uint8_t)TRANSPORT_MAX_QUIC_PATHS;
+    assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
+           QLINQ_WIRE_OK);
+    t->receive_datagram.cb(&t->receive_datagram, conn->quic,
+                           ptls_iovec_init(packet, sizeof(packet)));
+    assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
+  }
   header.path_id = UINT8_MAX;
   assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
          QLINQ_WIRE_OK);
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                          ptls_iovec_init(packet, sizeof(packet)));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
-  header.path_id = 62;
+  header.path_id = prev_id;
   header.original_size = 0;
   assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
          QLINQ_WIRE_OK);
@@ -370,6 +385,83 @@ static void check_feedback(transport_fixture_t *f,
   for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
     if (conn->assemblers[i].total_symbols)
       transport_release_assembler(t, &conn->assemblers[i]);
+}
+
+static void check_striped_local_sockets(const char *client_bind,
+                                        uint16_t port) {
+  transport_fixture_t f = {0};
+  f.server.server = true;
+  transport_config_t config = {.bind_hosts = {"127.84.6.1"},
+                               .num_bind_hosts = 1,
+                               .port = port,
+                               .cert_file = "t/assets/server.crt",
+                               .key_file = "t/assets/server.key",
+                               .allow_insecure_peer = true,
+                               .callback = fixture_event,
+                               .user_data = &f.server};
+  f.server.transport = transport_create(&config);
+  assert(f.server.transport);
+  config.cert_file = config.key_file = NULL;
+  config.bind_hosts[0] = config.bind_hosts[1] = config.bind_hosts[2] =
+      client_bind;
+  config.num_bind_hosts = 3;
+  config.remote_hosts[0] = "127.84.6.1";
+  config.num_remote_hosts = 1;
+  config.user_data = &f.client;
+  f.client.transport = transport_create(&config);
+  assert(f.client.transport);
+
+  transport_publication_path_t collected[TRANSPORT_POLICY_PATHS];
+  size_t count = 0;
+  for (size_t attempt = 0; attempt < 2000; attempt++) {
+    fixture_tick(&f);
+    if (f.server.authenticated && f.client.authenticated) {
+      count = transport_publish_collect_paths(
+          f.client.transport, f.client.conn, 1200, 0,
+          transport_get_monotonic_ns(), collected);
+      if (count == 3)
+        break;
+    }
+  }
+  assert(count == 3);
+  for (size_t i = 0; i < 3; i++)
+    assert(collected[i].physical == i);
+
+  f.client.transport->last_pathflow_update = 0;
+  transport_tick(f.client.transport);
+  for (size_t i = 0; i < 3; i++) {
+    assert(f.client.conn->paths[i].measurement.initialized);
+    assert(f.client.conn->paths[i].measurement.quic_path == collected[i].quic);
+    assert(transport_mock_path_state(f.client.transport, i, 50000, 10.0, 0.0));
+  }
+
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "client-stripes"};
+  fixture_subscribe(&f, &f.server, track);
+  for (size_t i = 0; i < 100; i++)
+    fixture_tick(&f);
+
+  size_t before[3];
+  for (size_t i = 0; i < 3; i++)
+    before[i] = quicly_get_num_datagram_frames_path(f.client.conn->quic,
+                                                    collected[i].quic);
+  uint8_t payload[3600];
+  memset(payload, 0x4b, sizeof(payload));
+  moq_object_t obj = {.track_id = track,
+                      .group_id = 1,
+                      .object_id = 0,
+                      .data = payload,
+                      .size = sizeof(payload)};
+  assert(transport_publish_ex(f.client.transport, &obj) ==
+         TRANSPORT_PUBLISH_DELIVERED);
+  for (size_t i = 0; i < 3; i++)
+    assert(quicly_get_num_datagram_frames_path(f.client.conn->quic,
+                                               collected[i].quic) > before[i]);
+  fixture_receive(&f, &f.server, 1);
+  assert(f.server.payload_size == sizeof(payload) &&
+         memcmp(f.server.payload, payload, sizeof(payload)) == 0);
+  fixture_destroy(&f);
 }
 
 static void receive_fixed_symbol(transport_conn_t *conn, uint8_t alias,
@@ -699,8 +791,39 @@ int main(void) {
            r0_before + 1U);
     assert(quicly_get_num_datagram_frames_path(sconn->quic, spaths[1]) ==
            r1_before + 1U);
+
+    /* abandoning the primary promotes the surviving sibling's live state */
+    sconn->native_paths[spaths[0]].state_overridden = false;
+    sconn->native_paths[spaths[1]].state_overridden = false;
+    update_measurements(&sf);
+    assert(sconn->paths[0].measurement.quic_path == spaths[0]);
+    assert(sconn->native_paths[spaths[1]].measurement.quic_path == spaths[1]);
+    sconn->native_paths[spaths[1]].state.l_ewma = FP_FROM_FLOAT(0.125f);
+    sconn->native_paths[spaths[1]].state.p_ewma = FP_FROM_FLOAT(0.2f);
+    sconn->native_paths[spaths[1]].owd_initialized = true;
+    sconn->native_paths[spaths[1]].telemetry_path = spaths[1];
+    sconn->native_paths[spaths[1]].latest_owd_fp = FP_FROM_FLOAT(0.05f);
+    sconn->native_paths[spaths[1]].budget =
+        (transport_path_budget_t){.debt = 3 * FP_ONE,
+                                  .rate = FP_FROM_INT(1000),
+                                  .at_ns = transport_now_ns(st)};
+    quicly_path_stats_t s0_stats;
+    assert(quicly_get_path_stats(sconn->quic, spaths[0], &s0_stats) == 0);
+    assert(quicly_abandon_path(sconn->quic, s0_stats.path_id, 0) == 0);
+    transport_conn_path_t *promoted =
+        transport_conn_slot_for_native(sconn, 0, spaths[1]);
+    assert(promoted == &sconn->paths[0]);
+    assert(promoted->measurement.initialized &&
+           promoted->measurement.quic_path == spaths[1]);
+    assert(promoted->state.l_ewma == FP_FROM_FLOAT(0.125f) &&
+           promoted->state.p_ewma == FP_FROM_FLOAT(0.2f));
+    assert(promoted->owd_initialized && promoted->telemetry_path == spaths[1] &&
+           promoted->latest_owd_fp == FP_FROM_FLOAT(0.05f));
+    assert(promoted->budget.debt == 3 * FP_ONE);
     fixture_destroy(&sf);
   }
+  check_striped_local_sockets("127.84.6.2", 19881);
+  check_striped_local_sockets("0.0.0.0", 19882);
   puts("===MULTIPATH PUBLICATION OK===");
   return 0;
 }

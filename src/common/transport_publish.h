@@ -24,7 +24,7 @@ size_t transport_publish_collect_paths(
 size_t transport_publish_collect_native_paths(
     transport_t *t, transport_conn_t *conn, size_t symbol_bytes,
     size_t payload_bytes, uint64_t now_ns,
-    transport_publication_path_t paths[TRANSPORT_MAX_QUIC_PATHS]);
+    transport_publication_path_t paths[TRANSPORT_MAX_SEND_PATHS]);
 size_t transport_publish_path_capacity(transport_conn_t *conn,
                                        const transport_publication_path_t *path,
                                        uint64_t now_ns);

@@ -153,31 +153,27 @@ typedef struct {
   uint8_t **data, **parity;
 } publication_symbols_t;
 
-static size_t collect_publication_paths(transport_t *t, transport_conn_t *conn,
-                                        size_t estimate_symbol_size,
-                                        size_t payload_bytes,
-                                        uint64_t admission_now,
-                                        transport_publication_path_t *paths,
-                                        bool all_native) {
+_Static_assert(TRANSPORT_POLICY_PATHS >= TRANSPORT_MAX_SEND_PATHS,
+               "policy path capacity must cover send-capable QUIC paths");
+
+static size_t collect_publication_paths(
+    transport_t *t, transport_conn_t *conn, size_t estimate_symbol_size,
+    size_t payload_bytes, uint64_t admission_now,
+    transport_publication_path_t paths[TRANSPORT_MAX_SEND_PATHS]) {
   size_t active_paths = 0;
   transport_path_mask_t native_seen = {0};
   uint64_t measure_now = transport_now_ms(t);
   struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
-  if (all_native)
-    for (size_t i = 0; i < t->socket_count; i++)
-      local_addrs[i] = t->sockets[i].local_addr;
+  for (size_t i = 0; i < t->socket_count; i++)
+    local_addrs[i] = t->sockets[i].local_addr;
   for (size_t physical = 0; physical < t->socket_count; physical++) {
-    for (size_t native = 0; native < TRANSPORT_MAX_QUIC_PATHS; native++) {
-      if (all_native && transport_path_mask_test(&native_seen, native))
+    for (size_t native = 0; native < TRANSPORT_MAX_SEND_PATHS; native++) {
+      if (transport_path_mask_test(&native_seen, native))
         continue;
       quicly_path_stats_t stats;
       if (quicly_get_path_stats(conn->quic, native, &stats) != 0 ||
-          !transport_path_matches_local(&stats,
-                                        &t->sockets[physical].local_addr) ||
           !quicly_is_path_available(conn->quic, native) ||
-          transport_path_is_suspect(&stats))
-        continue;
-      if (all_native &&
+          transport_path_is_suspect(&stats) ||
           transport_path_socket_for_source(local_addrs, t->socket_count,
                                            &stats.local.sa) != physical)
         continue;
@@ -185,7 +181,7 @@ static size_t collect_publication_paths(transport_t *t, transport_conn_t *conn,
       size_t limit = quicly_get_datagram_payload_limit(conn->quic, native);
       if (limit == 0 || limit < payload_bytes)
         continue;
-      if (all_native && active_paths == TRANSPORT_MAX_QUIC_PATHS)
+      if (active_paths == TRANSPORT_MAX_SEND_PATHS)
         return active_paths;
       size_t mapped = native;
       transport_publication_path_t *candidate = &paths[active_paths];
@@ -261,68 +257,25 @@ static size_t collect_publication_paths(transport_t *t, transport_conn_t *conn,
         candidate->state.b_ewma = candidate->sample.b;
       transport_path_mask_set(&native_seen, native);
       active_paths++;
-      if (!all_native)
-        break;
     }
   }
   return active_paths;
-}
-
-static fp_t candidate_single_finish(const transport_publication_path_t *cand) {
-  path_t defaults = transport_path_default_sample();
-  fp_t b = cand->state.b_ewma > 0 ? cand->state.b_ewma : defaults.b;
-  fp_t l = cand->state.initialized ? cand->state.l_ewma : defaults.l;
-  fp_t p = cand->state.initialized ? cand->state.p_ewma : defaults.p;
-  if (b <= 0 || p >= FP_ONE)
-    return FP_MAX;
-  return FP_ADD(l, FP_DIV(FP_ADD(FP_FROM_INT(cand->state.q_ewma), FP_ONE), b));
 }
 
 size_t transport_publish_collect_paths(
     transport_t *t, transport_conn_t *conn, size_t estimate_symbol_size,
     size_t payload_bytes, uint64_t admission_now,
     transport_publication_path_t paths[TRANSPORT_POLICY_PATHS]) {
-  transport_publication_path_t all[TRANSPORT_MAX_QUIC_PATHS];
-  size_t count = collect_publication_paths(
-      t, conn, estimate_symbol_size, payload_bytes, admission_now, all, true);
-  if (count <= TRANSPORT_POLICY_PATHS) {
-    if (count > 0)
-      memcpy(paths, all, count * sizeof(all[0]));
-    return count;
-  }
-  transport_path_mask_t chosen_mask = {0};
-  size_t start = conn->round_robin_path % count;
-  for (size_t pick = 0; pick < TRANSPORT_POLICY_PATHS; pick++) {
-    size_t best_idx = SIZE_MAX;
-    fp_t best_finish = FP_MAX;
-    for (size_t off = 0; off < count; off++) {
-      size_t idx = (start + off) % count;
-      if (transport_path_mask_test(&chosen_mask, idx))
-        continue;
-      fp_t fin = candidate_single_finish(&all[idx]);
-      if (best_idx == SIZE_MAX || fin < best_finish) {
-        best_idx = idx;
-        best_finish = fin;
-      }
-    }
-    if (best_idx == SIZE_MAX)
-      break;
-    transport_path_mask_set(&chosen_mask, best_idx);
-  }
-  size_t out_n = 0;
-  for (size_t i = 0; i < count && out_n < TRANSPORT_POLICY_PATHS; i++) {
-    if (transport_path_mask_test(&chosen_mask, i))
-      paths[out_n++] = all[i];
-  }
-  return out_n;
+  return collect_publication_paths(t, conn, estimate_symbol_size, payload_bytes,
+                                   admission_now, paths);
 }
 
 size_t transport_publish_collect_native_paths(
     transport_t *t, transport_conn_t *conn, size_t symbol_bytes,
     size_t payload_bytes, uint64_t now_ns,
-    transport_publication_path_t paths[TRANSPORT_MAX_QUIC_PATHS]) {
+    transport_publication_path_t paths[TRANSPORT_MAX_SEND_PATHS]) {
   return collect_publication_paths(t, conn, symbol_bytes, payload_bytes, now_ns,
-                                   paths, true);
+                                   paths);
 }
 
 size_t transport_publish_path_capacity(transport_conn_t *conn,
@@ -815,15 +768,13 @@ static transport_publish_result_t publish_datagram_to_flexicast(
     for (size_t i = 0; i < t->socket_count; i++)
       local_addrs[i] = t->sockets[i].local_addr;
     for (size_t physical = 0; physical < t->socket_count; physical++) {
-      for (size_t mapped = 0; mapped < TRANSPORT_MAX_QUIC_PATHS; mapped++) {
+      for (size_t mapped = 0; mapped < TRANSPORT_MAX_SEND_PATHS; mapped++) {
         quicly_path_stats_t stats;
         if (quicly_get_path_stats(member->quic, mapped, &stats) != 0 ||
-            !transport_path_matches_local(&stats,
-                                          &t->sockets[physical].local_addr) ||
-            transport_path_socket_for_source(local_addrs, t->socket_count,
-                                             &stats.local.sa) != physical ||
             !quicly_is_path_available(member->quic, mapped) ||
-            transport_path_is_suspect(&stats))
+            transport_path_is_suspect(&stats) ||
+            transport_path_socket_for_source(local_addrs, t->socket_count,
+                                             &stats.local.sa) != physical)
           continue;
         transport_conn_path_t *live =
             transport_conn_slot_for_native(member, physical, mapped);

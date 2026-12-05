@@ -523,6 +523,9 @@ static void refresh_scheduler_paths(transport_conn_t *conn) {
   transport_t *t = conn->transport;
   conn->scheduler_paths = (transport_path_mask_t){0};
   bool has_datagrams = quicly_has_datagram_frames(conn->quic) != 0;
+  struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+  for (size_t i = 0; i < t->socket_count; i++)
+    local_addrs[i] = t->sockets[i].local_addr;
   /* The pinned QUIC API has no path iterator. Snapshot slot ownership once
    * before a service pass; each send batch refreshes only these paths' live
    * congestion and health state. Multiple remote paths may share one socket. */
@@ -530,14 +533,8 @@ static void refresh_scheduler_paths(transport_conn_t *conn) {
     quicly_path_stats_t stats;
     if (quicly_get_path_stats(conn->quic, path, &stats) != 0)
       continue;
-    size_t matched = SIZE_MAX;
-    for (size_t physical = 0; physical < t->socket_count; physical++) {
-      if (transport_path_matches_local(&stats,
-                                       &t->sockets[physical].local_addr)) {
-        matched = physical;
-        break;
-      }
-    }
+    size_t matched = transport_path_socket_for_source(
+        local_addrs, t->socket_count, &stats.local.sa);
     /* discard stale datagrams on unowned, abandoned, or suspect paths */
     if (has_datagrams &&
         (matched == SIZE_MAX || stats.abandoned ||
@@ -640,12 +637,12 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
     path_t sample = transport_path_estimate(
         &stats, quicly_get_num_datagram_frames_path(quic, path),
         t->sockets[physical].egress.bytes, symbol_size, relative_owd);
-    sample.p = transport_path_recent_loss(&physical_path->measurement);
+    bool measured = physical_path->measurement.initialized &&
+                    physical_path->measurement.quic_path == path;
+    sample.p = transport_path_recent_loss(measured ? &physical_path->measurement
+                                                   : NULL);
     const path_state_t *state = &physical_path->state;
-    if (state->initialized &&
-        (physical_path->state_overridden ||
-         (physical_path->measurement.initialized &&
-          physical_path->measurement.quic_path == path))) {
+    if (state->initialized && (physical_path->state_overridden || measured)) {
       /* Delivery-rate EWMA is demand-limited when this path has been
        * underused. Keep the live cwnd / RTT rate for stream scheduling, while
        * retaining conservative history for latency, loss, and queued work. */
@@ -1945,33 +1942,14 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
       transport_conn_t *target = transport_connection_at(t, c);
       if (!target || !target->quic)
         continue;
-      for (size_t i = 0; i < t->socket_count; i++) {
-        if (target->paths[i].state_overridden)
-          continue;
-        quicly_path_stats_t stats;
-        size_t mapped = transport_path_get_eligible_by_local(
-            target->quic, &t->sockets[i].local_addr, &stats);
-        if (mapped == SIZE_MAX ||
-            !quicly_is_path_available(target->quic, mapped)) {
-          /* a newly available path must start from its own measurements */
-          memset(&target->paths[i].state, 0, sizeof(target->paths[i].state));
-          memset(&target->paths[i].measurement, 0,
-                 sizeof(target->paths[i].measurement));
-          memset(&target->paths[i].budget, 0, sizeof(target->paths[i].budget));
-        }
-      }
+      bool socket_has_slot[TRANSPORT_MAX_PATHS] = {0};
       for (size_t mapped = 0; mapped < TRANSPORT_MAX_QUIC_PATHS; mapped++) {
         quicly_path_stats_t stats;
         size_t physical = SIZE_MAX;
         if (quicly_get_path_stats(target->quic, mapped, &stats) == 0 &&
-            quicly_is_path_available(target->quic, mapped) &&
-            !transport_path_is_suspect(&stats)) {
+            !stats.abandoned) {
           physical = transport_path_socket_for_source(
               local_addrs, t->socket_count, &stats.local.sa);
-          if (physical < t->socket_count &&
-              !transport_path_matches_local(&stats,
-                                            &t->sockets[physical].local_addr))
-            physical = SIZE_MAX;
         }
         if (physical == SIZE_MAX) {
           if (!target->native_paths[mapped].state_overridden) {
@@ -1980,10 +1958,26 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
           }
           continue;
         }
+        socket_has_slot[physical] = true;
+        if (!target->native_paths[mapped].state_overridden &&
+            target->native_paths[mapped].measurement.initialized &&
+            (!transport_endpoint_equal(
+                 &stats.local.sa,
+                 &target->native_paths[mapped].measurement.baseline.local.sa) ||
+             !transport_endpoint_equal(&stats.remote.sa,
+                                       &target->native_paths[mapped]
+                                            .measurement.baseline.remote.sa))) {
+          memset(&target->native_paths[mapped], 0,
+                 sizeof(target->native_paths[mapped]));
+        }
+        if (!quicly_is_path_available(target->quic, mapped) ||
+            transport_path_is_suspect(&stats))
+          continue;
         transport_conn_path_t *slot =
             transport_conn_slot_for_native(target, physical, mapped);
         if (slot != &target->native_paths[mapped] &&
-            !target->native_paths[mapped].state_overridden) {
+            !target->native_paths[mapped].state_overridden &&
+            !target->paths[physical].state_overridden) {
           memset(&target->native_paths[mapped], 0,
                  sizeof(target->native_paths[mapped]));
         }
@@ -2009,6 +2003,25 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
         if (sample.b > cap)
           sample.b = cap;
         transport_path_update_state(&slot->state, &sample, true);
+      }
+      for (size_t i = 0; i < t->socket_count; i++) {
+        if (target->paths[i].state_overridden)
+          continue;
+        size_t owner = transport_conn_slot_owner(&target->paths[i]);
+        quicly_path_stats_t owner_stats;
+        bool owner_live =
+            socket_has_slot[i] && owner < TRANSPORT_MAX_QUIC_PATHS &&
+            quicly_get_path_stats(target->quic, owner, &owner_stats) == 0 &&
+            !owner_stats.abandoned &&
+            transport_path_socket_for_source(local_addrs, t->socket_count,
+                                             &owner_stats.local.sa) == i;
+        if (!owner_live) {
+          /* a newly available path must start from its own measurements */
+          memset(&target->paths[i].state, 0, sizeof(target->paths[i].state));
+          memset(&target->paths[i].measurement, 0,
+                 sizeof(target->paths[i].measurement));
+          memset(&target->paths[i].budget, 0, sizeof(target->paths[i].budget));
+        }
       }
     }
   }

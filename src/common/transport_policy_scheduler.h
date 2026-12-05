@@ -7,8 +7,8 @@
 
 /* scale candidate schedule slots with quicly's active path limit */
 #define TRANSPORT_POLICY_PATHS                                                 \
-  ((size_t)QUICLY_MAX_PATHS > (size_t)TRANSPORT_MAX_PATHS                      \
-       ? (size_t)QUICLY_MAX_PATHS                                              \
+  (TRANSPORT_MAX_SEND_PATHS > (size_t)TRANSPORT_MAX_PATHS                      \
+       ? TRANSPORT_MAX_SEND_PATHS                                              \
        : (size_t)TRANSPORT_MAX_PATHS)
 
 typedef struct {

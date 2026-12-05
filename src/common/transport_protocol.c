@@ -237,10 +237,10 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
 }
 
 typedef struct {
-  transport_publication_path_t native[TRANSPORT_MAX_QUIC_PATHS];
-  path_t paths[TRANSPORT_MAX_QUIC_PATHS];
+  transport_publication_path_t native[TRANSPORT_MAX_SEND_PATHS];
+  path_t paths[TRANSPORT_MAX_SEND_PATHS];
   size_t count;
-  size_t capacity[TRANSPORT_MAX_QUIC_PATHS], queued[TRANSPORT_MAX_QUIC_PATHS];
+  size_t capacity[TRANSPORT_MAX_SEND_PATHS], queued[TRANSPORT_MAX_SEND_PATHS];
 } repair_placement_t;
 
 static void collect_repair_paths(transport_conn_t *conn, size_t packet_len,
@@ -1053,15 +1053,14 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     size_t pid = SIZE_MAX;
     size_t telemetry_path = telemetry.path_id;
     quicly_path_stats_t path;
-    if (telemetry_path < TRANSPORT_MAX_QUIC_PATHS &&
+    if (telemetry_path < TRANSPORT_MAX_SEND_PATHS &&
         quicly_get_path_stats(tconn->quic, telemetry_path, &path) == 0 &&
         quicly_is_path_available(tconn->quic, telemetry_path)) {
-      for (size_t i = 0; i < t->socket_count; i++) {
-        if (transport_path_matches_local(&path, &t->sockets[i].local_addr)) {
-          pid = i;
-          break;
-        }
-      }
+      struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+      for (size_t i = 0; i < t->socket_count; i++)
+        local_addrs[i] = t->sockets[i].local_addr;
+      pid = transport_path_socket_for_source(local_addrs, t->socket_count,
+                                             &path.local.sa);
     }
     if (pid == SIZE_MAX)
       return; /* A delayed reply may refer to a retired path. */
