@@ -5,10 +5,14 @@
 #include "transport_repair_policy.h"
 #include "transport_tracks.h"
 
-#define TRANSPORT_POLICY_PATHS 4U
+/* scale candidate schedule slots with quicly's active path limit */
+#define TRANSPORT_POLICY_PATHS                                                 \
+  ((size_t)QUICLY_MAX_PATHS > (size_t)TRANSPORT_MAX_PATHS                      \
+       ? (size_t)QUICLY_MAX_PATHS                                              \
+       : (size_t)TRANSPORT_MAX_PATHS)
 
 typedef struct {
-  path_t paths[TRANSPORT_MAX_PATHS];
+  path_t paths[TRANSPORT_POLICY_PATHS];
   size_t parity_symbols;
   uint32_t reasons;
 } transport_schedule_t;

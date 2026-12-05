@@ -149,7 +149,7 @@ typedef struct {
 typedef bool (*transport_interface_callback_t)(
     void *user_data, const transport_interface_info_t *iface);
 
-#define TRANSPORT_MAX_PATHS 4
+#define TRANSPORT_MAX_PATHS QLINQ_MAX_PATHS
 #define TRANSPORT_MAX_POLL_FDS (TRANSPORT_MAX_PATHS + 3U)
 enum {
   TRANSPORT_CC_DEFAULT,

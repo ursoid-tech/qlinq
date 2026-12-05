@@ -53,7 +53,7 @@ static void check_constrained_multipath(void) {
   f.client.transport = transport_create(&config);
   assert(f.client.transport);
 
-  transport_publication_path_t paths[TRANSPORT_MAX_PATHS];
+  transport_publication_path_t paths[TRANSPORT_POLICY_PATHS];
   size_t path_count = 0;
   for (size_t attempt = 0; attempt < 2000; attempt++) {
     fixture_tick(&f);

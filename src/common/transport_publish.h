@@ -2,6 +2,7 @@
 #define QLINQ_TRANSPORT_PUBLISH_H
 
 #include "transport_internal.h"
+#include "transport_policy_scheduler.h"
 #include "transport_wire.h"
 
 /* shared native measurements and physical path budget for initial/repair work
@@ -13,10 +14,10 @@ typedef struct {
   bool rate_known;
 } transport_publication_path_t;
 
-size_t transport_publish_collect_paths(transport_t *t, transport_conn_t *conn,
-                                       size_t symbol_bytes,
-                                       size_t payload_bytes, uint64_t now_ns,
-                                       transport_publication_path_t *paths);
+size_t transport_publish_collect_paths(
+    transport_t *t, transport_conn_t *conn, size_t symbol_bytes,
+    size_t payload_bytes, uint64_t now_ns,
+    transport_publication_path_t paths[TRANSPORT_POLICY_PATHS]);
 /* Include every eligible native path, including siblings on one local socket.
  * The caller must share admission capacity between paths with one physical ID.
  */

@@ -84,15 +84,16 @@ void transport_path_update_state(path_state_t *state, const path_t *sample,
   state->q_ewma = sample->q > FP_SAFE_WHOLE ? FP_SAFE_WHOLE : sample->q;
 }
 
-size_t transport_stream_select_path(const path_t *paths, size_t num_paths,
-                                    uint64_t excluded_paths) {
+size_t
+transport_stream_select_path(const path_t *paths, size_t num_paths,
+                             const transport_path_mask_t *excluded_paths) {
   if (!paths || num_paths > TRANSPORT_MAX_QUIC_PATHS)
     return SIZE_MAX;
 
   size_t selected = SIZE_MAX;
   fp_t earliest = FP_MAX;
   for (size_t i = 0; i < num_paths; i++) {
-    if ((excluded_paths & (UINT64_C(1) << i)) != 0)
+    if (excluded_paths && transport_path_mask_test(excluded_paths, i))
       continue;
     fp_t success = FP_ONE - paths[i].p;
     if (success <= 0)

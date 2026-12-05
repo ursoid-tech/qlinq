@@ -490,7 +490,7 @@ static void shared_socket_mtu(void) {
   assert(transport_mock_path_state(t, 0, 100000, 10, 0));
   /* The first path on this socket cannot fit the cached symbol. Selection
    * must continue to the alternate instead of dropping the physical socket. */
-  transport_publication_path_t candidates[TRANSPORT_MAX_PATHS];
+  transport_publication_path_t candidates[TRANSPORT_POLICY_PATHS];
   assert(transport_publish_collect_paths(t, conn, limits[1], limits[1],
                                          transport_now_ns(t), candidates) == 1);
   assert(candidates[0].physical == 0 && candidates[0].quic == paths[1]);

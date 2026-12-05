@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/socket.h>
 
 typedef struct {
@@ -34,7 +35,74 @@ static inline path_t transport_path_default_sample(void) {
                   .p = FP_FROM_FLOAT(0.01f)};
 }
 
-#define TRANSPORT_MAX_QUIC_PATHS 64U
+/* derive flat QUIC path table bounds directly from quicly */
+#define TRANSPORT_MAX_QUIC_PATHS                                               \
+  ((size_t)QUICLY_MAX_PATHS * (size_t)QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT)
+#define TRANSPORT_INITIAL_MAX_PATH_ID                                          \
+  ((uint32_t)QUICLY_MAX_PATHS * 2U <= (uint32_t)QUICLY_MAX_PATH_ID             \
+       ? (uint32_t)QUICLY_MAX_PATHS * 2U                                       \
+       : (uint32_t)QUICLY_MAX_PATH_ID)
+_Static_assert(TRANSPORT_MAX_QUIC_PATHS > 0, "invalid QUIC path limit");
+
+#define TRANSPORT_PATH_MASK_WORDS ((TRANSPORT_MAX_QUIC_PATHS + 63U) / 64U)
+
+typedef struct {
+  uint64_t words[TRANSPORT_PATH_MASK_WORDS];
+} transport_path_mask_t;
+
+static inline void transport_path_mask_set(transport_path_mask_t *mask,
+                                           size_t path) {
+  if (path < TRANSPORT_MAX_QUIC_PATHS)
+    mask->words[path / 64U] |= UINT64_C(1) << (path % 64U);
+}
+
+static inline bool transport_path_mask_test(const transport_path_mask_t *mask,
+                                            size_t path) {
+  return path < TRANSPORT_MAX_QUIC_PATHS &&
+         (mask->words[path / 64U] & (UINT64_C(1) << (path % 64U))) != 0;
+}
+
+static inline void transport_path_mask_fill(transport_path_mask_t *mask) {
+  for (size_t w = 0; w < TRANSPORT_PATH_MASK_WORDS; w++)
+    mask->words[w] = UINT64_MAX;
+  size_t rem = TRANSPORT_MAX_QUIC_PATHS % 64U;
+  if (rem != 0)
+    mask->words[TRANSPORT_PATH_MASK_WORDS - 1U] = (UINT64_C(1) << rem) - 1U;
+}
+
+static inline bool transport_path_mask_equal(const transport_path_mask_t *a,
+                                             const transport_path_mask_t *b) {
+  return memcmp(a->words, b->words, sizeof(a->words)) == 0;
+}
+
+static inline bool
+transport_path_mask_has_multiple(const transport_path_mask_t *mask) {
+  bool seen = false;
+  for (size_t w = 0; w < TRANSPORT_PATH_MASK_WORDS; w++) {
+    uint64_t bits = mask->words[w];
+    if (bits == 0)
+      continue;
+    if (seen || (bits & (bits - 1U)) != 0)
+      return true;
+    seen = true;
+  }
+  return false;
+}
+
+static inline size_t transport_path_mask_next(const transport_path_mask_t *mask,
+                                              size_t from) {
+  for (size_t w = from / 64U; w < TRANSPORT_PATH_MASK_WORDS; w++) {
+    uint64_t bits = mask->words[w];
+    if (w == from / 64U)
+      bits &= UINT64_MAX << (from % 64U);
+    if (bits != 0) {
+      size_t idx = w * 64U + (size_t)__builtin_ctzll(bits);
+      return idx < TRANSPORT_MAX_QUIC_PATHS ? idx : SIZE_MAX;
+    }
+  }
+  return SIZE_MAX;
+}
+
 #define TRANSPORT_PATH_FAILOVER_PTO_THRESHOLD 2
 #ifndef TRANSPORT_PATH_BURST_MAX
 #define TRANSPORT_PATH_BURST_MAX 64U
@@ -154,7 +222,8 @@ size_t transport_path_select_peer_egress(
     size_t num_local_addrs, struct sockaddr_storage *destination,
     struct sockaddr_storage *source);
 /* select send path with earliest expected completion time without parity */
-size_t transport_stream_select_path(const path_t *paths, size_t num_paths,
-                                    uint64_t excluded_paths);
+size_t
+transport_stream_select_path(const path_t *paths, size_t num_paths,
+                             const transport_path_mask_t *excluded_paths);
 
 #endif

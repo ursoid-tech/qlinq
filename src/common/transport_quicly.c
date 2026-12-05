@@ -521,7 +521,7 @@ static void abandon_removed_paths(transport_conn_t *conn) {
 
 static void refresh_scheduler_paths(transport_conn_t *conn) {
   transport_t *t = conn->transport;
-  conn->scheduler_paths = 0;
+  conn->scheduler_paths = (transport_path_mask_t){0};
   bool has_datagrams = quicly_has_datagram_frames(conn->quic) != 0;
   /* The pinned QUIC API has no path iterator. Snapshot slot ownership once
    * before a service pass; each send batch refreshes only these paths' live
@@ -545,7 +545,7 @@ static void refresh_scheduler_paths(transport_conn_t *conn) {
         quicly_get_num_datagram_frames_path(conn->quic, path) != 0)
       quicly_discard_datagram_frames(conn->quic, path);
     if (matched != SIZE_MAX && quicly_is_path_available(conn->quic, path)) {
-      conn->scheduler_paths |= UINT64_C(1) << path;
+      transport_path_mask_set(&conn->scheduler_paths, path);
       conn->scheduler_sockets[path] = (uint8_t)matched;
     }
   }
@@ -568,7 +568,7 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
     size_t first = conn->feedback_path % TRANSPORT_MAX_QUIC_PATHS;
     for (size_t offset = 0; offset < TRANSPORT_MAX_QUIC_PATHS; offset++) {
       size_t path = (first + offset) % TRANSPORT_MAX_QUIC_PATHS;
-      if ((conn->scheduler_paths & (UINT64_C(1) << path)) == 0 ||
+      if (!transport_path_mask_test(&conn->scheduler_paths, path) ||
           quicly_get_num_datagram_frames_path(quic, path) == 0 ||
           !quicly_is_path_available(quic, path))
         continue;
@@ -608,10 +608,9 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
       symbol_size = 1200;
   }
 
-  uint64_t remaining = conn->scheduler_paths;
-  while (remaining != 0) {
-    size_t path = (size_t)__builtin_ctzll(remaining);
-    remaining &= remaining - 1U;
+  for (size_t path = transport_path_mask_next(&conn->scheduler_paths, 0);
+       path != SIZE_MAX;
+       path = transport_path_mask_next(&conn->scheduler_paths, path + 1U)) {
     size_t physical = conn->scheduler_sockets[path];
     if (physical < t->socket_count &&
         !transport_egress_can_accept(&t->sockets[physical].egress, 64U,
@@ -684,16 +683,16 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
    * Use expected transmission cost for both the first choice and fallbacks;
    * Quicly still enforces congestion, pacing, and stream eligibility. */
   size_t feedback_start = conn->feedback_path % count;
-  uint64_t attempted_paths = 0;
+  transport_path_mask_t attempted_paths = {0};
   for (size_t attempt = 0; attempt < count; attempt++) {
     size_t index =
         feedback_only
             ? (feedback_start + attempt) % count
-            : transport_stream_select_path(paths, count, attempted_paths);
+            : transport_stream_select_path(paths, count, &attempted_paths);
     if (index == SIZE_MAX)
       break;
-    attempted_paths |= UINT64_C(1)
-                       << index; /* do not retry an empty send path */
+    /* do not retry an empty send path */
+    transport_path_mask_set(&attempted_paths, index);
     size_t packets_sent = 0;
     quicly_error_t ret = quicly_send_on_path(quic, send_context,
                                              quic_paths[index], &packets_sent);
@@ -1362,7 +1361,8 @@ transport_t *transport_drive_create(const transport_config_t *config) {
       TRANSPORT_HARD_MAX_SUBSCRIPTIONS;
   t->quic_ctx.transport_params.max_streams_bidi = 1;
 
-  t->quic_ctx.transport_params.active_connection_id_limit = 8;
+  t->quic_ctx.transport_params.active_connection_id_limit =
+      QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
   /* advertise MPQUIC only when secondary paths or flexicast are configured */
   bool multipath_capable =
       t->is_server || config->multihome || config->num_bind_hosts > 1 ||
@@ -1370,7 +1370,8 @@ transport_t *transport_drive_create(const transport_config_t *config) {
       config->interface_callback != NULL;
   t->quic_ctx.transport_params.enable_multipath =
       multipath_capable || t->flexicast_enabled;
-  t->quic_ctx.transport_params.initial_max_path_id = multipath_capable ? 16 : 0;
+  t->quic_ctx.transport_params.initial_max_path_id =
+      multipath_capable ? TRANSPORT_INITIAL_MAX_PATH_ID : 0;
   t->quic_ctx.transport_params.flexicast_support.ipv4 = t->flexicast_enabled;
   t->quic_ctx.transport_params.flexicast_support.ipv6 = t->flexicast_enabled;
 
@@ -2033,7 +2034,7 @@ static void service_connections(transport_t *t, uint64_t now) {
        * stream-only multipath batches to keep a single decision from steering
        * 64 packets. Datagram publication retains its 64-packet queue batch. */
       bool stream_only_multipath =
-          (conn->scheduler_paths & (conn->scheduler_paths - 1U)) != 0 &&
+          transport_path_mask_has_multiple(&conn->scheduler_paths) &&
           !quicly_has_datagram_frames(conn->quic);
       if (stream_only_multipath)
         num_dgrams = QLINQ_STREAM_MULTIPATH_SEND_BATCH;
@@ -2930,9 +2931,9 @@ int64_t transport_get_first_timeout(transport_t *t) {
     if (!conn->quic_ready || conn->admission_retry_at_ns != 0 ||
         quicly_has_datagram_frames(conn->quic))
       needs_measurement_tick = true;
-    for (uint64_t mask = conn->scheduler_paths;
-         !needs_measurement_tick && mask != 0; mask &= mask - 1U) {
-      size_t path = (size_t)__builtin_ctzll(mask);
+    for (size_t path = transport_path_mask_next(&conn->scheduler_paths, 0);
+         !needs_measurement_tick && path != SIZE_MAX;
+         path = transport_path_mask_next(&conn->scheduler_paths, path + 1U)) {
       size_t physical = conn->scheduler_sockets[path];
       if (physical < t->socket_count &&
           !conn->paths[physical].state_overridden &&

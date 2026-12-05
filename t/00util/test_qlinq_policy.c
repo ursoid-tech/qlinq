@@ -360,7 +360,7 @@ int main(void) {
   }
   assert(server->peers && client->peers);
   assert(server->transport->quic_ctx.transport_params.initial_max_path_id ==
-         16);
+         TRANSPORT_INITIAL_MAX_PATH_ID);
   assert(!client->transport->quic_ctx.transport_params.enable_multipath);
   assert(client->transport->quic_ctx.transport_params.initial_max_path_id == 0);
   assert(!quicly_is_multipath(server->peers->connection->quic));
@@ -387,7 +387,7 @@ int main(void) {
   assert(filtered);
   assert(filtered->transport->quic_ctx.transport_params.enable_multipath);
   assert(filtered->transport->quic_ctx.transport_params.initial_max_path_id ==
-         16);
+         TRANSPORT_INITIAL_MAX_PATH_ID);
   filter_state.expected_endpoint = filtered;
 
   struct sockaddr_storage cand = {0};

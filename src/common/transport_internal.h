@@ -274,8 +274,8 @@ struct transport_conn_t {
   uint64_t abandoned_interface_generation;
   size_t round_robin_path;
   size_t feedback_path;
-  /* Owned QUIC slots refreshed once per service pass, not per packet batch. */
-  uint64_t scheduler_paths;
+  /* owned QUIC slots refreshed once per service pass, not per packet batch */
+  transport_path_mask_t scheduler_paths;
   uint8_t scheduler_sockets[TRANSPORT_MAX_QUIC_PATHS];
   struct {
     struct sockaddr_storage addr;
@@ -284,6 +284,9 @@ struct transport_conn_t {
   transport_repair_limiter_t repair_request_limiter;
   transport_repair_limiter_t nack_request_limiter;
 };
+
+_Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,
+               "scheduler socket index must fit uint8_t");
 
 static inline size_t transport_connection_count(const transport_t *t) {
   return t->is_server ? t->conn_count : (t->client_conn ? 1U : 0U);

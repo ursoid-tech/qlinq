@@ -143,7 +143,7 @@ static void note_admission_retry(transport_conn_t *conn, size_t physical,
 }
 
 typedef struct {
-  transport_publication_path_t paths[TRANSPORT_MAX_PATHS];
+  transport_publication_path_t paths[TRANSPORT_POLICY_PATHS];
   size_t path_count;
   transport_schedule_t schedule;
   size_t symbol_size, estimate_symbol_size, data_symbols, total_symbols;
@@ -160,7 +160,7 @@ static size_t collect_publication_paths(transport_t *t, transport_conn_t *conn,
                                         transport_publication_path_t *paths,
                                         bool all_native) {
   size_t active_paths = 0;
-  uint64_t native_seen = 0;
+  transport_path_mask_t native_seen = {0};
   uint64_t measure_now = transport_now_ms(t);
   struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
   if (all_native)
@@ -168,7 +168,7 @@ static size_t collect_publication_paths(transport_t *t, transport_conn_t *conn,
       local_addrs[i] = t->sockets[i].local_addr;
   for (size_t physical = 0; physical < t->socket_count; physical++) {
     for (size_t native = 0; native < TRANSPORT_MAX_QUIC_PATHS; native++) {
-      if (all_native && (native_seen & (UINT64_C(1) << native)))
+      if (all_native && transport_path_mask_test(&native_seen, native))
         continue;
       quicly_path_stats_t stats;
       if (quicly_get_path_stats(conn->quic, native, &stats) != 0 ||
@@ -258,7 +258,7 @@ static size_t collect_publication_paths(transport_t *t, transport_conn_t *conn,
       if (!path->state_overridden &&
           candidate->state.b_ewma > candidate->sample.b)
         candidate->state.b_ewma = candidate->sample.b;
-      native_seen |= UINT64_C(1) << native;
+      transport_path_mask_set(&native_seen, native);
       active_paths++;
       if (!all_native)
         break;
@@ -267,11 +267,10 @@ static size_t collect_publication_paths(transport_t *t, transport_conn_t *conn,
   return active_paths;
 }
 
-size_t transport_publish_collect_paths(transport_t *t, transport_conn_t *conn,
-                                       size_t estimate_symbol_size,
-                                       size_t payload_bytes,
-                                       uint64_t admission_now,
-                                       transport_publication_path_t *paths) {
+size_t transport_publish_collect_paths(
+    transport_t *t, transport_conn_t *conn, size_t estimate_symbol_size,
+    size_t payload_bytes, uint64_t admission_now,
+    transport_publication_path_t paths[TRANSPORT_POLICY_PATHS]) {
   return collect_publication_paths(t, conn, estimate_symbol_size, payload_bytes,
                                    admission_now, paths, false);
 }
@@ -429,8 +428,8 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   if (horizon < 0)
     return TRANSPORT_PUBLISH_BACKPRESSURE;
   for (;;) {
-    path_state_t states[TRANSPORT_MAX_PATHS];
-    size_t capacities[TRANSPORT_MAX_PATHS];
+    path_state_t states[TRANSPORT_POLICY_PATHS];
+    size_t capacities[TRANSPORT_POLICY_PATHS];
     for (size_t i = 0; i < active_paths; i++) {
       states[i] = paths[i].state;
       states[i].l_ewma = publication_deadline_latency(conn, &paths[i], horizon);
@@ -676,9 +675,10 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   return TRANSPORT_PUBLISH_DELIVERED;
 }
 
-static bool flexicast_group_needs_admission(
-    const transport_t *t, const transport_flexicast_flow_t *flow,
-    const moq_track_id_t *track) {
+static bool
+flexicast_group_needs_admission(const transport_t *t,
+                                const transport_flexicast_flow_t *flow,
+                                const moq_track_id_t *track) {
   for (size_t i = 0; i < flow->member_count; i++) {
     const transport_flexicast_member_t *member = &flow->members[i];
     if (member->listening &&

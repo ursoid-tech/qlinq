@@ -41,7 +41,7 @@ static void test_greedy_equivalence(void) {
   uint32_t random = 73;
   for (size_t sample = 0; sample < 1000; sample++) {
     random = random * 1664525U + 1013904223U;
-    size_t n = 1 + random % 4, k = 1 + (random >> 3) % 64;
+    size_t n = 1 + random % TRANSPORT_POLICY_PATHS, k = 1 + (random >> 3) % 64;
     size_t total = k + (random >> 9) % 128;
     qlinq_effective_repair_policy_t policy = {
         .enabled = true,
@@ -49,7 +49,7 @@ static void test_greedy_equivalence(void) {
         .max_extra_percent = (uint32_t)(sample % 501),
         .max_initial_extra_percent = (uint32_t)(sample % 501) / 2,
         .min_initial_parity_symbols = (uint16_t)(sample % 70)};
-    transport_policy_path_t paths[4] = {0};
+    transport_policy_path_t paths[TRANSPORT_POLICY_PATHS] = {0};
     for (size_t p = 0; p < n; p++) {
       random = random * 1664525U + 1013904223U;
       paths[p] = (transport_policy_path_t){
@@ -67,14 +67,14 @@ static void test_greedy_equivalence(void) {
                                  : 0;
     equivalent(&policy, paths, n, k, total, horizon);
   }
-  for (size_t n = 1; n <= 4; n++) {
+  for (size_t n = 1; n <= TRANSPORT_POLICY_PATHS; n++) {
     qlinq_effective_repair_policy_t policy = {.enabled = true,
                                               .proactive_confidence = 99,
                                               .max_extra_percent = 100,
                                               .max_initial_extra_percent = 100,
                                               .min_initial_parity_symbols =
                                                   512};
-    transport_policy_path_t paths[4] = {0};
+    transport_policy_path_t paths[TRANSPORT_POLICY_PATHS] = {0};
     for (size_t p = 0; p < n; p++)
       paths[p] =
           (transport_policy_path_t){.measurement = {.b = FP_FROM_INT(5000),
@@ -161,13 +161,16 @@ static void test_scheduler(void) {
   p.min_initial_parity_symbols = 2;
   qlinq_effective_repair_policy_t e;
   assert(qlinq_repair_policy_resolve(&p, NULL, &e, NULL, 0));
-  transport_policy_path_t paths[4] = {0};
-  for (size_t i = 0; i < 4; i++) {
+  transport_policy_path_t paths[TRANSPORT_POLICY_PATHS + 1U] = {0};
+  for (size_t i = 0; i <= TRANSPORT_POLICY_PATHS; i++) {
     paths[i].measurement.b = FP_FROM_INT(1000);
     paths[i].capacity = 64;
   }
   transport_policy_schedule_t schedule;
-  assert(transport_policy_schedule(&e, paths, 4, 32, 1024, FP_MAX, &schedule));
+  assert(transport_policy_schedule(&e, paths, TRANSPORT_POLICY_PATHS, 32, 1024,
+                                   FP_MAX, &schedule));
+  assert(!transport_policy_schedule(&e, paths, TRANSPORT_POLICY_PATHS + 1U, 32,
+                                    1024, FP_MAX, &schedule));
   assert(schedule.protection.initial_parity ==
          2); /* object floor, not per path */
   paths[0].capacity = 1;
@@ -200,7 +203,7 @@ static void test_scheduler(void) {
   /* deterministic variety covers rounding, zero capacity, codecs and horizons
    */
   for (unsigned seed = 1; seed <= 250; seed++) {
-    size_t n = seed % 4 + 1, k = seed % 64 + 1;
+    size_t n = seed % TRANSPORT_POLICY_PATHS + 1, k = seed % 64 + 1;
     p.max_extra_percent = seed % 201;
     p.max_initial_extra_percent = p.max_extra_percent / 2;
     p.proactive_confidence = seed % 5 == 0 ? 0 : 50 + seed % 50;

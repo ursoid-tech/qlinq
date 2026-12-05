@@ -598,61 +598,72 @@ static int test_stream_path_selection(void) {
        .q = 5},
       {.b = FP_FROM_INT(900), .l = FP_FROM_FLOAT(0.05f), .q = 5},
       {.b = FP_FROM_INT(2000), .l = FP_FROM_FLOAT(0.05f), .q = 5}};
-  CHECK(transport_stream_select_path(paths, 2, 0) == 0,
+  transport_path_mask_t skip_2 = {0}, skip_0_2 = {0}, skip_all_3 = {0};
+  transport_path_mask_set(&skip_2, 2);
+  skip_0_2 = skip_2;
+  transport_path_mask_set(&skip_0_2, 0);
+  skip_all_3 = skip_0_2;
+  transport_path_mask_set(&skip_all_3, 1);
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 0,
         "small loss does not charge reliable streams for FEC parity");
-  CHECK(transport_stream_select_path(paths, 3, 0) == 2 &&
-            transport_stream_select_path(paths, 3, 1U << 2) == 0 &&
-            transport_stream_select_path(paths, 3, (1U << 2) | 1U) == 1 &&
-            transport_stream_select_path(paths, 3, 7U) == SIZE_MAX,
+  CHECK(transport_stream_select_path(paths, 3, NULL) == 2 &&
+            transport_stream_select_path(paths, 3, &skip_2) == 0 &&
+            transport_stream_select_path(paths, 3, &skip_0_2) == 1 &&
+            transport_stream_select_path(paths, 3, &skip_all_3) == SIZE_MAX,
         "empty-send fallbacks retain completion ordering without retries");
 
   paths[0].p = FP_ONE / 2;
-  CHECK(transport_stream_select_path(paths, 2, 0) == 1 &&
-            transport_stream_select_path(paths, 3, 1U << 2) == 1,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 1 &&
+            transport_stream_select_path(paths, 3, &skip_2) == 1,
         "substantial retransmission cost affects first choice and fallback");
   paths[0].p = 0;
   paths[0].q = 100;
-  CHECK(transport_stream_select_path(paths, 2, 0) == 1,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 1,
         "queued and in-flight work can outweigh a faster stream path");
   paths[0].q = 5;
   paths[0].l = FP_FROM_FLOAT(0.06f);
-  CHECK(transport_stream_select_path(paths, 2, 0) == 1,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 1,
         "propagation latency participates in stream selection");
 
   paths[0] = paths[1];
-  CHECK(transport_stream_select_path(paths, 2, 0) == 0,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 0,
         "equal completion times preserve stable path order");
   paths[0].p = FP_ONE;
-  CHECK(transport_stream_select_path(paths, 2, 0) == 1,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 1,
         "total-loss paths are ineligible");
   paths[1].b = 0;
-  CHECK(transport_stream_select_path(paths, 2, 0) == SIZE_MAX,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == SIZE_MAX,
         "no positive delivery rate means no selected path");
   paths[0].b = 1;
   paths[0].p = FP_ONE / 2;
-  CHECK(transport_stream_select_path(paths, 2, 0) == SIZE_MAX,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == SIZE_MAX,
         "rounded-to-zero effective rate cannot cause division by zero");
   paths[0].b = FP_ONE / 2;
   paths[0].p = 0;
-  CHECK(transport_stream_select_path(paths, 2, 0) == 0,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 0,
         "positive fractional rates remain usable");
   paths[0].q = FP_SAFE_WHOLE;
   paths[1].b = FP_FROM_INT(1);
-  CHECK(transport_stream_select_path(paths, 2, 0) == 1,
+  CHECK(transport_stream_select_path(paths, 2, NULL) == 1,
         "maximum bounded queue does not wrap into an early completion");
-  CHECK(transport_stream_select_path(paths, 0, 0) == SIZE_MAX,
+  CHECK(transport_stream_select_path(paths, 0, NULL) == SIZE_MAX,
         "empty path list has no selection");
   path_t many[TRANSPORT_MAX_QUIC_PATHS] = {0};
+  size_t last_slot = TRANSPORT_MAX_QUIC_PATHS - 1U;
   many[0].b = FP_ONE;
-  many[63].b = 2 * FP_ONE;
-  CHECK(transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS, 0) == 63 &&
+  many[last_slot].b = 2 * FP_ONE;
+  transport_path_mask_t skip_last = {0}, skip_all = {0};
+  transport_path_mask_set(&skip_last, last_slot);
+  transport_path_mask_fill(&skip_all);
+  CHECK(transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS, NULL) ==
+                last_slot &&
             transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS,
-                                         UINT64_C(1) << 63) == 0 &&
+                                         &skip_last) == 0 &&
             transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS,
-                                         UINT64_MAX) == SIZE_MAX,
+                                         &skip_all) == SIZE_MAX,
         "all QUIC path slots participate in selection and exclusion");
-  CHECK(transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS + 1U, 0) ==
-            SIZE_MAX,
+  CHECK(transport_stream_select_path(many, TRANSPORT_MAX_QUIC_PATHS + 1U,
+                                     NULL) == SIZE_MAX,
         "out-of-range path count cannot overflow the exclusion mask");
   return 0;
 }
