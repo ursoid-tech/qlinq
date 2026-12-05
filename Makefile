@@ -231,7 +231,7 @@ install-tun: qlinq-tun
 
 t/00util/test_tun_queue.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_queue: t/00util/test_tun_queue.o src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
+t/00util/test_tun_queue: t/00util/test_tun_queue.o src/host/linux/tun_device.o src/host/linux/tun_json.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
 	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=tun_write,--wrap=tun_read_vnet,--wrap=tun_write_vnet,--wrap=tun_write_offload,--wrap=tun_write_offload_iov
 
 t/00util/test_tun_segment: t/00util/test_tun_segment.o src/host/linux/tun_segment.o src/host/linux/tun_packet.o
@@ -248,12 +248,12 @@ endif
 
 t/00util/test_tun_tx_kernel.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_tx_kernel: t/00util/test_tun_tx_kernel.o src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
+t/00util/test_tun_tx_kernel: t/00util/test_tun_tx_kernel.o src/host/linux/tun_device.o src/host/linux/tun_json.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 t/00util/test_tun_rx_kernel.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_rx_kernel: t/00util/test_tun_rx_kernel.o src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
+t/00util/test_tun_rx_kernel: t/00util/test_tun_rx_kernel.o src/host/linux/tun_device.o src/host/linux/tun_json.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check-tun-offloads: qlinq-tun t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel

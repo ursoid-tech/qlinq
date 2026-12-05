@@ -1,4 +1,5 @@
 #include "cli_parse.h"
+#include "transport.h"
 #include "tun_control.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -32,9 +33,7 @@ bool tc_error(const char *format, ...) {
 }
 
 uint64_t tc_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+  return (uint64_t)transport_get_time_ms();
 }
 
 bool tc_path(char out[PATH_MAX], const char *dir, const char *name) {
@@ -101,25 +100,6 @@ static bool ipv4(const char *s, uint32_t *out) {
   return (*out >> 24) != 0 && (*out & 0xe0000000U) != 0xe0000000U;
 }
 
-static bool network(const char *s, uint32_t *ip, uint32_t *mask) {
-  char copy[32];
-  if (strlen(s) >= sizeof(copy))
-    return false;
-  strcpy(copy, s);
-  char *slash = strchr(copy, '/');
-  uint64_t bits;
-  struct in_addr address;
-  if (!slash)
-    return false;
-  *slash++ = 0;
-  if (!cli_parse_u64(slash, 32, &bits) || bits == 0 ||
-      inet_pton(AF_INET, copy, &address) != 1)
-    return false;
-  *ip = ntohl(address.s_addr);
-  *mask = UINT32_MAX << (32 - bits);
-  return (*ip & ~*mask) == 0;
-}
-
 static bool hex_string(const char *s, size_t n) {
   return strlen(s) == n && strspn(s, "0123456789abcdef") == n;
 }
@@ -152,12 +132,12 @@ bool tc_validate(const tc_config *c) {
   }
   for (unsigned i = 0; i < c->route_count; i++) {
     uint32_t ip, mask;
-    if (!network(c->routes[i], &ip, &mask) || (endpoint & mask) == ip ||
-        (local & mask) == ip || (peer & mask) == ip)
+    if (!cli_parse_ipv4_cidr(c->routes[i], &ip, &mask) ||
+        (endpoint & mask) == ip || (local & mask) == ip || (peer & mask) == ip)
       return tc_error("invalid/default route or route overlaps an endpoint");
     for (unsigned j = 0; j < i; j++) {
       uint32_t other, other_mask;
-      if (!network(c->routes[j], &other, &other_mask) ||
+      if (!cli_parse_ipv4_cidr(c->routes[j], &other, &other_mask) ||
           (ip & other_mask) == other || (other & mask) == ip)
         return tc_error("configured routes overlap");
     }
@@ -793,7 +773,8 @@ void tc_check(const char *dir, const tc_config *c, bool mock, bool running,
     }
     for (unsigned j = 0; j < c->route_count; j++) {
       uint32_t ip, mask;
-      if (network(c->routes[j], &ip, &mask) && (address & mask) == ip)
+      if (cli_parse_ipv4_cidr(c->routes[j], &ip, &mask) &&
+          (address & mask) == ip)
         ERROR("route %s overlaps an uplink address", c->routes[j]);
     }
   }

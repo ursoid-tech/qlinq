@@ -1,6 +1,7 @@
 #include "cli_parse.h"
 #include "transport.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,5 +108,28 @@ bool cli_parse_endpoint(const char *text, char *host, size_t host_capacity,
   }
   memcpy(host, start, host_size);
   host[host_size] = '\0';
+  return true;
+}
+
+bool cli_parse_ipv4_cidr(const char *text, uint32_t *network, uint32_t *mask) {
+  char copy[32];
+  if (!text || !network || !mask || strlen(text) >= sizeof(copy))
+    return false;
+  strcpy(copy, text);
+  char *slash = strchr(copy, '/');
+  uint64_t prefix;
+  struct in_addr addr;
+  if (!slash)
+    return false;
+  *slash++ = '\0';
+  if (!cli_parse_u64(slash, 32, &prefix) || prefix == 0 ||
+      inet_pton(AF_INET, copy, &addr) != 1)
+    return false;
+  uint32_t ip = ntohl(addr.s_addr);
+  uint32_t netmask = UINT32_MAX << (32U - prefix);
+  if ((ip & ~netmask) != 0)
+    return false;
+  *network = ip;
+  *mask = netmask;
   return true;
 }
