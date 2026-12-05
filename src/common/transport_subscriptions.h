@@ -25,6 +25,7 @@ typedef struct {
   uint8_t retired_type[UINT8_MAX + 1U];
   uint8_t retired_flags[UINT8_MAX + 1U];
   uint64_t retired_seq[UINT8_MAX + 1U];
+  uint64_t retired_unsub_end[UINT8_MAX + 1U];
   transport_subscription_state_t *states[UINT8_MAX + 1U];
 } transport_subscription_table_t;
 
@@ -62,8 +63,13 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
                                  const char *name, uint8_t alias);
 void transport_subscriptions_retire(transport_subscription_table_t *table,
                                     uint8_t alias);
+void transport_subscriptions_retire_stream(
+    transport_subscription_table_t *table, uint8_t alias, uint64_t unsub_end);
 void transport_subscriptions_confirm_peer_sync(
     transport_subscription_table_t *table, uint8_t alias);
+bool transport_subscriptions_reclaim_acked(
+    transport_subscription_table_t *table, int first_dynamic_alias,
+    uint64_t acked_end);
 void transport_subscriptions_remove(transport_subscription_table_t *table,
                                     moq_track_type_t type, const char *name);
 void transport_subscriptions_clear_stream(transport_subscription_table_t *table,

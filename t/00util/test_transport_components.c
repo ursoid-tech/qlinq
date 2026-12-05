@@ -480,6 +480,17 @@ static int test_subscription_state_lifetime(void) {
   table.next_dynamic_alias = 8;
   CHECK(transport_subscriptions_allocate_alias(&table, 8) == 8,
         "retired alias is reclaimed after ordered peer control sync");
+  transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "b");
+  CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
+                                    MOQ_TRACK_FLAG_FEC_RATELESS, "c", 8),
+        "reoccupy alias 8 for stream ACK retirement check");
+  transport_subscriptions_retire_stream(&table, 8, 120);
+  transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "c");
+  CHECK(!transport_subscriptions_reclaim_acked(&table, 8, 119),
+        "unacked UNSUBSCRIBE keeps alias retired");
+  CHECK(transport_subscriptions_reclaim_acked(&table, 8, 120) &&
+            !table.retired_alias[8],
+        "acked UNSUBSCRIBE reclaims oldest retired alias");
   transport_subscriptions_destroy(&table);
   return 0;
 }

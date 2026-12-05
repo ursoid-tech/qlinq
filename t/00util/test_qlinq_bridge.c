@@ -2558,8 +2558,220 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
   transport_stats_t u_stats = {0};
   assert(transport_get_stats(u_rx.tp, &u_stats));
   assert(u_stats.protocol_errors == 0 && u_stats.repair_requests_sent == 0);
+  assert(transport_unsubscribe(u_rx.tp, utrack));
+
+  /* 300 ordinary fixed-rate subscribe/unsubscribe cycles must never exhaust
+   * dynamic aliases 8..255 even without peer control-stream frames */
+  moq_track_id_t ord_track = {.type = MOQ_TRACK_DATA,
+                              .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                              .name = "ordinary/cycle"};
+  for (int c = 0; c < 300; c++) {
+    assert(transport_subscribe(u_rx.tp, ord_track));
+    assert(transport_unsubscribe(u_rx.tp, ord_track));
+    if ((c & 15) == 15) {
+      for (int t = 0; t < 10; t++) {
+        transport_tick(u_rx.tp);
+        transport_tick(src_state.tp);
+      }
+    }
+  }
+
+  /* 260 idle rateless subscribe/unsubscribe cycles also reclaim once ACKed */
+  moq_track_id_t idle_rl = {.type = MOQ_TRACK_DATA,
+                            .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                            .name = "idle/rateless"};
+  for (int c = 0; c < 260; c++) {
+    assert(transport_subscribe(u_rx.tp, idle_rl));
+    assert(transport_unsubscribe(u_rx.tp, idle_rl));
+    for (int t = 0; t < 6; t++) {
+      transport_tick(u_rx.tp);
+      transport_tick(src_state.tp);
+    }
+  }
+  assert(transport_get_stats(u_rx.tp, &u_stats));
+  assert(u_stats.protocol_errors == 0);
 
   transport_destroy(u_rx.tp);
+  transport_destroy(src_state.tp);
+}
+
+/* test byte-pressure eviction does not step past an earlier incoming object */
+static void test_fixedrate_byte_pressure_incoming_bound(void) {
+  lossy_src_t src_state = {0};
+  transport_config_t src_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .port = 19898,
+                                .cert_file = "t/assets/server.crt",
+                                .key_file = "t/assets/server.key",
+                                .allow_insecure_peer = true,
+                                .limits = {.max_udp_payload_size = 1500},
+                                .callback = on_lossy_src,
+                                .user_data = &src_state};
+  src_state.tp = transport_create(&src_cfg);
+  assert(src_state.tp != NULL);
+
+  qlinq_bridge_config_t bcfg = {
+      .eager_subscribe = true,
+      .ordered_fec_data = true,
+      .max_queued_records = 2048,
+      .max_queued_bytes = 128U * 1024U * 1024U,
+      .upstream = {.listen = false,
+                   .endpoint = {.bind_addresses = {"127.0.0.1"},
+                                .bind_address_count = 1,
+                                .remote_addresses = {"127.0.0.1"},
+                                .remote_address_count = 1,
+                                .port = 19898,
+                                .receive_object_timeout_ms = 5000,
+                                .limits = {.max_udp_payload_bytes = 1500},
+                                .security = {.shared_secret = "loss-test",
+                                             .shared_secret_size = 9,
+                                             .allow_insecure_peer = true}},
+                   .stream = {.content_type = QLINQ_CONTENT_DATA,
+                              .delivery = QLINQ_DELIVERY_FIXEDRATE,
+                              .name = "loss/feed"}},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19899,
+                       .security = {.shared_secret = "loss-test",
+                                    .shared_secret_size = 9,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = {.content_type = QLINQ_CONTENT_DATA,
+                     .delivery = QLINQ_DELIVERY_RELIABLE,
+                     .name = "loss/feed"}}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  for (int i = 0; i < 300 && src_state.subscribers == 0; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+  }
+  assert(src_state.subscribers == 1);
+
+  transport_conn_t *sconn = transport_connection_at(src_state.tp, 0);
+  assert(sconn != NULL);
+  sconn->negotiated_limits.max_fec_object_size = TRANSPORT_MAX_FEC_OBJECT_SIZE;
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "loss/feed"};
+  uint8_t alias = 0;
+  assert(transport_subscriptions_find_alias(&sconn->send_subscriptions, &track,
+                                            &alias) == 0);
+
+  /* send object 0 so startup clears and reorder_next_object_id == 1 */
+  uint8_t grp0[6] = {0, 4, 0xaa, 0, 0, 0};
+  uint8_t pkt0[QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(grp0)];
+  qlinq_wire_fec_header_t hdr0 = {.alias = alias,
+                                  .group_id = 0,
+                                  .object_id = 0,
+                                  .symbol_index = 0,
+                                  .total_symbols = 1,
+                                  .data_symbols = 1,
+                                  .symbol_size = sizeof(grp0),
+                                  .original_size = sizeof(grp0)};
+  assert(qlinq_wire_encode_fec_header(pkt0, sizeof(pkt0), &hdr0) ==
+         QLINQ_WIRE_OK);
+  memcpy(pkt0 + QLINQ_WIRE_FEC_HEADER_SIZE, grp0, sizeof(grp0));
+  assert(
+      transport_queue_datagram(sconn, 0, ptls_iovec_init(pkt0, sizeof(pkt0))));
+  for (int i = 0; i < 40; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
+  }
+
+  /* build one 1 MiB grouped payload (16 x 65534-byte records = 1048576 B) */
+  uint8_t *big_obj = malloc(TRANSPORT_MAX_FEC_OBJECT_SIZE);
+  assert(big_obj != NULL);
+  memset(big_obj, 0x33, TRANSPORT_MAX_FEC_OBJECT_SIZE);
+  for (size_t r = 0; r < 16; r++) {
+    uint16_t rlen = htons(65534U);
+    memcpy(big_obj + r * 65536U, &rlen, 2);
+  }
+
+  /* leave object 1 and 2 missing; buffer 64 x 1 MiB objects (3..66) = 64 MiB */
+  enum { SYM_SZ = 1024, DATA_SYMS = 1024 };
+  for (uint64_t oid = 3; oid < 67; oid++) {
+    big_obj[2] = (uint8_t)oid;
+    for (uint16_t sym = 0; sym < DATA_SYMS; sym++) {
+      uint8_t pkt[QLINQ_WIRE_FEC_HEADER_SIZE + SYM_SZ];
+      qlinq_wire_fec_header_t hdr = {.alias = alias,
+                                     .group_id = 0,
+                                     .object_id = oid,
+                                     .symbol_index = sym,
+                                     .total_symbols = DATA_SYMS,
+                                     .data_symbols = DATA_SYMS,
+                                     .symbol_size = SYM_SZ,
+                                     .original_size =
+                                         TRANSPORT_MAX_FEC_OBJECT_SIZE};
+      assert(qlinq_wire_encode_fec_header(pkt, sizeof(pkt), &hdr) ==
+             QLINQ_WIRE_OK);
+      memcpy(pkt + QLINQ_WIRE_FEC_HEADER_SIZE, big_obj + (size_t)sym * SYM_SZ,
+             SYM_SZ);
+      while (!transport_queue_datagram(sconn, 0,
+                                       ptls_iovec_init(pkt, sizeof(pkt)))) {
+        transport_tick(src_state.tp);
+        assert(qlinq_bridge_service(bridge, 0) == QLINQ_STATUS_OK);
+      }
+      if ((sym & 31U) == 31U) {
+        transport_tick(src_state.tp);
+        assert(qlinq_bridge_service(bridge, 0) == QLINQ_STATUS_OK);
+      }
+    }
+    for (int d = 0; d < 8; d++) {
+      transport_tick(src_state.tp);
+      assert(qlinq_bridge_service(bridge, 0) == QLINQ_STATUS_OK);
+    }
+  }
+  free(big_obj);
+
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 60; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream.fec_objects_decoded >= 65)
+      break;
+  }
+  /* object 0 unpacked (1 rec); 3..66 sit in reorder at 64 MiB behind missing
+   * 1,2
+   */
+  assert(bstats.records_received == 1);
+
+  /* now send object 2 (1 < 2 < 3) under full 64 MiB byte pressure!
+   * pressure eviction must step 1 -> 2 (not past 2!), deliver 2, and
+   * drain 3..66
+   */
+  uint8_t grp2[6] = {0, 4, 0xbb, 1, 2, 3};
+  uint8_t pkt2[QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(grp2)];
+  qlinq_wire_fec_header_t hdr2 = {.alias = alias,
+                                  .group_id = 0,
+                                  .object_id = 2,
+                                  .symbol_index = 0,
+                                  .total_symbols = 1,
+                                  .data_symbols = 1,
+                                  .symbol_size = sizeof(grp2),
+                                  .original_size = sizeof(grp2)};
+  assert(qlinq_wire_encode_fec_header(pkt2, sizeof(pkt2), &hdr2) ==
+         QLINQ_WIRE_OK);
+  memcpy(pkt2 + QLINQ_WIRE_FEC_HEADER_SIZE, grp2, sizeof(grp2));
+  assert(
+      transport_queue_datagram(sconn, 0, ptls_iovec_init(pkt2, sizeof(pkt2))));
+
+  for (int i = 0; i < 80; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.records_received == 1 + 1 + 64 * 16)
+      break;
+  }
+  assert(bstats.records_received == 1 + 1 + 64 * 16);
+  assert(bstats.upstream_objects_lost == 1);
+  assert(bstats.records_dropped == 0);
+
+  qlinq_bridge_close(bridge);
   transport_destroy(src_state.tp);
 }
 
@@ -2580,6 +2792,7 @@ int main(void) {
   test_one_shot_fencing_and_empty_end();
   test_fixedrate_startup_eviction_and_outage();
   test_pre_first_object_retire_and_unnamed_alias();
+  test_fixedrate_byte_pressure_incoming_bound();
   printf("===QLINQ BRIDGE OK===\n");
   return 0;
 }

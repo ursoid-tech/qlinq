@@ -549,8 +549,9 @@ static int64_t app_fixedrate_reorder_deadline_ms(const app_t *app) {
              : next->received_at_ms + timeout;
 }
 
-static bool advance_app_fixedrate_reorder(app_t *app, int64_t now_ms,
-                                          bool force_step) {
+static bool advance_app_fixedrate_reorder_bounded(app_t *app, int64_t now_ms,
+                                                  bool force_step,
+                                                  uint64_t max_object_id) {
   if (!app || app->xfer || !app->options || !app->options->output_path ||
       app->options->track.type != MOQ_TRACK_DATA ||
       (app->options->track.flags & MOQ_TRACK_FLAG_FEC_ENABLED) == 0 ||
@@ -564,19 +565,24 @@ static bool advance_app_fixedrate_reorder(app_t *app, int64_t now_ms,
       return true;
     uint64_t prev_next = app->reorder_next_object_id;
     uint64_t first_id = earliest_app_observed_id(app, !force_step);
+    if (first_id > max_object_id)
+      first_id = max_object_id;
     app->reorder_startup = false;
-    if (first_id != UINT64_MAX)
+    if (first_id > app->reorder_next_object_id)
       app->reorder_next_object_id = first_id;
     if (!drain_app_reorder(app))
       return false;
-    if (force_step && app->reorder_next_object_id > prev_next)
+    if (force_step && (app->reorder_next_object_id > prev_next ||
+                       app->reorder_next_object_id >= max_object_id))
       return true;
   }
 
-  while (app->reorder_active_count != 0) {
+  while (app->reorder_active_count != 0 &&
+         app->reorder_next_object_id < max_object_id) {
     if (!drain_app_reorder(app))
       return false;
-    if (app->reorder_active_count == 0)
+    if (app->reorder_active_count == 0 ||
+        app->reorder_next_object_id >= max_object_id)
       break;
     const reorder_entry_t *next = earliest_app_pending_slot(app);
     if (!next)
@@ -584,8 +590,10 @@ static bool advance_app_fixedrate_reorder(app_t *app, int64_t now_ms,
     if (!force_step &&
         now_ms - next->received_at_ms < app_fixedrate_gap_timeout_ms(app))
       break;
+    uint64_t limit_id =
+        next->object_id < max_object_id ? next->object_id : max_object_id;
     bool progressed = false;
-    while (app->reorder_next_object_id < next->object_id) {
+    while (app->reorder_next_object_id < limit_id) {
       size_t idx = (size_t)(app->reorder_next_object_id % APP_REORDER_OBJECTS);
       reorder_entry_t *slot = &app->reorder[idx];
       if (slot->active && slot->object_id == app->reorder_next_object_id)
@@ -606,6 +614,12 @@ static bool advance_app_fixedrate_reorder(app_t *app, int64_t now_ms,
       break;
   }
   return true;
+}
+
+static bool advance_app_fixedrate_reorder(app_t *app, int64_t now_ms,
+                                          bool force_step) {
+  return advance_app_fixedrate_reorder_bounded(app, now_ms, force_step,
+                                               UINT64_MAX);
 }
 
 static void init_app_fixedrate_group(app_t *app, transport_conn_t *conn,
@@ -697,13 +711,32 @@ static bool write_object(app_t *app, const transport_event_t *event) {
     app->reorder_next_object_id = 0;
   }
 
+  if (event->object.object_id - app->reorder_next_object_id <
+      APP_REORDER_OBJECTS) {
+    const reorder_entry_t *dup =
+        &app->reorder[event->object.object_id % APP_REORDER_OBJECTS];
+    if (dup->active && dup->object_id == event->object.object_id)
+      return true;
+  }
+
   while (!checkpoint_recovery && !app->xfer && app->reorder_active_count != 0 &&
+         (app->reorder_startup ||
+          app->reorder_next_object_id < event->object.object_id) &&
          (event->object.object_id - app->reorder_next_object_id >=
               APP_REORDER_OBJECTS ||
           event->object.size > APP_REORDER_MAX_BYTES - app->reorder_bytes)) {
-    if (!advance_app_fixedrate_reorder(app, now_ms, true))
+    uint64_t prev_next = app->reorder_next_object_id;
+    bool prev_startup = app->reorder_startup;
+    if (!advance_app_fixedrate_reorder_bounded(app, now_ms, true,
+                                               event->object.object_id))
       return false;
+    if (app->reorder_next_object_id == prev_next &&
+        app->reorder_startup == prev_startup)
+      break;
   }
+
+  if (event->object.object_id < app->reorder_next_object_id)
+    return true;
 
   if (!checkpoint_recovery && !app->xfer && app->reorder_active_count == 0 &&
       event->object.object_id - app->reorder_next_object_id >=
@@ -718,16 +751,6 @@ static bool write_object(app_t *app, const transport_event_t *event) {
     app->reorder_next_object_id = min_keep;
   }
 
-  uint64_t distance = event->object.object_id - app->reorder_next_object_id;
-  if (distance >= APP_REORDER_OBJECTS ||
-      event->object.size > APP_REORDER_MAX_BYTES - app->reorder_bytes) {
-    fprintf(stderr,
-            "qlinq-app: reorder reject obj=%" PRIu64 " next=%" PRIu64
-            " distance=%" PRIu64 " bytes=%zu (max %u)\n",
-            event->object.object_id, app->reorder_next_object_id, distance,
-            app->reorder_bytes, APP_REORDER_MAX_BYTES);
-    return false;
-  }
   size_t slot = (size_t)(event->object.object_id % APP_REORDER_OBJECTS);
   reorder_entry_t *entry = &app->reorder[slot];
   if (entry->active && entry->object_id < app->reorder_next_object_id) {
@@ -740,6 +763,26 @@ static bool write_object(app_t *app, const transport_event_t *event) {
   }
   if (entry->active)
     return entry->object_id == event->object.object_id;
+
+  if (!app->reorder_awaiting_baseline && !app->reorder_startup &&
+      event->object.object_id == app->reorder_next_object_id) {
+    app->reorder_next_object_id++;
+    if (!write_payload(app, &event->track_id, event->object.data,
+                       event->object.size))
+      return false;
+    return drain_app_reorder(app);
+  }
+
+  uint64_t distance = event->object.object_id - app->reorder_next_object_id;
+  if (distance >= APP_REORDER_OBJECTS ||
+      event->object.size > APP_REORDER_MAX_BYTES - app->reorder_bytes) {
+    fprintf(stderr,
+            "qlinq-app: reorder reject obj=%" PRIu64 " next=%" PRIu64
+            " distance=%" PRIu64 " bytes=%zu (max %u)\n",
+            event->object.object_id, app->reorder_next_object_id, distance,
+            app->reorder_bytes, APP_REORDER_MAX_BYTES);
+    return false;
+  }
   if (event->object.size != 0) {
     entry->data = malloc(event->object.size);
     if (!entry->data)

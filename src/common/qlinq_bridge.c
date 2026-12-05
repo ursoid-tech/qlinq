@@ -668,8 +668,9 @@ static uint64_t earliest_observed_reorder_id(const qlinq_bridge_t *bridge,
   return best;
 }
 
-static bool advance_fixedrate_reorder(qlinq_bridge_t *bridge, int64_t now_ms,
-                                      bool force_step) {
+static bool advance_fixedrate_reorder_bounded(qlinq_bridge_t *bridge,
+                                              int64_t now_ms, bool force_step,
+                                              uint64_t max_object_id) {
   if (!bridge->ordered_fec_data || !bridge->upstream_grouped_data ||
       bridge->upstream_checkpoint_recovery || !bridge->reorder_initialized)
     return true;
@@ -680,19 +681,24 @@ static bool advance_fixedrate_reorder(qlinq_bridge_t *bridge, int64_t now_ms,
       return true;
     uint64_t prev_next = bridge->reorder_next_object_id;
     uint64_t first_id = earliest_observed_reorder_id(bridge, !force_step);
+    if (first_id > max_object_id)
+      first_id = max_object_id;
     bridge->reorder_startup = false;
-    if (first_id != UINT64_MAX)
+    if (first_id > bridge->reorder_next_object_id)
       bridge->reorder_next_object_id = first_id;
     if (!drain_reorder(bridge))
       return false;
-    if (force_step && bridge->reorder_next_object_id > prev_next)
+    if (force_step && (bridge->reorder_next_object_id > prev_next ||
+                       bridge->reorder_next_object_id >= max_object_id))
       return true;
   }
 
-  while (bridge->reorder_active_count != 0) {
+  while (bridge->reorder_active_count != 0 &&
+         bridge->reorder_next_object_id < max_object_id) {
     if (!drain_reorder(bridge))
       return false;
-    if (bridge->reorder_active_count == 0)
+    if (bridge->reorder_active_count == 0 ||
+        bridge->reorder_next_object_id >= max_object_id)
       break;
     const bridge_reorder_slot_t *next = earliest_pending_reorder_slot(bridge);
     if (!next)
@@ -701,8 +707,10 @@ static bool advance_fixedrate_reorder(qlinq_bridge_t *bridge, int64_t now_ms,
         now_ms - next->received_at_ms < fixedrate_gap_timeout_ms(bridge))
       break;
 
+    uint64_t limit_id =
+        next->object_id < max_object_id ? next->object_id : max_object_id;
     bool progressed = false;
-    while (bridge->reorder_next_object_id < next->object_id) {
+    while (bridge->reorder_next_object_id < limit_id) {
       size_t idx =
           (size_t)(bridge->reorder_next_object_id % BRIDGE_REORDER_OBJECTS);
       bridge_reorder_slot_t *slot = &bridge->reorder[idx];
@@ -726,6 +734,12 @@ static bool advance_fixedrate_reorder(qlinq_bridge_t *bridge, int64_t now_ms,
       break;
   }
   return true;
+}
+
+static bool advance_fixedrate_reorder(qlinq_bridge_t *bridge, int64_t now_ms,
+                                      bool force_step) {
+  return advance_fixedrate_reorder_bounded(bridge, now_ms, force_step,
+                                           UINT64_MAX);
 }
 
 static void init_fixedrate_reorder_group(qlinq_bridge_t *bridge,
@@ -844,14 +858,34 @@ static bool receive_upstream_object(qlinq_bridge_t *bridge,
     bridge->reorder_next_object_id = 0;
   }
 
+  if (ev->object.object_id - bridge->reorder_next_object_id <
+      BRIDGE_REORDER_OBJECTS) {
+    const bridge_reorder_slot_t *dup =
+        &bridge->reorder[ev->object.object_id % BRIDGE_REORDER_OBJECTS];
+    if (dup->active && dup->object_id == ev->object.object_id)
+      return true;
+  }
+
+  /* bound pressure eviction at incoming object_id so it never steps past it */
   while (!bridge->upstream_checkpoint_recovery &&
          bridge->reorder_active_count != 0 &&
+         (bridge->reorder_startup ||
+          bridge->reorder_next_object_id < ev->object.object_id) &&
          (ev->object.object_id - bridge->reorder_next_object_id >=
               BRIDGE_REORDER_OBJECTS ||
           ev->object.size > BRIDGE_REORDER_MAX_BYTES - bridge->reorder_bytes)) {
-    if (!advance_fixedrate_reorder(bridge, now_ms, true))
+    uint64_t prev_next = bridge->reorder_next_object_id;
+    bool prev_startup = bridge->reorder_startup;
+    if (!advance_fixedrate_reorder_bounded(bridge, now_ms, true,
+                                           ev->object.object_id))
       return false;
+    if (bridge->reorder_next_object_id == prev_next &&
+        bridge->reorder_startup == prev_startup)
+      break;
   }
+
+  if (ev->object.object_id < bridge->reorder_next_object_id)
+    return true;
 
   if (!bridge->upstream_checkpoint_recovery &&
       bridge->reorder_active_count == 0 &&
@@ -877,14 +911,6 @@ static bool receive_upstream_object(qlinq_bridge_t *bridge,
     bridge->reorder_next_object_id = min_keep;
   }
 
-  uint64_t distance = ev->object.object_id - bridge->reorder_next_object_id;
-  if (distance >= BRIDGE_REORDER_OBJECTS ||
-      ev->object.size > BRIDGE_REORDER_MAX_BYTES - bridge->reorder_bytes) {
-    bridge->records_dropped +=
-        count_payload_records(bridge, ev->object.data, ev->object.size);
-    return false;
-  }
-
   size_t slot = (size_t)(ev->object.object_id % BRIDGE_REORDER_OBJECTS);
   bridge_reorder_slot_t *entry = &bridge->reorder[slot];
   if (entry->active && entry->object_id < bridge->reorder_next_object_id) {
@@ -897,6 +923,24 @@ static bool receive_upstream_object(qlinq_bridge_t *bridge,
   }
   if (entry->active)
     return entry->object_id == ev->object.object_id;
+
+  if (!bridge->reorder_awaiting_baseline && !bridge->reorder_startup &&
+      ev->object.object_id == bridge->reorder_next_object_id) {
+    bridge->reorder_next_object_id++;
+    if (!unpack_and_enqueue(bridge, ev->object.group_id, ev->object.data,
+                            ev->object.size, ev->object.is_keyframe,
+                            ev->object.priority))
+      return false;
+    return drain_reorder(bridge);
+  }
+
+  uint64_t distance = ev->object.object_id - bridge->reorder_next_object_id;
+  if (distance >= BRIDGE_REORDER_OBJECTS ||
+      ev->object.size > BRIDGE_REORDER_MAX_BYTES - bridge->reorder_bytes) {
+    bridge->records_dropped +=
+        count_payload_records(bridge, ev->object.data, ev->object.size);
+    return false;
+  }
 
   if (ev->object.size != 0) {
     entry->data = malloc(ev->object.size);
