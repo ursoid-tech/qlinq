@@ -69,8 +69,9 @@ typedef enum {
   TRANSPORT_EVENT_AUTH,          /* server received authentication token */
   TRANSPORT_EVENT_AUTH_COMPLETE, /* client received authentication response */
   TRANSPORT_EVENT_KEYFRAME_REQUEST, /* client requested a video keyframe */
-  TRANSPORT_EVENT_OBJECT_LOST       /* packet group failed FEC recovery and was
+  TRANSPORT_EVENT_OBJECT_LOST,      /* packet group failed FEC recovery and was
                                        evicted */
+  TRANSPORT_EVENT_TRACK_END         /* publisher announced final track object */
 } transport_event_type_t;
 
 typedef enum {
@@ -108,6 +109,7 @@ typedef struct {
   transport_conn_t *conn;
   moq_track_id_t track_id; /* valid for subscribe / unsubscribe / object */
   moq_object_t object;     /* valid for object events */
+  bool loss_terminal;      /* valid for TRANSPORT_EVENT_OBJECT_LOST */
   struct {
     const uint8_t *token;
     size_t token_len;

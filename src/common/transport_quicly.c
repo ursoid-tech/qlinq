@@ -2296,7 +2296,9 @@ static bool subscribe_connection(transport_conn_t *conn,
     if (transport_subscriptions_count(&conn->receive_subscriptions) >=
         conn->negotiated_limits.max_subscriptions_per_connection)
       return false;
-    if (track_id->name[0] == '\0') {
+    if (track_id->name[0] == '\0' &&
+        !conn->receive_subscriptions.retired_alias[(uint8_t)track_id->type] &&
+        !conn->receive_subscriptions.states[(uint8_t)track_id->type]) {
       alias = (uint8_t)track_id->type;
     } else {
       int next_alias = transport_subscriptions_allocate_alias(
@@ -2381,6 +2383,17 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
     if (conn->receive->assemblers[i].total_symbols &&
         conn->receive->assemblers[i].track_id == alias)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
+  /* only subscriptions that can elicit peer control frames need alias
+   * retirement; ordinary reliable, datagram, and non-flexicast media/fixedrate
+   * aliases can be reused immediately without exhausting the alias pool */
+  bool needs_control_retire =
+      transport_get_receive_track_profile(t, &subscribed_track)
+          .checkpoint_recovery ||
+      (t->flexicast_enabled && !t->is_server &&
+       (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM) != 0 &&
+       (subscribed_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0);
+  if (needs_control_retire)
+    transport_subscriptions_retire(&conn->receive_subscriptions, alias);
   transport_subscriptions_remove(&conn->receive_subscriptions,
                                  subscribed_track.type, subscribed_track.name);
   return true;
@@ -2408,19 +2421,46 @@ bool transport_unsubscribe(transport_t *t, moq_track_id_t track_id) {
   return !found || succeeded;
 }
 
-bool transport_request_keyframe(transport_t *t, moq_track_id_t track_id) {
-  if (!transport_owner_ok(t) || !transport_track_id_valid(&track_id) ||
-      t->is_server || !t->client_conn || !t->client_conn->protocol_ready ||
-      !t->client_conn->authenticated || !t->client_conn->stream ||
-      !quicly_sendstate_is_open(&t->client_conn->stream->sendstate))
+static bool request_keyframe_conn(transport_conn_t *conn, uint8_t alias,
+                                  const moq_track_id_t *track_id) {
+  if (!conn || !transport_tls_application_allowed(conn) ||
+      !conn->protocol_ready || !conn->authenticated || !conn->stream ||
+      !quicly_sendstate_is_open(&conn->stream->sendstate))
     return false;
-
   size_t keyframe_len = QLINQ_WIRE_FRAME_HEADER_SIZE + 4U +
-                        strnlen(track_id.name, QLINQ_WIRE_MAX_TRACK_NAME);
-  if (!transport_stream_can_accept(t->client_conn->stream, keyframe_len, true))
+                        strnlen(track_id->name, QLINQ_WIRE_MAX_TRACK_NAME);
+  if (!transport_stream_can_accept(conn->stream, keyframe_len, true))
     return false;
   return transport_stream_write_track_frame(
-      t->client_conn->stream, QLINQ_WIRE_KEYFRAME_REQUEST, 0, &track_id);
+      conn->stream, QLINQ_WIRE_KEYFRAME_REQUEST, alias, track_id);
+}
+
+bool transport_request_keyframe(transport_t *t, moq_track_id_t track_id) {
+  if (!transport_owner_ok(t) || !transport_track_id_valid(&track_id))
+    return false;
+
+  if (!t->is_server) {
+    if (!t->client_conn)
+      return false;
+    const track_subscription_t *sub = transport_subscriptions_find_const(
+        &t->client_conn->receive_subscriptions, &track_id);
+    return request_keyframe_conn(t->client_conn, sub ? sub->alias : 0,
+                                 &track_id);
+  }
+
+  bool sent = false;
+  for (size_t i = 0; i < t->conn_count; i++) {
+    transport_conn_t *conn = t->conns[i];
+    if (!conn)
+      continue;
+    const track_subscription_t *sub = transport_subscriptions_find_const(
+        &conn->receive_subscriptions, &track_id);
+    if (!sub)
+      continue;
+    if (request_keyframe_conn(conn, sub->alias, &track_id))
+      sent = true;
+  }
+  return sent;
 }
 
 bool transport_send_unicast(transport_t *t, transport_conn_t *conn,
@@ -2482,27 +2522,64 @@ bool transport_is_drained(transport_t *t) {
   return true;
 }
 
-bool transport_reload_credentials(transport_t *t, const char *cert_file,
-                                  const char *key_file) {
-  if (!transport_owner_ok(t) || !cert_file || !key_file)
+bool transport_reload_credentials_pair(
+    transport_t *first, const char *first_cert, const char *first_key,
+    transport_t *second, const char *second_cert, const char *second_key) {
+  if ((first_cert != NULL) != (first_key != NULL) ||
+      (second_cert != NULL) != (second_key != NULL) ||
+      (!first_cert && !second_cert))
     return false;
-  ptls_context_t candidate = {0};
-  ptls_openssl_sign_certificate_t candidate_signer = {0};
-  if (transport_tls_load_certificate_and_key(&candidate, &candidate_signer,
-                                             cert_file, key_file) != 0) {
-    dispose_tls_identity(&candidate, &candidate_signer);
-    transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+  if ((first_cert && !transport_owner_ok(first)) ||
+      (second_cert && !transport_owner_ok(second)))
+    return false;
+
+  ptls_context_t first_candidate = {0};
+  ptls_openssl_sign_certificate_t first_signer = {0};
+  if (first_cert &&
+      transport_tls_load_certificate_and_key(&first_candidate, &first_signer,
+                                             first_cert, first_key) != 0) {
+    dispose_tls_identity(&first_candidate, &first_signer);
+    transport_log(first, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
                   "credential reload failed; retaining current identity");
     return false;
   }
 
-  dispose_tls_identity(&t->tls_ctx, &t->sign_cert);
-  t->sign_cert = candidate_signer;
-  t->tls_ctx.certificates = candidate.certificates;
-  t->tls_ctx.sign_certificate = &t->sign_cert.super;
-  transport_log(t, TRANSPORT_LOG_INFO, "tls", 0, SIZE_MAX,
-                "credentials reloaded for future handshakes");
+  ptls_context_t second_candidate = {0};
+  ptls_openssl_sign_certificate_t second_signer = {0};
+  if (second_cert &&
+      transport_tls_load_certificate_and_key(&second_candidate, &second_signer,
+                                             second_cert, second_key) != 0) {
+    dispose_tls_identity(&second_candidate, &second_signer);
+    if (first_cert)
+      dispose_tls_identity(&first_candidate, &first_signer);
+    transport_log(second, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+                  "credential reload failed; retaining current identity");
+    return false;
+  }
+
+  if (first_cert) {
+    dispose_tls_identity(&first->tls_ctx, &first->sign_cert);
+    first->sign_cert = first_signer;
+    first->tls_ctx.certificates = first_candidate.certificates;
+    first->tls_ctx.sign_certificate = &first->sign_cert.super;
+    transport_log(first, TRANSPORT_LOG_INFO, "tls", 0, SIZE_MAX,
+                  "credentials reloaded for future handshakes");
+  }
+  if (second_cert) {
+    dispose_tls_identity(&second->tls_ctx, &second->sign_cert);
+    second->sign_cert = second_signer;
+    second->tls_ctx.certificates = second_candidate.certificates;
+    second->tls_ctx.sign_certificate = &second->sign_cert.super;
+    transport_log(second, TRANSPORT_LOG_INFO, "tls", 0, SIZE_MAX,
+                  "credentials reloaded for future handshakes");
+  }
   return true;
+}
+
+bool transport_reload_credentials(transport_t *t, const char *cert_file,
+                                  const char *key_file) {
+  return transport_reload_credentials_pair(t, cert_file, key_file, NULL, NULL,
+                                           NULL);
 }
 
 bool transport_send_auth(transport_t *t, transport_conn_t *conn,

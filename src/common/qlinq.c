@@ -1,4 +1,5 @@
 #include "qlinq.h"
+#include "qlinq_internal.h"
 
 #include "portable_sockets.h"
 #include "transport.h"
@@ -142,14 +143,14 @@ static bool content_type_valid(qlinq_content_type_t type) {
          transport_track_type_valid((uint8_t)type);
 }
 
-static bool delivery_valid(qlinq_delivery_t delivery) {
+bool qlinq_delivery_valid(qlinq_delivery_t delivery) {
   return delivery == QLINQ_DELIVERY_DATAGRAM ||
          delivery == QLINQ_DELIVERY_RELIABLE ||
          delivery == QLINQ_DELIVERY_FIXEDRATE ||
          delivery == QLINQ_DELIVERY_RATELESS;
 }
 
-static uint8_t delivery_flags(qlinq_delivery_t delivery) {
+uint8_t qlinq_delivery_flags(qlinq_delivery_t delivery) {
   switch (delivery) {
   case QLINQ_DELIVERY_RELIABLE:
     return MOQ_TRACK_FLAG_RELIABLE;
@@ -619,11 +620,12 @@ static void on_transport_event(void *user_data,
     (void)queue_event(endpoint->context, &event, NULL, 0, NULL);
     break;
   }
+  case TRANSPORT_EVENT_TRACK_END:
+    break;
   }
 }
 
-static void map_limits(const qlinq_limits_t *input,
-                       transport_limits_t *output) {
+void qlinq_map_limits(const qlinq_limits_t *input, transport_limits_t *output) {
   output->max_connections = input->max_connections;
   output->max_subscriptions_per_connection = input->max_subscriptions_per_peer;
   output->max_assemblers_per_connection =
@@ -647,7 +649,7 @@ static void map_limits(const qlinq_limits_t *input,
   output->max_packets_per_tick = input->max_packets_per_service;
 }
 
-static transport_repair_mode_t map_repair_mode(qlinq_repair_mode_t mode) {
+transport_repair_mode_t qlinq_map_repair_mode(qlinq_repair_mode_t mode) {
   switch (mode) {
   case QLINQ_REPAIR_INDEXED:
     return TRANSPORT_REPAIR_MODE_INDEXED;
@@ -659,12 +661,8 @@ static transport_repair_mode_t map_repair_mode(qlinq_repair_mode_t mode) {
   return TRANSPORT_REPAIR_MODE_AUTO;
 }
 
-static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
-                                       const qlinq_endpoint_config_t *config,
-                                       bool listener) {
-  if (!context_access(context))
-    return NULL;
-
+bool qlinq_validate_endpoint_config(const qlinq_endpoint_config_t *config,
+                                    bool listener) {
   if (!config || config->port == 0 || config->bind_address_count == 0 ||
       config->bind_address_count > QLINQ_MAX_PATHS ||
       config->remote_address_count > QLINQ_MAX_PATHS ||
@@ -685,35 +683,89 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
       config->initial_cwnd_packets > QLINQ_MAX_INITIAL_CWND_PACKETS ||
       (config->repair_mode != QLINQ_REPAIR_AUTO &&
        config->repair_mode != QLINQ_REPAIR_INDEXED &&
-       config->repair_mode != QLINQ_REPAIR_RATELESS)) {
-    set_status(context, QLINQ_STATUS_INVALID);
-    return NULL;
-  }
-  qlinq_effective_repair_policy_t effective_policy;
-  if (!qlinq_repair_policy_resolve(&config->repair_policy, NULL,
-                                   &effective_policy, NULL, 0)) {
-    set_status(context, QLINQ_STATUS_INVALID);
-    return NULL;
-  }
+       config->repair_mode != QLINQ_REPAIR_RATELESS))
+    return false;
   for (size_t i = 0; i < config->bind_address_count; i++) {
-    if (!config->bind_addresses[i]) {
-      set_status(context, QLINQ_STATUS_INVALID);
-      return NULL;
-    }
+    if (!config->bind_addresses[i])
+      return false;
   }
   for (size_t i = 0; i < config->remote_address_count; i++) {
-    if (!config->remote_addresses[i]) {
-      set_status(context, QLINQ_STATUS_INVALID);
-      return NULL;
-    }
+    if (!config->remote_addresses[i])
+      return false;
   }
   for (size_t i = 0; i < config->path_interface_count; i++) {
     if (!config->path_interface_names[i] ||
         !config->path_interface_names[i][0] ||
-        strlen(config->path_interface_names[i]) >= 64) {
-      set_status(context, QLINQ_STATUS_INVALID);
-      return NULL;
-    }
+        strlen(config->path_interface_names[i]) >= 64)
+      return false;
+  }
+  return true;
+}
+
+void qlinq_populate_transport_config(const qlinq_endpoint_config_t *config,
+                                     transport_config_t *out) {
+  memset(out, 0, sizeof(*out));
+  for (size_t i = 0; i < config->bind_address_count; i++)
+    out->bind_hosts[out->num_bind_hosts++] = config->bind_addresses[i];
+  for (size_t i = 0; i < config->remote_address_count; i++)
+    out->remote_hosts[out->num_remote_hosts++] = config->remote_addresses[i];
+  out->port = config->port;
+  for (size_t i = 0; i < config->path_interface_count; i++)
+    out->path_interface_names[out->num_path_interface_names++] =
+        config->path_interface_names[i];
+  out->quic_idle_timeout_ms = config->idle_timeout_ms;
+  out->path_probe_interval_ms = config->path_probe_interval_ms;
+  out->fec_assembler_timeout_ms = config->receive_object_timeout_ms;
+  out->handshake_timeout_rtt_multiplier =
+      config->handshake_timeout_rtt_multiplier;
+  out->initial_rtt_ms = config->initial_rtt_ms;
+  out->reconnect_enabled = config->reconnect_enabled;
+  out->reconnect_initial_delay_ms = config->reconnect_initial_delay_ms;
+  out->reconnect_max_delay_ms = config->reconnect_max_delay_ms;
+  out->tls_group_policy = config->security.tls_group_policy;
+  out->cert_file = config->security.certificate_file;
+  out->key_file = config->security.private_key_file;
+  out->ca_file = config->security.trust_store_file;
+  out->allow_insecure_peer = config->security.allow_insecure_peer;
+  out->verify_peer =
+      config->security.verify_peer || !config->security.allow_insecure_peer;
+  out->enable_flexicast = config->group_delivery.enabled;
+  out->flexicast_group = config->group_delivery.group_address;
+  out->flexicast_group_port = config->group_delivery.port;
+  out->flexicast_interface = config->group_delivery.interface_address;
+  out->flexicast_cc_startup_rate =
+      config->group_delivery.startup_rate_bytes_per_second;
+  out->flexicast_cc_minimum_rate =
+      config->group_delivery.minimum_rate_bytes_per_second;
+  out->flexicast_cc_maximum_rate =
+      config->group_delivery.maximum_rate_bytes_per_second;
+  out->flexicast_cc_aggregate_rate_limit =
+      config->group_delivery.aggregate_rate_bytes_per_second;
+  out->flexicast_cc_feedback_timeout_ms =
+      config->group_delivery.feedback_timeout_ms;
+  out->repair_mode = qlinq_map_repair_mode(config->repair_mode);
+  out->repair_policy = config->repair_policy;
+  out->congestion_control = config->congestion_control;
+  out->pacing = config->pacing;
+  out->initial_cwnd_packets = config->initial_cwnd_packets;
+  out->default_jumpstart_packets = config->default_jumpstart_packets;
+  out->max_jumpstart_packets = config->max_jumpstart_packets;
+  out->multihome = config->multihome;
+  qlinq_map_limits(&config->limits, &out->limits);
+}
+
+static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
+                                       const qlinq_endpoint_config_t *config,
+                                       bool listener) {
+  if (!context_access(context))
+    return NULL;
+
+  qlinq_effective_repair_policy_t effective_policy;
+  if (!qlinq_validate_endpoint_config(config, listener) ||
+      !qlinq_repair_policy_resolve(&config->repair_policy, NULL,
+                                   &effective_policy, NULL, 0)) {
+    set_status(context, QLINQ_STATUS_INVALID);
+    return NULL;
   }
 
   qlinq_endpoint_t *endpoint = calloc(1, sizeof(*endpoint));
@@ -739,60 +791,8 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
     endpoint->shared_secret_size = config->security.shared_secret_size;
   }
 
-  transport_config_t transport_config = {0};
-  for (size_t i = 0; i < config->bind_address_count; i++)
-    transport_config.bind_hosts[transport_config.num_bind_hosts++] =
-        config->bind_addresses[i];
-  for (size_t i = 0; i < config->remote_address_count; i++)
-    transport_config.remote_hosts[transport_config.num_remote_hosts++] =
-        config->remote_addresses[i];
-  transport_config.port = config->port;
-  for (size_t i = 0; i < config->path_interface_count; i++)
-    transport_config
-        .path_interface_names[transport_config.num_path_interface_names++] =
-        config->path_interface_names[i];
-  transport_config.quic_idle_timeout_ms = config->idle_timeout_ms;
-  transport_config.path_probe_interval_ms = config->path_probe_interval_ms;
-  transport_config.fec_assembler_timeout_ms = config->receive_object_timeout_ms;
-  transport_config.handshake_timeout_rtt_multiplier =
-      config->handshake_timeout_rtt_multiplier;
-  transport_config.initial_rtt_ms = config->initial_rtt_ms;
-  transport_config.reconnect_enabled = config->reconnect_enabled;
-  transport_config.reconnect_initial_delay_ms =
-      config->reconnect_initial_delay_ms;
-  transport_config.reconnect_max_delay_ms = config->reconnect_max_delay_ms;
-  transport_config.tls_group_policy = config->security.tls_group_policy;
-  transport_config.cert_file = config->security.certificate_file;
-  transport_config.key_file = config->security.private_key_file;
-  transport_config.ca_file = config->security.trust_store_file;
-  transport_config.allow_insecure_peer = config->security.allow_insecure_peer;
-  transport_config.verify_peer =
-      config->security.verify_peer || !config->security.allow_insecure_peer;
-  transport_config.enable_flexicast = config->group_delivery.enabled;
-  transport_config.flexicast_group = config->group_delivery.group_address;
-  transport_config.flexicast_group_port = config->group_delivery.port;
-  transport_config.flexicast_interface =
-      config->group_delivery.interface_address;
-  transport_config.flexicast_cc_startup_rate =
-      config->group_delivery.startup_rate_bytes_per_second;
-  transport_config.flexicast_cc_minimum_rate =
-      config->group_delivery.minimum_rate_bytes_per_second;
-  transport_config.flexicast_cc_maximum_rate =
-      config->group_delivery.maximum_rate_bytes_per_second;
-  transport_config.flexicast_cc_aggregate_rate_limit =
-      config->group_delivery.aggregate_rate_bytes_per_second;
-  transport_config.flexicast_cc_feedback_timeout_ms =
-      config->group_delivery.feedback_timeout_ms;
-  transport_config.repair_mode = map_repair_mode(config->repair_mode);
-  transport_config.repair_policy = config->repair_policy;
-  transport_config.congestion_control = config->congestion_control;
-  transport_config.pacing = config->pacing;
-  transport_config.initial_cwnd_packets = config->initial_cwnd_packets;
-  transport_config.default_jumpstart_packets =
-      config->default_jumpstart_packets;
-  transport_config.max_jumpstart_packets = config->max_jumpstart_packets;
-  transport_config.multihome = config->multihome;
-  map_limits(&config->limits, &transport_config.limits);
+  transport_config_t transport_config;
+  qlinq_populate_transport_config(config, &transport_config);
   transport_config.callback = on_transport_event;
   transport_config.user_data = endpoint;
   /* Leave logging disabled at the transport too: otherwise hot paths format
@@ -1075,7 +1075,7 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
       config->name[0] == '\0' ||
       strlen(config->name) >= QLINQ_STREAM_NAME_CAPACITY ||
       !content_type_valid(config->content_type) ||
-      !delivery_valid(config->delivery) ||
+      !qlinq_delivery_valid(config->delivery) ||
       (config->repair_policy.present != 0 &&
        (config->delivery == QLINQ_DELIVERY_DATAGRAM ||
         config->delivery == QLINQ_DELIVERY_RELIABLE))) {
@@ -1091,7 +1091,7 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   }
 
   moq_track_id_t track = {.type = (moq_track_type_t)config->content_type,
-                          .flags = delivery_flags(config->delivery)};
+                          .flags = qlinq_delivery_flags(config->delivery)};
   memcpy(track.name, config->name, strlen(config->name) + 1U);
   for (qlinq_stream_t *existing = endpoint->streams; existing;
        existing = existing->next) {
@@ -1493,6 +1493,93 @@ qlinq_status_t qlinq_context_last_status(const qlinq_context_t *context) {
   return context->last_status;
 }
 
+void qlinq_map_endpoint_stats(const transport_stats_t *ts, uint64_t rx_records,
+                              qlinq_endpoint_stats_t *out) {
+  *out = (qlinq_endpoint_stats_t){
+      .connections_accepted = ts->connections_accepted,
+      .connections_rejected = ts->connections_rejected,
+      .connections_closed = ts->connections_closed,
+      .reconnect_attempts = ts->reconnect_attempts,
+      .reconnect_succeeded = ts->reconnect_succeeded,
+      .reconnect_failed = ts->reconnect_failed,
+      .protocol_errors = ts->protocol_errors,
+      .records_received = rx_records,
+      .fec_objects_recovered = ts->fec_objects_recovered,
+      .fec_objects_lost = ts->fec_objects_lost,
+      .repair_requests_sent = ts->repair_requests_sent,
+      .repair_requests_coalesced = ts->repair_requests_coalesced,
+      .repair_requests_deferred = ts->repair_requests_deferred,
+      .repair_requests_received = ts->repair_requests_received,
+      .repair_symbols_sent = ts->repair_symbols_sent,
+      .stream_egress_bytes = ts->stream_egress_bytes,
+      .recovery_cache_payload_bytes = ts->recovery_cache_payload_bytes,
+      .recovery_cache_peak_payload_bytes =
+          ts->recovery_cache_peak_payload_bytes,
+      .recovery_cache_entries = ts->recovery_cache_entries,
+      .recovery_cache_peak_entries = ts->recovery_cache_peak_entries,
+      .stream_egress_peak_bytes = ts->stream_egress_peak_bytes,
+      .stream_egress_frames = ts->stream_egress_frames,
+      .stream_egress_peak_frames = ts->stream_egress_peak_frames,
+      .stream_egress_vector_capacity = ts->stream_egress_vector_capacity,
+      .stream_egress_peak_vectors = ts->stream_egress_peak_vectors,
+      .stream_egress_blocked = ts->stream_egress_blocked,
+      .stream_control_failures = ts->stream_control_failures,
+      .group_packets_sent = ts->flexicast_packets_sent,
+      .group_packets_received = ts->flexicast_packets_received,
+      .group_native_packets_sent = ts->flexicast_native_packets_sent,
+      .group_fallbacks = ts->flexicast_fallbacks,
+      .group_rekeys = ts->flexicast_rekeys,
+      .active_group_flows = ts->flexicast_active_flows,
+      .active_group_members = ts->flexicast_active_members,
+      .active_connections = ts->active_connections,
+      .queued_packets = ts->egress_current_packets,
+      .queued_bytes = ts->egress_current_bytes,
+      .repair_indexed_requests_sent = ts->repair_indexed_requests_sent,
+      .repair_indexed_requests_received = ts->repair_indexed_requests_received,
+      .repair_rateless_requests_sent = ts->repair_rateless_requests_sent,
+      .repair_rateless_requests_received =
+          ts->repair_rateless_requests_received,
+      .repair_whole_object_requests_sent =
+          ts->repair_whole_object_requests_sent,
+      .repair_rateless_symbols_sent = ts->repair_rateless_symbols_sent,
+      .repair_requests_throttled = ts->repair_requests_throttled,
+      .repair_requests_aggregate_throttled =
+          ts->repair_requests_aggregate_throttled,
+      .repair_rateless_exhausted = ts->repair_rateless_exhausted,
+      .repair_cache_misses = ts->repair_cache_misses,
+      .repair_build_failures = ts->repair_build_failures,
+      .repair_queue_failures = ts->repair_queue_failures,
+      .fec_objects_decoded = ts->fec_objects_decoded,
+      .recovery_checkpoints_sent = ts->recovery_checkpoints_sent,
+      .recovery_checkpoints_received = ts->recovery_checkpoints_received,
+      .recovery_checkpoint_acks_sent = ts->recovery_checkpoint_acks_sent,
+      .recovery_checkpoint_acks_received =
+          ts->recovery_checkpoint_acks_received,
+      .recovery_cache_releases = ts->recovery_cache_releases,
+      .recovery_cache_backpressure = ts->recovery_cache_backpressure,
+      .recovery_checkpoints_pending = ts->recovery_checkpoints_pending,
+      .recovery_oldest_checkpoint_age_ms =
+          ts->recovery_oldest_checkpoint_age_ms,
+      .udp_would_block = ts->udp_would_block,
+      .udp_send_errors = ts->udp_send_errors,
+      .egress_packets_dropped = ts->egress_packets_dropped,
+      .egress_peak_packets = ts->egress_peak_packets,
+      .egress_peak_bytes = ts->egress_peak_bytes,
+      .publish_delivered = ts->publish_delivered,
+      .publish_buffered = ts->publish_buffered,
+      .publish_no_recipients = ts->publish_no_recipients,
+      .publish_partial = ts->publish_partial,
+      .publish_backpressure = ts->publish_backpressure,
+      .publish_invalid = ts->publish_invalid,
+      .publish_errors = ts->publish_errors,
+      .assembler_memory_bytes = ts->assembler_memory_bytes,
+      .codec_memory_bytes = ts->codec_memory_bytes,
+      .resource_limit_errors = ts->resource_limit_errors,
+      .malformed_datagrams = ts->malformed_datagrams,
+      .datagrams_received = ts->datagrams_received,
+      .stream_frames_received = ts->stream_frames_received};
+}
+
 bool qlinq_endpoint_get_stats(qlinq_endpoint_t *endpoint,
                               qlinq_endpoint_stats_t *stats) {
   if (!endpoint_access(endpoint))
@@ -1503,105 +1590,11 @@ bool qlinq_endpoint_get_stats(qlinq_endpoint_t *endpoint,
   transport_stats_t transport_stats;
   if (!transport_get_stats(endpoint->transport, &transport_stats))
     return false;
-  *stats = (qlinq_endpoint_stats_t){
-      .connections_accepted = transport_stats.connections_accepted,
-      .connections_rejected = transport_stats.connections_rejected,
-      .connections_closed = transport_stats.connections_closed,
-      .reconnect_attempts = transport_stats.reconnect_attempts,
-      .reconnect_succeeded = transport_stats.reconnect_succeeded,
-      .reconnect_failed = transport_stats.reconnect_failed,
-      .protocol_errors = transport_stats.protocol_errors,
-      .records_received = endpoint->records_received,
-      .record_events_queued = endpoint->record_events_queued,
-      .record_payload_bytes_copied = endpoint->record_payload_bytes_copied,
-      .record_callbacks_accepted = endpoint->record_callbacks_accepted,
-      .record_callbacks_rejected = endpoint->record_callbacks_rejected,
-      .fec_objects_recovered = transport_stats.fec_objects_recovered,
-      .fec_objects_lost = transport_stats.fec_objects_lost,
-      .repair_requests_sent = transport_stats.repair_requests_sent,
-      .repair_requests_coalesced = transport_stats.repair_requests_coalesced,
-      .repair_requests_deferred = transport_stats.repair_requests_deferred,
-      .repair_requests_received = transport_stats.repair_requests_received,
-      .repair_symbols_sent = transport_stats.repair_symbols_sent,
-      .stream_egress_bytes = transport_stats.stream_egress_bytes,
-      .recovery_cache_payload_bytes =
-          transport_stats.recovery_cache_payload_bytes,
-      .recovery_cache_peak_payload_bytes =
-          transport_stats.recovery_cache_peak_payload_bytes,
-      .recovery_cache_entries = transport_stats.recovery_cache_entries,
-      .recovery_cache_peak_entries =
-          transport_stats.recovery_cache_peak_entries,
-      .stream_egress_peak_bytes = transport_stats.stream_egress_peak_bytes,
-      .stream_egress_frames = transport_stats.stream_egress_frames,
-      .stream_egress_peak_frames = transport_stats.stream_egress_peak_frames,
-      .stream_egress_vector_capacity =
-          transport_stats.stream_egress_vector_capacity,
-      .stream_egress_peak_vectors = transport_stats.stream_egress_peak_vectors,
-      .stream_egress_blocked = transport_stats.stream_egress_blocked,
-      .stream_control_failures = transport_stats.stream_control_failures,
-      .group_packets_sent = transport_stats.flexicast_packets_sent,
-      .group_packets_received = transport_stats.flexicast_packets_received,
-      .group_native_packets_sent =
-          transport_stats.flexicast_native_packets_sent,
-      .group_fallbacks = transport_stats.flexicast_fallbacks,
-      .group_rekeys = transport_stats.flexicast_rekeys,
-      .active_group_flows = transport_stats.flexicast_active_flows,
-      .active_group_members = transport_stats.flexicast_active_members,
-      .active_connections = transport_stats.active_connections,
-      .queued_packets = transport_stats.egress_current_packets,
-      .queued_bytes = transport_stats.egress_current_bytes,
-      .repair_indexed_requests_sent =
-          transport_stats.repair_indexed_requests_sent,
-      .repair_indexed_requests_received =
-          transport_stats.repair_indexed_requests_received,
-      .repair_rateless_requests_sent =
-          transport_stats.repair_rateless_requests_sent,
-      .repair_rateless_requests_received =
-          transport_stats.repair_rateless_requests_received,
-      .repair_whole_object_requests_sent =
-          transport_stats.repair_whole_object_requests_sent,
-      .repair_rateless_symbols_sent =
-          transport_stats.repair_rateless_symbols_sent,
-      .repair_requests_throttled = transport_stats.repair_requests_throttled,
-      .repair_requests_aggregate_throttled =
-          transport_stats.repair_requests_aggregate_throttled,
-      .repair_rateless_exhausted = transport_stats.repair_rateless_exhausted,
-      .repair_cache_misses = transport_stats.repair_cache_misses,
-      .repair_build_failures = transport_stats.repair_build_failures,
-      .repair_queue_failures = transport_stats.repair_queue_failures,
-      .fec_objects_decoded = transport_stats.fec_objects_decoded,
-      .recovery_checkpoints_sent = transport_stats.recovery_checkpoints_sent,
-      .recovery_checkpoints_received =
-          transport_stats.recovery_checkpoints_received,
-      .recovery_checkpoint_acks_sent =
-          transport_stats.recovery_checkpoint_acks_sent,
-      .recovery_checkpoint_acks_received =
-          transport_stats.recovery_checkpoint_acks_received,
-      .recovery_cache_releases = transport_stats.recovery_cache_releases,
-      .recovery_cache_backpressure =
-          transport_stats.recovery_cache_backpressure,
-      .recovery_checkpoints_pending =
-          transport_stats.recovery_checkpoints_pending,
-      .recovery_oldest_checkpoint_age_ms =
-          transport_stats.recovery_oldest_checkpoint_age_ms,
-      .udp_would_block = transport_stats.udp_would_block,
-      .udp_send_errors = transport_stats.udp_send_errors,
-      .egress_packets_dropped = transport_stats.egress_packets_dropped,
-      .egress_peak_packets = transport_stats.egress_peak_packets,
-      .egress_peak_bytes = transport_stats.egress_peak_bytes,
-      .publish_delivered = transport_stats.publish_delivered,
-      .publish_buffered = transport_stats.publish_buffered,
-      .publish_no_recipients = transport_stats.publish_no_recipients,
-      .publish_partial = transport_stats.publish_partial,
-      .publish_backpressure = transport_stats.publish_backpressure,
-      .publish_invalid = transport_stats.publish_invalid,
-      .publish_errors = transport_stats.publish_errors,
-      .assembler_memory_bytes = transport_stats.assembler_memory_bytes,
-      .codec_memory_bytes = transport_stats.codec_memory_bytes,
-      .resource_limit_errors = transport_stats.resource_limit_errors,
-      .malformed_datagrams = transport_stats.malformed_datagrams,
-      .datagrams_received = transport_stats.datagrams_received,
-      .stream_frames_received = transport_stats.stream_frames_received};
+  qlinq_map_endpoint_stats(&transport_stats, endpoint->records_received, stats);
+  stats->record_events_queued = endpoint->record_events_queued;
+  stats->record_payload_bytes_copied = endpoint->record_payload_bytes_copied;
+  stats->record_callbacks_accepted = endpoint->record_callbacks_accepted;
+  stats->record_callbacks_rejected = endpoint->record_callbacks_rejected;
   return true;
 }
 

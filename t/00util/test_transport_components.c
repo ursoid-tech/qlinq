@@ -464,6 +464,22 @@ static int test_subscription_state_lifetime(void) {
   transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "last");
   CHECK(transport_subscriptions_next_alias(&table, UINT8_MAX) == UINT8_MAX,
         "last alias can be reused");
+  CHECK(transport_subscriptions_init(&table, 2), "reset table for retirement");
+  CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
+                                    MOQ_TRACK_FLAG_FEC_RATELESS, "a", 8),
+        "occupy dynamic alias 8");
+  transport_subscriptions_retire(&table, 8);
+  transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "a");
+  table.next_dynamic_alias = 8;
+  CHECK(transport_subscriptions_allocate_alias(&table, 8) == 9,
+        "retired alias is skipped on wraparound while unconfirmed");
+  CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
+                                    MOQ_TRACK_FLAG_FEC_RATELESS, "b", 9),
+        "occupy successor alias 9");
+  transport_subscriptions_confirm_peer_sync(&table, 9);
+  table.next_dynamic_alias = 8;
+  CHECK(transport_subscriptions_allocate_alias(&table, 8) == 8,
+        "retired alias is reclaimed after ordered peer control sync");
   transport_subscriptions_destroy(&table);
   return 0;
 }

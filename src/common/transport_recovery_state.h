@@ -38,6 +38,9 @@ typedef struct {
   bool retired_initialized;
   bool checkpoint_initialized;
   uint64_t last_checkpoint_object_id;
+  bool baseline_initialized;
+  uint64_t baseline_group_id;
+  uint64_t baseline_object_id;
   bool acked_initialized;
   uint64_t acked_group_id;
   uint64_t acked_object_id;

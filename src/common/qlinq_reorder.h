@@ -1,0 +1,86 @@
+#ifndef QLINQ_REORDER_H
+#define QLINQ_REORDER_H
+
+#include "transport_internal.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct qlinq_reorder_slot {
+  uint8_t *data;
+  size_t size;
+  uint64_t object_id;
+  int64_t received_at_ms;
+  bool active;
+  bool retired;
+  bool keyframe;
+  uint8_t priority;
+} qlinq_reorder_slot_t;
+
+typedef bool (*qlinq_reorder_emit_fn)(void *ctx, uint64_t group_id,
+                                      const uint8_t *data, size_t size,
+                                      bool keyframe, uint8_t priority);
+
+typedef enum {
+  QLINQ_REORDER_OK = 0,
+  QLINQ_REORDER_EMIT_FAILED,
+  QLINQ_REORDER_LIMIT,
+  QLINQ_REORDER_NO_MEMORY,
+} qlinq_reorder_result_t;
+
+typedef struct qlinq_reorder {
+  qlinq_reorder_slot_t *slots;
+  size_t capacity;
+  size_t max_bytes;
+  size_t bytes;
+  size_t active_count;
+  uint64_t group_id;
+  uint64_t next_object_id;
+  int64_t startup_at_ms;
+  bool initialized;
+  bool awaiting_baseline;
+  bool startup;
+  bool checkpoint_recovery;
+  bool allow_fixedrate_heuristics;
+  bool flush_on_group_change;
+  qlinq_reorder_emit_fn emit;
+  void *emit_ctx;
+  uint64_t *objects_lost;
+} qlinq_reorder_t;
+
+bool qlinq_reorder_init(qlinq_reorder_t *r, size_t capacity, size_t max_bytes,
+                        bool checkpoint_recovery,
+                        bool allow_fixedrate_heuristics,
+                        bool flush_on_group_change, qlinq_reorder_emit_fn emit,
+                        void *emit_ctx, uint64_t *objects_lost);
+
+void qlinq_reorder_reset(qlinq_reorder_t *r);
+void qlinq_reorder_destroy(qlinq_reorder_t *r);
+bool qlinq_reorder_has_pending(const qlinq_reorder_t *r);
+
+bool qlinq_reorder_sync_baseline(qlinq_reorder_t *r, transport_conn_t *conn,
+                                 const moq_track_id_t *track);
+
+int64_t qlinq_reorder_deadline_ms(const qlinq_reorder_t *r,
+                                  const transport_t *t, transport_conn_t *conn,
+                                  const moq_track_id_t *track);
+
+bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, const transport_t *t,
+                                     transport_conn_t *conn,
+                                     const moq_track_id_t *track,
+                                     int64_t now_ms, bool force_step);
+
+bool qlinq_reorder_flush(qlinq_reorder_t *r);
+
+qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
+                                             const transport_t *t,
+                                             transport_conn_t *conn,
+                                             const moq_track_id_t *track,
+                                             const transport_event_t *ev);
+
+bool qlinq_reorder_object_lost(qlinq_reorder_t *r, const transport_t *t,
+                               transport_conn_t *conn,
+                               const moq_track_id_t *track,
+                               const transport_event_t *ev);
+
+#endif

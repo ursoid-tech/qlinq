@@ -122,7 +122,8 @@ static void test_mixed_group_retry(transport_t *server,
   assert(transport_publish_flush(server));
   assert(flow->data_queue.count == 0 &&
          server->stats.flexicast_packets_sent == sent);
-  for (size_t i = 0; i < 400 && (!shared->received || !unicast->received); i++) {
+  for (size_t i = 0; i < 400 && (!shared->received || !unicast->received);
+       i++) {
     drive(server, shared->transport, unicast->transport);
     usleep(5000);
   }
@@ -341,6 +342,41 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
       source_stats.flexicast_active_flows != 0) {
     fprintf(stderr, "source retained the final unsubscribed cohort\n");
     goto Fail;
+  }
+
+  if (!ipv6) {
+    /* late BIND after ANNOUNCE + UNSUBSCRIBE must release group membership */
+    quicly_flexicast_frame_t late_ann = {.type = QUICLY_FRAME_TYPE_FC_ANNOUNCE};
+    late_ann.data.announce.flow_id.len = TRANSPORT_FLEXICAST_FLOW_ID_SIZE;
+    quicly_encode64(late_ann.data.announce.flow_id.bytes,
+                    UINT64_C(0xfeedbeef42));
+    late_ann.data.announce.sequence = 1;
+    late_ann.data.announce.ip_version = 4;
+    late_ann.data.announce.source_ip[0] = 127;
+    late_ann.data.announce.source_ip[3] = 1;
+    late_ann.data.announce.group_ip[0] = 232;
+    late_ann.data.announce.group_ip[1] = 42;
+    late_ann.data.announce.group_ip[2] = 42;
+    late_ann.data.announce.group_ip[3] = 99;
+    late_ann.data.announce.udp_port = 19959;
+    late_ann.data.announce.ack_delay_msec = 25;
+    if (!transport_flexicast_receive_quic_frame(client_a, client_a->client_conn,
+                                                &late_ann) ||
+        !transport_get_stats(client_a, &a_stats) ||
+        a_stats.flexicast_active_memberships != 1) {
+      fprintf(stderr, "unbound announce did not stage SSM membership\n");
+      goto Fail;
+    }
+    qlinq_wire_flexicast_bind_t late_bind = {
+        .alias = 9, .flow_id = UINT64_C(0xfeedbeef42), .key_epoch = 1};
+    if (!transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                          &late_bind) ||
+        !transport_get_stats(client_a, &a_stats) ||
+        a_stats.flexicast_active_memberships != 0 ||
+        a_stats.flexicast_active_flows != 0) {
+      fprintf(stderr, "late BIND for retired alias leaked SSM membership\n");
+      goto Fail;
+    }
   }
 
   printf(ipv6 ? "===FLEXICAST IPV6 UNSUBSCRIBE OK===\n"
@@ -616,7 +652,7 @@ static const char *native_ipv6_unavailable(const char *address) {
     abort();
   struct group_source_req request = {.gsr_interface = ifindex};
   struct sockaddr_in6 group = {.sin6_family = AF_INET6,
-                                .sin6_addr = destination.sin6_addr};
+                               .sin6_addr = destination.sin6_addr};
   memcpy(&request.gsr_group, &group, sizeof(group));
   memcpy(&request.gsr_source, &source, sizeof(source));
   reason = "cannot join IPv6 source-specific multicast on the test interface";
@@ -628,9 +664,8 @@ static const char *native_ipv6_unavailable(const char *address) {
 
   const uint8_t probe = 0x42;
   reason = "cannot send IPv6 source-specific multicast on the test interface";
-  if (sendto(sender, &probe, sizeof(probe), 0,
-             (struct sockaddr *)&destination, sizeof(destination)) !=
-      sizeof(probe))
+  if (sendto(sender, &probe, sizeof(probe), 0, (struct sockaddr *)&destination,
+             sizeof(destination)) != sizeof(probe))
     goto Done;
 
   struct pollfd ready = {.fd = receiver, .events = POLLIN};
@@ -666,15 +701,15 @@ static ssize_t fail_ipv6_multicast_send(
     socklen_t destination_len, uint32_t interface_index, uint8_t ecn,
     size_t max_gso_segments, const struct iovec *datagrams, size_t count) {
   if (destination->sa_family == AF_INET6 &&
-      IN6_IS_ADDR_MULTICAST(&((const struct sockaddr_in6 *)destination)
-                                ->sin6_addr)) {
+      IN6_IS_ADDR_MULTICAST(
+          &((const struct sockaddr_in6 *)destination)->sin6_addr)) {
     ipv6_multicast_send_failures++;
     errno = ENETUNREACH;
     return -1;
   }
-  return ipv6_fallback_host.send(
-      context, path, source, destination, destination_len, interface_index,
-      ecn, max_gso_segments, datagrams, count);
+  return ipv6_fallback_host.send(context, path, source, destination,
+                                 destination_len, interface_index, ecn,
+                                 max_gso_segments, datagrams, count);
 }
 
 int main(int argc, char **argv) {
@@ -758,8 +793,9 @@ int main(int argc, char **argv) {
     server_config.flexicast_group = ipv6 ? ipv6_group : "232.42.42.1";
     server_config.flexicast_group_port = 10002;
     server_config.flexicast_interface = ipv6 ? ipv6_address : "127.0.0.1";
-    client_a_config.flexicast_interface =
-        ipv6 ? ipv6_address : join_fallback ? "192.0.2.99" : "127.0.0.1";
+    client_a_config.flexicast_interface = ipv6            ? ipv6_address
+                                          : join_fallback ? "192.0.2.99"
+                                                          : "127.0.0.1";
   }
   if (mixed_retry) {
     server_config.limits.max_udp_payload_size = 1452;

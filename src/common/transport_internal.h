@@ -495,5 +495,8 @@ bool transport_get_directional_track_repair_policy(
     const transport_t *t, const moq_track_id_t *track_id,
     qlinq_effective_repair_policy_t *effective,
     transport_track_direction_t direction);
+bool transport_reload_credentials_pair(
+    transport_t *first, const char *first_cert, const char *first_key,
+    transport_t *second, const char *second_cert, const char *second_key);
 
 #endif

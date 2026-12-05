@@ -1931,8 +1931,6 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
   if (!transport_publish_finish_grouped(t, &track_id, &final_object_id,
                                         &has_objects))
     return false;
-  if (!has_objects)
-    return true;
 
   size_t active_count = transport_connection_count(t);
   for (size_t i = 0; i < active_count; i++) {
@@ -1943,13 +1941,23 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
         !conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate) ||
         quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
       continue;
+    bool checkpoints_capable =
+        (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) != 0;
+    if (!has_objects && !checkpoints_capable)
+      continue;
     uint8_t alias = sub->alias;
     size_t needed = QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_END_SIZE;
-    if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) != 0) {
+    if (checkpoints_capable) {
       transport_checkpoint_ack_state_t *ack =
           transport_checkpoint_ack(conn, alias);
       if (!ack->participating)
         transport_publish_checkpoint_member_added(t, conn, &track_id, alias);
+      if (!has_objects && !ack->sent_initialized && !ack->baseline_pending) {
+        ack->baseline_pending = true;
+        ack->acked_initialized = true;
+        ack->acked_group_id = 0;
+        ack->acked_object_id = 0;
+      }
       if (ack->baseline_pending)
         needed +=
             QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_CHECKPOINT_SIZE;
@@ -1968,10 +1976,14 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
         !conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate) ||
         quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
       continue;
+    bool checkpoints_capable =
+        (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) != 0;
+    if (!has_objects && !checkpoints_capable)
+      continue;
     uint8_t alias = sub->alias;
     found = true;
     transport_checkpoint_ack_state_t *ack = NULL;
-    if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) != 0) {
+    if (checkpoints_capable) {
       ack = transport_checkpoint_ack(conn, alias);
       if (!flush_checkpoint_baseline(t, conn, alias, ack)) {
         succeeded = false;
@@ -1987,12 +1999,12 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
       continue;
     }
     t->stats.track_ends_sent++;
-    if (ack)
+    if (ack && has_objects)
       checkpoint_mark_sent(t, ack, 0, final_object_id);
   }
   transport_fec_track_state_t *state =
       find_fec_track_state(t, &track_id, false);
-  if (state && (!found || succeeded)) {
+  if (state && has_objects && (!found || succeeded)) {
     state->checkpoint_initialized = true;
     state->last_checkpoint_object_id = final_object_id;
     state->finished = true;
