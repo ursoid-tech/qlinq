@@ -408,9 +408,6 @@ bool transport_is_drained(transport_t *t);
 bool transport_reload_credentials(transport_t *t, const char *cert_file,
                                   const char *key_file);
 
-/* query latest estimated bandwidth in bytes per second */
-uint64_t transport_get_estimated_bandwidth(transport_t *t);
-
 typedef enum {
   TRANSPORT_PATH_DISCOVERED,
   TRANSPORT_PATH_OPENING,

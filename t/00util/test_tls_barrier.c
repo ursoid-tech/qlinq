@@ -2,7 +2,7 @@
  * Link wrappers affect only this test, never production provider/TLS policy. */
 #include "transport_internal.h"
 #include "transport_tls.h"
-#include "transport_protocol.h"
+#include "transport_internal.h"
 #include "transport_stream.h"
 #include "transport_wire.h"
 #include "quicly/defaults.h"

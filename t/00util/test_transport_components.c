@@ -1,4 +1,3 @@
-#include "transport_config.h"
 #include "transport_egress.h"
 #include "transport_fec_state.h"
 #include "transport_internal.h"

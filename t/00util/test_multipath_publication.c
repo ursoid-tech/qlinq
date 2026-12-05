@@ -1,7 +1,7 @@
 #include "transport_fixture.h"
 #include "transport_paths.h"
 #include "transport_publish.h"
-#include "transport_protocol.h"
+#include "transport_internal.h"
 #include "transport_repair.h"
 #include "transport_sim_host.h"
 #include "transport_stream.h"
@@ -757,8 +757,8 @@ int main(void) {
      * candidates in the rest of Quicly's flat address table. */
     size_t last_active = TRANSPORT_MAX_SEND_PATHS - 1U;
     transport_conn_path_t saved_last = sconn->native_paths[last_active];
-    assert(transport_mock_native_path_state(st, sconn, last_active, 50000,
-                                            10.0, 0.0));
+    assert(transport_mock_native_path_state(st, sconn, last_active, 50000, 10.0,
+                                            0.0));
     assert(sconn->native_paths[last_active].state_overridden);
     assert(!transport_mock_native_path_state(
         st, sconn, TRANSPORT_MAX_SEND_PATHS, 50000, 10.0, 0.0));
@@ -766,8 +766,8 @@ int main(void) {
         st, sconn, TRANSPORT_MAX_QUIC_PATHS, 50000, 10.0, 0.0));
     assert(!transport_mock_native_path_state(st, sconn, SIZE_MAX, 50000, 10.0,
                                              0.0));
-    assert(transport_conn_slot_for_native(sconn, 0,
-                                          TRANSPORT_MAX_SEND_PATHS) == NULL);
+    assert(transport_conn_slot_for_native(sconn, 0, TRANSPORT_MAX_SEND_PATHS) ==
+           NULL);
     sconn->native_paths[last_active] = saved_last;
     assert(transport_mock_native_path_state(st, sconn, spaths[0], 50000, 10.0,
                                             0.0));

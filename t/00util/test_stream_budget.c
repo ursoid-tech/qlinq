@@ -1,5 +1,4 @@
 #include "quicly/streambuf.h"
-#include "transport_config.h"
 #include "transport_internal.h"
 #include "transport_recovery.h"
 #include "transport_stream.h"

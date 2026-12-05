@@ -1,7 +1,6 @@
 #include "transport_poll_host.h"
 #include <arpa/inet.h>
 #include "cli_parse.h"
-#include "transport_config.h"
 #include "transport_internal.h"
 #include "transport_recovery.h"
 #include "transport_stream.h"

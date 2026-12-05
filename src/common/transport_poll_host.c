@@ -1,7 +1,7 @@
 /* default socket host for the explicit transport engine boundary */
 #include "transport_poll_host.h"
 #include "transport_flexicast.h"
-#include "transport_protocol.h"
+#include "transport_internal.h"
 extern const transport_flexicast_io_t transport_poll_flexicast_io;
 #include "portable_sockets.h"
 #include "quicly/sendstate.h"

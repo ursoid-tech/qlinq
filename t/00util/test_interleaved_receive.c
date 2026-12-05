@@ -1,6 +1,6 @@
 #include "fec.h"
 #include "transport_internal.h"
-#include "transport_protocol.h"
+#include "transport_internal.h"
 #include "transport_recovery.h"
 #include "transport_subscriptions.h"
 #include "transport_wire.h"
@@ -76,7 +76,7 @@ static int check_lazy_receive_state(void) {
                           .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
                           .name = "lazy"};
   REQUIRE(transport_subscriptions_add(&conn->receive_subscriptions, track.type,
-                                       track.flags, track.name, 8));
+                                      track.flags, track.name, 8));
   conn->negotiated_limits = t->limits;
   conn->negotiated_limits.max_fec_object_size = 1024;
   receive_symbol(conn, 8, 0, 0, 2); /* unauthenticated */
@@ -114,8 +114,8 @@ static int check_lazy_receive_state(void) {
   REQUIRE(!conn->receive &&
           receive_allocation_attempts == attempts_before + 1U &&
           t->stats.resource_limit_errors == refusals_before + 1U &&
-          !gap->seen_initialized && !records &&
-          !t->assembler_memory_bytes && !t->assembler_pool_bytes);
+          !gap->seen_initialized && !records && !t->assembler_memory_bytes &&
+          !t->assembler_pool_bytes);
 
   receive_symbol(conn, 8, 0, 0, 2); /* retry the same valid symbol */
   transport_receive_state_t *receive = conn->receive;

@@ -8,7 +8,6 @@
 #include "transport_flexicast.h"
 #include "transport_memory.h"
 #include "transport_paths.h"
-#include "transport_probe.h"
 #include "transport_repair.h"
 #include "transport_repair_policy.h"
 #include "transport_subscriptions.h"
@@ -21,6 +20,14 @@
 #include <pthread.h>
 #include <string.h>
 #include <stdatomic.h>
+
+typedef struct {
+  quicly_address_t local, remote;
+  uint64_t bytes_acked;
+  int64_t next_at_ms;
+  uint32_t path_id;
+  bool active;
+} transport_probe_state_t;
 
 #define QLINQ_FEC_ASSEMBLER_TIMEOUT_MS 2000
 #define QLINQ_FEC_ASSEMBLER_MAX_AGE_FACTOR 4U
@@ -503,5 +510,18 @@ bool transport_get_directional_track_repair_policy(
 bool transport_reload_credentials_pair(
     transport_t *first, const char *first_cert, const char *first_key,
     transport_t *second, const char *second_cert, const char *second_key);
+
+bool transport_limits_resolve(const transport_limits_t *configured,
+                              transport_limits_t *resolved, char *error,
+                              size_t error_capacity);
+void transport_probe_tick(transport_conn_t *conn, int64_t now_ms);
+int64_t transport_probe_deadline(transport_conn_t *conn, int64_t now_ms);
+void transport_protocol_resume_deferred(transport_conn_t *conn);
+void transport_protocol_receive_datagram(transport_conn_t *conn,
+                                         ptls_iovec_t datagram,
+                                         bool received_via_flexicast);
+void transport_protocol_setup(transport_t *t);
+bool transport_protocol_send_hello(transport_conn_t *conn);
+void transport_protocol_maybe_emit_connected(transport_conn_t *conn);
 
 #endif

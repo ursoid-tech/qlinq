@@ -1,4 +1,4 @@
-#include "transport_config.h"
+#include "transport_internal.h"
 #include "transport_stream.h"
 
 #include <stdio.h>

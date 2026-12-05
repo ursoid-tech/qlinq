@@ -3,13 +3,11 @@
 #include "fec.h"
 #include "portable_sockets.h"
 #include "transport.h"
-#include "transport_config.h"
 #include "transport_egress.h"
 #include "transport_fec_state.h"
 #include "transport_internal.h"
 #include "transport_memory.h"
 #include "transport_paths.h"
-#include "transport_protocol.h"
 #include "transport_recovery.h"
 #include "transport_publish.h"
 #include "transport_repair.h"
@@ -2663,22 +2661,6 @@ bool transport_respond_auth(transport_t *t, transport_conn_t *conn,
                  "authentication failed");
   }
   return true;
-}
-
-uint64_t transport_get_estimated_bandwidth(transport_t *t) {
-  if (!transport_owner_ok(t))
-    return 0;
-  transport_conn_t *conn =
-      t->is_server ? (t->conn_count > 0 ? t->conns[0] : NULL) : t->client_conn;
-  if (!conn || !conn->quic) {
-    return 0;
-  }
-  quicly_stats_t stats;
-  uint64_t rate = 0;
-  if (quicly_get_stats(conn->quic, &stats) == 0) {
-    rate = stats.delivery_rate.latest;
-  }
-  return rate;
 }
 
 static bool transport_has_connection(const transport_t *t,

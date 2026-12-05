@@ -219,9 +219,6 @@ transport_path_socket_for_source(const struct sockaddr_storage *local_addrs,
                                  size_t num_local_addrs,
                                  const struct sockaddr *source);
 /* resolve usable QUIC path to its physical socket and remote endpoint */
-size_t transport_path_socket_for_peer(
-    quicly_conn_t *quic, const struct sockaddr_storage *local_addrs,
-    size_t num_local_addrs, struct sockaddr_storage *destination);
 size_t transport_path_select_peer_egress(
     quicly_conn_t *quic, const struct sockaddr_storage *local_addrs,
     size_t num_local_addrs, struct sockaddr_storage *destination,

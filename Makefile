@@ -134,7 +134,6 @@ ENGINE_OBJS = src/common/transport_flexicast.o \
               src/common/transport_tracks.o \
               src/common/transport_wire.o \
               src/common/transport_drive.o src/common/transport_quicly.o \
-              src/common/transport_time.o \
               src/common/fec.o \
               deps/nanors/rs.o \
               $(QUICLY_OBJS) \
@@ -217,7 +216,7 @@ libqlinq.a: $(TRANSPORT_OBJS) .build-config
 qlinq-app: $(APP_OBJS) libqlinq.a
 	$(CC) -o $@ $(APP_OBJS) libqlinq.a $(LDFLAGS)
 
-qlinq-tun: src/host/linux/tun_metrics.o src/host/linux/tun_control.o src/host/linux/tun_config.o src/host/linux/tun_json.o src/host/linux/tun_direct.o src/host/linux/tun_device.o src/common/tun_packet.o src/common/tun_segment.o src/common/tun_coalesce.o src/common/tun_receive_batch.o libqlinq.a
+qlinq-tun: src/host/linux/tun_metrics.o src/host/linux/tun_control.o src/host/linux/tun_config.o src/host/linux/tun_json.o src/host/linux/tun_direct.o src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 PREFIX ?= /usr/local
@@ -232,13 +231,13 @@ install-tun: qlinq-tun
 
 t/00util/test_tun_queue.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_queue: t/00util/test_tun_queue.o src/host/linux/tun_device.o src/common/tun_packet.o src/common/tun_segment.o src/common/tun_coalesce.o src/common/tun_receive_batch.o libqlinq.a
+t/00util/test_tun_queue: t/00util/test_tun_queue.o src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
 	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=tun_write,--wrap=tun_read_vnet,--wrap=tun_write_vnet,--wrap=tun_write_offload,--wrap=tun_write_offload_iov
 
-t/00util/test_tun_segment: t/00util/test_tun_segment.o src/common/tun_segment.o src/common/tun_packet.o
+t/00util/test_tun_segment: t/00util/test_tun_segment.o src/host/linux/tun_segment.o src/host/linux/tun_packet.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-t/00util/test_tun_coalesce: t/00util/test_tun_coalesce.o src/common/tun_coalesce.o src/common/tun_segment.o src/common/tun_packet.o
+t/00util/test_tun_coalesce: t/00util/test_tun_coalesce.o src/host/linux/tun_coalesce.o src/host/linux/tun_segment.o src/host/linux/tun_packet.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 ifeq ($(UNAME_S),Linux)
@@ -249,12 +248,12 @@ endif
 
 t/00util/test_tun_tx_kernel.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_tx_kernel: t/00util/test_tun_tx_kernel.o src/host/linux/tun_device.o src/common/tun_packet.o src/common/tun_segment.o src/common/tun_coalesce.o src/common/tun_receive_batch.o libqlinq.a
+t/00util/test_tun_tx_kernel: t/00util/test_tun_tx_kernel.o src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 t/00util/test_tun_rx_kernel.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_rx_kernel: t/00util/test_tun_rx_kernel.o src/host/linux/tun_device.o src/common/tun_packet.o src/common/tun_segment.o src/common/tun_coalesce.o src/common/tun_receive_batch.o libqlinq.a
+t/00util/test_tun_rx_kernel: t/00util/test_tun_rx_kernel.o src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check-tun-offloads: qlinq-tun t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel
@@ -267,10 +266,10 @@ check-tun-offloads: qlinq-tun t/00util/test_tun_tx_kernel t/00util/test_tun_rx_k
 	unshare --net ./t/00util/test_tun_rx_kernel 4 off
 	unshare --net ./t/00util/test_tun_rx_kernel 6 off
 
-t/00util/test_tun_packet: t/00util/test_tun_packet.o src/common/tun_packet.o
+t/00util/test_tun_packet: t/00util/test_tun_packet.o src/host/linux/tun_packet.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-t/00util/test_tun_receive_batch: t/00util/test_tun_receive_batch.o src/common/tun_receive_batch.o
+t/00util/test_tun_receive_batch: t/00util/test_tun_receive_batch.o src/host/linux/tun_receive_batch.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check-tun-tool: qlinq-tun t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST)
@@ -504,7 +503,7 @@ CHECK_BINARIES = t/00util/test_flexicast_transport $(TLS_BARRIER_TEST) t/00util/
 t/00util/test_multipath_failover: t/00util/test_multipath_failover.o $(filter-out src/common/transport_udp.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-t/00util/transport_time_clock.o: src/common/transport_time.c Makefile .build-config
+t/00util/transport_drive_clock.o: src/common/transport_drive.c Makefile .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) \
 		-Dclock_gettime=test_clock_gettime -c $< -o $@
 
@@ -512,7 +511,7 @@ t/00util/transport_publish_admission.o: src/common/transport_publish.c Makefile 
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) \
 		-Dtransport_path_admission_rate=test_path_admission_rate -c $< -o $@
 
-t/00util/test_publication_limits: t/00util/test_publication_limits.o t/00util/transport_time_clock.o t/00util/transport_publish_admission.o $(filter-out src/common/transport_time.o src/common/transport_publish.o,$(COMMON_OBJS))
+t/00util/test_publication_limits: t/00util/test_publication_limits.o t/00util/transport_drive_clock.o t/00util/transport_publish_admission.o $(filter-out src/common/transport_drive.o src/common/transport_publish.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 # The feedback fixture delegates native operations except during its explicit
