@@ -144,7 +144,7 @@ ENGINE_OBJS = src/common/transport_flexicast.o \
 
 
 POLL_HOST_OBJS = src/common/transport_flexicast_host.o src/common/transport_poll_host.o src/common/transport_udp.o $(IFMON_OBJS)
-TRANSPORT_OBJS = src/common/qlinq.o src/common/qlinq_bridge.o $(ENGINE_OBJS) $(POLL_HOST_OBJS)
+TRANSPORT_OBJS = src/common/qlinq.o src/common/qlinq_bridge.o src/common/qlinq_reorder.o $(ENGINE_OBJS) $(POLL_HOST_OBJS)
 
 COMMON_OBJS = $(TRANSPORT_OBJS)
 
