@@ -60,8 +60,7 @@ struct qlinq_endpoint {
   qlinq_stream_t *streams;
   qlinq_stream_t *closed_streams;
   qlinq_peer_state_t *peers;
-  uint8_t *shared_secret;
-  size_t shared_secret_size;
+  qlinq_secret_t secret;
   qlinq_repair_policy_t repair_policy;
   uint64_t records_received;
   uint64_t record_events_queued;
@@ -211,27 +210,49 @@ static void add_counter(uint64_t *counter, size_t value) {
     *counter += value;
 }
 
+void qlinq_dispatch_log(qlinq_log_callback_t callback, void *user_data,
+                        bool *reentry_guard, const qlinq_log_event_t *event) {
+  if (!callback || !event || (reentry_guard && *reentry_guard))
+    return;
+  if (reentry_guard)
+    *reentry_guard = true;
+  callback(user_data, event);
+  if (reentry_guard)
+    *reentry_guard = false;
+}
+
+bool qlinq_dispatch_interface(qlinq_interface_callback_t callback,
+                              void *user_data, qlinq_endpoint_t *endpoint,
+                              bool *reentry_guard,
+                              const qlinq_interface_info_t *info,
+                              bool default_allow) {
+  if (!callback || !info || (reentry_guard && *reentry_guard))
+    return default_allow;
+  if (reentry_guard)
+    *reentry_guard = true;
+  bool allowed = callback(user_data, endpoint, info);
+  if (reentry_guard)
+    *reentry_guard = false;
+  return allowed;
+}
+
 static void on_transport_log(void *user_data, const qlinq_log_event_t *source) {
   qlinq_endpoint_t *endpoint = user_data;
-  if (!endpoint || !source || !endpoint->context ||
-      !endpoint->context->log_callback)
+  if (!endpoint || !endpoint->context)
     return;
-  endpoint->context->in_log = true;
-  endpoint->context->log_callback(endpoint->context->log_user_data, source);
-  endpoint->context->in_log = false;
+  qlinq_dispatch_log(endpoint->context->log_callback,
+                     endpoint->context->log_user_data,
+                     &endpoint->context->in_log, source);
 }
 
 static bool on_transport_interface(void *user_data,
                                    const qlinq_interface_info_t *source) {
   qlinq_endpoint_t *endpoint = user_data;
-  if (!endpoint || !source || !endpoint->context ||
-      !endpoint->interface_callback)
+  if (!endpoint || !endpoint->context)
     return true;
-  endpoint->context->in_interface_callback = true;
-  bool allowed = endpoint->interface_callback(endpoint->interface_user_data,
-                                              endpoint, source);
-  endpoint->context->in_interface_callback = false;
-  return allowed;
+  return qlinq_dispatch_interface(
+      endpoint->interface_callback, endpoint->interface_user_data, endpoint,
+      &endpoint->context->in_interface_callback, source, true);
 }
 
 static bool queue_event(qlinq_context_t *context, const qlinq_event_t *source,
@@ -358,10 +379,43 @@ static void remove_peer(qlinq_endpoint_t *endpoint,
   }
 }
 
-static bool secret_equal(const qlinq_endpoint_t *endpoint, const uint8_t *data,
-                         size_t size) {
-  return size == endpoint->shared_secret_size &&
-         (size == 0 || CRYPTO_memcmp(endpoint->shared_secret, data, size) == 0);
+bool qlinq_secret_copy(qlinq_secret_t *dst, const void *src, size_t size) {
+  *dst = (qlinq_secret_t){0};
+  if (size == 0)
+    return true;
+  dst->bytes = malloc(size);
+  if (!dst->bytes)
+    return false;
+  memcpy(dst->bytes, src, size);
+  dst->size = size;
+  return true;
+}
+
+void qlinq_secret_clear(qlinq_secret_t *secret) {
+  if (!secret || !secret->bytes)
+    return;
+  OPENSSL_cleanse(secret->bytes, secret->size);
+  free(secret->bytes);
+  *secret = (qlinq_secret_t){0};
+}
+
+bool qlinq_secret_equal(const qlinq_secret_t *secret, const uint8_t *token,
+                        size_t len) {
+  if (!secret || len != secret->size)
+    return false;
+  if (len == 0)
+    return true;
+  return token && CRYPTO_memcmp(secret->bytes, token, len) == 0;
+}
+
+bool qlinq_auth_respond(transport_t *transport, transport_conn_t *conn,
+                        bool listener, const qlinq_secret_t *secret,
+                        const uint8_t *token, size_t token_len,
+                        bool *accepted_out) {
+  bool accepted = listener && qlinq_secret_equal(secret, token, token_len);
+  if (accepted_out)
+    *accepted_out = accepted;
+  return transport_respond_auth(transport, conn, accepted);
 }
 
 static void fill_event_stream(qlinq_event_t *event, const moq_track_id_t *track,
@@ -516,16 +570,16 @@ static void on_transport_event(void *user_data,
     (void)add_peer(endpoint, source->conn);
     if (!endpoint->listener &&
         !transport_send_auth(endpoint->transport, source->conn,
-                             endpoint->shared_secret,
-                             endpoint->shared_secret_size))
+                             endpoint->secret.bytes, endpoint->secret.size))
       queue_error(endpoint, QLINQ_STATUS_STATE,
                   "unable to authenticate connected peer");
     break;
   case TRANSPORT_EVENT_AUTH: {
-    bool accepted =
-        endpoint->listener &&
-        secret_equal(endpoint, source->auth.token, source->auth.token_len);
-    if (!transport_respond_auth(endpoint->transport, source->conn, accepted)) {
+    bool accepted = false;
+    if (!qlinq_auth_respond(endpoint->transport, source->conn,
+                            endpoint->listener, &endpoint->secret,
+                            source->auth.token, source->auth.token_len,
+                            &accepted)) {
       queue_error(endpoint, QLINQ_STATUS_STATE,
                   "unable to send authentication response");
       break;
@@ -744,16 +798,11 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
   endpoint->repair_policy = config->repair_policy;
   endpoint->interface_callback = config->interface_callback;
   endpoint->interface_user_data = config->interface_user_data;
-  if (config->security.shared_secret_size != 0) {
-    endpoint->shared_secret = malloc(config->security.shared_secret_size);
-    if (!endpoint->shared_secret) {
-      free(endpoint);
-      set_status(context, QLINQ_STATUS_NO_MEMORY);
-      return NULL;
-    }
-    memcpy(endpoint->shared_secret, config->security.shared_secret,
-           config->security.shared_secret_size);
-    endpoint->shared_secret_size = config->security.shared_secret_size;
+  if (!qlinq_secret_copy(&endpoint->secret, config->security.shared_secret,
+                         config->security.shared_secret_size)) {
+    free(endpoint);
+    set_status(context, QLINQ_STATUS_NO_MEMORY);
+    return NULL;
   }
 
   transport_config.callback = on_transport_event;
@@ -769,9 +818,7 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
 
   endpoint->transport = transport_create(&transport_config);
   if (!endpoint->transport) {
-    if (endpoint->shared_secret)
-      OPENSSL_cleanse(endpoint->shared_secret, endpoint->shared_secret_size);
-    free(endpoint->shared_secret);
+    qlinq_secret_clear(&endpoint->secret);
     free(endpoint);
     set_status(context, QLINQ_STATUS_IO);
     return NULL;
@@ -827,10 +874,7 @@ static void free_endpoint(qlinq_endpoint_t *endpoint) {
     endpoint->peers = peer->next;
     free(peer);
   }
-  if (endpoint->shared_secret) {
-    OPENSSL_cleanse(endpoint->shared_secret, endpoint->shared_secret_size);
-    free(endpoint->shared_secret);
-  }
+  qlinq_secret_clear(&endpoint->secret);
   free(endpoint);
 }
 
@@ -1010,12 +1054,7 @@ void qlinq_endpoint_close(qlinq_endpoint_t *endpoint) {
     endpoint->peers = peer->next;
     free(peer);
   }
-  if (endpoint->shared_secret) {
-    OPENSSL_cleanse(endpoint->shared_secret, endpoint->shared_secret_size);
-    free(endpoint->shared_secret);
-    endpoint->shared_secret = NULL;
-    endpoint->shared_secret_size = 0;
-  }
+  qlinq_secret_clear(&endpoint->secret);
   qlinq_endpoint_t **cursor = &endpoint->context->endpoints;
   while (*cursor) {
     if (*cursor == endpoint) {
@@ -1028,34 +1067,43 @@ void qlinq_endpoint_close(qlinq_endpoint_t *endpoint) {
   }
 }
 
+bool qlinq_validate_stream_config(
+    const qlinq_stream_config_t *config,
+    const qlinq_repair_policy_t *endpoint_policy) {
+  if (!config || !config->name || config->name[0] == '\0' ||
+      strlen(config->name) >= QLINQ_STREAM_NAME_CAPACITY ||
+      !content_type_valid(config->content_type) ||
+      !qlinq_delivery_valid(config->delivery) ||
+      (config->repair_policy.present != 0 &&
+       (config->delivery == QLINQ_DELIVERY_DATAGRAM ||
+        config->delivery == QLINQ_DELIVERY_RELIABLE)))
+    return false;
+  qlinq_effective_repair_policy_t effective_policy;
+  return qlinq_repair_policy_resolve(endpoint_policy, &config->repair_policy,
+                                     &effective_policy, NULL, 0);
+}
+
+void qlinq_stream_to_track(const qlinq_stream_config_t *config,
+                           moq_track_id_t *out) {
+  *out = (moq_track_id_t){.type = (moq_track_type_t)config->content_type,
+                          .flags = qlinq_delivery_flags(config->delivery)};
+  memcpy(out->name, config->name, strlen(config->name) + 1U);
+}
+
 static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
                                    const qlinq_stream_config_t *config,
                                    qlinq_stream_direction_t direction) {
   if (!endpoint_access(endpoint))
     return NULL;
 
-  if (!endpoint->active || !endpoint->transport || !config || !config->name ||
-      config->name[0] == '\0' ||
-      strlen(config->name) >= QLINQ_STREAM_NAME_CAPACITY ||
-      !content_type_valid(config->content_type) ||
-      !qlinq_delivery_valid(config->delivery) ||
-      (config->repair_policy.present != 0 &&
-       (config->delivery == QLINQ_DELIVERY_DATAGRAM ||
-        config->delivery == QLINQ_DELIVERY_RELIABLE))) {
-    set_status(endpoint->context, QLINQ_STATUS_INVALID);
-    return NULL;
-  }
-  qlinq_effective_repair_policy_t effective_policy;
-  if (!qlinq_repair_policy_resolve(&endpoint->repair_policy,
-                                   &config->repair_policy, &effective_policy,
-                                   NULL, 0)) {
+  if (!endpoint->active || !endpoint->transport ||
+      !qlinq_validate_stream_config(config, &endpoint->repair_policy)) {
     set_status(endpoint->context, QLINQ_STATUS_INVALID);
     return NULL;
   }
 
-  moq_track_id_t track = {.type = (moq_track_type_t)config->content_type,
-                          .flags = qlinq_delivery_flags(config->delivery)};
-  memcpy(track.name, config->name, strlen(config->name) + 1U);
+  moq_track_id_t track;
+  qlinq_stream_to_track(config, &track);
   for (qlinq_stream_t *existing = endpoint->streams; existing;
        existing = existing->next) {
     if (existing->state == QLINQ_STREAM_OPEN &&

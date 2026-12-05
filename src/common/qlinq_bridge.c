@@ -12,7 +12,6 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
-#include <openssl/crypto.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,8 +36,7 @@ typedef struct {
   struct qlinq_bridge *bridge;
   bool is_upstream;
   bool listen;
-  uint8_t *secret;
-  size_t secret_size;
+  qlinq_secret_t secret;
   qlinq_interface_callback_t interface_callback;
   void *interface_user_data;
 } bridge_leg_ctx_t;
@@ -129,19 +127,7 @@ static bool validate_leg(const qlinq_bridge_leg_config_t *leg,
     return false;
 
   if ((is_upstream && leg->listen && ep->limits.max_connections > 1) ||
-      !st->name || st->name[0] == '\0' ||
-      strlen(st->name) >= QLINQ_STREAM_NAME_CAPACITY ||
-      (unsigned)st->content_type > UINT8_MAX ||
-      !transport_track_type_valid((uint8_t)st->content_type) ||
-      !qlinq_delivery_valid(st->delivery) ||
-      (st->repair_policy.present != 0 &&
-       (st->delivery == QLINQ_DELIVERY_DATAGRAM ||
-        st->delivery == QLINQ_DELIVERY_RELIABLE)))
-    return false;
-
-  qlinq_effective_repair_policy_t effective;
-  if (!qlinq_repair_policy_resolve(&ep->repair_policy, &st->repair_policy,
-                                   &effective, NULL, 0))
+      !qlinq_validate_stream_config(st, &ep->repair_policy))
     return false;
 
   if (ep->group_delivery.enabled) {
@@ -165,15 +151,6 @@ static bool validate_leg(const qlinq_bridge_leg_config_t *leg,
   }
 
   return true;
-}
-
-static bool secret_matches(const bridge_leg_ctx_t *ctx, const uint8_t *token,
-                           size_t len) {
-  if (len != ctx->secret_size)
-    return false;
-  if (len == 0)
-    return true;
-  return token && CRYPTO_memcmp(token, ctx->secret, len) == 0;
 }
 
 static void clear_queue(qlinq_bridge_t *bridge) {
@@ -537,16 +514,16 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
     if (!leg->listen &&
         !transport_send_auth(leg->is_upstream ? bridge->upstream
                                               : bridge->downstream,
-                             ev->conn, leg->secret, leg->secret_size)) {
+                             ev->conn, leg->secret.bytes, leg->secret.size)) {
       bridge->failed = true;
       bridge->failure_status = QLINQ_STATUS_STATE;
     }
     break;
   case TRANSPORT_EVENT_AUTH: {
     transport_t *tp = leg->is_upstream ? bridge->upstream : bridge->downstream;
-    bool accepted =
-        leg->listen && secret_matches(leg, ev->auth.token, ev->auth.token_len);
-    if (!transport_respond_auth(tp, ev->conn, accepted)) {
+    bool accepted = false;
+    if (!qlinq_auth_respond(tp, ev->conn, leg->listen, &leg->secret,
+                            ev->auth.token, ev->auth.token_len, &accepted)) {
       bridge->failed = true;
       bridge->failure_status = QLINQ_STATUS_STATE;
       break;
@@ -648,25 +625,21 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
 static void on_transport_log(void *user_data, const qlinq_log_event_t *source) {
   bridge_leg_ctx_t *leg = user_data;
   qlinq_bridge_t *bridge = leg ? leg->bridge : NULL;
-  if (!bridge || !bridge->log_callback || bridge->in_callback)
+  if (!bridge)
     return;
-
-  bridge->in_callback = true;
-  bridge->log_callback(bridge->log_user_data, source);
-  bridge->in_callback = false;
+  qlinq_dispatch_log(bridge->log_callback, bridge->log_user_data,
+                     &bridge->in_callback, source);
 }
 
 static bool on_transport_interface(void *user_data,
                                    const qlinq_interface_info_t *source) {
   bridge_leg_ctx_t *leg = user_data;
   qlinq_bridge_t *bridge = leg ? leg->bridge : NULL;
-  if (!bridge || !leg->interface_callback || !source || bridge->in_callback)
+  if (!bridge)
     return false;
-
-  bridge->in_callback = true;
-  bool admit = leg->interface_callback(leg->interface_user_data, NULL, source);
-  bridge->in_callback = false;
-  return admit;
+  return qlinq_dispatch_interface(leg->interface_callback,
+                                  leg->interface_user_data, NULL,
+                                  &bridge->in_callback, source, false);
 }
 
 static transport_t *create_leg_transport(qlinq_bridge_t *bridge,
@@ -679,14 +652,9 @@ static transport_t *create_leg_transport(qlinq_bridge_t *bridge,
   ctx->interface_callback = ep->interface_callback;
   ctx->interface_user_data = ep->interface_user_data;
 
-  if (ep->security.shared_secret_size != 0) {
-    ctx->secret = malloc(ep->security.shared_secret_size);
-    if (!ctx->secret)
-      return NULL;
-    memcpy(ctx->secret, ep->security.shared_secret,
-           ep->security.shared_secret_size);
-    ctx->secret_size = ep->security.shared_secret_size;
-  }
+  if (!qlinq_secret_copy(&ctx->secret, ep->security.shared_secret,
+                         ep->security.shared_secret_size))
+    return NULL;
 
   transport_config_t tc;
   qlinq_populate_transport_config(ep, &tc);
@@ -890,17 +858,8 @@ qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config) {
   bridge->upstream_delivery = config->upstream.stream.delivery;
   bridge->downstream_delivery = config->downstream.stream.delivery;
 
-  bridge->upstream_track.type =
-      (moq_track_type_t)config->upstream.stream.content_type;
-  bridge->upstream_track.flags =
-      qlinq_delivery_flags(config->upstream.stream.delivery);
-  strcpy(bridge->upstream_track.name, config->upstream.stream.name);
-
-  bridge->downstream_track.type =
-      (moq_track_type_t)config->downstream.stream.content_type;
-  bridge->downstream_track.flags =
-      qlinq_delivery_flags(config->downstream.stream.delivery);
-  strcpy(bridge->downstream_track.name, config->downstream.stream.name);
+  qlinq_stream_to_track(&config->upstream.stream, &bridge->upstream_track);
+  qlinq_stream_to_track(&config->downstream.stream, &bridge->downstream_track);
 
   transport_track_profile_t up_prof =
       transport_track_profile(&bridge->upstream_track);
@@ -1160,16 +1119,8 @@ void qlinq_bridge_close(qlinq_bridge_t *bridge) {
   if (bridge->downstream)
     transport_destroy(bridge->downstream);
 
-  if (bridge->upstream_ctx.secret) {
-    OPENSSL_cleanse(bridge->upstream_ctx.secret,
-                    bridge->upstream_ctx.secret_size);
-    free(bridge->upstream_ctx.secret);
-  }
-  if (bridge->downstream_ctx.secret) {
-    OPENSSL_cleanse(bridge->downstream_ctx.secret,
-                    bridge->downstream_ctx.secret_size);
-    free(bridge->downstream_ctx.secret);
-  }
+  qlinq_secret_clear(&bridge->upstream_ctx.secret);
+  qlinq_secret_clear(&bridge->downstream_ctx.secret);
 
   clear_queue(bridge);
   qlinq_reorder_destroy(&bridge->reorder);
