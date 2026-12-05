@@ -58,7 +58,7 @@ endif
 endif
 
 # Include paths: use -isystem for quicly and picotls to suppress warning headers
-INCLUDES = -Isrc/common -Ideps/nanors -Ideps/nanors/deps/obl -Ideps/nanorq/include -Ideps/nanorq/deps -isystem deps/quicly/include -isystem deps/quicly/deps/picotls/include -Ideps/quicly/deps/klib $(INCLUDES_OPENSSL)
+INCLUDES = -Isrc/common -Ideps/nanors -Ideps/nanorq/deps/obl -Ideps/nanorq/include -Ideps/nanorq/deps -isystem deps/quicly/include -isystem deps/quicly/deps/picotls/include -Ideps/quicly/deps/klib $(INCLUDES_OPENSSL)
 
 QUICLY_SRCS = deps/quicly/lib/quicly.c \
               deps/quicly/lib/flexicast.c \
@@ -104,9 +104,9 @@ IFMON_SRCS = src/common/ifmon.c
 
 QUICLY_OBJS = $(QUICLY_SRCS:.c=.o)
 NANORQ_OBJS = $(NANORQ_SRCS:.c=.o)
-# nanorq shares linked obl kernels with nanors
-NANORQ_CODEC_OBJS = $(NANORQ_OBJS) deps/nanors/deps/obl/oblas_common.o \
-                   deps/nanors/deps/obl/oblas_lite.o
+# Both codecs use nanorq's OBL dispatch table and SIMD kernels.
+NANORQ_CODEC_OBJS = $(NANORQ_OBJS) deps/nanorq/deps/obl/oblas_common.o \
+                   deps/nanorq/deps/obl/oblas_lite.o
 IFMON_OBJS = $(IFMON_SRCS:.c=.o)
 
 # The protocol engine has an independent positive object list. Native network
@@ -137,10 +137,8 @@ ENGINE_OBJS = src/common/transport_flexicast.o \
               src/common/transport_time.o \
               src/common/fec.o \
               deps/nanors/rs.o \
-              deps/nanors/deps/obl/oblas_common.o \
-              deps/nanors/deps/obl/oblas_lite.o \
               $(QUICLY_OBJS) \
-              $(NANORQ_OBJS)
+              $(NANORQ_CODEC_OBJS)
 
 
 POLL_HOST_OBJS = src/common/transport_flexicast_host.o src/common/transport_poll_host.o src/common/transport_udp.o $(IFMON_OBJS)
@@ -152,9 +150,7 @@ APP_OBJS = src/app/bridge.o src/app/main.o src/app/xfer.o src/app/xfer_file.o
 
 FEC_OBJS = src/common/fec.o \
            deps/nanors/rs.o \
-           deps/nanors/deps/obl/oblas_common.o \
-           deps/nanors/deps/obl/oblas_lite.o \
-           $(NANORQ_OBJS)
+           $(NANORQ_CODEC_OBJS)
 
 # Change the stamp only when effective build inputs change. All objects then
 # rebuild together, including tests that include implementations directly.
@@ -550,10 +546,7 @@ clean:
 	rm -f examples/data_multipath_benchmark examples/transit_benchmark examples/transit_udp_calibration
 	find src deps t examples -name "*.o" -delete
 	find src t examples -name "*.d" -delete
-	rm -f $(QUICLY_OBJS:.o=.d) $(NANORQ_OBJS:.o=.d) \
-		deps/nanors/rs.d \
-		deps/nanors/deps/obl/oblas_common.d \
-		deps/nanors/deps/obl/oblas_lite.d
+	rm -f $(QUICLY_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
 
 # Check certificate lifetime on every invocation, including existing fixtures.
 # Grouped targets keep each certificate/key pair together under parallel make.
@@ -598,10 +591,7 @@ indent:
 .PHONY: install-tun check-tun-tool check-tun-real package-tun
 
 -include $(shell find src t examples -name "*.d" -print 2>/dev/null) \
-         $(QUICLY_OBJS:.o=.d) $(NANORQ_OBJS:.o=.d) \
-         deps/nanors/rs.d \
-         deps/nanors/deps/obl/oblas_common.d \
-         deps/nanors/deps/obl/oblas_lite.d
+         $(QUICLY_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
 
 # Compile the real policy code without hybrid references, even on modern hosts.
 t/00util/transport_tls_groups_legacy.o: src/common/transport_tls_groups.c t/00util/tls_groups_legacy.h .build-config

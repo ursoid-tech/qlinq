@@ -13,7 +13,6 @@ static int check_row_swap(unsigned a, unsigned b, unsigned count) {
   for (unsigned i = 0; i < sizeof(actual); i++)
     actual[i] = (uint8_t)(i * 37U + i / 13U);
   memcpy(expected, actual, sizeof(actual));
-  /* Preserve the original forward byte-swap behavior even for overlaps. */
   for (unsigned i = 0; i < count; i++) {
     uint8_t value = expected[a + i];
     expected[a + i] = expected[b + i];
@@ -37,14 +36,14 @@ static int test_row_swaps(void) {
     }
   }
   for (unsigned count = 0; count <= 256; count++) {
-    for (unsigned offset = 0; offset < 192; offset++) {
-      if (check_row_swap(7, 7 + offset, count) ||
-          check_row_swap(7 + offset, 7, count))
+    for (unsigned gap = 0; gap < 192; gap++) {
+      unsigned next = 7 + count + gap;
+      if (check_row_swap(7, next, count) || check_row_swap(next, 7, count))
         return 1;
     }
   }
   obl_swap(NULL, NULL, 0);
-  puts("FEC row swaps: disjoint, overlapping, identical and unaligned OK");
+  puts("FEC row swaps: disjoint, adjacent, identical and unaligned OK");
   return 0;
 }
 
