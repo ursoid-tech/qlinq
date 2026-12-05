@@ -1468,6 +1468,13 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     if (store) {
       X509_STORE_free(store); /* drop our local reference */
     }
+    /* align X509_AUX trust check with picotls SSL client/server purpose */
+    if (X509_STORE_set_trust(t->verifier.cert_store,
+                             t->is_server ? X509_TRUST_SSL_CLIENT
+                                          : X509_TRUST_SSL_SERVER) != 1) {
+      ptls_openssl_dispose_verify_certificate(&t->verifier);
+      goto Fail;
+    }
 
     t->tls_ctx.verify_certificate = &t->verifier.super;
     t->verifier_initialized = true;

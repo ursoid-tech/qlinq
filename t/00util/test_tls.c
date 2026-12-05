@@ -3,8 +3,10 @@
 #include "transport.h"
 #include "transport_tls.h"
 
+#include <openssl/objects.h>
 #include <openssl/pem.h>
 #include <openssl/sha.h>
+#include <openssl/x509_vfy.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,7 +112,14 @@ static void drain_and_destroy(tls_state_t *server_state,
 /* v6 fixture names localhost, not the dialed IPv4 address, verifying that
  * tls_server_name reaches TLS verification; server and client use distinct
  * keypairs so direction/own-cert pin bugs are caught */
-enum pin_case { PIN_OK, BAD_CLIENT_PIN, BAD_SERVER_PIN, BAD_NAME, BAD_TRUST };
+enum pin_case {
+  PIN_OK,
+  BAD_CLIENT_PIN,
+  BAD_SERVER_PIN,
+  BAD_NAME,
+  BAD_TRUST,
+  BAD_AUX_REJECT
+};
 
 static size_t fixture_bytes(const char *path, uint8_t *buffer,
                             size_t capacity) {
@@ -146,9 +155,35 @@ static size_t append_span(uint8_t *dst, size_t offset, size_t cap,
   return offset + len;
 }
 
+static size_t encode_trusted_ca(const uint8_t *cert_pem, size_t cert_len,
+                                bool reject_server_auth, uint8_t *out,
+                                size_t cap) {
+  BIO *in = BIO_new_mem_buf(cert_pem, (int)cert_len);
+  BIO *mem = BIO_new(BIO_s_mem());
+  CHECK(in != NULL && mem != NULL);
+  X509 *cert = PEM_read_bio_X509(in, NULL, NULL, NULL);
+  CHECK(cert != NULL);
+  ASN1_OBJECT *purpose = OBJ_nid2obj(NID_server_auth);
+  CHECK(purpose != NULL);
+  if (reject_server_auth)
+    CHECK(X509_add1_reject_object(cert, purpose) == 1);
+  else
+    CHECK(X509_add1_trust_object(cert, purpose) == 1);
+  CHECK(PEM_write_bio_X509_AUX(mem, cert) == 1);
+  char *data = NULL;
+  long len = BIO_get_mem_data(mem, &data);
+  CHECK(len > 0 && (size_t)len < cap);
+  memcpy(out, data, (size_t)len);
+  X509_free(cert);
+  BIO_free(mem);
+  BIO_free(in);
+  return (size_t)len;
+}
+
 static void test_pem_handshake(enum pin_case scenario) {
   uint8_t srv_cert[8192], srv_key[8192], cli_cert[8192], cli_key[8192];
-  uint8_t other_ca[8192], trust[24576], srv_digest[32], cli_digest[32];
+  uint8_t other_ca[8192], srv_trusted[8192], trust[24576];
+  uint8_t srv_digest[32], cli_digest[32];
   size_t srv_cert_len =
       fixture_bytes("t/assets/verified-v6.crt", srv_cert, sizeof(srv_cert));
   size_t srv_key_len =
@@ -159,13 +194,16 @@ static void test_pem_handshake(enum pin_case scenario) {
       fixture_bytes("t/assets/verified.key", cli_key, sizeof(cli_key));
   size_t other_ca_len =
       fixture_bytes("t/assets/untrusted.crt", other_ca, sizeof(other_ca));
+  size_t srv_trusted_len =
+      encode_trusted_ca(srv_cert, srv_cert_len, scenario == BAD_AUX_REJECT,
+                        srv_trusted, sizeof(srv_trusted));
   spki_digest(srv_cert, srv_cert_len, srv_digest);
   spki_digest(cli_cert, cli_cert_len, cli_digest);
   CHECK(memcmp(srv_digest, cli_digest, sizeof(srv_digest)) != 0);
 
   static const char hdr1[] = "# bundle comment\nuntrusted ca\n============\n";
   static const char hdr2[] = "# client ca\n";
-  static const char hdr3[] = "# server ca\n";
+  static const char hdr3[] = "# server trusted ca\n";
   static const char tail_comment[] = "  # trailing comment\n";
   size_t trust_len = 0;
   trust_len =
@@ -179,8 +217,8 @@ static void test_pem_handshake(enum pin_case scenario) {
       append_span(trust, trust_len, sizeof(trust), cli_cert, cli_cert_len);
   trust_len =
       append_span(trust, trust_len, sizeof(trust), hdr3, sizeof(hdr3) - 1);
-  trust_len =
-      append_span(trust, trust_len, sizeof(trust), srv_cert, srv_cert_len);
+  trust_len = append_span(trust, trust_len, sizeof(trust), srv_trusted,
+                          srv_trusted_len);
   trust_len = append_span(trust, trust_len, sizeof(trust), tail_comment,
                           sizeof(tail_comment) - 1);
 
@@ -215,6 +253,10 @@ static void test_pem_handshake(enum pin_case scenario) {
     invalid = srv_cfg;
     trust[trust_len] = '!';
     ++invalid.security.trust_store_pem.size;
+    CHECK(!qlinq_listen(ctx, &invalid));
+    invalid = srv_cfg;
+    invalid.security.certificate_pem =
+        (qlinq_bytes_t){srv_trusted, srv_trusted_len};
     CHECK(!qlinq_listen(ctx, &invalid));
     invalid = srv_cfg;
     uint8_t other_key[8192];
@@ -460,7 +502,7 @@ int main(void) {
   }
   drain_and_destroy(&insecure_server, &insecure_client);
 
-  for (enum pin_case scenario = PIN_OK; scenario <= BAD_TRUST; ++scenario)
+  for (enum pin_case scenario = PIN_OK; scenario <= BAD_AUX_REJECT; ++scenario)
     test_pem_handshake(scenario);
   test_peer_alert_close_diagnostics();
 

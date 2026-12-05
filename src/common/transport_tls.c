@@ -513,14 +513,15 @@ static qlinq_bytes_t skip_pem_space(qlinq_bytes_t input, bool allow_comments) {
 
 /* consume bounded PEM input and fail on truncated or trailing material */
 static STACK_OF(X509) *
-    read_pem_certificates(qlinq_bytes_t input, bool allow_comments) {
-  static const char begin[] = "-----BEGIN CERTIFICATE-----";
+    read_pem_certificates(qlinq_bytes_t input, bool trust_bundle) {
+  static const char begin_cert[] = "-----BEGIN CERTIFICATE-----";
+  static const char begin_trusted[] = "-----BEGIN TRUSTED CERTIFICATE-----";
   STACK_OF(X509) *certs = sk_X509_new_null();
   if (!certs)
     return NULL;
-  for (input = skip_pem_space(input, allow_comments); input.size;
-       input = skip_pem_space(input, allow_comments)) {
-    while (allow_comments && input.size &&
+  for (input = skip_pem_space(input, trust_bundle); input.size;
+       input = skip_pem_space(input, trust_bundle)) {
+    while (trust_bundle && input.size &&
            (input.size < 5 || memcmp(input.data, "-----", 5) != 0)) {
       while (input.size && *input.data != '\n') {
         if (*input.data == '\0')
@@ -530,13 +531,19 @@ static STACK_OF(X509) *
       }
       input = skip_pem_space(input, true);
     }
-    if (input.size < sizeof(begin) - 1 ||
-        memcmp(input.data, begin, sizeof(begin) - 1) != 0)
+    bool is_cert = input.size >= sizeof(begin_cert) - 1 &&
+                   memcmp(input.data, begin_cert, sizeof(begin_cert) - 1) == 0;
+    bool is_trusted =
+        trust_bundle && input.size >= sizeof(begin_trusted) - 1 &&
+        memcmp(input.data, begin_trusted, sizeof(begin_trusted) - 1) == 0;
+    if (!is_cert && !is_trusted)
       goto Fail;
     BIO *bio = BIO_new_mem_buf(input.data, (int)input.size);
     if (!bio)
       goto Fail;
-    X509 *cert = PEM_read_bio_X509(bio, NULL, reject_password, NULL);
+    X509 *cert = trust_bundle
+                     ? PEM_read_bio_X509_AUX(bio, NULL, reject_password, NULL)
+                     : PEM_read_bio_X509(bio, NULL, reject_password, NULL);
     size_t remaining = BIO_ctrl_pending(bio);
     BIO_free(bio);
     if (!cert || !sk_X509_push(certs, cert)) {
