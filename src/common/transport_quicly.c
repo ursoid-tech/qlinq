@@ -2296,7 +2296,9 @@ static bool subscribe_connection(transport_conn_t *conn,
     if (transport_subscriptions_count(&conn->receive_subscriptions) >=
         conn->negotiated_limits.max_subscriptions_per_connection)
       return false;
-    if (track_id->name[0] == '\0') {
+    if (track_id->name[0] == '\0' &&
+        !conn->receive_subscriptions.retired_alias[(uint8_t)track_id->type] &&
+        !conn->receive_subscriptions.states[(uint8_t)track_id->type]) {
       alias = (uint8_t)track_id->type;
     } else {
       int next_alias = transport_subscriptions_allocate_alias(

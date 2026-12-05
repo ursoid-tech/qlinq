@@ -93,6 +93,8 @@ struct qlinq_bridge {
   bridge_reorder_slot_t *reorder;
   bool reorder_initialized;
   bool reorder_awaiting_baseline;
+  bool reorder_startup;
+  int64_t reorder_startup_at_ms;
   uint64_t reorder_group_id;
   uint64_t reorder_next_object_id;
   size_t reorder_bytes;
@@ -103,6 +105,7 @@ struct qlinq_bridge {
   bool upstream_end_settled;
   bool downstream_finish_sent;
   bool completed;
+  bool shutting_down;
   bool service_pending;
   transport_conn_t *upstream_end_conn;
   uint64_t upstream_end_group_id;
@@ -291,6 +294,8 @@ static void clear_reorder(qlinq_bridge_t *bridge) {
   bridge->reorder_active_count = 0;
   bridge->reorder_initialized = false;
   bridge->reorder_awaiting_baseline = false;
+  bridge->reorder_startup = false;
+  bridge->reorder_startup_at_ms = 0;
   bridge->reorder_group_id = 0;
   bridge->reorder_next_object_id = 0;
 }
@@ -457,7 +462,7 @@ static bool unpack_and_enqueue(qlinq_bridge_t *bridge, uint64_t group_id,
 }
 
 static bool drain_reorder(qlinq_bridge_t *bridge) {
-  if (bridge->reorder_awaiting_baseline)
+  if (bridge->reorder_awaiting_baseline || bridge->reorder_startup)
     return true;
   while (bridge->reorder_initialized) {
     size_t slot =
@@ -610,6 +615,12 @@ static int64_t fixedrate_reorder_deadline_ms(const qlinq_bridge_t *bridge) {
       bridge->upstream_checkpoint_recovery || !bridge->reorder_initialized ||
       bridge->reorder_active_count == 0)
     return INT64_MAX;
+  int64_t timeout = fixedrate_gap_timeout_ms(bridge);
+  if (bridge->reorder_startup) {
+    return bridge->reorder_startup_at_ms > INT64_MAX - timeout
+               ? INT64_MAX
+               : bridge->reorder_startup_at_ms + timeout;
+  }
   size_t head_idx =
       (size_t)(bridge->reorder_next_object_id % BRIDGE_REORDER_OBJECTS);
   const bridge_reorder_slot_t *head = &bridge->reorder[head_idx];
@@ -621,10 +632,40 @@ static int64_t fixedrate_reorder_deadline_ms(const qlinq_bridge_t *bridge) {
   const bridge_reorder_slot_t *next = earliest_pending_reorder_slot(bridge);
   if (!next)
     return INT64_MAX;
-  int64_t timeout = fixedrate_gap_timeout_ms(bridge);
   return next->received_at_ms > INT64_MAX - timeout
              ? INT64_MAX
              : next->received_at_ms + timeout;
+}
+
+static uint64_t earliest_observed_reorder_id(const qlinq_bridge_t *bridge,
+                                             bool include_assemblers) {
+  uint64_t best = UINT64_MAX;
+  for (size_t i = 0; i < BRIDGE_REORDER_OBJECTS; i++) {
+    const bridge_reorder_slot_t *slot = &bridge->reorder[i];
+    if (slot->active && slot->object_id >= bridge->reorder_next_object_id &&
+        slot->object_id < best)
+      best = slot->object_id;
+  }
+  if (include_assemblers) {
+    transport_conn_t *conn = active_upstream_conn(bridge);
+    const track_subscription_t *sub =
+        conn ? transport_subscriptions_find_const(&conn->receive_subscriptions,
+                                                  &bridge->upstream_track)
+             : NULL;
+    if (sub) {
+      for (size_t i = transport_next_assembler(conn, 0);
+           i < bridge->upstream->limits.max_assemblers_per_connection;
+           i = transport_next_assembler(conn, i + 1U)) {
+        const frame_assembler_t *a = &conn->assemblers[i];
+        if (a->total_symbols != 0 && a->track_id == sub->alias &&
+            a->group_id == bridge->reorder_group_id &&
+            a->object_id >= bridge->reorder_next_object_id &&
+            a->object_id < best)
+          best = a->object_id;
+      }
+    }
+  }
+  return best;
 }
 
 static bool advance_fixedrate_reorder(qlinq_bridge_t *bridge, int64_t now_ms,
@@ -632,6 +673,21 @@ static bool advance_fixedrate_reorder(qlinq_bridge_t *bridge, int64_t now_ms,
   if (!bridge->ordered_fec_data || !bridge->upstream_grouped_data ||
       bridge->upstream_checkpoint_recovery || !bridge->reorder_initialized)
     return true;
+
+  if (bridge->reorder_startup) {
+    if (!force_step && now_ms - bridge->reorder_startup_at_ms <
+                           fixedrate_gap_timeout_ms(bridge))
+      return true;
+    uint64_t prev_next = bridge->reorder_next_object_id;
+    uint64_t first_id = earliest_observed_reorder_id(bridge, !force_step);
+    bridge->reorder_startup = false;
+    if (first_id != UINT64_MAX)
+      bridge->reorder_next_object_id = first_id;
+    if (!drain_reorder(bridge))
+      return false;
+    if (force_step && bridge->reorder_next_object_id > prev_next)
+      return true;
+  }
 
   while (bridge->reorder_active_count != 0) {
     if (!drain_reorder(bridge))
@@ -672,13 +728,22 @@ static bool advance_fixedrate_reorder(qlinq_bridge_t *bridge, int64_t now_ms,
   return true;
 }
 
-static uint64_t initial_fixedrate_object_id(const qlinq_bridge_t *bridge,
-                                            transport_conn_t *conn,
-                                            uint64_t group_id,
-                                            uint64_t object_id) {
-  if (object_id < 8U)
-    return 0;
-  uint64_t min_id = object_id;
+static void init_fixedrate_reorder_group(qlinq_bridge_t *bridge,
+                                         transport_conn_t *conn,
+                                         uint64_t group_id, uint64_t object_id,
+                                         int64_t now_ms) {
+  bridge->reorder_initialized = true;
+  bridge->reorder_awaiting_baseline = false;
+  bridge->reorder_group_id = group_id;
+  if (object_id == 0) {
+    bridge->reorder_next_object_id = 0;
+    bridge->reorder_startup = false;
+    bridge->reorder_startup_at_ms = 0;
+    return;
+  }
+
+  uint64_t span = BRIDGE_REORDER_OBJECTS / 2U;
+  uint64_t floor_id = object_id > span ? object_id - span : 0;
   const track_subscription_t *sub =
       conn ? transport_subscriptions_find_const(&conn->receive_subscriptions,
                                                 &bridge->upstream_track)
@@ -689,14 +754,23 @@ static uint64_t initial_fixedrate_object_id(const qlinq_bridge_t *bridge,
          i = transport_next_assembler(conn, i + 1U)) {
       const frame_assembler_t *a = &conn->assemblers[i];
       if (a->total_symbols != 0 && a->track_id == sub->alias &&
-          a->group_id == group_id && a->object_id < min_id)
-        min_id = a->object_id;
+          a->group_id == group_id && a->object_id < floor_id &&
+          object_id - a->object_id < BRIDGE_REORDER_OBJECTS)
+        floor_id = a->object_id;
     }
   }
-  return min_id;
+  bridge->reorder_next_object_id = floor_id;
+  bridge->reorder_startup = true;
+  bridge->reorder_startup_at_ms = now_ms;
 }
 
 static bool flush_reorder_group(qlinq_bridge_t *bridge) {
+  if (bridge->reorder_startup) {
+    uint64_t first_id = earliest_observed_reorder_id(bridge, false);
+    bridge->reorder_startup = false;
+    if (first_id != UINT64_MAX)
+      bridge->reorder_next_object_id = first_id;
+  }
   while (bridge->reorder_active_count != 0) {
     if (!drain_reorder(bridge))
       return false;
@@ -731,37 +805,45 @@ static bool receive_upstream_object(qlinq_bridge_t *bridge,
   if (!sync_reorder_baseline(bridge))
     return false;
 
+  int64_t now_ms = transport_now_ms(bridge->upstream);
   if (!bridge->reorder_initialized) {
-    bridge->reorder_initialized = true;
-    bridge->reorder_group_id = ev->object.group_id;
     if (!bridge->upstream_checkpoint_recovery) {
-      bridge->reorder_next_object_id = initial_fixedrate_object_id(
-          bridge, ev->conn, ev->object.group_id, ev->object.object_id);
-    } else if (ev->object.object_id >= BRIDGE_REORDER_OBJECTS) {
-      /* hold high-numbered arrivals until in-flight baseline frame lands */
-      bridge->reorder_next_object_id =
-          ev->object.object_id - QLINQ_RECOVERY_WINDOW_OBJECTS;
-      bridge->reorder_awaiting_baseline = true;
+      init_fixedrate_reorder_group(bridge, ev->conn, ev->object.group_id,
+                                   ev->object.object_id, now_ms);
     } else {
-      bridge->reorder_next_object_id = 0;
+      bridge->reorder_initialized = true;
+      bridge->reorder_group_id = ev->object.group_id;
+      if (ev->object.object_id >= BRIDGE_REORDER_OBJECTS) {
+        /* hold high-numbered arrivals until in-flight baseline frame lands */
+        bridge->reorder_next_object_id =
+            ev->object.object_id - QLINQ_RECOVERY_WINDOW_OBJECTS;
+        bridge->reorder_awaiting_baseline = true;
+      } else {
+        bridge->reorder_next_object_id = 0;
+      }
     }
   }
   if (ev->object.group_id > bridge->reorder_group_id) {
     if (!flush_reorder_group(bridge))
       return false;
-    bridge->reorder_initialized = true;
-    bridge->reorder_group_id = ev->object.group_id;
-    bridge->reorder_next_object_id =
-        bridge->upstream_checkpoint_recovery
-            ? 0
-            : initial_fixedrate_object_id(bridge, ev->conn, ev->object.group_id,
-                                          ev->object.object_id);
+    if (!bridge->upstream_checkpoint_recovery) {
+      init_fixedrate_reorder_group(bridge, ev->conn, ev->object.group_id,
+                                   ev->object.object_id, now_ms);
+    } else {
+      bridge->reorder_initialized = true;
+      bridge->reorder_group_id = ev->object.group_id;
+      bridge->reorder_next_object_id = 0;
+    }
   } else if (ev->object.group_id < bridge->reorder_group_id ||
              ev->object.object_id < bridge->reorder_next_object_id) {
     return true;
   }
 
-  int64_t now_ms = transport_now_ms(bridge->upstream);
+  if (bridge->reorder_startup && ev->object.object_id == 0) {
+    bridge->reorder_startup = false;
+    bridge->reorder_next_object_id = 0;
+  }
+
   while (!bridge->upstream_checkpoint_recovery &&
          bridge->reorder_active_count != 0 &&
          (ev->object.object_id - bridge->reorder_next_object_id >=
@@ -769,6 +851,30 @@ static bool receive_upstream_object(qlinq_bridge_t *bridge,
           ev->object.size > BRIDGE_REORDER_MAX_BYTES - bridge->reorder_bytes)) {
     if (!advance_fixedrate_reorder(bridge, now_ms, true))
       return false;
+  }
+
+  if (!bridge->upstream_checkpoint_recovery &&
+      bridge->reorder_active_count == 0 &&
+      ev->object.object_id - bridge->reorder_next_object_id >=
+          BRIDGE_REORDER_OBJECTS) {
+    /* slide an empty reorder window forward across a long fixed-rate outage */
+    uint64_t min_keep = ev->object.object_id - (BRIDGE_REORDER_OBJECTS - 1U);
+    uint64_t already_retired = 0;
+    for (size_t i = 0; i < BRIDGE_REORDER_OBJECTS; i++) {
+      bridge_reorder_slot_t *s = &bridge->reorder[i];
+      if (s->active && s->object_id < min_keep) {
+        if (s->retired && s->object_id >= bridge->reorder_next_object_id)
+          already_retired++;
+        free(s->data);
+        memset(s, 0, sizeof(*s));
+      }
+    }
+    if (!bridge->reorder_startup && min_keep > bridge->reorder_next_object_id) {
+      uint64_t skipped = min_keep - bridge->reorder_next_object_id;
+      if (skipped > already_retired)
+        bridge->upstream_objects_lost += skipped - already_retired;
+    }
+    bridge->reorder_next_object_id = min_keep;
   }
 
   uint64_t distance = ev->object.object_id - bridge->reorder_next_object_id;
@@ -781,6 +887,14 @@ static bool receive_upstream_object(qlinq_bridge_t *bridge,
 
   size_t slot = (size_t)(ev->object.object_id % BRIDGE_REORDER_OBJECTS);
   bridge_reorder_slot_t *entry = &bridge->reorder[slot];
+  if (entry->active && entry->object_id < bridge->reorder_next_object_id) {
+    if (!entry->retired) {
+      bridge->reorder_bytes -= entry->size;
+      bridge->reorder_active_count--;
+    }
+    free(entry->data);
+    memset(entry, 0, sizeof(*entry));
+  }
   if (entry->active)
     return entry->object_id == ev->object.object_id;
 
@@ -811,13 +925,51 @@ static void handle_upstream_object_lost(qlinq_bridge_t *bridge,
   if (!ev->loss_terminal)
     return;
   bridge->upstream_objects_lost++;
+  if (!bridge->ordered_fec_data || !bridge->upstream_grouped_data)
+    return;
   if (!sync_reorder_baseline(bridge))
     return;
-  if (!bridge->ordered_fec_data || !bridge->upstream_grouped_data ||
-      !bridge->reorder_initialized ||
-      ev->object.group_id != bridge->reorder_group_id ||
+
+  int64_t now_ms = transport_now_ms(bridge->upstream);
+  if (!bridge->reorder_initialized) {
+    if (!bridge->upstream_checkpoint_recovery) {
+      init_fixedrate_reorder_group(bridge, ev->conn, ev->object.group_id,
+                                   ev->object.object_id, now_ms);
+    } else {
+      bridge->reorder_initialized = true;
+      bridge->reorder_group_id = ev->object.group_id;
+      if (ev->object.object_id >= BRIDGE_REORDER_OBJECTS) {
+        bridge->reorder_next_object_id =
+            ev->object.object_id - QLINQ_RECOVERY_WINDOW_OBJECTS;
+        bridge->reorder_awaiting_baseline = true;
+      } else {
+        bridge->reorder_next_object_id = 0;
+      }
+    }
+  } else if (ev->object.group_id > bridge->reorder_group_id) {
+    if (!flush_reorder_group(bridge)) {
+      if (!bridge->failed)
+        fail_upstream_resource_limit(bridge, ev->conn);
+      return;
+    }
+    if (!bridge->upstream_checkpoint_recovery) {
+      init_fixedrate_reorder_group(bridge, ev->conn, ev->object.group_id,
+                                   ev->object.object_id, now_ms);
+    } else {
+      bridge->reorder_initialized = true;
+      bridge->reorder_group_id = ev->object.group_id;
+      bridge->reorder_next_object_id = 0;
+    }
+  }
+
+  if (ev->object.group_id != bridge->reorder_group_id ||
       ev->object.object_id < bridge->reorder_next_object_id)
     return;
+
+  if (bridge->reorder_startup && ev->object.object_id == 0) {
+    bridge->reorder_startup = false;
+    bridge->reorder_next_object_id = 0;
+  }
 
   uint64_t distance = ev->object.object_id - bridge->reorder_next_object_id;
   if (distance >= BRIDGE_REORDER_OBJECTS)
@@ -825,8 +977,17 @@ static void handle_upstream_object_lost(qlinq_bridge_t *bridge,
 
   size_t slot = (size_t)(ev->object.object_id % BRIDGE_REORDER_OBJECTS);
   bridge_reorder_slot_t *entry = &bridge->reorder[slot];
+  if (entry->active && entry->object_id < bridge->reorder_next_object_id) {
+    if (!entry->retired) {
+      bridge->reorder_bytes -= entry->size;
+      bridge->reorder_active_count--;
+    }
+    free(entry->data);
+    memset(entry, 0, sizeof(*entry));
+  }
   if (!entry->active) {
     entry->object_id = ev->object.object_id;
+    entry->received_at_ms = now_ms;
     entry->active = true;
     entry->retired = true;
   }
@@ -851,7 +1012,8 @@ static void maybe_latch_upstream_end(qlinq_bridge_t *bridge) {
 }
 
 static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
-  if (!bridge->upstream || !bridge->downstream || bridge->completed)
+  if (!bridge->upstream || !bridge->downstream || bridge->completed ||
+      bridge->shutting_down)
     return;
 
   transport_conn_t *conn = active_upstream_conn(bridge);
@@ -865,8 +1027,25 @@ static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
 
   bool conn_subscribed = transport_subscriptions_contains(
       &conn->receive_subscriptions, &bridge->upstream_track);
+  bool settling_end = bridge->propagate_track_end &&
+                      bridge->upstream_end_received &&
+                      !bridge->upstream_end_settled;
+  bool finished_one_shot =
+      bridge->propagate_track_end && bridge->upstream_end_settled;
 
   if (bridge->eager_subscribe) {
+    if (finished_one_shot) {
+      if (conn_subscribed &&
+          transport_unsubscribe(bridge->upstream, bridge->upstream_track)) {
+        bridge->upstream_subscribed = false;
+        bridge->upstream_unsubscriptions++;
+        clear_reorder(bridge);
+        bridge->service_pending = true;
+      } else if (!conn_subscribed) {
+        bridge->upstream_subscribed = false;
+      }
+      return;
+    }
     if (!conn_subscribed) {
       clear_reorder(bridge);
       if (transport_subscribe_conn(bridge->upstream, conn,
@@ -884,11 +1063,6 @@ static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
   }
 
   size_t subs = downstream_subscriber_count(bridge);
-  bool settling_end = bridge->propagate_track_end &&
-                      bridge->upstream_end_received &&
-                      !bridge->upstream_end_settled;
-  bool finished_one_shot =
-      bridge->propagate_track_end && bridge->upstream_end_settled;
 
   if (!conn_subscribed && !finished_one_shot &&
       subs >= bridge->subscriber_threshold) {
@@ -921,10 +1095,23 @@ static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
   }
 }
 
+static bool ignored_after_one_shot_end(const qlinq_bridge_t *bridge,
+                                       uint64_t group_id, uint64_t object_id) {
+  if (!bridge->propagate_track_end)
+    return false;
+  if (bridge->upstream_end_settled)
+    return true;
+  if (!bridge->upstream_end_received)
+    return false;
+  return group_id > bridge->upstream_end_group_id ||
+         (group_id == bridge->upstream_end_group_id &&
+          object_id > bridge->upstream_end_object_id);
+}
+
 static void on_transport_event(void *user_data, const transport_event_t *ev) {
   bridge_leg_ctx_t *leg = user_data;
   qlinq_bridge_t *bridge = leg ? leg->bridge : NULL;
-  if (!bridge)
+  if (!bridge || bridge->shutting_down)
     return;
 
   switch (ev->type) {
@@ -977,6 +1164,9 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
   case TRANSPORT_EVENT_OBJECT:
     if (leg->is_upstream &&
         transport_track_id_equal(&ev->track_id, &bridge->upstream_track)) {
+      if (ignored_after_one_shot_end(bridge, ev->object.group_id,
+                                     ev->object.object_id))
+        break;
       if (!receive_upstream_object(bridge, ev)) {
         if (!bridge->failed)
           fail_upstream_resource_limit(bridge, ev->conn);
@@ -988,6 +1178,9 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
   case TRANSPORT_EVENT_OBJECT_LOST:
     if (leg->is_upstream &&
         transport_track_id_equal(&ev->track_id, &bridge->upstream_track)) {
+      if (ignored_after_one_shot_end(bridge, ev->object.group_id,
+                                     ev->object.object_id))
+        break;
       handle_upstream_object_lost(bridge, ev);
       if (!bridge->failed)
         maybe_latch_upstream_end(bridge);
@@ -996,6 +1189,9 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
   case TRANSPORT_EVENT_TRACK_END:
     if (leg->is_upstream &&
         transport_track_id_equal(&ev->track_id, &bridge->upstream_track)) {
+      if (bridge->propagate_track_end &&
+          (bridge->upstream_end_received || bridge->upstream_end_settled))
+        break;
       bridge->track_ends_received++;
       bridge->upstream_end_received = true;
       bridge->upstream_end_conn = ev->conn;
@@ -1274,6 +1470,9 @@ static void maybe_complete_downstream(qlinq_bridge_t *bridge) {
       bridge->downstream, &bridge->downstream_track);
   bool ok = true;
   if (profile.checkpoint_recovery) {
+    if (end_settled && !limit_reached && bridge->records_forwarded == 0 &&
+        downstream_subscriber_count(bridge) == 0)
+      return;
     ok = transport_finish_track(bridge->downstream, bridge->downstream_track);
     if (ok)
       bridge->track_ends_forwarded++;
@@ -1386,19 +1585,21 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
     return QLINQ_STATUS_INVALID;
   if (!bridge->upstream || !bridge->downstream)
     return QLINQ_STATUS_STATE;
-  if (bridge->failed)
+  if (bridge->failed && !bridge->shutting_down)
     return bridge->failure_status;
 
-  reconcile_subscriptions(bridge);
-  (void)sync_reorder_baseline(bridge);
-  if (!advance_fixedrate_reorder(bridge, transport_now_ms(bridge->upstream),
-                                 false) &&
-      !bridge->failed)
-    fail_upstream_resource_limit(bridge, NULL);
-  drain_forwarding_queue(bridge);
-  maybe_complete_downstream(bridge);
-  if (bridge->failed)
-    return bridge->failure_status;
+  if (!bridge->shutting_down) {
+    reconcile_subscriptions(bridge);
+    (void)sync_reorder_baseline(bridge);
+    if (!advance_fixedrate_reorder(bridge, transport_now_ms(bridge->upstream),
+                                   false) &&
+        !bridge->failed)
+      fail_upstream_resource_limit(bridge, NULL);
+    drain_forwarding_queue(bridge);
+    maybe_complete_downstream(bridge);
+    if (bridge->failed)
+      return bridge->failure_status;
+  }
 
   struct pollfd fds[2U * TRANSPORT_MAX_POLL_FDS];
   size_t up_count =
@@ -1409,7 +1610,7 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
 
   int wait_ms = timeout_ms;
   if (bridge->service_pending ||
-      (bridge->queued_records != 0 &&
+      (!bridge->shutting_down && bridge->queued_records != 0 &&
        downstream_subscriber_count(bridge) != 0 &&
        transport_is_track_ready(bridge->downstream,
                                 &bridge->downstream_track))) {
@@ -1418,9 +1619,11 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
 
   int64_t now_up = transport_now_ms(bridge->upstream);
   int64_t dl_up = transport_get_first_timeout(bridge->upstream);
-  int64_t dl_gap = fixedrate_reorder_deadline_ms(bridge);
-  if (dl_gap < dl_up)
-    dl_up = dl_gap;
+  if (!bridge->shutting_down) {
+    int64_t dl_gap = fixedrate_reorder_deadline_ms(bridge);
+    if (dl_gap < dl_up)
+      dl_up = dl_gap;
+  }
   if (dl_up >= 0 && dl_up != INT64_MAX) {
     int64_t rem = dl_up <= now_up ? 0 : dl_up - now_up;
     int t_wait = rem > INT_MAX ? INT_MAX : (int)rem;
@@ -1448,14 +1651,16 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
   transport_tick_ready(bridge->upstream, fds, up_count);
   transport_tick_ready(bridge->downstream, fds + up_count, down_count);
 
-  (void)sync_reorder_baseline(bridge);
-  if (!advance_fixedrate_reorder(bridge, transport_now_ms(bridge->upstream),
-                                 false) &&
-      !bridge->failed)
-    fail_upstream_resource_limit(bridge, NULL);
-  reconcile_subscriptions(bridge);
-  drain_forwarding_queue(bridge);
-  maybe_complete_downstream(bridge);
+  if (!bridge->shutting_down) {
+    (void)sync_reorder_baseline(bridge);
+    if (!advance_fixedrate_reorder(bridge, transport_now_ms(bridge->upstream),
+                                   false) &&
+        !bridge->failed)
+      fail_upstream_resource_limit(bridge, NULL);
+    reconcile_subscriptions(bridge);
+    drain_forwarding_queue(bridge);
+    maybe_complete_downstream(bridge);
+  }
 
   if (bridge->service_pending) {
     transport_tick(bridge->upstream);
@@ -1463,7 +1668,8 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
     bridge->service_pending = false;
   }
 
-  return bridge->failed ? bridge->failure_status : QLINQ_STATUS_OK;
+  return (bridge->failed && !bridge->shutting_down) ? bridge->failure_status
+                                                    : QLINQ_STATUS_OK;
 }
 
 qlinq_status_t qlinq_bridge_flush(qlinq_bridge_t *bridge) {
@@ -1501,6 +1707,7 @@ qlinq_status_t qlinq_bridge_shutdown(qlinq_bridge_t *bridge,
                                      const char *reason) {
   if (!bridge_access(bridge) || !bridge->upstream || !bridge->downstream)
     return QLINQ_STATUS_STATE;
+  bridge->shutting_down = true;
   transport_shutdown(bridge->upstream, reason);
   transport_shutdown(bridge->downstream, reason);
   transport_tick(bridge->upstream);

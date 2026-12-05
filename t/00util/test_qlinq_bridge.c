@@ -1,6 +1,9 @@
 #include "qlinq_bridge.h"
 
 #include "transport.h"
+#include "transport_internal.h"
+#include "transport_recovery.h"
+#include "transport_stream.h"
 #include "transport_wire.h"
 #include <arpa/inet.h>
 #include <assert.h>
@@ -1609,6 +1612,16 @@ static void test_fifo_overflow_surfaces_loss(void) {
   assert(bstats.records_received == 3);
   assert(bstats.records_dropped >= 1);
 
+  /* before shutdown, service continues surfacing the fatal error */
+  assert(qlinq_bridge_service(bridge, 0) == QLINQ_STATUS_RESOURCE_LIMIT);
+  /* after shutdown, embedded callers can service transports to drain */
+  assert(qlinq_bridge_shutdown(bridge, "fifo error") == QLINQ_STATUS_OK);
+  for (int i = 0; i < 400 && !qlinq_bridge_is_drained(bridge); i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 5) == QLINQ_STATUS_OK);
+  }
+  assert(qlinq_bridge_is_drained(bridge));
+
   qlinq_bridge_close(bridge);
   transport_destroy(src_state.tp);
 }
@@ -1924,6 +1937,632 @@ static void test_partial_downstream_publication(void) {
   qlinq_context_destroy(ctx);
 }
 
+/* test empty one-shot observable TRACK_END and first-end boundary fencing */
+static void test_one_shot_fencing_and_empty_end(void) {
+  /* part 1: empty eager one-shot publication waits for subscriber + sends end
+   */
+  lossy_src_t src_state = {0};
+  transport_config_t src_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .port = 19890,
+                                .cert_file = "t/assets/server.crt",
+                                .key_file = "t/assets/server.key",
+                                .allow_insecure_peer = true,
+                                .callback = on_lossy_src,
+                                .user_data = &src_state};
+  src_state.tp = transport_create(&src_cfg);
+  assert(src_state.tp != NULL);
+
+  qlinq_bridge_config_t bcfg = {
+      .eager_subscribe = true,
+      .min_downstream_subscribers = 1,
+      .ordered_fec_data = true,
+      .propagate_track_end = true,
+      .upstream = {.listen = false,
+                   .endpoint = {.bind_addresses = {"127.0.0.1"},
+                                .bind_address_count = 1,
+                                .remote_addresses = {"127.0.0.1"},
+                                .remote_address_count = 1,
+                                .port = 19890,
+                                .security = {.shared_secret = "loss-test",
+                                             .shared_secret_size = 9,
+                                             .allow_insecure_peer = true}},
+                   .stream = {.content_type = QLINQ_CONTENT_DATA,
+                              .delivery = QLINQ_DELIVERY_RATELESS,
+                              .name = "loss/feed"}},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19891,
+                       .security = {.shared_secret = "loss-test",
+                                    .shared_secret_size = 9,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = {.content_type = QLINQ_CONTENT_DATA,
+                     .delivery = QLINQ_DELIVERY_RATELESS,
+                     .name = "loss/feed"}}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  for (int i = 0; i < 300 && src_state.subscribers == 0; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+  }
+  assert(src_state.subscribers == 1);
+
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "loss/feed"};
+  assert(transport_finish_track(src_state.tp, track));
+
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 200; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.track_ends_received == 1 && !bstats.upstream_subscribed)
+      break;
+  }
+  assert(bstats.track_ends_received == 1);
+  assert(!bstats.completed);
+
+  /* disconnect upstream before downstream attaches, then publish a second run
+   */
+  transport_destroy(src_state.tp);
+  src_state = (lossy_src_t){0};
+  src_state.tp = transport_create(&src_cfg);
+  assert(src_state.tp != NULL);
+  for (int i = 0; i < 60; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+  }
+  /* finished eager one-shot bridge must not subscribe to a second publication
+   */
+  assert(src_state.subscribers == 0);
+
+  raw_rx_t rx_state = {0};
+  transport_config_t rx_cfg = {.bind_hosts = {"127.0.0.1"},
+                               .num_bind_hosts = 1,
+                               .remote_hosts = {"127.0.0.1"},
+                               .num_remote_hosts = 1,
+                               .port = 19891,
+                               .allow_insecure_peer = true,
+                               .callback = on_raw_rx,
+                               .user_data = &rx_state};
+  rx_state.tp = transport_create(&rx_cfg);
+  assert(rx_state.tp != NULL);
+
+  for (int i = 0; i < 300; i++) {
+    transport_tick(rx_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.completed && rx_state.track_ends == 1)
+      break;
+  }
+  assert(bstats.completed);
+  assert(bstats.records_forwarded == 0);
+  assert(bstats.track_ends_forwarded == 1);
+  assert(rx_state.records == 0 && rx_state.track_ends == 1);
+
+  transport_destroy(rx_state.tp);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src_state.tp);
+
+  /* part 2: fence extra objects and second TRACK_END beyond first TRACK_END */
+  src_state = (lossy_src_t){0};
+  src_cfg.port = 19892;
+  src_state.tp = transport_create(&src_cfg);
+  assert(src_state.tp != NULL);
+  bcfg.upstream.endpoint.port = 19892;
+  bcfg.downstream.endpoint.port = 19893;
+  bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  for (int i = 0; i < 300 && src_state.subscribers == 0; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+  }
+  assert(src_state.subscribers == 1);
+
+  uint8_t first_rec[32] = {0xaa};
+  moq_object_t first_obj = {.track_id = track,
+                            .object_id = 0,
+                            .data = first_rec,
+                            .size = sizeof(first_rec)};
+  assert(transport_publish_ex(src_state.tp, &first_obj) !=
+         TRANSPORT_PUBLISH_ERROR);
+  assert(transport_finish_track(src_state.tp, track));
+
+  /* inject a rogue post-end object_id=1 and second TRACK_END from publisher */
+  uint8_t extra_rec[32] = {0xbb};
+  moq_object_t extra_obj = {.track_id = track,
+                            .object_id = 1,
+                            .data = extra_rec,
+                            .size = sizeof(extra_rec)};
+  (void)transport_publish_ex(src_state.tp, &extra_obj);
+  (void)transport_finish_track(src_state.tp, track);
+
+  for (int i = 0; i < 200; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.track_ends_received >= 1 && bstats.records_received >= 1)
+      break;
+  }
+  assert(bstats.records_received == 1);
+  assert(bstats.track_ends_received == 1);
+
+  rx_state = (raw_rx_t){0};
+  rx_cfg.port = 19893;
+  rx_state.tp = transport_create(&rx_cfg);
+  assert(rx_state.tp != NULL);
+  for (int i = 0; i < 300; i++) {
+    transport_tick(rx_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.completed && rx_state.track_ends == 1)
+      break;
+  }
+  assert(bstats.completed);
+  assert(rx_state.records == 1 && rx_state.bytes == sizeof(first_rec));
+  assert(memcmp(rx_state.buf, first_rec, sizeof(first_rec)) == 0);
+
+  transport_destroy(rx_state.tp);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src_state.tp);
+}
+
+/* test fixed-rate startup reordering, recoverable eviction, and outage slide */
+static void test_fixedrate_startup_eviction_and_outage(void) {
+  lossy_src_t src_state = {0};
+  transport_config_t src_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .port = 19894,
+                                .cert_file = "t/assets/server.crt",
+                                .key_file = "t/assets/server.key",
+                                .allow_insecure_peer = true,
+                                .callback = on_lossy_src,
+                                .user_data = &src_state};
+  src_state.tp = transport_create(&src_cfg);
+  assert(src_state.tp != NULL);
+
+  qlinq_bridge_config_t bcfg = {
+      .eager_subscribe = true,
+      .ordered_fec_data = true,
+      .upstream =
+          {.listen = false,
+           .endpoint = {.bind_addresses = {"127.0.0.1"},
+                        .bind_address_count = 1,
+                        .remote_addresses = {"127.0.0.1"},
+                        .remote_address_count = 1,
+                        .port = 19894,
+                        .receive_object_timeout_ms = 20,
+                        .limits = {.max_active_receive_objects_per_peer = 1},
+                        .security = {.shared_secret = "loss-test",
+                                     .shared_secret_size = 9,
+                                     .allow_insecure_peer = true}},
+           .stream = {.content_type = QLINQ_CONTENT_DATA,
+                      .delivery = QLINQ_DELIVERY_FIXEDRATE,
+                      .name = "loss/feed"}},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19895,
+                       .security = {.shared_secret = "loss-test",
+                                    .shared_secret_size = 9,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = {.content_type = QLINQ_CONTENT_DATA,
+                     .delivery = QLINQ_DELIVERY_RELIABLE,
+                     .name = "loss/feed"}}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx != NULL);
+  qlinq_endpoint_config_t rx_ep_cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .remote_addresses = {"127.0.0.1"},
+      .remote_address_count = 1,
+      .port = 19895,
+      .security = {.shared_secret = "loss-test",
+                   .shared_secret_size = 9,
+                   .allow_insecure_peer = true}};
+  qlinq_endpoint_t *rx_ep = qlinq_connect(ctx, &rx_ep_cfg);
+  assert(rx_ep != NULL);
+  qlinq_stream_config_t st_cfg = {.content_type = QLINQ_CONTENT_DATA,
+                                  .delivery = QLINQ_DELIVERY_RELIABLE,
+                                  .name = "loss/feed"};
+  qlinq_stream_t *sub = qlinq_subscribe(rx_ep, &st_cfg);
+  assert(sub != NULL);
+
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 300; i++) {
+    transport_tick(src_state.tp);
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (src_state.subscribers == 1 && bstats.downstream_subscribers == 1)
+      break;
+  }
+  assert(src_state.subscribers == 1 && bstats.downstream_subscribers == 1);
+
+  /* inject out-of-order mid-stream join datagrams (101 before 100), then LRU
+   * assembler eviction on 102 vs 103 with recovery, then 5000-object outage */
+  transport_conn_t *sconn = transport_connection_at(src_state.tp, 0);
+  assert(sconn != NULL);
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "loss/feed"};
+  uint8_t alias = 0;
+  assert(transport_subscriptions_find_alias(&sconn->send_subscriptions, &track,
+                                            &alias) == 0);
+
+  /* helper macro-free loop to send single-symbol grouped records 101 then 100
+   */
+  uint64_t startup_ids[2] = {101, 100};
+  for (size_t k = 0; k < 2; k++) {
+    uint8_t grp[6] = {0, 4, (uint8_t)(0x10U + startup_ids[k]), 1, 2, 3};
+    uint8_t pkt[QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(grp)];
+    qlinq_wire_fec_header_t hdr = {.alias = alias,
+                                   .group_id = 0,
+                                   .object_id = startup_ids[k],
+                                   .symbol_index = 0,
+                                   .total_symbols = 1,
+                                   .data_symbols = 1,
+                                   .symbol_size = sizeof(grp),
+                                   .original_size = sizeof(grp)};
+    assert(qlinq_wire_encode_fec_header(pkt, sizeof(pkt), &hdr) ==
+           QLINQ_WIRE_OK);
+    memcpy(pkt + QLINQ_WIRE_FEC_HEADER_SIZE, grp, sizeof(grp));
+    assert(
+        transport_queue_datagram(sconn, 0, ptls_iovec_init(pkt, sizeof(pkt))));
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+  }
+
+  uint8_t got[64];
+  size_t off = 0, cnt = 0;
+  for (int i = 0; i < 100 && cnt < 2; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    (void)qlinq_service(ctx, 2);
+    cnt += drain_rx_records(ctx, sub, got, sizeof(got), &off);
+    usleep(1000);
+  }
+  assert(cnt == 2 && off == 8);
+  /* 100 must be delivered before 101 with zero false pre-join loss */
+  assert(got[0] == (uint8_t)(0x10U + 100U));
+  assert(got[4] == (uint8_t)(0x10U + 101U));
+  assert(qlinq_bridge_get_stats(bridge, &bstats));
+  assert(bstats.upstream_objects_lost == 0);
+
+  /* now force fixed-rate LRU eviction on 2-symbol object 102 by symbol 0 of 103
+   */
+  uint8_t grp102[8] = {0, 6, 0x66, 1, 2, 3, 4, 5};
+  uint8_t grp103[8] = {0, 6, 0x67, 1, 2, 3, 4, 5};
+  const uint8_t *src_Pair[2][2] = {{grp102, grp102 + 4}, {grp103, grp103 + 4}};
+  /* send sym 0 of 102, then sym 0 of 103 (evicting 102), then sym 1 of 103,
+   * then sym 0 + sym 1 of 102 */
+  const struct {
+    size_t which;
+    uint16_t sym;
+  } seq[] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {0, 1}};
+  for (size_t s = 0; s < sizeof(seq) / sizeof(seq[0]); s++) {
+    uint8_t pkt[QLINQ_WIRE_FEC_HEADER_SIZE + 4];
+    qlinq_wire_fec_header_t hdr = {.alias = alias,
+                                   .group_id = 0,
+                                   .object_id = 102U + seq[s].which,
+                                   .symbol_index = seq[s].sym,
+                                   .total_symbols = 2,
+                                   .data_symbols = 2,
+                                   .symbol_size = 4,
+                                   .original_size = 8};
+    assert(qlinq_wire_encode_fec_header(pkt, sizeof(pkt), &hdr) ==
+           QLINQ_WIRE_OK);
+    memcpy(pkt + QLINQ_WIRE_FEC_HEADER_SIZE, src_Pair[seq[s].which][seq[s].sym],
+           4);
+    assert(
+        transport_queue_datagram(sconn, 0, ptls_iovec_init(pkt, sizeof(pkt))));
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
+  }
+
+  for (int i = 0; i < 100 && cnt < 4; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    (void)qlinq_service(ctx, 2);
+    cnt += drain_rx_records(ctx, sub, got, sizeof(got), &off);
+    usleep(1000);
+  }
+  assert(cnt == 4 && off == 20);
+  assert(got[8] == 0x66 && got[14] == 0x67);
+  assert(qlinq_bridge_get_stats(bridge, &bstats));
+  assert(bstats.upstream.fec_objects_lost >= 1);
+  assert(bstats.upstream_objects_lost == 0);
+
+  /* reorder window is now empty at next=104; jump 5000 objects to 5104 */
+  uint8_t grp5104[6] = {0, 4, 0x99, 9, 8, 7};
+  uint8_t pkt5104[QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(grp5104)];
+  qlinq_wire_fec_header_t hdr5104 = {.alias = alias,
+                                     .group_id = 0,
+                                     .object_id = 5104,
+                                     .symbol_index = 0,
+                                     .total_symbols = 1,
+                                     .data_symbols = 1,
+                                     .symbol_size = sizeof(grp5104),
+                                     .original_size = sizeof(grp5104)};
+  assert(qlinq_wire_encode_fec_header(pkt5104, sizeof(pkt5104), &hdr5104) ==
+         QLINQ_WIRE_OK);
+  memcpy(pkt5104 + QLINQ_WIRE_FEC_HEADER_SIZE, grp5104, sizeof(grp5104));
+  assert(transport_queue_datagram(sconn, 0,
+                                  ptls_iovec_init(pkt5104, sizeof(pkt5104))));
+
+  for (int i = 0; i < 100 && cnt < 5; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    (void)qlinq_service(ctx, 2);
+    cnt += drain_rx_records(ctx, sub, got, sizeof(got), &off);
+    usleep(1000);
+  }
+  assert(cnt == 5 && off == 24 && got[20] == 0x99);
+  assert(qlinq_bridge_get_stats(bridge, &bstats));
+  assert(bstats.upstream_objects_lost == 5000);
+
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src_state.tp);
+}
+
+/* test terminal retirement before first object + unnamed alias reuse safety */
+static void test_pre_first_object_retire_and_unnamed_alias(void) {
+  lossy_src_t src_state = {0};
+  transport_config_t src_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .port = 19896,
+                                .cert_file = "t/assets/server.crt",
+                                .key_file = "t/assets/server.key",
+                                .allow_insecure_peer = true,
+                                .callback = on_lossy_src,
+                                .user_data = &src_state};
+  src_state.tp = transport_create(&src_cfg);
+  assert(src_state.tp != NULL);
+
+  qlinq_bridge_config_t bcfg = {
+      .min_downstream_subscribers = 1,
+      .ordered_fec_data = true,
+      .upstream = {.listen = false,
+                   .endpoint = {.bind_addresses = {"127.0.0.1"},
+                                .bind_address_count = 1,
+                                .remote_addresses = {"127.0.0.1"},
+                                .remote_address_count = 1,
+                                .port = 19896,
+                                .security = {.shared_secret = "loss-test",
+                                             .shared_secret_size = 9,
+                                             .allow_insecure_peer = true}},
+                   .stream = {.content_type = QLINQ_CONTENT_DATA,
+                              .delivery = QLINQ_DELIVERY_RATELESS,
+                              .name = "retire/first"}},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19897,
+                       .security = {.shared_secret = "loss-test",
+                                    .shared_secret_size = 9,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = {.content_type = QLINQ_CONTENT_DATA,
+                     .delivery = QLINQ_DELIVERY_RELIABLE,
+                     .name = "retire/first"}}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx != NULL);
+  qlinq_endpoint_config_t rx_ep_cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .remote_addresses = {"127.0.0.1"},
+      .remote_address_count = 1,
+      .port = 19897,
+      .security = {.shared_secret = "loss-test",
+                   .shared_secret_size = 9,
+                   .allow_insecure_peer = true}};
+  qlinq_endpoint_t *rx_ep = qlinq_connect(ctx, &rx_ep_cfg);
+  assert(rx_ep != NULL);
+  qlinq_stream_config_t st_cfg = {.content_type = QLINQ_CONTENT_DATA,
+                                  .delivery = QLINQ_DELIVERY_RELIABLE,
+                                  .name = "retire/first"};
+  qlinq_stream_t *sub = qlinq_subscribe(rx_ep, &st_cfg);
+  assert(sub != NULL);
+
+  for (int i = 0; i < 300 && src_state.subscribers == 0; i++) {
+    transport_tick(src_state.tp);
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+  }
+  assert(src_state.subscribers == 1);
+
+  transport_conn_t *sconn = transport_connection_at(src_state.tp, 0);
+  assert(sconn != NULL);
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "retire/first"};
+  uint8_t first_alias = 0;
+  assert(transport_subscriptions_find_alias(&sconn->send_subscriptions, &track,
+                                            &first_alias) == 0);
+  assert(first_alias == 8);
+
+  /* send checkpoint [0..0] + OBJECT_RETIRE(0, 0) before any decoded object! */
+  assert(transport_stream_write_track_checkpoint_frame(
+      sconn->stream, first_alias, 0, 0, 0, false));
+  transport_checkpoint_ack_state_t *cack =
+      transport_checkpoint_ack(sconn, first_alias);
+  cack->participating = true;
+  cack->sent_initialized = true;
+  cack->sent_group_id = 0;
+  cack->sent_object_id = 0;
+  assert(transport_recovery_send_retire(sconn, first_alias, 0, 0));
+
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 100; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream_objects_lost == 1)
+      break;
+  }
+  assert(bstats.upstream_objects_lost == 1);
+
+  /* now send object_id = 1; it must not wedge waiting for retired object 0 */
+  uint8_t grp1[6] = {0, 4, 0x42, 1, 2, 3};
+  uint8_t pkt1[QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(grp1)];
+  qlinq_wire_fec_header_t hdr1 = {.alias = first_alias,
+                                  .group_id = 0,
+                                  .object_id = 1,
+                                  .symbol_index = 0,
+                                  .total_symbols = 1,
+                                  .data_symbols = 1,
+                                  .symbol_size = sizeof(grp1),
+                                  .original_size = sizeof(grp1)};
+  assert(qlinq_wire_encode_fec_header(pkt1, sizeof(pkt1), &hdr1) ==
+         QLINQ_WIRE_OK);
+  memcpy(pkt1 + QLINQ_WIRE_FEC_HEADER_SIZE, grp1, sizeof(grp1));
+  assert(
+      transport_queue_datagram(sconn, 0, ptls_iovec_init(pkt1, sizeof(pkt1))));
+  assert(transport_stream_write_track_checkpoint_frame(
+      sconn->stream, first_alias, 0, 1, 1, false));
+  cack->sent_object_id = 1;
+
+  uint8_t got[16];
+  size_t off = 0, cnt = 0;
+  for (int i = 0; i < 100 && cnt < 1; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    (void)qlinq_service(ctx, 2);
+    cnt += drain_rx_records(ctx, sub, got, sizeof(got), &off);
+  }
+  assert(cnt == 1 && off == 4 && got[0] == 0x42);
+
+  /* demand-unsubscribe unnamed track, queue an in-flight checkpoint on old
+   * alias 4, and immediately re-subscribe before ticking src_state.tp! */
+  qlinq_stream_close(sub);
+  for (int i = 0; i < 100; i++) {
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (!bstats.upstream_subscribed)
+      break;
+  }
+  assert(!bstats.upstream_subscribed);
+
+  /* queue stale checkpoint on old alias 4 before src processes UNSUBSCRIBE */
+  assert(transport_stream_write_track_checkpoint_frame(
+      sconn->stream, first_alias, 0, 2, 5, false));
+
+  /* re-subscribe downstream -> bridge subscribes unnamed track with new alias
+   */
+  sub = qlinq_subscribe(rx_ep, &st_cfg);
+  assert(sub != NULL);
+  for (int i = 0; i < 100; i++) {
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream_subscribed)
+      break;
+  }
+  assert(bstats.upstream_subscribed);
+
+  /* now tick src so the stale checkpoint on alias 4 lands while resubscribed */
+  for (int i = 0; i < 100; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    (void)qlinq_service(ctx, 2);
+  }
+  uint8_t second_alias = 0;
+  assert(transport_subscriptions_find_alias(&sconn->send_subscriptions, &track,
+                                            &second_alias) == 0);
+  assert(second_alias == 9);
+  assert(qlinq_bridge_get_stats(bridge, &bstats));
+  assert(bstats.upstream.protocol_errors == 0);
+  /* stale checkpoint [2..5] must not trigger NACKs on the new subscription */
+  assert(bstats.upstream.repair_requests_sent == 0);
+
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+
+  /* also verify unnamed transport_subscribe does not reuse static alias 4 */
+  raw_rx_t u_rx = {0};
+  transport_config_t u_cfg = {.bind_hosts = {"127.0.0.1"},
+                              .num_bind_hosts = 1,
+                              .remote_hosts = {"127.0.0.1"},
+                              .num_remote_hosts = 1,
+                              .port = 19896,
+                              .allow_insecure_peer = true,
+                              .callback = on_raw_rx,
+                              .user_data = &u_rx};
+  u_rx.tp = transport_create(&u_cfg);
+  assert(u_rx.tp != NULL);
+  for (int i = 0; i < 200 && !u_rx.authed; i++) {
+    transport_tick(src_state.tp);
+    transport_tick(u_rx.tp);
+    usleep(1000);
+  }
+  assert(u_rx.authed);
+
+  moq_track_id_t utrack = {
+      .type = MOQ_TRACK_DATA, .flags = MOQ_TRACK_FLAG_FEC_RATELESS, .name = ""};
+  assert(transport_subscribe(u_rx.tp, utrack));
+  for (int i = 0; i < 100; i++) {
+    transport_tick(u_rx.tp);
+    transport_tick(src_state.tp);
+  }
+  transport_conn_t *u_sconn = NULL;
+  for (size_t c = 0; c < transport_connection_count(src_state.tp); c++) {
+    transport_conn_t *cand = transport_connection_at(src_state.tp, c);
+    if (transport_subscriptions_contains(&cand->send_subscriptions, &utrack)) {
+      u_sconn = cand;
+      break;
+    }
+  }
+  assert(u_sconn != NULL);
+  uint8_t u_alias1 = 0;
+  assert(transport_subscriptions_find_alias(&u_sconn->send_subscriptions,
+                                            &utrack, &u_alias1) == 0);
+  assert(u_alias1 == (uint8_t)MOQ_TRACK_DATA);
+
+  assert(transport_unsubscribe(u_rx.tp, utrack));
+  assert(transport_stream_write_track_checkpoint_frame(
+      u_sconn->stream, u_alias1, 0, 0, 3, false));
+  assert(transport_subscribe(u_rx.tp, utrack));
+
+  for (int i = 0; i < 100; i++) {
+    transport_tick(src_state.tp);
+    transport_tick(u_rx.tp);
+  }
+  uint8_t u_alias2 = 0;
+  assert(transport_subscriptions_find_alias(&u_sconn->send_subscriptions,
+                                            &utrack, &u_alias2) == 0);
+  assert(u_alias2 >= 8);
+  transport_stats_t u_stats = {0};
+  assert(transport_get_stats(u_rx.tp, &u_stats));
+  assert(u_stats.protocol_errors == 0 && u_stats.repair_requests_sent == 0);
+
+  transport_destroy(u_rx.tp);
+  transport_destroy(src_state.tp);
+}
+
 int main(void) {
   test_config_validation();
   test_p2p_to_flexicast_demand_gate();
@@ -1938,6 +2577,9 @@ int main(void) {
   test_fifo_overflow_surfaces_loss();
   test_rateless_media_keyframe_and_reload();
   test_partial_downstream_publication();
+  test_one_shot_fencing_and_empty_end();
+  test_fixedrate_startup_eviction_and_outage();
+  test_pre_first_object_retire_and_unnamed_alias();
   printf("===QLINQ BRIDGE OK===\n");
   return 0;
 }

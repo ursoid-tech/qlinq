@@ -1432,12 +1432,31 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
   moq_track_id_t track;
   if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
                                             bind->alias, &track) != 0) {
-    return transport_subscriptions_find_retired_by_alias(
-               &conn->receive_subscriptions, bind->alias, &track) == 0 &&
-           (track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0;
+    if (transport_subscriptions_find_retired_by_alias(
+            &conn->receive_subscriptions, bind->alias, &track) != 0 ||
+        (track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
+      return false;
+    transport_flexicast_flow_t *stale = find_flow(t, bind->flow_id);
+    if (stale) {
+      if (stale->source || stale->control_conn != conn ||
+          (stale->binding_received && stale->alias != bind->alias))
+        return false;
+      if (stale->join_sent)
+        (void)send_state(conn, stale->flow_id, stale->key_epoch,
+                         QUICLY_FLEXICAST_STATE_LEAVE);
+      uint32_t epoch = stale->key_epoch > bind->key_epoch ? stale->key_epoch
+                                                          : bind->key_epoch;
+      retire_flow_id(t, bind->flow_id, epoch);
+      release_flow(t, stale);
+    } else {
+      retire_flow_id(t, bind->flow_id, bind->key_epoch);
+    }
+    return true;
   }
   if ((track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
     return false;
+  transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
+                                            bind->alias);
   transport_flexicast_flow_t *flow = find_flow(t, bind->flow_id);
   if (!flow) {
     flow = alloc_flow(t);

@@ -8,12 +8,15 @@
 #include "cli_parse.h"
 #include "portable_sockets.h"
 #include "transport.h"
+#include "transport_internal.h"
+#include "transport_tracks.h"
 #include "transport_wire.h"
 #include "quicly/constants.h"
 #include "xfer.h"
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <openssl/crypto.h>
 #include <poll.h>
 #include <signal.h>
@@ -32,7 +35,9 @@ typedef struct {
   uint8_t *data;
   size_t size;
   uint64_t object_id;
+  int64_t received_at_ms;
   bool active;
+  bool retired;
 } reorder_entry_t;
 
 typedef struct {
@@ -181,9 +186,13 @@ typedef struct {
   bool track_finished;
   bool failed;
   bool reorder_initialized;
+  bool reorder_awaiting_baseline;
+  bool reorder_startup;
+  int64_t reorder_startup_at_ms;
   uint64_t reorder_group_id;
   uint64_t reorder_next_object_id;
   size_t reorder_bytes;
+  size_t reorder_active_count;
   reorder_entry_t *reorder;
   pv_path_t pv_paths[TRANSPORT_MAX_PATHS];
 } app_t;
@@ -344,6 +353,296 @@ static bool write_payload(app_t *app, const moq_track_id_t *track,
   return true;
 }
 
+static void reset_reorder_state(app_t *app) {
+  if (!app->reorder)
+    return;
+  for (size_t i = 0; i < APP_REORDER_OBJECTS; i++) {
+    free(app->reorder[i].data);
+    memset(&app->reorder[i], 0, sizeof(app->reorder[i]));
+  }
+  app->reorder_bytes = 0;
+  app->reorder_active_count = 0;
+  app->reorder_initialized = false;
+  app->reorder_awaiting_baseline = false;
+  app->reorder_startup = false;
+  app->reorder_startup_at_ms = 0;
+  app->reorder_group_id = 0;
+  app->reorder_next_object_id = 0;
+}
+
+static transport_conn_t *active_app_receive_conn(const app_t *app) {
+  if (!app->transport)
+    return NULL;
+  size_t count = transport_connection_count(app->transport);
+  for (size_t i = 0; i < count; i++) {
+    transport_conn_t *conn = transport_connection_at(app->transport, i);
+    if (conn && conn->authenticated && conn->protocol_ready && conn->quic &&
+        quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING)
+      return conn;
+  }
+  return NULL;
+}
+
+static bool drain_app_reorder(app_t *app) {
+  if (app->reorder_awaiting_baseline || app->reorder_startup)
+    return true;
+  while (app->reorder_initialized) {
+    size_t slot = (size_t)(app->reorder_next_object_id % APP_REORDER_OBJECTS);
+    reorder_entry_t *entry = &app->reorder[slot];
+    if (!entry->active || entry->object_id != app->reorder_next_object_id)
+      break;
+    if (!entry->retired) {
+      uint8_t *payload = entry->data;
+      size_t payload_size = entry->size;
+      app->reorder_bytes -= payload_size;
+      app->reorder_active_count--;
+      memset(entry, 0, sizeof(*entry));
+      app->reorder_next_object_id++;
+      bool ok = write_payload(app, &app->options->track, payload, payload_size);
+      free(payload);
+      if (!ok)
+        return false;
+    } else {
+      memset(entry, 0, sizeof(*entry));
+      app->reorder_next_object_id++;
+    }
+  }
+  return true;
+}
+
+/* advance receiver reorder window to match a rateless join baseline */
+static bool sync_app_reorder_baseline(app_t *app) {
+  if (!app || app->xfer || !app->options || !app->options->output_path ||
+      !transport_track_profile(&app->options->track).checkpoint_recovery)
+    return true;
+  transport_conn_t *conn = active_app_receive_conn(app);
+  if (!conn)
+    return true;
+  const track_subscription_t *sub = transport_subscriptions_find_const(
+      &conn->receive_subscriptions, &app->options->track);
+  if (!sub)
+    return true;
+  const transport_subscription_state_t *st = transport_subscriptions_get_state(
+      &conn->receive_subscriptions, sub->alias);
+  if (!st || !st->object_gap.baseline_initialized ||
+      st->object_gap.baseline_object_id == UINT64_MAX)
+    return true;
+
+  uint64_t start_id = st->object_gap.baseline_object_id + 1U;
+  uint64_t group_id = st->object_gap.baseline_group_id;
+  if (!app->reorder_initialized) {
+    app->reorder_initialized = true;
+    app->reorder_awaiting_baseline = false;
+    app->reorder_group_id = group_id;
+    app->reorder_next_object_id = start_id;
+    return true;
+  }
+
+  if (app->reorder_group_id == group_id &&
+      (app->reorder_next_object_id < start_id ||
+       app->reorder_awaiting_baseline)) {
+    for (size_t i = 0; i < APP_REORDER_OBJECTS; i++) {
+      reorder_entry_t *slot = &app->reorder[i];
+      if (slot->active && slot->object_id < start_id) {
+        if (!slot->retired) {
+          app->reorder_bytes -= slot->size;
+          app->reorder_active_count--;
+        }
+        free(slot->data);
+        memset(slot, 0, sizeof(*slot));
+      }
+    }
+    if (app->reorder_next_object_id < start_id)
+      app->reorder_next_object_id = start_id;
+    app->reorder_awaiting_baseline = false;
+    return drain_app_reorder(app);
+  }
+  return true;
+}
+
+static bool app_has_assembler(const app_t *app, uint64_t group_id,
+                              uint64_t object_id) {
+  transport_conn_t *conn = active_app_receive_conn(app);
+  if (!conn)
+    return false;
+  const track_subscription_t *sub = transport_subscriptions_find_const(
+      &conn->receive_subscriptions, &app->options->track);
+  if (!sub)
+    return false;
+  return transport_find_assembler(conn, sub->alias, group_id, object_id) !=
+         NULL;
+}
+
+static int64_t app_fixedrate_gap_timeout_ms(const app_t *app) {
+  int64_t timeout = (int64_t)app->transport->fec_assembler_timeout_ms;
+  return timeout > 0 ? timeout : 1;
+}
+
+static const reorder_entry_t *earliest_app_pending_slot(const app_t *app) {
+  const reorder_entry_t *best = NULL;
+  for (size_t i = 0; i < APP_REORDER_OBJECTS; i++) {
+    const reorder_entry_t *slot = &app->reorder[i];
+    if (!slot->active || slot->retired ||
+        slot->object_id < app->reorder_next_object_id)
+      continue;
+    if (!best || slot->object_id < best->object_id)
+      best = slot;
+  }
+  return best;
+}
+
+static uint64_t earliest_app_observed_id(const app_t *app,
+                                         bool include_assemblers) {
+  uint64_t best = UINT64_MAX;
+  for (size_t i = 0; i < APP_REORDER_OBJECTS; i++) {
+    const reorder_entry_t *slot = &app->reorder[i];
+    if (slot->active && slot->object_id >= app->reorder_next_object_id &&
+        slot->object_id < best)
+      best = slot->object_id;
+  }
+  if (include_assemblers) {
+    transport_conn_t *conn = active_app_receive_conn(app);
+    const track_subscription_t *sub =
+        conn ? transport_subscriptions_find_const(&conn->receive_subscriptions,
+                                                  &app->options->track)
+             : NULL;
+    if (sub) {
+      for (size_t i = transport_next_assembler(conn, 0);
+           i < app->transport->limits.max_assemblers_per_connection;
+           i = transport_next_assembler(conn, i + 1U)) {
+        const frame_assembler_t *a = &conn->assemblers[i];
+        if (a->total_symbols != 0 && a->track_id == sub->alias &&
+            a->group_id == app->reorder_group_id &&
+            a->object_id >= app->reorder_next_object_id && a->object_id < best)
+          best = a->object_id;
+      }
+    }
+  }
+  return best;
+}
+
+static int64_t app_fixedrate_reorder_deadline_ms(const app_t *app) {
+  if (!app || app->xfer || !app->options || !app->options->output_path ||
+      app->options->track.type != MOQ_TRACK_DATA ||
+      (app->options->track.flags & MOQ_TRACK_FLAG_FEC_ENABLED) == 0 ||
+      (app->options->track.flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0 ||
+      !app->reorder_initialized || app->reorder_active_count == 0)
+    return INT64_MAX;
+  int64_t timeout = app_fixedrate_gap_timeout_ms(app);
+  if (app->reorder_startup) {
+    return app->reorder_startup_at_ms > INT64_MAX - timeout
+               ? INT64_MAX
+               : app->reorder_startup_at_ms + timeout;
+  }
+  size_t head_idx = (size_t)(app->reorder_next_object_id % APP_REORDER_OBJECTS);
+  const reorder_entry_t *head = &app->reorder[head_idx];
+  if (head->active && head->object_id == app->reorder_next_object_id)
+    return 0;
+  if (app_has_assembler(app, app->reorder_group_id,
+                        app->reorder_next_object_id))
+    return INT64_MAX;
+  const reorder_entry_t *next = earliest_app_pending_slot(app);
+  if (!next)
+    return INT64_MAX;
+  return next->received_at_ms > INT64_MAX - timeout
+             ? INT64_MAX
+             : next->received_at_ms + timeout;
+}
+
+static bool advance_app_fixedrate_reorder(app_t *app, int64_t now_ms,
+                                          bool force_step) {
+  if (!app || app->xfer || !app->options || !app->options->output_path ||
+      app->options->track.type != MOQ_TRACK_DATA ||
+      (app->options->track.flags & MOQ_TRACK_FLAG_FEC_ENABLED) == 0 ||
+      (app->options->track.flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0 ||
+      !app->reorder_initialized)
+    return true;
+
+  if (app->reorder_startup) {
+    if (!force_step &&
+        now_ms - app->reorder_startup_at_ms < app_fixedrate_gap_timeout_ms(app))
+      return true;
+    uint64_t prev_next = app->reorder_next_object_id;
+    uint64_t first_id = earliest_app_observed_id(app, !force_step);
+    app->reorder_startup = false;
+    if (first_id != UINT64_MAX)
+      app->reorder_next_object_id = first_id;
+    if (!drain_app_reorder(app))
+      return false;
+    if (force_step && app->reorder_next_object_id > prev_next)
+      return true;
+  }
+
+  while (app->reorder_active_count != 0) {
+    if (!drain_app_reorder(app))
+      return false;
+    if (app->reorder_active_count == 0)
+      break;
+    const reorder_entry_t *next = earliest_app_pending_slot(app);
+    if (!next)
+      break;
+    if (!force_step &&
+        now_ms - next->received_at_ms < app_fixedrate_gap_timeout_ms(app))
+      break;
+    bool progressed = false;
+    while (app->reorder_next_object_id < next->object_id) {
+      size_t idx = (size_t)(app->reorder_next_object_id % APP_REORDER_OBJECTS);
+      reorder_entry_t *slot = &app->reorder[idx];
+      if (slot->active && slot->object_id == app->reorder_next_object_id)
+        break;
+      if (!force_step && app_has_assembler(app, app->reorder_group_id,
+                                           app->reorder_next_object_id))
+        break;
+      app->reorder_next_object_id++;
+      progressed = true;
+      if (force_step)
+        break;
+    }
+    if (!progressed)
+      break;
+    if (!drain_app_reorder(app))
+      return false;
+    if (force_step)
+      break;
+  }
+  return true;
+}
+
+static void init_app_fixedrate_group(app_t *app, transport_conn_t *conn,
+                                     uint64_t group_id, uint64_t object_id,
+                                     int64_t now_ms) {
+  app->reorder_initialized = true;
+  app->reorder_awaiting_baseline = false;
+  app->reorder_group_id = group_id;
+  if (app->xfer || object_id == 0) {
+    app->reorder_next_object_id = 0;
+    app->reorder_startup = false;
+    app->reorder_startup_at_ms = 0;
+    return;
+  }
+
+  uint64_t span = APP_REORDER_OBJECTS / 2U;
+  uint64_t floor_id = object_id > span ? object_id - span : 0;
+  const track_subscription_t *sub =
+      conn ? transport_subscriptions_find_const(&conn->receive_subscriptions,
+                                                &app->options->track)
+           : NULL;
+  if (sub) {
+    for (size_t i = transport_next_assembler(conn, 0);
+         i < app->transport->limits.max_assemblers_per_connection;
+         i = transport_next_assembler(conn, i + 1U)) {
+      const frame_assembler_t *a = &conn->assemblers[i];
+      if (a->total_symbols != 0 && a->track_id == sub->alias &&
+          a->group_id == group_id && a->object_id < floor_id &&
+          object_id - a->object_id < APP_REORDER_OBJECTS)
+        floor_id = a->object_id;
+    }
+  }
+  app->reorder_next_object_id = floor_id;
+  app->reorder_startup = true;
+  app->reorder_startup_at_ms = now_ms;
+}
+
 static bool write_object(app_t *app, const transport_event_t *event) {
   bool ordered = event->track_id.type == MOQ_TRACK_DATA &&
                  (event->track_id.flags & (MOQ_TRACK_FLAG_FEC_ENABLED |
@@ -351,27 +650,74 @@ static bool write_object(app_t *app, const transport_event_t *event) {
   if (!ordered)
     return write_payload(app, &event->track_id, event->object.data,
                          event->object.size);
+
+  if (!sync_app_reorder_baseline(app))
+    return false;
+
+  bool checkpoint_recovery =
+      !app->xfer &&
+      transport_track_profile(&event->track_id).checkpoint_recovery;
+  int64_t now_ms = transport_now_ms(app->transport);
   if (!app->reorder_initialized) {
-    app->reorder_initialized = true;
-    app->reorder_group_id = event->object.group_id;
-    app->reorder_next_object_id = 0;
+    if (!checkpoint_recovery && !app->xfer) {
+      init_app_fixedrate_group(app, event->conn, event->object.group_id,
+                               event->object.object_id, now_ms);
+    } else {
+      app->reorder_initialized = true;
+      app->reorder_group_id = event->object.group_id;
+      if (checkpoint_recovery &&
+          event->object.object_id >= APP_REORDER_OBJECTS) {
+        app->reorder_next_object_id =
+            event->object.object_id - QLINQ_RECOVERY_WINDOW_OBJECTS;
+        app->reorder_awaiting_baseline = true;
+      } else {
+        app->reorder_next_object_id = 0;
+      }
+    }
   }
   if (event->object.group_id > app->reorder_group_id) {
     /* advance to next group and reset per-group reorder window */
-    for (size_t i = 0; i < APP_REORDER_OBJECTS; i++) {
-      if (app->reorder[i].active) {
-        free(app->reorder[i].data);
-        memset(&app->reorder[i], 0, sizeof(app->reorder[i]));
-      }
+    reset_reorder_state(app);
+    if (!checkpoint_recovery && !app->xfer) {
+      init_app_fixedrate_group(app, event->conn, event->object.group_id,
+                               event->object.object_id, now_ms);
+    } else {
+      app->reorder_initialized = true;
+      app->reorder_group_id = event->object.group_id;
+      app->reorder_next_object_id = 0;
     }
-    app->reorder_bytes = 0;
-    app->reorder_group_id = event->object.group_id;
-    app->reorder_next_object_id = 0;
   } else if (event->object.group_id < app->reorder_group_id ||
              event->object.object_id < app->reorder_next_object_id) {
     /* drop duplicate or stale object from older group */
     return true;
   }
+
+  if (app->reorder_startup && event->object.object_id == 0) {
+    app->reorder_startup = false;
+    app->reorder_next_object_id = 0;
+  }
+
+  while (!checkpoint_recovery && !app->xfer && app->reorder_active_count != 0 &&
+         (event->object.object_id - app->reorder_next_object_id >=
+              APP_REORDER_OBJECTS ||
+          event->object.size > APP_REORDER_MAX_BYTES - app->reorder_bytes)) {
+    if (!advance_app_fixedrate_reorder(app, now_ms, true))
+      return false;
+  }
+
+  if (!checkpoint_recovery && !app->xfer && app->reorder_active_count == 0 &&
+      event->object.object_id - app->reorder_next_object_id >=
+          APP_REORDER_OBJECTS) {
+    uint64_t min_keep = event->object.object_id - (APP_REORDER_OBJECTS - 1U);
+    for (size_t i = 0; i < APP_REORDER_OBJECTS; i++) {
+      if (app->reorder[i].active && app->reorder[i].object_id < min_keep) {
+        free(app->reorder[i].data);
+        memset(&app->reorder[i], 0, sizeof(app->reorder[i]));
+      }
+    }
+    app->reorder_next_object_id = min_keep;
+  }
+
   uint64_t distance = event->object.object_id - app->reorder_next_object_id;
   if (distance >= APP_REORDER_OBJECTS ||
       event->object.size > APP_REORDER_MAX_BYTES - app->reorder_bytes) {
@@ -384,30 +730,105 @@ static bool write_object(app_t *app, const transport_event_t *event) {
   }
   size_t slot = (size_t)(event->object.object_id % APP_REORDER_OBJECTS);
   reorder_entry_t *entry = &app->reorder[slot];
-  if (entry->active)
-    return entry->object_id == event->object.object_id;
-  entry->data = malloc(event->object.size);
-  if (!entry->data)
-    return false;
-  memcpy(entry->data, event->object.data, event->object.size);
-  entry->size = event->object.size;
-  entry->object_id = event->object.object_id;
-  entry->active = true;
-  app->reorder_bytes += entry->size;
-
-  while (true) {
-    slot = (size_t)(app->reorder_next_object_id % APP_REORDER_OBJECTS);
-    entry = &app->reorder[slot];
-    if (!entry->active || entry->object_id != app->reorder_next_object_id)
-      break;
-    if (!write_payload(app, &event->track_id, entry->data, entry->size))
-      return false;
-    app->reorder_bytes -= entry->size;
+  if (entry->active && entry->object_id < app->reorder_next_object_id) {
+    if (!entry->retired) {
+      app->reorder_bytes -= entry->size;
+      app->reorder_active_count--;
+    }
     free(entry->data);
     memset(entry, 0, sizeof(*entry));
-    app->reorder_next_object_id++;
   }
-  return true;
+  if (entry->active)
+    return entry->object_id == event->object.object_id;
+  if (event->object.size != 0) {
+    entry->data = malloc(event->object.size);
+    if (!entry->data)
+      return false;
+    memcpy(entry->data, event->object.data, event->object.size);
+  }
+  entry->size = event->object.size;
+  entry->object_id = event->object.object_id;
+  entry->received_at_ms = now_ms;
+  entry->active = true;
+  entry->retired = false;
+  app->reorder_bytes += entry->size;
+  app->reorder_active_count++;
+
+  return drain_app_reorder(app);
+}
+
+static void handle_app_object_lost(app_t *app, const transport_event_t *event) {
+  if (app->xfer || !event->loss_terminal || !app->options->output_path)
+    return;
+  bool ordered = event->track_id.type == MOQ_TRACK_DATA &&
+                 (event->track_id.flags & (MOQ_TRACK_FLAG_FEC_ENABLED |
+                                           MOQ_TRACK_FLAG_FEC_RATELESS)) != 0;
+  if (!ordered)
+    return;
+  if (!sync_app_reorder_baseline(app)) {
+    app->failed = true;
+    return;
+  }
+
+  bool checkpoint_recovery =
+      transport_track_profile(&event->track_id).checkpoint_recovery;
+  int64_t now_ms = transport_now_ms(app->transport);
+  if (!app->reorder_initialized) {
+    if (!checkpoint_recovery) {
+      init_app_fixedrate_group(app, event->conn, event->object.group_id,
+                               event->object.object_id, now_ms);
+    } else {
+      app->reorder_initialized = true;
+      app->reorder_group_id = event->object.group_id;
+      if (event->object.object_id >= APP_REORDER_OBJECTS) {
+        app->reorder_next_object_id =
+            event->object.object_id - QLINQ_RECOVERY_WINDOW_OBJECTS;
+        app->reorder_awaiting_baseline = true;
+      } else {
+        app->reorder_next_object_id = 0;
+      }
+    }
+  } else if (event->object.group_id > app->reorder_group_id) {
+    reset_reorder_state(app);
+    if (!checkpoint_recovery) {
+      init_app_fixedrate_group(app, event->conn, event->object.group_id,
+                               event->object.object_id, now_ms);
+    } else {
+      app->reorder_initialized = true;
+      app->reorder_group_id = event->object.group_id;
+      app->reorder_next_object_id = 0;
+    }
+  }
+
+  if (event->object.group_id != app->reorder_group_id ||
+      event->object.object_id < app->reorder_next_object_id)
+    return;
+  if (app->reorder_startup && event->object.object_id == 0) {
+    app->reorder_startup = false;
+    app->reorder_next_object_id = 0;
+  }
+  if (event->object.object_id - app->reorder_next_object_id >=
+      APP_REORDER_OBJECTS)
+    return;
+
+  size_t slot = (size_t)(event->object.object_id % APP_REORDER_OBJECTS);
+  reorder_entry_t *entry = &app->reorder[slot];
+  if (entry->active && entry->object_id < app->reorder_next_object_id) {
+    if (!entry->retired) {
+      app->reorder_bytes -= entry->size;
+      app->reorder_active_count--;
+    }
+    free(entry->data);
+    memset(entry, 0, sizeof(*entry));
+  }
+  if (!entry->active) {
+    entry->object_id = event->object.object_id;
+    entry->received_at_ms = now_ms;
+    entry->active = true;
+    entry->retired = true;
+  }
+  if (!drain_app_reorder(app))
+    app->failed = true;
 }
 
 static void subscribe(app_t *app, transport_conn_t *conn) {
@@ -490,6 +911,8 @@ static void on_event(void *user_data, const transport_event_t *event) {
       app->subscriptions = 0;
       app->xfer_conn = NULL;
       app_xfer_link(app->xfer, false);
+    } else if (!app->xfer && !options->is_server) {
+      reset_reorder_state(app);
     }
     if (options->verbose)
       fprintf(stderr,
@@ -506,11 +929,19 @@ static void on_event(void *user_data, const transport_event_t *event) {
                   : "none");
     break;
   case TRANSPORT_EVENT_OBJECT_LOST:
+    if (event->track_id.type == options->track.type &&
+        strcmp(event->track_id.name, options->track.name) == 0)
+      handle_app_object_lost(app, event);
     if (options->verbose)
       fprintf(stderr, "qlinq-app: object recovery failed\n");
     break;
   case TRANSPORT_EVENT_KEYFRAME_REQUEST:
+    break;
   case TRANSPORT_EVENT_TRACK_END:
+    if (event->track_id.type == options->track.type &&
+        strcmp(event->track_id.name, options->track.name) == 0 &&
+        !sync_app_reorder_baseline(app))
+      app->failed = true;
     break;
   }
 }
@@ -601,7 +1032,8 @@ static void service_publish(app_t *app, int64_t now) {
 static void finish_track(app_t *app, int64_t now) {
   if (!app->input_eof || app->pending_size != 0 || app->track_finished)
     return;
-  if ((app->options->track.flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0 &&
+  if (transport_get_track_profile(app->transport, &app->options->track)
+          .checkpoint_recovery &&
       !transport_finish_track(app->transport, app->options->track))
     return;
   app->track_finished = true;
@@ -1502,6 +1934,12 @@ static void service_app(app_t *app) {
       if (service_transfer(app, now))
         break;
     } else {
+      if (!sync_app_reorder_baseline(app) ||
+          !advance_app_fixedrate_reorder(app, transport_now_ms(app->transport),
+                                         false)) {
+        app->failed = true;
+        break;
+      }
       service_publish(app, now);
       finish_track(app, now);
     }
@@ -1526,6 +1964,9 @@ static void service_app(app_t *app) {
           (struct pollfd){.fd = app_xfer_get_fd(app->xfer), .events = POLLIN};
     int timeout = 10;
     int64_t deadline = transport_get_first_timeout(app->transport);
+    int64_t gap_dl = app_fixedrate_reorder_deadline_ms(app);
+    if (gap_dl < deadline)
+      deadline = gap_dl;
     /* Packet and file service can consume part of a pacing interval. Calculate
      * the remaining wait against the clock after that work, not loop entry. */
     int64_t poll_now = transport_get_time_ms();
@@ -1697,11 +2138,12 @@ static int run_app(const options_t *options) {
   config.flexicast_interface = options->group_interface;
   config.multihome = options->multihome;
   const char *default_bind =
-      ((num_remotes > 0 && strchr(peer_hosts[0], ':')) ||
-       (options->group && strchr(options->group, ':')) ||
-       (options->group_interface && strchr(options->group_interface, ':')))
-          ? "::"
-          : "0.0.0.0";
+      num_remotes > 0 ? (strchr(peer_hosts[0], ':') ? "::" : "0.0.0.0")
+                      : (((options->group && strchr(options->group, ':')) ||
+                          (options->group_interface &&
+                           strchr(options->group_interface, ':')))
+                             ? "::"
+                             : "0.0.0.0");
   size_t effective_stripes = options->stripes ? options->stripes : 1;
   if (options->num_bind_hosts > 0) {
     for (size_t i = 0; i < options->num_bind_hosts; i++)
@@ -1889,11 +2331,7 @@ static int run_bridge_app(const options_t *options) {
   }
   up->endpoint.port = up_port;
   const char *up_default_bind =
-      ((!up->listen && strchr(up_hosts[0], ':')) ||
-       (options->upstream_group_interface &&
-        strchr(options->upstream_group_interface, ':')))
-          ? "::"
-          : "0.0.0.0";
+      (!up->listen && strchr(up_hosts[0], ':')) ? "::" : "0.0.0.0";
   populate_bridge_leg_binds(&up->endpoint, options->upstream_binds,
                             options->num_upstream_binds, options,
                             up_default_bind);
@@ -1942,12 +2380,13 @@ static int run_bridge_app(const options_t *options) {
   }
   down->endpoint.port = down_port;
   const char *down_default_bind =
-      ((!down->listen && strchr(down_hosts[0], ':')) ||
-       (options->downstream_group && strchr(options->downstream_group, ':')) ||
-       (options->downstream_group_interface &&
-        strchr(options->downstream_group_interface, ':')))
-          ? "::"
-          : "0.0.0.0";
+      !down->listen ? (strchr(down_hosts[0], ':') ? "::" : "0.0.0.0")
+                    : (((options->downstream_group &&
+                         strchr(options->downstream_group, ':')) ||
+                        (options->downstream_group_interface &&
+                         strchr(options->downstream_group_interface, ':')))
+                           ? "::"
+                           : "0.0.0.0");
   populate_bridge_leg_binds(&down->endpoint, options->downstream_binds,
                             options->num_downstream_binds, options,
                             down_default_bind);

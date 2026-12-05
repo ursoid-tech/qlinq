@@ -10,6 +10,7 @@ typedef struct {
   moq_track_id_t track_id;
   uint8_t alias;
   bool active;
+  uint64_t sub_seq;
   quicly_stream_t *stream; /* egress stream for publishing */
 } track_subscription_t;
 
@@ -17,11 +18,13 @@ typedef struct {
   track_subscription_t *entries;
   size_t capacity;
   uint64_t next_generation;
+  uint64_t next_cmd_seq;
   uint8_t next_dynamic_alias;
   uint16_t alias_entry[UINT8_MAX + 1U]; /* entry index plus one */
   bool retired_alias[UINT8_MAX + 1U];
   uint8_t retired_type[UINT8_MAX + 1U];
   uint8_t retired_flags[UINT8_MAX + 1U];
+  uint64_t retired_seq[UINT8_MAX + 1U];
   transport_subscription_state_t *states[UINT8_MAX + 1U];
 } transport_subscription_table_t;
 
@@ -59,6 +62,8 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
                                  const char *name, uint8_t alias);
 void transport_subscriptions_retire(transport_subscription_table_t *table,
                                     uint8_t alias);
+void transport_subscriptions_confirm_peer_sync(
+    transport_subscription_table_t *table, uint8_t alias);
 void transport_subscriptions_remove(transport_subscription_table_t *table,
                                     moq_track_type_t type, const char *name);
 void transport_subscriptions_clear_stream(transport_subscription_table_t *table,

@@ -620,6 +620,8 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
       return close_protocol_error(
           conn, "protocol error: invalid recovery checkpoint");
     }
+    transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
+                                              checkpoint.alias);
     const char *reason = transport_recovery_checkpoint(conn, &checkpoint);
     if (reason) {
       return close_protocol_error(conn, reason);
@@ -670,9 +672,12 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     if (!profile.checkpoint_recovery)
       return close_protocol_error(conn,
                                   "protocol error: invalid retirement track");
-    if (from_sender)
+    if (from_sender) {
+      transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
+                                                retire.alias);
       (void)transport_recovery_retire(conn, retire.alias, retire.group_id,
                                       retire.object_id);
+    }
     /* RETIRE_ACK explicitly reports failed delivery. Its following cumulative
      * checkpoint ACK releases storage after all recipients are terminal. No
      * successful-delivery event or counter is synthesized for this outcome. */
@@ -703,6 +708,8 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
       return close_protocol_error(conn,
                                   "protocol error: invalid track completion");
     }
+    transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
+                                              end.alias);
 
     const char *reason = transport_recovery_finish(conn, &end);
     if (reason) {
@@ -1288,10 +1295,12 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
                                                 &evicted_track) == 0) {
         transport_track_profile_t evicted_profile =
             transport_get_receive_track_profile(t, &evicted_track);
-        bool terminal = !evicted_profile.checkpoint_recovery ||
-                        (!evicted_profile.reactive_repair &&
-                         (tconn->peer_capabilities &
-                          QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0);
+        /* slot eviction is non-terminal for fixed-rate assemblers so remaining
+         * in-flight symbols or repairs can still complete the object */
+        bool terminal = evicted_profile.checkpoint_recovery &&
+                        !evicted_profile.reactive_repair &&
+                        (tconn->peer_capabilities &
+                         QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0;
         transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT_LOST,
                                 .conn = tconn,
                                 .track_id = evicted_track,

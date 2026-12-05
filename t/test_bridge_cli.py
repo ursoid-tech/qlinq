@@ -155,10 +155,16 @@ with tempfile.TemporaryDirectory(prefix="qlinq-bridge-cli-") as d:
 
         lines = stats_tsv.read_text().strip().splitlines()
         assert len(lines) >= 2
+        header_cols = lines[0].split("\t")
         cols = lines[-1].split("\t")
+        assert header_cols[18] == "partial_records"
+        assert len(cols) == 19
         assert cols[1] == "edge-bridge"
         assert int(cols[2]) == 64 and int(cols[4]) == 64
         assert int(cols[15]) > 0  # group_native_packets_tx > 0
+        assert int(cols[18]) == 0
+        br_stderr = (root / "bridge.log").read_text(errors="replace")
+        assert '"partial":' not in br_stderr or '"partial":0' in br_stderr
     except Exception:
         for f in root.glob("*.log"):
             print(f.name, f.read_text(errors="replace"))
@@ -212,6 +218,7 @@ with tempfile.TemporaryDirectory(prefix="qlinq-bridge-cli-") as d:
             "--auth-token", "enclave-secret",
             "--insecure-no-verify",
             "--count", "64",
+            "--stats-ms", "200",
             "--drain-ms", "300",
         ]
         p2p_out = root / "p2p-rx.bin"
@@ -234,6 +241,7 @@ with tempfile.TemporaryDirectory(prefix="qlinq-bridge-cli-") as d:
         for p in procs:
             assert p.wait(timeout=15) == 0
         assert p2p_out.read_bytes() == payload
+        assert '"partial":0' in (root / "egress-br.log").read_text(errors="replace")
     except Exception:
         for f in root.glob("egress-*.log"):
             print(f.name, f.read_text(errors="replace"))
@@ -377,6 +385,103 @@ with tempfile.TemporaryDirectory(prefix="qlinq-bridge-cli-") as d:
             for p in procs:
                 assert p.wait(timeout=12) == 0
             assert v6_out.read_bytes() == v6_payload
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for f in logs:
+                f.close()
+
+        # 7. IPv4 control peer with IPv6 --group-interface still binds 0.0.0.0
+        #    for control, and late multicast receiver starts at join baseline
+        procs = []
+        logs = []
+        late_payload = b"".join(
+            bytes([rec_idx]) + bytes(((j * 31 + rec_idx) & 0xFF) for j in range(511))
+            for rec_idx in range(64)
+        )
+        late_in = root / "late-in.bin"
+        late_in.write_bytes(late_payload)
+        late_out = root / "late-rx.bin"
+        early_out = root / "early-rx.bin"
+        try:
+            late_src = [
+                app,
+                "--network-mode", "multicast-fanout",
+                "--listen", "19648",
+                "--bind", "127.0.0.1",
+                "--group", "232.42.42.65",
+                "--group-port", "19748",
+                "--group-interface", "127.0.0.1",
+                "--cert", "t/assets/server.crt",
+                "--key", "t/assets/server.key",
+                "--auth-token", "late-mcast",
+                "--insecure-no-verify",
+                "--mode", "rateless",
+                "--input", str(late_in),
+                "--message-size", "512",
+                "--count", "64",
+                "--wait-subscribers", "1",
+                "--interval-ms", "15",
+                "--drain-ms", "200",
+                "--one-shot",
+            ]
+            # Early receiver passes IPv6 --group-interface ::1 while dialing IPv4
+            # --peer 127.0.0.1:19648 (exercises P2 control-peer default_bind;
+            # falls back cleanly to unicast while control connects over IPv4!)
+            early_rx = [
+                app,
+                "--network-mode", "multicast-fanout",
+                "--peer", "127.0.0.1:19648",
+                "--group-interface", "::1",
+                "--auth-token", "late-mcast",
+                "--insecure-no-verify",
+                "--mode", "rateless",
+                "--output", str(early_out),
+                "--receive-count", "64",
+                "--drain-ms", "150",
+            ]
+            late_rx = [
+                app,
+                "--network-mode", "multicast-fanout",
+                "--peer", "127.0.0.1:19648",
+                "--group-interface", "127.0.0.1",
+                "--auth-token", "late-mcast",
+                "--insecure-no-verify",
+                "--mode", "rateless",
+                "--output", str(late_out),
+                "--receive-count", "8",
+                "--drain-ms", "150",
+            ]
+            f_lsrc = (root / "late-src.log").open("wb")
+            f_erx = (root / "early-rx.log").open("wb")
+            logs.extend([f_lsrc, f_erx])
+            procs.append(subprocess.Popen(late_src, stderr=f_lsrc))
+            procs.append(subprocess.Popen(early_rx, stderr=f_erx))
+
+            # Wait until early receiver has received at least 16 records so the
+            # source is past coding object 0 before late_rx joins
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if early_out.exists() and early_out.stat().st_size >= 16 * 512:
+                    break
+                time.sleep(0.02)
+            assert early_out.exists() and early_out.stat().st_size >= 16 * 512
+
+            f_lrx = (root / "late-rx.log").open("wb")
+            logs.append(f_lrx)
+            procs.append(subprocess.Popen(late_rx, stderr=f_lrx))
+
+            for p in procs:
+                assert p.wait(timeout=12) == 0
+            assert early_out.read_bytes() == late_payload
+            late_bytes = late_out.read_bytes()
+            assert len(late_bytes) >= 8 * 512
+            start_rec = late_bytes[0]
+            assert start_rec > 0
+            assert late_bytes == late_payload[
+                start_rec * 512 : start_rec * 512 + len(late_bytes)
+            ]
         finally:
             for p in procs:
                 if p.poll() is None:

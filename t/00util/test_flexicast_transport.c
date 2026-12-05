@@ -344,6 +344,41 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     goto Fail;
   }
 
+  if (!ipv6) {
+    /* late BIND after ANNOUNCE + UNSUBSCRIBE must release group membership */
+    quicly_flexicast_frame_t late_ann = {.type = QUICLY_FRAME_TYPE_FC_ANNOUNCE};
+    late_ann.data.announce.flow_id.len = TRANSPORT_FLEXICAST_FLOW_ID_SIZE;
+    quicly_encode64(late_ann.data.announce.flow_id.bytes,
+                    UINT64_C(0xfeedbeef42));
+    late_ann.data.announce.sequence = 1;
+    late_ann.data.announce.ip_version = 4;
+    late_ann.data.announce.source_ip[0] = 127;
+    late_ann.data.announce.source_ip[3] = 1;
+    late_ann.data.announce.group_ip[0] = 232;
+    late_ann.data.announce.group_ip[1] = 42;
+    late_ann.data.announce.group_ip[2] = 42;
+    late_ann.data.announce.group_ip[3] = 99;
+    late_ann.data.announce.udp_port = 19959;
+    late_ann.data.announce.ack_delay_msec = 25;
+    if (!transport_flexicast_receive_quic_frame(client_a, client_a->client_conn,
+                                                &late_ann) ||
+        !transport_get_stats(client_a, &a_stats) ||
+        a_stats.flexicast_active_memberships != 1) {
+      fprintf(stderr, "unbound announce did not stage SSM membership\n");
+      goto Fail;
+    }
+    qlinq_wire_flexicast_bind_t late_bind = {
+        .alias = 9, .flow_id = UINT64_C(0xfeedbeef42), .key_epoch = 1};
+    if (!transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                          &late_bind) ||
+        !transport_get_stats(client_a, &a_stats) ||
+        a_stats.flexicast_active_memberships != 0 ||
+        a_stats.flexicast_active_flows != 0) {
+      fprintf(stderr, "late BIND for retired alias leaked SSM membership\n");
+      goto Fail;
+    }
+  }
+
   printf(ipv6 ? "===FLEXICAST IPV6 UNSUBSCRIBE OK===\n"
               : "===FLEXICAST UNSUBSCRIBE OK===\n");
   transport_destroy(client_b);
