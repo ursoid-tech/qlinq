@@ -182,6 +182,11 @@ bool qlinq_tls_group_policy_parse(const char *text,
                                   qlinq_tls_group_policy_t *policy);
 
 typedef struct {
+  const uint8_t *data;
+  size_t size;
+} qlinq_bytes_t;
+
+typedef struct {
   /* qlinq copies the secret. An empty secret is valid but is intended only for
    * isolated deployments. */
   const void *shared_secret;
@@ -192,6 +197,15 @@ typedef struct {
   bool verify_peer;
   bool allow_insecure_peer;
   qlinq_tls_group_policy_t tls_group_policy;
+  /* creation consumes bytes synchronously; absent buffer is {NULL, 0}; supply
+   * either file pair or PEM pair (leaf-first chain and unencrypted key); trust
+   * may come from file, PEM bundle, or default system store */
+  qlinq_bytes_t certificate_pem, private_key_pem, trust_store_pem;
+  /* optional 32-byte SHA-256 digest of leaf DER SPKI; layered on peer cert and
+   * name verification */
+  qlinq_bytes_t peer_spki_sha256;
+  /* client TLS identity/SNI, defaulting to first remote address */
+  const char *tls_server_name;
 } qlinq_security_config_t;
 
 typedef struct {

@@ -100,8 +100,9 @@ typedef struct {
   bool application_error;
   uint64_t offending_frame_type;
   bool remote;
-  /* Borrowed and valid only for the duration of the event callback. */
+  /* borrowed during callback or until next transport call; see query below */
   const char *reason;
+  bool quic_error; /* error_code is a QUIC transport or application code */
 } transport_disconnect_t;
 
 typedef struct {
@@ -264,10 +265,10 @@ typedef struct {
   /* Zero keeps the corresponding Quicly default. */
   uint32_t initial_rtt_ms;
   uint32_t handshake_timeout_rtt_multiplier;
-  const char *cert_file; /* required for server */
-  const char *key_file;  /* required for server */
-  const char *ca_file;   /* CA bundle path for validating peer certificates */
-  bool verify_peer;      /* require and verify peer certificate (mTLS) */
+  const char *cert_file; /* file-backed identity */
+  const char *key_file;
+  const char *ca_file; /* CA bundle path for validating peer certificates */
+  bool verify_peer;    /* require and verify peer certificate (mTLS) */
   bool allow_insecure_peer; /* explicit opt-in for tests; never use in
                                production */
   qlinq_tls_group_policy_t tls_group_policy;
@@ -319,6 +320,11 @@ typedef struct {
   void *interface_user_data;
   /* optional externally driven internal host; NULL keeps the polling host */
   const struct transport_drive_host *drive_host;
+  /* creation-time TLS inputs and peer verification rules matching
+   * qlinq_security_config_t; server requires file or PEM identity */
+  qlinq_bytes_t certificate_pem, private_key_pem, trust_store_pem;
+  qlinq_bytes_t peer_spki_sha256;
+  const char *tls_server_name;
 } transport_config_t;
 
 /* create and destroy transport instances */
@@ -566,6 +572,7 @@ typedef struct {
   uint64_t quic_data_blocked_frames, quic_stream_data_blocked_frames;
   uint64_t track_unsent_bytes, track_retained_bytes;
   size_t track_streams, track_flow_limited_streams;
+  bool multipath_negotiated; /* peer negotiated QUIC multipath */
 } transport_conn_stats_t;
 
 /* Snapshot aggregate or per-connection observability. These functions follow
@@ -573,6 +580,10 @@ typedef struct {
 bool transport_get_stats(transport_t *t, transport_stats_t *stats);
 bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
                               transport_conn_stats_t *stats);
+/* inspect closing or draining outgoing connection, including before
+ * TRANSPORT_EVENT_CONNECTED; returns false for listeners or open connections;
+ * info->reason is borrowed until next transport call or destruction */
+bool transport_get_client_close(transport_t *t, transport_disconnect_t *info);
 uint32_t transport_get_conn_id(transport_t *t, transport_conn_t *conn);
 
 transport_repair_mode_t

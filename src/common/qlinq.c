@@ -5,6 +5,7 @@
 #include "transport.h"
 #include "transport_internal.h"
 #include "transport_publish.h"
+#include "transport_tls.h"
 #include "transport_tracks.h"
 #include "transport_wire.h"
 
@@ -669,8 +670,6 @@ bool qlinq_validate_endpoint_config(const qlinq_endpoint_config_t *config,
       config->path_interface_count > QLINQ_MAX_PATHS ||
       (listener && config->remote_address_count != 0) ||
       (!listener && config->remote_address_count == 0) ||
-      (listener && (!config->security.certificate_file ||
-                    !config->security.private_key_file)) ||
       (config->security.shared_secret_size != 0 &&
        !config->security.shared_secret) ||
       config->security.shared_secret_size > UINT16_MAX ||
@@ -729,6 +728,11 @@ void qlinq_populate_transport_config(const qlinq_endpoint_config_t *config,
   out->allow_insecure_peer = config->security.allow_insecure_peer;
   out->verify_peer =
       config->security.verify_peer || !config->security.allow_insecure_peer;
+  out->certificate_pem = config->security.certificate_pem;
+  out->private_key_pem = config->security.private_key_pem;
+  out->trust_store_pem = config->security.trust_store_pem;
+  out->peer_spki_sha256 = config->security.peer_spki_sha256;
+  out->tls_server_name = config->security.tls_server_name;
   out->enable_flexicast = config->group_delivery.enabled;
   out->flexicast_group = config->group_delivery.group_address;
   out->flexicast_group_port = config->group_delivery.port;
@@ -768,6 +772,13 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
     return NULL;
   }
 
+  transport_config_t transport_config;
+  qlinq_populate_transport_config(config, &transport_config);
+  if (!transport_tls_credentials_valid(&transport_config)) {
+    set_status(context, QLINQ_STATUS_INVALID);
+    return NULL;
+  }
+
   qlinq_endpoint_t *endpoint = calloc(1, sizeof(*endpoint));
   if (!endpoint) {
     set_status(context, QLINQ_STATUS_NO_MEMORY);
@@ -791,8 +802,6 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
     endpoint->shared_secret_size = config->security.shared_secret_size;
   }
 
-  transport_config_t transport_config;
-  qlinq_populate_transport_config(config, &transport_config);
   transport_config.callback = on_transport_event;
   transport_config.user_data = endpoint;
   /* Leave logging disabled at the transport too: otherwise hot paths format

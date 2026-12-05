@@ -3,6 +3,9 @@
 #include "transport.h"
 #include "transport_tls.h"
 
+#include <assert.h>
+#include <openssl/pem.h>
+#include <openssl/sha.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,6 +97,128 @@ static void drain_and_destroy(tls_state_t *server_state,
   }
   transport_destroy(client_state->transport);
   transport_destroy(server_state->transport);
+}
+
+/* v6 fixture names localhost, not the dialed IPv4 address, verifying that
+ * tls_server_name reaches TLS verification */
+enum pin_case { PIN_OK, BAD_CLIENT_PIN, BAD_SERVER_PIN, BAD_NAME, BAD_TRUST };
+
+static size_t fixture_bytes(const char *path, uint8_t *buffer,
+                            size_t capacity) {
+  FILE *fp = fopen(path, "rb");
+  assert(fp);
+  size_t n = fread(buffer, 1, capacity, fp);
+  assert(n > 0 && n < capacity && feof(fp));
+  fclose(fp);
+  return n;
+}
+
+static void test_pem_handshake(enum pin_case scenario) {
+  uint8_t cert[8192], key[8192], trust[16384], digest[32];
+  size_t cert_len =
+      fixture_bytes("t/assets/verified-v6.crt", cert, sizeof(cert));
+  size_t key_len = fixture_bytes("t/assets/verified-v6.key", key, sizeof(key));
+  size_t other_ca_len =
+      fixture_bytes("t/assets/untrusted.crt", trust, sizeof(trust));
+  assert(other_ca_len + cert_len < sizeof(trust));
+  memcpy(trust + other_ca_len, cert, cert_len);
+  BIO *bio = BIO_new_mem_buf(cert, (int)cert_len);
+  assert(bio);
+  X509 *leaf = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+  assert(leaf);
+  unsigned char *der = NULL;
+  int der_len = i2d_PUBKEY(X509_get0_pubkey(leaf), &der);
+  assert(der_len > 0 && SHA256(der, (size_t)der_len, digest));
+  OPENSSL_free(der);
+  X509_free(leaf);
+  BIO_free(bio);
+
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx);
+  qlinq_endpoint_config_t cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = (uint16_t)(10931 + scenario),
+      .security = {.certificate_pem = {cert, cert_len},
+                   .private_key_pem = {key, key_len},
+                   .trust_store_pem = {trust, other_ca_len + cert_len},
+                   .peer_spki_sha256 = {digest, sizeof(digest)}}};
+  if (scenario == PIN_OK) {
+    qlinq_endpoint_config_t invalid = cfg;
+    invalid.security.certificate_file = "t/assets/verified-v6.crt";
+    assert(!qlinq_listen(ctx, &invalid) &&
+           qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID);
+    invalid = cfg;
+    invalid.security.trust_store_file = "t/assets/verified.crt";
+    assert(!qlinq_listen(ctx, &invalid));
+    invalid = cfg;
+    --invalid.security.peer_spki_sha256.size;
+    assert(!qlinq_listen(ctx, &invalid));
+    invalid = cfg;
+    invalid.security.private_key_pem = (qlinq_bytes_t){0};
+    assert(!qlinq_listen(ctx, &invalid));
+    invalid = cfg;
+    invalid.security.allow_insecure_peer = true;
+    invalid.security.trust_store_pem = (qlinq_bytes_t){0};
+    assert(!qlinq_listen(ctx, &invalid));
+    invalid = cfg;
+    trust[other_ca_len + cert_len] = '!';
+    ++invalid.security.trust_store_pem.size;
+    assert(!qlinq_listen(ctx, &invalid));
+    invalid = cfg;
+    uint8_t other_key[8192];
+    invalid.security.private_key_pem =
+        (qlinq_bytes_t){other_key, fixture_bytes("t/assets/untrusted.key",
+                                                 other_key, sizeof(other_key))};
+    assert(!qlinq_listen(ctx, &invalid));
+  }
+
+  if (scenario == BAD_SERVER_PIN)
+    digest[0] ^= 1;
+  qlinq_endpoint_t *server = qlinq_listen(ctx, &cfg);
+  assert(server);
+  if (scenario == BAD_CLIENT_PIN || scenario == BAD_SERVER_PIN)
+    digest[0] ^= 1;
+  if (scenario == BAD_TRUST)
+    cfg.security.trust_store_pem.size = other_ca_len;
+  char name[32] = "localhost";
+  if (scenario == BAD_NAME)
+    strcpy(name, "other.invalid");
+  cfg.security.tls_server_name = name;
+  cfg.remote_addresses[0] = "127.0.0.1";
+  cfg.remote_address_count = 1;
+  qlinq_endpoint_t *client = qlinq_connect(ctx, &cfg);
+  assert(client);
+  /* no configuration input is borrowed by the handshake */
+  memset(cert, 0, sizeof(cert));
+  OPENSSL_cleanse(key, sizeof(key));
+  memset(trust, 0, sizeof(trust));
+  memset(digest, 0, sizeof(digest));
+  memset(name, 0, sizeof(name));
+
+  bool server_ready = false, client_ready = false, disconnected = false;
+  for (unsigned i = 0;
+       i < 1500 && !(server_ready && client_ready) && !disconnected; ++i) {
+    assert(qlinq_service(ctx, 0) >= QLINQ_STATUS_OK);
+    qlinq_event_t event;
+    while (qlinq_next_event(ctx, &event)) {
+      if (event.type == QLINQ_EVENT_PEER_READY) {
+        if (event.endpoint == server)
+          server_ready = true;
+        if (event.endpoint == client)
+          client_ready = true;
+      }
+      if (event.type == QLINQ_EVENT_PEER_DISCONNECTED)
+        disconnected = true;
+      qlinq_event_release(&event);
+    }
+    usleep(2000);
+  }
+  if (scenario == PIN_OK)
+    assert(server_ready && client_ready);
+  else
+    assert(disconnected && !server_ready && !client_ready);
+  qlinq_context_destroy(ctx);
 }
 
 int main(void) {
@@ -233,6 +358,9 @@ int main(void) {
     return 1;
   }
   drain_and_destroy(&insecure_server, &insecure_client);
+
+  for (enum pin_case scenario = PIN_OK; scenario <= BAD_TRUST; ++scenario)
+    test_pem_handshake(scenario);
 
   printf("===TLS OK===\n");
   return 0;

@@ -1097,6 +1097,11 @@ transport_t *transport_drive_create(const transport_config_t *config) {
                        "allow_insecure_peer");
     return NULL;
   }
+  if (!transport_tls_credentials_valid(config)) {
+    log_config_error(config, "tls",
+                     "invalid TLS credential sources, peer pin or server name");
+    return NULL;
+  }
   for (size_t i = 0; i < config->num_bind_hosts; i++) {
     if (!config->bind_hosts[i])
       return NULL;
@@ -1413,19 +1418,30 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     return NULL;
   }
 
-  if (t->is_server || (config->cert_file && config->key_file)) {
-    if (transport_tls_load_certificate_and_key(&t->tls_ctx, &t->sign_cert,
-                                               config->cert_file,
-                                               config->key_file) != 0) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
-                    "failed to load TLS identity");
-      goto Fail;
-    }
+  int identity_rc = 0;
+  if (config->certificate_pem.data)
+    identity_rc = transport_tls_load_pem_identity(&t->tls_ctx, &t->sign_cert,
+                                                  config->certificate_pem,
+                                                  config->private_key_pem);
+  else if (config->cert_file)
+    identity_rc = transport_tls_load_certificate_and_key(
+        &t->tls_ctx, &t->sign_cert, config->cert_file, config->key_file);
+  if (identity_rc != 0) {
+    transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+                  "failed to load TLS identity");
+    goto Fail;
   }
 
   if (config->verify_peer) {
     X509_STORE *store = NULL;
-    if (config->ca_file) {
+    if (config->trust_store_pem.data) {
+      store = transport_tls_load_pem_trust(config->trust_store_pem);
+      if (!store) {
+        transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+                      "failed to load in-memory TLS trust store");
+        goto Fail;
+      }
+    } else if (config->ca_file) {
       store = X509_STORE_new();
       if (!store ||
           X509_STORE_load_locations(store, config->ca_file, NULL) != 1) {
@@ -1455,6 +1471,8 @@ transport_t *transport_drive_create(const transport_config_t *config) {
 
     t->tls_ctx.verify_certificate = &t->verifier.super;
     t->verifier_initialized = true;
+    if (config->peer_spki_sha256.data)
+      transport_tls_set_peer_pin(t, config->peer_spki_sha256);
 
     if (t->is_server) {
       t->tls_ctx.require_client_authentication = 1;
@@ -1466,12 +1484,14 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   }
 
   if (!t->is_server) {
-    if (strlen(config->remote_hosts[0]) >= sizeof(t->server_name)) {
+    const char *name = config->tls_server_name ? config->tls_server_name
+                                               : config->remote_hosts[0];
+    if (strlen(name) >= sizeof(t->server_name)) {
       transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, SIZE_MAX,
                     "remote host name exceeds implementation limit");
       goto Fail;
     }
-    strcpy(t->server_name, config->remote_hosts[0]);
+    strcpy(t->server_name, name);
     for (size_t i = 0; i < t->num_remote_addrs; i++) {
       socklen_t length;
       if (!parse_address(config->remote_hosts[i], config->port,
@@ -1726,6 +1746,34 @@ void transport_drive_interface_event(transport_t *t, bool added,
     remove_interface(t, &msg);
 }
 
+static transport_disconnect_t describe_disconnect(transport_conn_t *conn,
+                                                  quicly_error_t error,
+                                                  const char *reason) {
+  uint64_t frame_type = UINT64_MAX;
+  int remote = 0;
+  if (error == QUICLY_ERROR_FREE_CONNECTION)
+    error = quicly_get_close_reason(conn->quic, &frame_type, &reason, &remote);
+  bool quic = QUICLY_ERROR_IS_QUIC(error);
+  return (transport_disconnect_t){
+      .error_code = quic ? QUICLY_ERROR_GET_ERROR_CODE(error) : (uint64_t)error,
+      .raw_error = (int64_t)error,
+      .application_error = QUICLY_ERROR_IS_QUIC_APPLICATION(error),
+      .offending_frame_type = frame_type,
+      .remote = remote != 0,
+      .reason = reason ? reason : "",
+      .quic_error = quic};
+}
+
+bool transport_get_client_close(transport_t *t, transport_disconnect_t *info) {
+  if (!transport_owner_ok(t) || !info || t->is_server || !t->client_conn ||
+      !t->client_conn->quic ||
+      quicly_get_state(t->client_conn->quic) < QUICLY_STATE_CLOSING)
+    return false;
+  *info =
+      describe_disconnect(t->client_conn, QUICLY_ERROR_FREE_CONNECTION, NULL);
+  return true;
+}
+
 /* discard connection without CONNECTION_CLOSE on fatal error */
 static void discard_connection(transport_conn_t *conn, quicly_error_t error,
                                const char *failure_reason) {
@@ -1737,38 +1785,19 @@ static void discard_connection(transport_conn_t *conn, quicly_error_t error,
       index++;
     assert(index < t->conn_count);
   }
-  uint64_t offending_frame_type = UINT64_MAX;
-  const char *reason = "";
-  int is_remote = 0;
-  quicly_error_t close_error = error;
-  if (error == QUICLY_ERROR_FREE_CONNECTION)
-    close_error = quicly_get_close_reason(conn->quic, &offending_frame_type,
-                                          &reason, &is_remote);
-  else
-    reason = failure_reason;
-  bool application_error = QUICLY_ERROR_IS_QUIC_APPLICATION(close_error);
-  uint64_t error_code = QUICLY_ERROR_IS_QUIC(close_error)
-                            ? QUICLY_ERROR_GET_ERROR_CODE(close_error)
-                            : (uint64_t)close_error;
-  if (!reason)
-    reason = "";
+  transport_event_t ev = {.type = TRANSPORT_EVENT_DISCONNECTED,
+                          .conn = conn,
+                          .disconnect =
+                              describe_disconnect(conn, error, failure_reason)};
+  const transport_disconnect_t *close = &ev.disconnect;
   transport_log(
       t, TRANSPORT_LOG_INFO, "connection", conn->id, SIZE_MAX,
       "closed origin=%s class=%s error=%" PRIu64 " raw=%" PRId64 " reason=%s",
-      is_remote ? "remote" : "local",
-      application_error
-          ? "application"
-          : (QUICLY_ERROR_IS_QUIC(close_error) ? "transport" : "internal"),
-      error_code, (int64_t)close_error, reason[0] ? reason : "none");
-  transport_event_t ev = {
-      .type = TRANSPORT_EVENT_DISCONNECTED,
-      .conn = conn,
-      .disconnect = {.error_code = error_code,
-                     .raw_error = (int64_t)close_error,
-                     .application_error = application_error,
-                     .offending_frame_type = offending_frame_type,
-                     .remote = is_remote != 0,
-                     .reason = reason}};
+      close->remote ? "remote" : "local",
+      close->application_error ? "application"
+                               : (close->quic_error ? "transport" : "internal"),
+      close->error_code, close->raw_error,
+      close->reason[0] ? close->reason : "none");
   transport_emit_event(t, &ev);
   t->stats.connections_closed++;
 
@@ -2727,6 +2756,7 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
   memset(stats, 0, sizeof(*stats));
   stats->id = conn->id;
   stats->quic_ready = conn->quic_ready;
+  stats->multipath_negotiated = quicly_is_multipath(conn->quic) != 0;
   stats->protocol_ready = conn->protocol_ready;
   stats->authenticated = conn->authenticated;
   transport_tls_get_info(conn, &stats->tls);
