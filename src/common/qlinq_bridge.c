@@ -104,6 +104,7 @@ struct qlinq_bridge {
   bool upstream_end_received;
   bool upstream_end_settled;
   bool downstream_finish_sent;
+  bool downstream_blocked;
   bool completed;
   bool shutting_down;
   bool service_pending;
@@ -779,9 +780,10 @@ static void init_fixedrate_reorder_group(qlinq_bridge_t *bridge,
 }
 
 static bool flush_reorder_group(qlinq_bridge_t *bridge) {
-  if (bridge->reorder_startup) {
+  if (bridge->reorder_startup || bridge->reorder_awaiting_baseline) {
     uint64_t first_id = earliest_observed_reorder_id(bridge, false);
     bridge->reorder_startup = false;
+    bridge->reorder_awaiting_baseline = false;
     if (first_id != UINT64_MAX)
       bridge->reorder_next_object_id = first_id;
   }
@@ -1062,9 +1064,10 @@ static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
 
   transport_conn_t *conn = active_upstream_conn(bridge);
   if (!conn) {
-    if (bridge->upstream_subscribed) {
+    if (bridge->upstream_subscribed || has_pending_reorder(bridge)) {
       bridge->upstream_subscribed = false;
-      clear_reorder(bridge);
+      if (!flush_reorder_group(bridge) && !bridge->failed)
+        fail_upstream_resource_limit(bridge, NULL);
     }
     return;
   }
@@ -1091,7 +1094,11 @@ static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
       return;
     }
     if (!conn_subscribed) {
-      clear_reorder(bridge);
+      if (!flush_reorder_group(bridge)) {
+        if (!bridge->failed)
+          fail_upstream_resource_limit(bridge, NULL);
+        return;
+      }
       if (transport_subscribe_conn(bridge->upstream, conn,
                                    bridge->upstream_track)) {
         bridge->upstream_subscribed = true;
@@ -1110,7 +1117,11 @@ static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
 
   if (!conn_subscribed && !finished_one_shot &&
       subs >= bridge->subscriber_threshold) {
-    clear_reorder(bridge);
+    if (!flush_reorder_group(bridge)) {
+      if (!bridge->failed)
+        fail_upstream_resource_limit(bridge, NULL);
+      return;
+    }
     bridge->upstream_end_received = false;
     bridge->upstream_end_settled = false;
     bridge->upstream_end_conn = NULL;
@@ -1445,11 +1456,14 @@ static bool upstream_recovery_settled(const qlinq_bridge_t *bridge) {
 }
 
 static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
+  bridge->downstream_blocked = false;
   if (!bridge->downstream || bridge->failed)
     return;
 
-  if (bridge->queued_records != 0 && downstream_subscriber_count(bridge) == 0)
+  if (bridge->queued_records != 0 && downstream_subscriber_count(bridge) == 0) {
+    bridge->downstream_blocked = true;
     return;
+  }
 
   bool lossless_downstream =
       bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE ||
@@ -1471,6 +1485,7 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
         res == TRANSPORT_PUBLISH_NO_RECIPIENTS) {
       if (res == TRANSPORT_PUBLISH_BACKPRESSURE)
         bridge->downstream_backpressure++;
+      bridge->downstream_blocked = true;
       break;
     }
     if ((res == TRANSPORT_PUBLISH_PARTIAL && lossless_downstream) ||
@@ -1654,7 +1669,8 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
 
   int wait_ms = timeout_ms;
   if (bridge->service_pending ||
-      (!bridge->shutting_down && bridge->queued_records != 0 &&
+      (!bridge->shutting_down && !bridge->downstream_blocked &&
+       bridge->queued_records != 0 &&
        downstream_subscriber_count(bridge) != 0 &&
        transport_is_track_ready(bridge->downstream,
                                 &bridge->downstream_track))) {

@@ -159,6 +159,7 @@ typedef struct {
   transport_t *transport;
   app_xfer_t *xfer;
   transport_conn_t *xfer_conn;
+  transport_conn_t *receive_conn;
   int64_t transfer_progress_at;
   int64_t transfer_notify_at;
   int64_t transfer_failure_at;
@@ -370,13 +371,19 @@ static void reset_reorder_state(app_t *app) {
   app->reorder_next_object_id = 0;
 }
 
+static bool app_wants_receive(const options_t *options) {
+  return options &&
+         (options->output_path != NULL || options->receive_limit != 0);
+}
+
 static transport_conn_t *active_app_receive_conn(const app_t *app) {
-  if (!app->transport)
+  if (!app || !app->transport || !app->receive_conn)
     return NULL;
   size_t count = transport_connection_count(app->transport);
   for (size_t i = 0; i < count; i++) {
     transport_conn_t *conn = transport_connection_at(app->transport, i);
-    if (conn && conn->authenticated && conn->protocol_ready && conn->quic &&
+    if (conn == app->receive_conn && conn->authenticated &&
+        conn->protocol_ready && conn->quic &&
         quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING)
       return conn;
   }
@@ -412,7 +419,7 @@ static bool drain_app_reorder(app_t *app) {
 
 /* advance receiver reorder window to match a rateless join baseline */
 static bool sync_app_reorder_baseline(app_t *app) {
-  if (!app || app->xfer || !app->options || !app->options->output_path ||
+  if (!app || app->xfer || !app_wants_receive(app->options) ||
       !transport_track_profile(&app->options->track).checkpoint_recovery)
     return true;
   transport_conn_t *conn = active_app_receive_conn(app);
@@ -522,7 +529,7 @@ static uint64_t earliest_app_observed_id(const app_t *app,
 }
 
 static int64_t app_fixedrate_reorder_deadline_ms(const app_t *app) {
-  if (!app || app->xfer || !app->options || !app->options->output_path ||
+  if (!app || app->xfer || !app_wants_receive(app->options) ||
       app->options->track.type != MOQ_TRACK_DATA ||
       (app->options->track.flags & MOQ_TRACK_FLAG_FEC_ENABLED) == 0 ||
       (app->options->track.flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0 ||
@@ -552,7 +559,7 @@ static int64_t app_fixedrate_reorder_deadline_ms(const app_t *app) {
 static bool advance_app_fixedrate_reorder_bounded(app_t *app, int64_t now_ms,
                                                   bool force_step,
                                                   uint64_t max_object_id) {
-  if (!app || app->xfer || !app->options || !app->options->output_path ||
+  if (!app || app->xfer || !app_wants_receive(app->options) ||
       app->options->track.type != MOQ_TRACK_DATA ||
       (app->options->track.flags & MOQ_TRACK_FLAG_FEC_ENABLED) == 0 ||
       (app->options->track.flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0 ||
@@ -800,8 +807,38 @@ static bool write_object(app_t *app, const transport_event_t *event) {
   return drain_app_reorder(app);
 }
 
+static bool flush_app_reorder(app_t *app) {
+  if (!app || !app->reorder || !app->reorder_initialized)
+    return true;
+  if (app->reorder_startup || app->reorder_awaiting_baseline) {
+    uint64_t first_id = earliest_app_observed_id(app, false);
+    app->reorder_startup = false;
+    app->reorder_awaiting_baseline = false;
+    if (first_id != UINT64_MAX)
+      app->reorder_next_object_id = first_id;
+  }
+  while (app->reorder_active_count != 0) {
+    if (!drain_app_reorder(app))
+      return false;
+    if (app->reorder_active_count == 0)
+      break;
+    const reorder_entry_t *next = earliest_app_pending_slot(app);
+    if (!next)
+      break;
+    while (app->reorder_next_object_id < next->object_id) {
+      size_t idx = (size_t)(app->reorder_next_object_id % APP_REORDER_OBJECTS);
+      reorder_entry_t *slot = &app->reorder[idx];
+      if (slot->active && slot->object_id == app->reorder_next_object_id)
+        break;
+      app->reorder_next_object_id++;
+    }
+  }
+  reset_reorder_state(app);
+  return true;
+}
+
 static void handle_app_object_lost(app_t *app, const transport_event_t *event) {
-  if (app->xfer || !event->loss_terminal || !app->options->output_path)
+  if (app->xfer || !event->loss_terminal || !app_wants_receive(app->options))
     return;
   bool ordered = event->track_id.type == MOQ_TRACK_DATA &&
                  (event->track_id.flags & (MOQ_TRACK_FLAG_FEC_ENABLED |
@@ -911,8 +948,15 @@ static void on_event(void *user_data, const transport_event_t *event) {
       if (app->xfer) {
         app->xfer_conn = event->conn;
         app_xfer_link(app->xfer, true);
+        subscribe(app, event->conn);
+      } else if (app_wants_receive(options)) {
+        if (!app->receive_conn) {
+          app->receive_conn = event->conn;
+          subscribe(app, event->conn);
+        }
+      } else {
+        subscribe(app, event->conn);
       }
-      subscribe(app, event->conn);
     }
     break;
   }
@@ -921,8 +965,15 @@ static void on_event(void *user_data, const transport_event_t *event) {
       if (app->xfer) {
         app->xfer_conn = event->conn;
         app_xfer_link(app->xfer, true);
+        subscribe(app, event->conn);
+      } else if (app_wants_receive(options)) {
+        if (!app->receive_conn) {
+          app->receive_conn = event->conn;
+          subscribe(app, event->conn);
+        }
+      } else {
+        subscribe(app, event->conn);
       }
-      subscribe(app, event->conn);
     } else {
       app->failed = true;
     }
@@ -943,6 +994,9 @@ static void on_event(void *user_data, const transport_event_t *event) {
         strcmp(event->track_id.name, options->track.name) == 0) {
       if (app->xfer && event->conn != app->xfer_conn)
         break;
+      if (!app->xfer && app_wants_receive(options) &&
+          event->conn != app->receive_conn)
+        break;
       if (!write_object(app, event)) {
         fprintf(stderr, "qlinq-app: malformed object or output error\n");
         app->failed = true;
@@ -954,8 +1008,21 @@ static void on_event(void *user_data, const transport_event_t *event) {
       app->subscriptions = 0;
       app->xfer_conn = NULL;
       app_xfer_link(app->xfer, false);
-    } else if (!app->xfer && !options->is_server) {
-      reset_reorder_state(app);
+    } else if (!app->xfer && event->conn == app->receive_conn) {
+      if (!flush_app_reorder(app))
+        app->failed = true;
+      app->receive_conn = NULL;
+      size_t count = transport_connection_count(app->transport);
+      for (size_t i = 0; i < count; i++) {
+        transport_conn_t *cand = transport_connection_at(app->transport, i);
+        if (cand && cand != event->conn && cand->authenticated &&
+            cand->protocol_ready && cand->quic &&
+            quicly_get_state(cand->quic) < QUICLY_STATE_CLOSING) {
+          app->receive_conn = cand;
+          subscribe(app, cand);
+          break;
+        }
+      }
     }
     if (options->verbose)
       fprintf(stderr,
@@ -973,7 +1040,8 @@ static void on_event(void *user_data, const transport_event_t *event) {
     break;
   case TRANSPORT_EVENT_OBJECT_LOST:
     if (event->track_id.type == options->track.type &&
-        strcmp(event->track_id.name, options->track.name) == 0)
+        strcmp(event->track_id.name, options->track.name) == 0 && !app->xfer &&
+        app_wants_receive(options) && event->conn == app->receive_conn)
       handle_app_object_lost(app, event);
     if (options->verbose)
       fprintf(stderr, "qlinq-app: object recovery failed\n");
@@ -982,7 +1050,8 @@ static void on_event(void *user_data, const transport_event_t *event) {
     break;
   case TRANSPORT_EVENT_TRACK_END:
     if (event->track_id.type == options->track.type &&
-        strcmp(event->track_id.name, options->track.name) == 0 &&
+        strcmp(event->track_id.name, options->track.name) == 0 && !app->xfer &&
+        app_wants_receive(options) && event->conn == app->receive_conn &&
         !sync_app_reorder_baseline(app))
       app->failed = true;
     break;

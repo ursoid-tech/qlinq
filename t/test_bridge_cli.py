@@ -489,4 +489,59 @@ with tempfile.TemporaryDirectory(prefix="qlinq-bridge-cli-") as d:
             for f in logs:
                 f.close()
 
+    # 8. Listening receiver scopes reorder/baseline state per sequential publisher
+    seq_payload_1 = b"".join(bytes([i]) * 512 for i in range(1, 9))
+    seq_payload_2 = b"".join(bytes([i]) * 512 for i in range(9, 17))
+    seq_in_1 = root / "seq-in-1.bin"
+    seq_in_2 = root / "seq-in-2.bin"
+    seq_out = root / "seq-out.bin"
+    seq_in_1.write_bytes(seq_payload_1)
+    seq_in_2.write_bytes(seq_payload_2)
+    f_srx = (root / "seq-rx.log").open("wb")
+    seq_rx = subprocess.Popen(
+        [
+            app,
+            "--network-mode", "p2p",
+            "--listen", "19652",
+            "--bind", "127.0.0.1",
+            "--cert", "t/assets/server.crt",
+            "--key", "t/assets/server.key",
+            "--auth-token", "seq-tok",
+            "--insecure-no-verify",
+            "--mode", "rateless",
+            "--output", str(seq_out),
+            "--receive-count", "16",
+            "--drain-ms", "150",
+        ],
+        stderr=f_srx,
+    )
+    try:
+        for pub_in in (seq_in_1, seq_in_2):
+            res = subprocess.run(
+                [
+                    app,
+                    "--network-mode", "p2p",
+                    "--peer", "127.0.0.1:19652",
+                    "--auth-token", "seq-tok",
+                    "--insecure-no-verify",
+                    "--mode", "rateless",
+                    "--input", str(pub_in),
+                    "--message-size", "512",
+                    "--count", "8",
+                    "--wait-subscribers", "1",
+                    "--drain-ms", "150",
+                    "--one-shot",
+                ],
+                capture_output=True,
+                timeout=10,
+            )
+            assert res.returncode == 0
+        assert seq_rx.wait(timeout=10) == 0
+        assert seq_out.read_bytes() == seq_payload_1 + seq_payload_2
+    finally:
+        if seq_rx.poll() is None:
+            seq_rx.kill()
+            seq_rx.wait()
+        f_srx.close()
+
 print("===BRIDGE CLI OK===")
