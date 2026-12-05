@@ -753,6 +753,22 @@ int main(void) {
         st, sconn, 1200, 0, transport_get_monotonic_ns(), collected);
     assert(n == 2 && collected[0].quic == spaths[0] &&
            collected[1].quic == spaths[1]);
+    /* Application history accepts the last active slot, but never migration
+     * candidates in the rest of Quicly's flat address table. */
+    size_t last_active = TRANSPORT_MAX_SEND_PATHS - 1U;
+    transport_conn_path_t saved_last = sconn->native_paths[last_active];
+    assert(transport_mock_native_path_state(st, sconn, last_active, 50000,
+                                            10.0, 0.0));
+    assert(sconn->native_paths[last_active].state_overridden);
+    assert(!transport_mock_native_path_state(
+        st, sconn, TRANSPORT_MAX_SEND_PATHS, 50000, 10.0, 0.0));
+    assert(!transport_mock_native_path_state(
+        st, sconn, TRANSPORT_MAX_QUIC_PATHS, 50000, 10.0, 0.0));
+    assert(!transport_mock_native_path_state(st, sconn, SIZE_MAX, 50000, 10.0,
+                                             0.0));
+    assert(transport_conn_slot_for_native(sconn, 0,
+                                          TRANSPORT_MAX_SEND_PATHS) == NULL);
+    sconn->native_paths[last_active] = saved_last;
     assert(transport_mock_native_path_state(st, sconn, spaths[0], 50000, 10.0,
                                             0.0));
     assert(transport_mock_native_path_state(st, sconn, spaths[1], 50000, 10.0,

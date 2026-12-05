@@ -1943,7 +1943,7 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
       if (!target || !target->quic)
         continue;
       bool socket_has_slot[TRANSPORT_MAX_PATHS] = {0};
-      for (size_t mapped = 0; mapped < TRANSPORT_MAX_QUIC_PATHS; mapped++) {
+      for (size_t mapped = 0; mapped < TRANSPORT_MAX_SEND_PATHS; mapped++) {
         quicly_path_stats_t stats;
         size_t physical = SIZE_MAX;
         if (quicly_get_path_stats(target->quic, mapped, &stats) == 0 &&
@@ -2010,7 +2010,7 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
         size_t owner = transport_conn_slot_owner(&target->paths[i]);
         quicly_path_stats_t owner_stats;
         bool owner_live =
-            socket_has_slot[i] && owner < TRANSPORT_MAX_QUIC_PATHS &&
+            socket_has_slot[i] && owner < TRANSPORT_MAX_SEND_PATHS &&
             quicly_get_path_stats(target->quic, owner, &owner_stats) == 0 &&
             !owner_stats.abandoned &&
             transport_path_socket_for_source(local_addrs, t->socket_count,
@@ -2813,7 +2813,7 @@ bool transport_mock_native_path_state(transport_t *t, transport_conn_t *conn,
                                       uint32_t packets_per_second,
                                       double latency_ms, double loss_rate) {
   if (!transport_owner_ok(t) || !transport_has_connection(t, conn) ||
-      quic_path >= TRANSPORT_MAX_QUIC_PATHS || packets_per_second == 0 ||
+      quic_path >= TRANSPORT_MAX_SEND_PATHS || packets_per_second == 0 ||
       !isfinite(latency_ms) || !isfinite(loss_rate) || latency_ms < 0.0 ||
       loss_rate < 0.0 || loss_rate > 1.0)
     return false;

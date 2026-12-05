@@ -269,7 +269,7 @@ struct transport_conn_t {
   size_t completed_cursor;
   uint16_t completed_buckets[QLINQ_ASSEMBLER_BUCKETS];
   transport_conn_path_t paths[TRANSPORT_MAX_PATHS];
-  transport_conn_path_t native_paths[TRANSPORT_MAX_QUIC_PATHS];
+  transport_conn_path_t native_paths[TRANSPORT_MAX_SEND_PATHS];
   transport_probe_state_t path_probes[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t admission_retry_at_ns;
   uint64_t abandoned_interface_generation;
@@ -301,8 +301,10 @@ transport_conn_slot_owner(const transport_conn_path_t *slot) {
 static inline transport_conn_path_t *
 transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
                                size_t native) {
-  if (native < TRANSPORT_MAX_QUIC_PATHS &&
-      conn->native_paths[native].state_overridden)
+  /* migration candidates have no application scheduling history */
+  if (native >= TRANSPORT_MAX_SEND_PATHS)
+    return NULL;
+  if (conn->native_paths[native].state_overridden)
     return &conn->native_paths[native];
   transport_conn_path_t *primary = &conn->paths[physical];
   if (primary->state_overridden)
@@ -327,8 +329,7 @@ transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
     size_t current = transport_conn_slot_owner(primary);
     if (current == native ||
         (current == SIZE_MAX &&
-         (native >= TRANSPORT_MAX_QUIC_PATHS ||
-          transport_conn_slot_owner(&conn->native_paths[native]) != native)))
+         transport_conn_slot_owner(&conn->native_paths[native]) != native))
       return primary;
     return &conn->native_paths[native];
   }
@@ -336,7 +337,7 @@ transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
    */
   size_t prev = transport_conn_slot_owner(primary);
   if (prev != SIZE_MAX && prev != owner) {
-    if (prev < TRANSPORT_MAX_QUIC_PATHS &&
+    if (prev < TRANSPORT_MAX_SEND_PATHS &&
         !conn->native_paths[prev].state_overridden &&
         transport_conn_slot_owner(&conn->native_paths[prev]) == SIZE_MAX) {
       quicly_path_stats_t prev_stats;
@@ -348,7 +349,7 @@ transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
     }
     *primary = (transport_conn_path_t){0};
   }
-  if (owner < TRANSPORT_MAX_QUIC_PATHS &&
+  if (owner < TRANSPORT_MAX_SEND_PATHS &&
       !conn->native_paths[owner].state_overridden &&
       transport_conn_slot_owner(&conn->native_paths[owner]) == owner) {
     *primary = conn->native_paths[owner];
