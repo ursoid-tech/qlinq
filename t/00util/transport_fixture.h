@@ -6,6 +6,36 @@
 #include <string.h>
 #include <unistd.h>
 
+#define TRANSPORT_TEST_CERT "t/assets/server.crt"
+#define TRANSPORT_TEST_KEY "t/assets/server.key"
+
+static inline transport_config_t
+transport_test_loopback_config(bool listen, uint16_t port,
+                               transport_callback_t cb, void *user_data) {
+  transport_config_t cfg = {.bind_hosts = {"127.0.0.1"},
+                            .num_bind_hosts = 1,
+                            .port = port,
+                            .allow_insecure_peer = true,
+                            .callback = cb,
+                            .user_data = user_data};
+  if (listen) {
+    cfg.cert_file = TRANSPORT_TEST_CERT;
+    cfg.key_file = TRANSPORT_TEST_KEY;
+  } else {
+    cfg.remote_hosts[0] = "127.0.0.1";
+    cfg.num_remote_hosts = 1;
+  }
+  return cfg;
+}
+
+static inline void transport_test_tick_pair(transport_t *a, transport_t *b,
+                                            useconds_t sleep_us) {
+  transport_tick(a);
+  transport_tick(b);
+  if (sleep_us)
+    usleep(sleep_us);
+}
+
 typedef struct {
   transport_t *transport;
   transport_conn_t *conn;
@@ -59,8 +89,8 @@ static inline void fixture_event(void *data, const transport_event_t *event) {
 }
 
 static inline void fixture_tick(transport_fixture_t *fixture) {
-  transport_tick(fixture->server.transport);
-  transport_tick(fixture->client.transport);
+  transport_test_tick_pair(fixture->server.transport, fixture->client.transport,
+                           0);
   assert(!fixture->server.failed && !fixture->client.failed);
   usleep(1000);
 }
@@ -70,21 +100,16 @@ static inline void fixture_create(transport_fixture_t *fixture, uint16_t port,
                                   const qlinq_limits_t *client_limits) {
   memset(fixture, 0, sizeof(*fixture));
   fixture->server.server = true;
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .port = port,
-                               .allow_insecure_peer = true,
-                               .callback = fixture_event,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .user_data = &fixture->server};
+  transport_config_t config = transport_test_loopback_config(
+      true, port, fixture_event, &fixture->server);
   if (server_limits)
     config.limits = *server_limits;
   fixture->server.transport = transport_create(&config);
   assert(fixture->server.transport);
-  config.remote_hosts[0] = "127.0.0.1";
-  config.num_remote_hosts = 1;
-  config.user_data = &fixture->client;
+  config = transport_test_loopback_config(false, port, fixture_event,
+                                          &fixture->client);
+  config.cert_file = TRANSPORT_TEST_CERT;
+  config.key_file = TRANSPORT_TEST_KEY;
   config.limits = client_limits ? *client_limits : (qlinq_limits_t){0};
   fixture->client.transport = transport_create(&config);
   assert(fixture->client.transport);

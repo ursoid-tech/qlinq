@@ -1,6 +1,6 @@
 /* test_transport.c */
 
-#include "transport.h"
+#include "transport_fixture.h"
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -249,31 +249,14 @@ int main(void) {
     return 1;
   }
 
-  /* create server transport config */
-  transport_config_t server_cfg = {0};
-  server_cfg.bind_hosts[0] = "127.0.0.1";
-  server_cfg.num_bind_hosts = 1;
-  server_cfg.port = 9999;
-  server_cfg.cert_file = "t/assets/server.crt";
-  server_cfg.key_file = "t/assets/server.key";
-  server_cfg.callback = on_server_event;
-  server_cfg.allow_insecure_peer = true;
-  server_cfg.user_data = &server_state;
+  /* create server and client transport configs */
+  transport_config_t server_cfg = transport_test_loopback_config(
+      true, 9999, on_server_event, &server_state);
   server_cfg.log_callback = on_log;
   server_cfg.log_user_data = &server_state;
 
-  /* create client transport config */
-  transport_config_t client_cfg = {0};
-  client_cfg.bind_hosts[0] = "127.0.0.1";
-  client_cfg.num_bind_hosts = 1;
-  client_cfg.remote_hosts[0] = "127.0.0.1";
-  client_cfg.num_remote_hosts = 1;
-  client_cfg.port = 9999;
-  client_cfg.cert_file = NULL;
-  client_cfg.key_file = NULL;
-  client_cfg.callback = on_client_event;
-  client_cfg.allow_insecure_peer = true;
-  client_cfg.user_data = &client_state;
+  transport_config_t client_cfg = transport_test_loopback_config(
+      false, 9999, on_client_event, &client_state);
   client_cfg.log_callback = on_log;
   client_cfg.log_user_data = &client_state;
 

@@ -1,4 +1,4 @@
-#include "qlinq.h"
+#include "qlinq_fixture.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -21,29 +21,15 @@ int main(void) {
   int result = 1;
   CHECK(context, "create context");
 
-  qlinq_endpoint_config_t listener_config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .port = 18992,
-      .idle_timeout_ms = 500,
-      .security = {.shared_secret = secret,
-                   .shared_secret_size = sizeof(secret) - 1U,
-                   .certificate_file = "t/assets/server.crt",
-                   .private_key_file = "t/assets/server.key",
-                   .allow_insecure_peer = true}};
-  qlinq_endpoint_config_t client_config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .remote_addresses = {"127.0.0.1"},
-      .remote_address_count = 1,
-      .port = 18992,
-      .idle_timeout_ms = 500,
-      .reconnect_enabled = true,
-      .reconnect_initial_delay_ms = 10,
-      .reconnect_max_delay_ms = 50,
-      .security = {.shared_secret = secret,
-                   .shared_secret_size = sizeof(secret) - 1U,
-                   .allow_insecure_peer = true}};
+  qlinq_endpoint_config_t listener_config =
+      qlinq_test_endpoint_config(true, 18992, secret);
+  listener_config.idle_timeout_ms = 500;
+  qlinq_endpoint_config_t client_config =
+      qlinq_test_endpoint_config(false, 18992, secret);
+  client_config.idle_timeout_ms = 500;
+  client_config.reconnect_enabled = true;
+  client_config.reconnect_initial_delay_ms = 10;
+  client_config.reconnect_max_delay_ms = 50;
   listener = qlinq_listen(context, &listener_config);
   client = qlinq_connect(context, &client_config);
   CHECK(listener && client, "create initial endpoints");

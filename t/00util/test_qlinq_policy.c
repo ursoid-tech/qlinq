@@ -1,5 +1,6 @@
 /* Inspect effective native configuration through the real public bridge. */
 #include "../../src/common/qlinq.c"
+#include "qlinq_fixture.h"
 #include "transport_internal.h"
 #include "transport_recovery.h"
 #include "quicly/defaults.h"
@@ -47,12 +48,8 @@ static bool filter_interface(void *user_data, qlinq_endpoint_t *endpoint,
 static void test_stream_policy_lifecycle(void) {
   qlinq_context_t *context = qlinq_context_create(NULL);
   assert(context);
-  qlinq_endpoint_config_t config = {.bind_addresses = {"127.0.0.1"},
-                                    .bind_address_count = 1,
-                                    .remote_addresses = {"127.0.0.1"},
-                                    .remote_address_count = 1,
-                                    .port = 19938,
-                                    .security = {.allow_insecure_peer = true}};
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(false, 19938, NULL);
   qlinq_endpoint_t *endpoint = qlinq_connect(context, &config);
   assert(endpoint);
   qlinq_stream_config_t stream_config = {
@@ -155,12 +152,8 @@ int main(void) {
   test_stream_policy_lifecycle();
   qlinq_context_t *context = qlinq_context_create(NULL);
   assert(context);
-  qlinq_endpoint_config_t config = {.bind_addresses = {"127.0.0.1"},
-                                    .bind_address_count = 1,
-                                    .remote_addresses = {"127.0.0.1"},
-                                    .remote_address_count = 1,
-                                    .port = 19938,
-                                    .security = {.allow_insecure_peer = true}};
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(false, 19938, NULL);
   for (unsigned cc = QLINQ_CC_DEFAULT; cc <= QLINQ_CC_CUBIC; cc++) {
     for (unsigned pacing = QLINQ_PACING_DEFAULT; pacing <= QLINQ_PACING_ENABLED;
          pacing++) {
@@ -333,15 +326,10 @@ int main(void) {
   assert(!qlinq_connect(context, &config));
   assert(qlinq_context_last_status(context) == QLINQ_STATUS_INVALID);
   /* Verify the public peer snapshot carries the actual verified TLS result. */
-  qlinq_endpoint_config_t server_config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .port = 20203,
-      .security = {.certificate_file = "t/assets/verified.crt",
-                   .private_key_file = "t/assets/verified.key",
-                   .trust_store_file = "t/assets/verified.crt",
-                   .verify_peer = true,
-                   .tls_group_policy = QLINQ_TLS_GROUP_PREFER_HYBRID}};
+  qlinq_endpoint_config_t server_config =
+      qlinq_test_endpoint_config(true, 20203, NULL);
+  qlinq_test_set_verified_tls(&server_config);
+  server_config.security.tls_group_policy = QLINQ_TLS_GROUP_PREFER_HYBRID;
   qlinq_endpoint_t *server = qlinq_listen(context, &server_config);
   assert(server);
   qlinq_endpoint_config_t client_config = server_config;
@@ -351,9 +339,7 @@ int main(void) {
   assert(client);
   for (int i = 0; i < 3000; i++) {
     assert(qlinq_service(context, 1) == QLINQ_STATUS_OK);
-    qlinq_event_t event;
-    while (qlinq_next_event(context, &event))
-      qlinq_event_release(&event);
+    qlinq_test_drain_events(context);
     if (server->peers && client->peers && server->peers->ready &&
         client->peers->ready)
       break;

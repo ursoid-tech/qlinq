@@ -1,5 +1,5 @@
-#include "qlinq.h"
-#include "transport_internal.h"
+#include "qlinq_fixture.h"
+#include "transport_fixture.h"
 #include <assert.h>
 #include <poll.h>
 #include <stdio.h>
@@ -41,28 +41,15 @@ static void run(qlinq_delivery_t mode, uint8_t flags) {
   /* Looks like the old wrapper's private envelope. It must remain payload. */
   legacy.payload[25] = 1;
   legacy.payload[26] = 'x';
-  transport_config_t tc = {.bind_hosts = {"127.0.0.1"},
-                           .num_bind_hosts = 1,
-                           .port = 19937,
-                           .cert_file = "t/assets/server.crt",
-                           .key_file = "t/assets/server.key",
-                           .allow_insecure_peer = true,
-                           .callback = legacy_event,
-                           .user_data = &legacy};
+  transport_config_t tc =
+      transport_test_loopback_config(true, 19937, legacy_event, &legacy);
   legacy.transport = transport_create(&tc);
   assert(legacy.transport);
   qlinq_context_t *ctx = qlinq_context_create(NULL);
   assert(ctx);
-  qlinq_endpoint_config_t config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .remote_addresses = {"127.0.0.1"},
-      .remote_address_count = 1,
-      .port = 19937,
-      .limits = {.max_codec_memory_bytes = 8U * 1024U * 1024U},
-      .security = {.shared_secret = "secret",
-                   .shared_secret_size = 6,
-                   .allow_insecure_peer = true}};
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(false, 19937, "secret");
+  config.limits.max_codec_memory_bytes = 8U * 1024U * 1024U;
   qlinq_endpoint_t *ep = qlinq_connect(ctx, &config);
   assert(ep);
   qlinq_stream_config_t sc = {

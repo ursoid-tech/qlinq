@@ -1,4 +1,4 @@
-#include "qlinq.h"
+#include "qlinq_fixture.h"
 
 #include "transport.h"
 #include <stdio.h>
@@ -50,27 +50,13 @@ static int run_delivery_mode(qlinq_delivery_t delivery,
   if (!context)
     return 1;
   int failed = 1;
-  qlinq_endpoint_config_t source = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .port = 19762,
-      .congestion_control = congestion_control,
-      .security = {.shared_secret = "delivery",
-                   .shared_secret_size = 8,
-                   .certificate_file = "t/assets/server.crt",
-                   .private_key_file = "t/assets/server.key",
-                   .allow_insecure_peer = true}};
-  qlinq_endpoint_config_t receiver = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .remote_addresses = {"127.0.0.1"},
-      .remote_address_count = 1,
-      .port = 19762,
-      .congestion_control = congestion_control,
-      .security = {.shared_secret = "delivery",
-                   .shared_secret_size = 8,
-                   .allow_insecure_peer = true}};
+  qlinq_endpoint_config_t source =
+      qlinq_test_endpoint_config(true, 19762, "delivery");
+  source.congestion_control = congestion_control;
   source.group_delivery.enabled = group_delivery;
+  qlinq_endpoint_config_t receiver =
+      qlinq_test_endpoint_config(false, 19762, "delivery");
+  receiver.congestion_control = congestion_control;
   receiver.group_delivery.enabled = group_delivery;
   qlinq_endpoint_t *listener = qlinq_listen(context, &source);
   qlinq_endpoint_t *client = qlinq_connect(context, &receiver);

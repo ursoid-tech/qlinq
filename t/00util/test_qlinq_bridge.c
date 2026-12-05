@@ -1,6 +1,8 @@
 #include "qlinq_bridge.h"
+#include "qlinq_fixture.h"
 
 #include "transport.h"
+#include "transport_fixture.h"
 #include "transport_internal.h"
 #include "transport_recovery.h"
 #include "transport_stream.h"
@@ -14,24 +16,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-static qlinq_endpoint_config_t make_ep(bool listen, uint16_t port,
-                                       const char *secret) {
-  qlinq_endpoint_config_t ep = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .port = port,
-      .security = {.shared_secret = secret,
-                   .shared_secret_size = secret ? strlen(secret) : 0,
-                   .allow_insecure_peer = true}};
-  if (listen) {
-    ep.security.certificate_file = "t/assets/server.crt";
-    ep.security.private_key_file = "t/assets/server.key";
-  } else {
-    ep.remote_addresses[0] = "127.0.0.1";
-    ep.remote_address_count = 1;
-  }
-  return ep;
-}
+#define make_ep qlinq_test_endpoint_config
+#define set_verified_tls qlinq_test_set_verified_tls
+#define make_stream qlinq_test_stream_config
+#define make_raw_tp_cfg transport_test_loopback_config
+#define drain_other_events qlinq_test_drain_events
 
 static qlinq_endpoint_config_t make_fc_ep(bool listen, uint16_t port,
                                           const char *secret, const char *group,
@@ -44,21 +33,6 @@ static qlinq_endpoint_config_t make_fc_ep(bool listen, uint16_t port,
     ep.group_delivery.port = group_port;
   }
   return ep;
-}
-
-static void set_verified_tls(qlinq_endpoint_config_t *ep) {
-  ep->security.certificate_file = "t/assets/verified.crt";
-  ep->security.private_key_file = "t/assets/verified.key";
-  ep->security.trust_store_file = "t/assets/verified.crt";
-  ep->security.verify_peer = true;
-  ep->security.allow_insecure_peer = false;
-}
-
-static qlinq_stream_config_t make_stream(qlinq_content_type_t type,
-                                         qlinq_delivery_t delivery,
-                                         const char *name) {
-  return (qlinq_stream_config_t){
-      .content_type = type, .delivery = delivery, .name = name};
 }
 
 static qlinq_bridge_config_t make_bridge_cfg(qlinq_endpoint_config_t up_ep,
@@ -80,25 +54,6 @@ make_p2p_bridge_cfg(uint16_t up_port, uint16_t dn_port, const char *secret,
                          make_stream(QLINQ_CONTENT_DATA, dn_deliv, name));
 }
 
-static transport_config_t make_raw_tp_cfg(bool listen, uint16_t port,
-                                          transport_callback_t cb,
-                                          void *user_data) {
-  transport_config_t cfg = {.bind_hosts = {"127.0.0.1"},
-                            .num_bind_hosts = 1,
-                            .port = port,
-                            .allow_insecure_peer = true,
-                            .callback = cb,
-                            .user_data = user_data};
-  if (listen) {
-    cfg.cert_file = "t/assets/server.crt";
-    cfg.key_file = "t/assets/server.key";
-  } else {
-    cfg.remote_hosts[0] = "127.0.0.1";
-    cfg.num_remote_hosts = 1;
-  }
-  return cfg;
-}
-
 static size_t drain_rx_records(qlinq_context_t *ctx, qlinq_stream_t *target,
                                uint8_t *buf, size_t cap, size_t *offset) {
   size_t count = 0;
@@ -113,12 +68,6 @@ static size_t drain_rx_records(qlinq_context_t *ctx, qlinq_stream_t *target,
     qlinq_event_release(&ev);
   }
   return count;
-}
-
-static void drain_other_events(qlinq_context_t *ctx) {
-  qlinq_event_t ev;
-  while (qlinq_next_event(ctx, &ev))
-    qlinq_event_release(&ev);
 }
 
 static void pump_ctx_bridge(qlinq_context_t *ctx, qlinq_bridge_t *bridge,

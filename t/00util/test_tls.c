@@ -1,6 +1,6 @@
 /* Mutual-TLS acceptance and rejection integration test. */
 
-#include "transport.h"
+#include "transport_fixture.h"
 #include "transport_tls.h"
 
 #include <locale.h>
@@ -86,8 +86,8 @@ static transport_t *create_endpoint(tls_state_t *state, uint16_t port,
 static bool drive(tls_state_t *server_state, tls_state_t *client_state,
                   int iterations) {
   while (iterations-- > 0) {
-    transport_tick(server_state->transport);
-    transport_tick(client_state->transport);
+    transport_test_tick_pair(server_state->transport, client_state->transport,
+                             0);
     if (server_state->authenticated && client_state->authenticated)
       return true;
     usleep(5000);

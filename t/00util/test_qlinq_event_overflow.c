@@ -1,8 +1,7 @@
-#include "qlinq.h"
+#include "qlinq_fixture.h"
 
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
 typedef struct {
   qlinq_context_t *ctx[2];
@@ -14,11 +13,7 @@ typedef struct {
   bool callback_valid;
 } fixture_t;
 
-static int64_t now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
+#define now_ms qlinq_test_now_ms
 
 static bool reject_record_callback(void *user_data,
                                    const qlinq_event_t *event) {
@@ -107,24 +102,17 @@ static int run(qlinq_delivery_t delivery, bool count_pressure) {
       goto cleanup;                                                            \
     }                                                                          \
   } while (0)
-  static const uint8_t secret[] = "event-overflow-test";
-  qlinq_endpoint_config_t config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .idle_timeout_ms = 2000,
-      .security = {.shared_secret = secret,
-                   .shared_secret_size = sizeof(secret),
-                   .certificate_file = "t/assets/server.crt",
-                   .private_key_file = "t/assets/server.key",
-                   .allow_insecure_peer = true},
-      .limits = {.max_connections = 1, .max_subscriptions_per_peer = 1}};
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(true, 19836, "event-overflow-test");
+  config.idle_timeout_ms = 2000;
+  config.limits =
+      (qlinq_limits_t){.max_connections = 1, .max_subscriptions_per_peer = 1};
   for (size_t node = 0; node < 2; node++) {
     qlinq_context_config_t context = {.max_queued_events =
                                           count_pressure ? 4 : 256,
                                       .max_queued_event_bytes = 32768};
     f.ctx[node] = qlinq_context_create(node == 1 ? &context : NULL);
     CHECK(f.ctx[node]);
-    config.port = 19836;
     if (node == 1) {
       config.remote_addresses[0] = "127.0.0.1";
       config.remote_address_count = 1;
@@ -209,17 +197,11 @@ static int run_callback_rejection(qlinq_delivery_t delivery) {
       goto cleanup;                                                            \
     }                                                                          \
   } while (0)
-  static const uint8_t secret[] = "callback-rejection-test";
-  qlinq_endpoint_config_t config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .idle_timeout_ms = 2000,
-      .security = {.shared_secret = secret,
-                   .shared_secret_size = sizeof(secret),
-                   .certificate_file = "t/assets/server.crt",
-                   .private_key_file = "t/assets/server.key",
-                   .allow_insecure_peer = true},
-      .limits = {.max_connections = 1, .max_subscriptions_per_peer = 1}};
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(true, 19837, "callback-rejection-test");
+  config.idle_timeout_ms = 2000;
+  config.limits =
+      (qlinq_limits_t){.max_connections = 1, .max_subscriptions_per_peer = 1};
   for (size_t node = 0; node < 2; node++) {
     qlinq_context_config_t context = {
         .max_queued_events = 256,
@@ -228,7 +210,6 @@ static int run_callback_rejection(qlinq_delivery_t delivery) {
         .record_user_data = node == 1 ? &f : NULL};
     f.ctx[node] = qlinq_context_create(node == 1 ? &context : NULL);
     CHECK(f.ctx[node]);
-    config.port = 19837;
     if (node == 1) {
       config.remote_addresses[0] = "127.0.0.1";
       config.remote_address_count = 1;

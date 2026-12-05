@@ -1,6 +1,6 @@
 /* t/00util/test_multipath_nack.c */
 
-#include "transport.h"
+#include "transport_fixture.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -104,12 +104,9 @@ int main(void) {
 
   /* wait for multipath connection handshake */
   int retries = 300;
-  while (retries-- > 0 &&
-         (!server_state.connected || !client_state.connected)) {
-    transport_tick(server_state.transport);
-    transport_tick(client_state.transport);
-    usleep(5000);
-  }
+  while (retries-- > 0 && (!server_state.connected || !client_state.connected))
+    transport_test_tick_pair(server_state.transport, client_state.transport,
+                             5000);
 
   if (!server_state.connected || !client_state.connected) {
     fprintf(stderr, "Multipath connection handshake failed\n");
@@ -124,11 +121,9 @@ int main(void) {
   transport_subscribe(client_state.transport, track);
 
   retries = 200;
-  while (retries-- > 0 && !server_state.subscribed) {
-    transport_tick(server_state.transport);
-    transport_tick(client_state.transport);
-    usleep(5000);
-  }
+  while (retries-- > 0 && !server_state.subscribed)
+    transport_test_tick_pair(server_state.transport, client_state.transport,
+                             5000);
 
   /* publish payload objects over multipath track */
   uint8_t *payload = malloc(PAYLOAD_SIZE);
