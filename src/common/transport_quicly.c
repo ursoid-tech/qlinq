@@ -129,7 +129,7 @@ size_t transport_assembler_window(transport_conn_t *conn,
   if (!conn || !conn->transport || total_symbols == 0 || symbol_size == 0)
     return QLINQ_MIN_ASSEMBLER_WINDOW;
   transport_t *t = conn->transport;
-  size_t cap = t->limits.max_assemblers_per_connection;
+  size_t cap = t->limits.max_active_receive_objects_per_peer;
   size_t minimum =
       cap < QLINQ_MIN_ASSEMBLER_WINDOW ? cap : QLINQ_MIN_ASSEMBLER_WINDOW;
   if (!conn->receive)
@@ -248,7 +248,7 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
 static void reclaim_pooled_assemblers(transport_t *t,
                                       const frame_assembler_t *keep,
                                       size_t additional_bytes) {
-  size_t limit = t->limits.max_assembler_memory_bytes;
+  size_t limit = t->limits.max_receive_memory_bytes;
   if (t->assembler_pool_bytes == 0)
     return;
   size_t conn_count = transport_connection_count(t);
@@ -261,7 +261,7 @@ static void reclaim_pooled_assemblers(transport_t *t,
     transport_conn_t *conn = transport_connection_at(t, c);
     if (!conn || !conn->receive)
       continue;
-    for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++) {
+    for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++) {
       frame_assembler_t *slot = &conn->receive->assemblers[i];
       if (slot == keep || !slot->pooled)
         continue;
@@ -314,7 +314,7 @@ bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
                                 : t->assembler_memory_bytes;
   /* reserve transient replacement bytes and reclaim idle pooled slots first */
   size_t additional_bytes = needs_allocation ? new_bytes : 0;
-  size_t limit = t->limits.max_assembler_memory_bytes;
+  size_t limit = t->limits.max_receive_memory_bytes;
   if (t->assembler_memory_bytes > limit ||
       t->assembler_pool_bytes > limit - t->assembler_memory_bytes ||
       additional_bytes >
@@ -358,7 +358,7 @@ void transport_emit_event(transport_t *t, const transport_event_t *event) {
   t->callback_depth--;
 }
 
-void transport_log(transport_t *t, transport_log_level_t level,
+void transport_log(transport_t *t, qlinq_log_level_t level,
                    const char *component, uint32_t connection_id,
                    size_t path_index, const char *format, ...) {
   if (!t || !component || !format)
@@ -368,11 +368,11 @@ void transport_log(transport_t *t, transport_log_level_t level,
   va_start(args, format);
   (void)vsnprintf(message, sizeof(message), format, args);
   va_end(args);
-  transport_log_event_t event = {.level = level,
-                                 .component = component,
-                                 .connection_id = connection_id,
-                                 .path_index = path_index,
-                                 .message = message};
+  qlinq_log_event_t event = {.level = level,
+                             .component = component,
+                             .peer_id = connection_id,
+                             .path_index = path_index,
+                             .message = message};
   if (t->log_callback) {
     t->log_callback_active = true;
     t->log_callback(t->log_user_data, &event);
@@ -389,11 +389,11 @@ static void log_config_error(const transport_config_t *config,
   va_start(args, format);
   (void)vsnprintf(message, sizeof(message), format, args);
   va_end(args);
-  transport_log_event_t event = {.level = TRANSPORT_LOG_ERROR,
-                                 .component = component,
-                                 .connection_id = 0,
-                                 .path_index = SIZE_MAX,
-                                 .message = message};
+  qlinq_log_event_t event = {.level = QLINQ_LOG_ERROR,
+                             .component = component,
+                             .peer_id = 0,
+                             .path_index = SIZE_MAX,
+                             .message = message};
   config->log_callback(config->log_user_data, &event);
 }
 
@@ -969,7 +969,7 @@ static void try_open_pending_paths(transport_t *t, transport_conn_t *conn,
       /* The peer may not have supplied a path ID or CID yet. */
       t->sockets[local_index].open_retry_at_ms = now + QLINQ_PATH_OPEN_RETRY_MS;
     } else {
-      transport_log(t, TRANSPORT_LOG_ERROR, "path", conn->id, local_index,
+      transport_log(t, QLINQ_LOG_ERROR, "path", conn->id, local_index,
                     "unable to open QUIC path: %" PRId64, (int64_t)ret);
       t->sockets[local_index].open_pending = false;
     }
@@ -1005,8 +1005,8 @@ static bool start_client_connection(transport_t *t) {
     return false;
   conn->transport = t;
   conn->id = t->next_conn_id++;
-  if (!init_connection_subscriptions(
-          conn, t->limits.max_subscriptions_per_connection)) {
+  if (!init_connection_subscriptions(conn,
+                                     t->limits.max_subscriptions_per_peer)) {
     free(conn);
     return false;
   }
@@ -1115,7 +1115,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
       return NULL;
   }
 
-  transport_limits_t limits;
+  qlinq_limits_t limits;
   char limits_error[160];
   if (!transport_limits_resolve(&config->limits, &limits, limits_error,
                                 sizeof(limits_error))) {
@@ -1158,8 +1158,8 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   t->limits = limits;
   t->fec_cache.memory.limit = limits.max_codec_memory_bytes;
   size_t recovery_object_bytes =
-      limits.max_fec_object_size < TRANSPORT_MAX_FEC_GROUP_SIZE
-          ? limits.max_fec_object_size
+      limits.max_fec_record_bytes < TRANSPORT_MAX_FEC_GROUP_SIZE
+          ? limits.max_fec_record_bytes
           : TRANSPORT_MAX_FEC_GROUP_SIZE;
   if (!transport_sent_cache_init(&t->sent_cache,
                                  limits.max_recovery_cache_bytes,
@@ -1167,16 +1167,16 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     goto Fail;
 
   t->flexicast_enabled = config->enable_flexicast;
-  if (config->repair_mode != TRANSPORT_REPAIR_MODE_AUTO &&
-      config->repair_mode != TRANSPORT_REPAIR_MODE_INDEXED &&
-      config->repair_mode != TRANSPORT_REPAIR_MODE_RATELESS)
+  if (config->repair_mode != QLINQ_REPAIR_AUTO &&
+      config->repair_mode != QLINQ_REPAIR_INDEXED &&
+      config->repair_mode != QLINQ_REPAIR_RATELESS)
     goto Fail;
   t->repair_mode = config->repair_mode;
   char repair_policy_error[160];
   if (!qlinq_repair_policy_resolve(&config->repair_policy, NULL,
                                    &t->repair_policy, repair_policy_error,
                                    sizeof(repair_policy_error))) {
-    transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_ERROR, "config", 0, SIZE_MAX,
                   "invalid repair policy: %s", repair_policy_error);
     goto Fail;
   }
@@ -1190,7 +1190,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
       (config->flexicast_cc_startup_rate != 0 &&
        config->flexicast_cc_maximum_rate != 0 &&
        config->flexicast_cc_startup_rate > config->flexicast_cc_maximum_rate)) {
-    transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_ERROR, "config", 0, SIZE_MAX,
                   "invalid Flexicast congestion-control rates");
     goto Fail;
   }
@@ -1211,15 +1211,15 @@ transport_t *transport_drive_create(const transport_config_t *config) {
                                   t->limits.max_connections))
     goto Fail;
   size_t arena_capacity =
-      t->limits.max_fec_object_size > (SIZE_MAX - 65536U) / 2U
+      t->limits.max_fec_record_bytes > (SIZE_MAX - 65536U) / 2U
           ? 16U * 1024U * 1024U
-          : 2U * t->limits.max_fec_object_size + 65536U;
+          : 2U * t->limits.max_fec_record_bytes + 65536U;
   if (arena_capacity < 128U * 1024U)
     arena_capacity = 128U * 1024U;
   if (arena_capacity > 16U * 1024U * 1024U)
     arena_capacity = 16U * 1024U * 1024U;
   if (!transport_arena_init(&t->arena, arena_capacity)) {
-    transport_log(t, TRANSPORT_LOG_ERROR, "memory", 0, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_ERROR, "memory", 0, SIZE_MAX,
                   "failed to initialize packet arena");
     goto Fail;
   }
@@ -1244,10 +1244,10 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     copy_interface_name(t->path_interface_names[i],
                         config->path_interface_names[i]);
   if (config->allow_insecure_peer)
-    transport_log(t, TRANSPORT_LOG_WARNING, "tls", 0, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_WARNING, "tls", 0, SIZE_MAX,
                   "peer certificate verification is disabled");
   if (config->simulated_loss_rate != 0)
-    transport_log(t, TRANSPORT_LOG_WARNING, "simulation", 0, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_WARNING, "simulation", 0, SIZE_MAX,
                   "simulated packet loss is enabled");
   t->simulated_flexicast_feedback_loss_rate =
       config->simulated_flexicast_feedback_loss_rate;
@@ -1331,12 +1331,12 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   /* Start at QUIC's minimum and let native per-path probes grow or reduce
    * packet sizes. The configured ceiling applies to probes as well as data. */
   t->quic_ctx.egress[0].enable_pmtud = 1;
-  t->quic_ctx.egress[0].max_udp_payload_size = t->limits.max_udp_payload_size;
+  t->quic_ctx.egress[0].max_udp_payload_size = t->limits.max_udp_payload_bytes;
   t->quic_ctx.initial_egress_max_udp_payload_size = 1200;
   t->quic_ctx.transport_params.max_udp_payload_size =
-      t->limits.max_udp_payload_size;
+      t->limits.max_udp_payload_bytes;
   t->quic_ctx.transport_params.max_datagram_frame_size =
-      t->limits.max_udp_payload_size;
+      t->limits.max_udp_payload_bytes;
   t->quic_ctx.max_datagram_frame_payloads = QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY;
   /* avoid padding variable-size datagrams solely for GSO */
   t->quic_ctx.allow_variable_datagram_sizes = 1;
@@ -1350,7 +1350,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
    * minimum for configurations with a smaller budget. */
   uint64_t reliable_stream_window = t->limits.max_stream_egress_bytes;
   uint64_t reliable_object_window =
-      (uint64_t)t->limits.max_reliable_object_size +
+      (uint64_t)t->limits.max_reliable_record_bytes +
       QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE;
   if (reliable_stream_window < reliable_object_window)
     reliable_stream_window = reliable_object_window;
@@ -1390,7 +1390,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     transport_local_path_t *socket = &t->sockets[i];
     if (!parse_address(config->bind_hosts[i], t->bind_port, &socket->local_addr,
                        &socket->local_addr_len)) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, i,
+      transport_log(t, QLINQ_LOG_ERROR, "config", 0, i,
                     "invalid IPv%d bind address: %s",
                     socket->local_addr.ss_family == AF_INET6 ? 6 : 4,
                     config->bind_hosts[i]);
@@ -1400,9 +1400,8 @@ transport_t *transport_drive_create(const transport_config_t *config) {
         socket->local_addr;
     const char *error = transport_engine_open_path(t, socket);
     if (error) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "udp", 0, i, "%s for %s:%u: %s",
-                    error, config->bind_hosts[i], config->port,
-                    strerror(errno));
+      transport_log(t, QLINQ_LOG_ERROR, "udp", 0, i, "%s for %s:%u: %s", error,
+                    config->bind_hosts[i], config->port, strerror(errno));
       goto Fail;
     }
     t->socket_count++;
@@ -1425,7 +1424,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     identity_rc = transport_tls_load_certificate_and_key(
         &t->tls_ctx, &t->sign_cert, config->cert_file, config->key_file);
   if (identity_rc != 0) {
-    transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                   "failed to load TLS identity");
     goto Fail;
   }
@@ -1435,7 +1434,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     if (config->trust_store_pem.data) {
       store = transport_tls_load_pem_trust(config->trust_store_pem);
       if (!store) {
-        transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+        transport_log(t, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                       "failed to load in-memory TLS trust store");
         goto Fail;
       }
@@ -1443,7 +1442,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
       store = X509_STORE_new();
       if (!store ||
           X509_STORE_load_locations(store, config->ca_file, NULL) != 1) {
-        transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+        transport_log(t, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                       "failed to load CA certificates from %s",
                       config->ca_file);
         if (store)
@@ -1456,7 +1455,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
      * (if provided), or load the system default certificates if store is NULL
      */
     if (ptls_openssl_init_verify_certificate(&t->verifier, store) != 0) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+      transport_log(t, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                     "failed to initialize certificate verifier");
       if (store) {
         X509_STORE_free(store);
@@ -1491,7 +1490,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     const char *name = config->tls_server_name ? config->tls_server_name
                                                : config->remote_hosts[0];
     if (strlen(name) >= sizeof(t->server_name)) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, SIZE_MAX,
+      transport_log(t, QLINQ_LOG_ERROR, "config", 0, SIZE_MAX,
                     "remote host name exceeds implementation limit");
       goto Fail;
     }
@@ -1500,7 +1499,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
       socklen_t length;
       if (!parse_address(config->remote_hosts[i], config->port,
                          &t->remote_addrs[i], &length)) {
-        transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, i,
+        transport_log(t, QLINQ_LOG_ERROR, "config", 0, i,
                       "invalid IPv%d remote address: %s",
                       t->remote_addrs[i].ss_family == AF_INET6 ? 6 : 4,
                       config->remote_hosts[i]);
@@ -1509,7 +1508,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     }
 
     if (t->num_remote_addrs > 1 && t->socket_count > t->num_remote_addrs) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, SIZE_MAX,
+      transport_log(t, QLINQ_LOG_ERROR, "config", 0, SIZE_MAX,
                     "multiple remote hosts require at least one remote for "
                     "each configured bind host");
       goto Fail;
@@ -1517,7 +1516,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     for (size_t i = 0; i < t->socket_count; i++) {
       size_t remote_index = t->num_remote_addrs == 1 ? 0 : i;
       if (!path_endpoint_families_match(t, i, remote_index)) {
-        transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, i,
+        transport_log(t, QLINQ_LOG_ERROR, "config", 0, i,
                       "remote host %zu uses a different address family",
                       remote_index);
         goto Fail;
@@ -1526,7 +1525,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     }
 
     if (!start_client_connection(t)) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "connection", 0, SIZE_MAX,
+      transport_log(t, QLINQ_LOG_ERROR, "connection", 0, SIZE_MAX,
                     "failed to create initial client connection");
       goto Fail;
     }
@@ -1543,7 +1542,7 @@ static void destroy_connection(transport_conn_t *conn) {
   transport_t *t = conn->transport;
   quicly_free(conn->quic);
   if (conn->receive) {
-    for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+    for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
     free(conn->receive);
   }
@@ -1645,10 +1644,10 @@ static void add_interface(transport_t *t,
   inet_ntop(msg->addr.ss_family, address, ip_str, sizeof(ip_str));
 
   if (!configured && t->interface_callback) {
-    transport_interface_info_t info = {.interface_index = msg->index,
-                                       .interface_name = msg->name,
-                                       .local_address = ip_str,
-                                       .address_family = msg->addr.ss_family};
+    qlinq_interface_info_t info = {.interface_index = msg->index,
+                                   .interface_name = msg->name,
+                                   .local_address = ip_str,
+                                   .address_family = msg->addr.ss_family};
     t->interface_callback_active = true;
     bool allowed = t->interface_callback(t->interface_user_data, &info);
     t->interface_callback_active = false;
@@ -1681,7 +1680,7 @@ static void add_interface(transport_t *t,
     socket->open_pending = true;
   }
 
-  transport_log(t, TRANSPORT_LOG_INFO, "ifmon", 0, local_index,
+  transport_log(t, QLINQ_LOG_INFO, "ifmon", 0, local_index,
                 "opened socket for local IP %s", ip_str);
 }
 
@@ -1708,7 +1707,7 @@ static void remove_interface(transport_t *t,
     t->sockets[--t->socket_count] =
         (transport_local_path_t){.egress_id = -1, .remote_index = SIZE_MAX};
     t->interface_generation++;
-    transport_log(t, TRANSPORT_LOG_INFO, "ifmon", 0, i,
+    transport_log(t, QLINQ_LOG_INFO, "ifmon", 0, i,
                   "removed socket for local IP");
     /* A returning client socket gets a new ephemeral port. With no surviving
      * local endpoint, the old QUIC paths cannot carry a migration handshake.
@@ -1805,7 +1804,7 @@ static void discard_connection(transport_conn_t *conn, quicly_error_t error,
                               describe_disconnect(conn, error, failure_reason)};
   const transport_disconnect_t *close = &ev.disconnect;
   transport_log(
-      t, TRANSPORT_LOG_INFO, "connection", conn->id, SIZE_MAX,
+      t, QLINQ_LOG_INFO, "connection", conn->id, SIZE_MAX,
       "closed origin=%s class=%s error=%" PRIu64 " raw=%" PRId64 " reason=%s",
       close->remote ? "remote" : "local",
       close->application_error ? "application"
@@ -1918,7 +1917,7 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
           target->quic = new_quic;
           target->id = t->next_conn_id++;
           if (!init_connection_subscriptions(
-                  target, t->limits.max_subscriptions_per_connection)) {
+                  target, t->limits.max_subscriptions_per_peer)) {
             quicly_free(new_quic);
             free(target);
             target = NULL;
@@ -2088,8 +2087,8 @@ static void service_connections(transport_t *t, uint64_t now) {
   size_t quantum =
       active_count == 0
           ? 0
-          : t->limits.max_packets_per_tick / active_count +
-                (t->limits.max_packets_per_tick % active_count != 0);
+          : t->limits.max_packets_per_service / active_count +
+                (t->limits.max_packets_per_service % active_count != 0);
   for (size_t i = 0; i < active_count; ++i) {
     transport_conn_t *conn = transport_connection_at(t, i);
     if (!conn)
@@ -2179,7 +2178,7 @@ static void service_connections(transport_t *t, uint64_t now) {
 
         if (out_fd_index == SIZE_MAX) {
           t->stats.udp_send_errors += num_dgrams;
-          transport_log(t, TRANSPORT_LOG_ERROR, "udp", conn->id, SIZE_MAX,
+          transport_log(t, QLINQ_LOG_ERROR, "udp", conn->id, SIZE_MAX,
                         "no socket matches QUIC source address");
           continue;
         }
@@ -2215,7 +2214,7 @@ static void service_connections(transport_t *t, uint64_t now) {
                 quicly_get_socklen(&dest.sa), egress_source, egress_ifindex,
                 dgrams, num_dgrams, gso_segments,
                 quicly_send_get_ecn_bits(conn->quic)))
-          transport_log(t, TRANSPORT_LOG_WARNING, "udp", conn->id, out_fd_index,
+          transport_log(t, QLINQ_LOG_WARNING, "udp", conn->id, out_fd_index,
                         "egress queue exhausted");
       } else if (send_res == QUICLY_ERROR_FREE_CONNECTION) {
         discard_connection(conn, send_res, NULL);
@@ -2290,7 +2289,7 @@ bool transport_engine_begin_turn(transport_t *t) {
       t->stats.reconnect_failed++;
       t->reconnect_in_progress = false;
       schedule_client_reconnect(t, now_nack_ms);
-      transport_log(t, TRANSPORT_LOG_WARNING, "connection", 0, SIZE_MAX,
+      transport_log(t, QLINQ_LOG_WARNING, "connection", 0, SIZE_MAX,
                     "reconnect attempt failed; retry scheduled");
     }
   }
@@ -2337,7 +2336,7 @@ static bool subscribe_connection(transport_conn_t *conn,
   uint8_t alias = existing ? existing->alias : 0;
   if (!existing) {
     if (transport_subscriptions_count(&conn->receive_subscriptions) >=
-        conn->negotiated_limits.max_subscriptions_per_connection)
+        conn->negotiated_limits.max_subscriptions_per_peer)
       return false;
     if (track_id->name[0] == '\0' &&
         !conn->receive_subscriptions.retired_alias[(uint8_t)track_id->type] &&
@@ -2421,7 +2420,7 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
   memset(transport_object_gap(conn, alias), 0,
          sizeof(*transport_object_gap(conn, alias)));
   for (size_t i = transport_next_assembler(conn, 0);
-       i < t->limits.max_assemblers_per_connection;
+       i < t->limits.max_active_receive_objects_per_peer;
        i = transport_next_assembler(conn, i + 1))
     if (conn->receive->assemblers[i].total_symbols &&
         conn->receive->assemblers[i].track_id == alias)
@@ -2508,7 +2507,7 @@ bool transport_request_keyframe(transport_t *t, moq_track_id_t track_id) {
 
 bool transport_send_unicast(transport_t *t, transport_conn_t *conn,
                             const void *data, size_t size) {
-  if (!transport_owner_ok(t) || size > t->limits.max_reliable_object_size ||
+  if (!transport_owner_ok(t) || size > t->limits.max_reliable_record_bytes ||
       (size > 0 && !data))
     return false;
   if (!transport_has_connection(t, conn) ||
@@ -2582,7 +2581,7 @@ bool transport_reload_credentials_pair(
       transport_tls_load_certificate_and_key(&first_candidate, &first_signer,
                                              first_cert, first_key) != 0) {
     dispose_tls_identity(&first_candidate, &first_signer);
-    transport_log(first, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+    transport_log(first, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                   "credential reload failed; retaining current identity");
     return false;
   }
@@ -2595,7 +2594,7 @@ bool transport_reload_credentials_pair(
     dispose_tls_identity(&second_candidate, &second_signer);
     if (first_cert)
       dispose_tls_identity(&first_candidate, &first_signer);
-    transport_log(second, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+    transport_log(second, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                   "credential reload failed; retaining current identity");
     return false;
   }
@@ -2605,7 +2604,7 @@ bool transport_reload_credentials_pair(
     first->sign_cert = first_signer;
     first->tls_ctx.certificates = first_candidate.certificates;
     first->tls_ctx.sign_certificate = &first->sign_cert.super;
-    transport_log(first, TRANSPORT_LOG_INFO, "tls", 0, SIZE_MAX,
+    transport_log(first, QLINQ_LOG_INFO, "tls", 0, SIZE_MAX,
                   "credentials reloaded for future handshakes");
   }
   if (second_cert) {
@@ -2613,7 +2612,7 @@ bool transport_reload_credentials_pair(
     second->sign_cert = second_signer;
     second->tls_ctx.certificates = second_candidate.certificates;
     second->tls_ctx.sign_certificate = &second->sign_cert.super;
-    transport_log(second, TRANSPORT_LOG_INFO, "tls", 0, SIZE_MAX,
+    transport_log(second, QLINQ_LOG_INFO, "tls", 0, SIZE_MAX,
                   "credentials reloaded for future handshakes");
   }
   return true;
@@ -2813,17 +2812,17 @@ uint32_t transport_get_conn_id(transport_t *t, transport_conn_t *conn) {
                                                                     : 0;
 }
 
-transport_repair_mode_t
+qlinq_repair_mode_t
 transport_get_effective_repair_mode(transport_t *t, transport_conn_t *conn,
                                     const moq_track_id_t *track_id) {
   if (!transport_owner_ok(t) || !transport_has_connection(t, conn) ||
       !transport_track_id_valid(track_id))
-    return TRANSPORT_REPAIR_MODE_INDEXED;
-  return t->repair_mode != TRANSPORT_REPAIR_MODE_INDEXED &&
+    return QLINQ_REPAIR_INDEXED;
+  return t->repair_mode != QLINQ_REPAIR_INDEXED &&
                  (track_id->flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0 &&
                  (conn->peer_capabilities & QLINQ_WIRE_CAP_RATELESS_REPAIR) != 0
-             ? TRANSPORT_REPAIR_MODE_RATELESS
-             : TRANSPORT_REPAIR_MODE_INDEXED;
+             ? QLINQ_REPAIR_RATELESS
+             : QLINQ_REPAIR_INDEXED;
 }
 
 bool transport_get_path_stats(transport_t *t, size_t path_idx,
@@ -2853,24 +2852,24 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
   transport_conn_t *target =
       t->is_server ? (t->conn_count > 0 ? t->conns[0] : NULL) : t->client_conn;
   stats->lifecycle = t->shutting_down
-                         ? TRANSPORT_PATH_DRAINING
-                         : (target ? TRANSPORT_PATH_DISCOVERED
-                                   : (t->is_server ? TRANSPORT_PATH_DISCOVERED
-                                                   : TRANSPORT_PATH_FAILED));
+                         ? QLINQ_PATH_DRAINING
+                         : (target ? QLINQ_PATH_DISCOVERED
+                                   : (t->is_server ? QLINQ_PATH_DISCOVERED
+                                                   : QLINQ_PATH_FAILED));
   if (target && target->quic) {
     quicly_path_stats_t path_stats;
     size_t mapped_path_idx = transport_path_get_stats_by_local(
         target->quic, &t->sockets[path_idx].local_addr, &path_stats);
     if (quicly_get_state(target->quic) >= QUICLY_STATE_CLOSING) {
-      stats->lifecycle = TRANSPORT_PATH_DRAINING;
+      stats->lifecycle = QLINQ_PATH_DRAINING;
     } else if (mapped_path_idx >= TRANSPORT_MAX_QUIC_PATHS) {
       stats->lifecycle = t->sockets[path_idx].open_pending
-                             ? TRANSPORT_PATH_OPENING
-                             : TRANSPORT_PATH_DISCOVERED;
+                             ? QLINQ_PATH_OPENING
+                             : QLINQ_PATH_DISCOVERED;
     } else if (!quicly_is_path_available(target->quic, mapped_path_idx)) {
-      stats->lifecycle = TRANSPORT_PATH_VALIDATING;
+      stats->lifecycle = QLINQ_PATH_VALIDATING;
     } else {
-      stats->lifecycle = TRANSPORT_PATH_ACTIVE;
+      stats->lifecycle = QLINQ_PATH_ACTIVE;
       stats->sent = path_stats.sent;
       stats->acked = path_stats.acked;
       stats->bytes_acked = path_stats.bytes_acked;

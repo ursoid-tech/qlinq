@@ -38,16 +38,16 @@ bool transport_protocol_send_hello(transport_conn_t *conn) {
       !quicly_sendstate_is_open(&conn->stream->sendstate))
     return conn && conn->hello_sent;
   transport_t *t = conn->transport;
-  size_t datagram_size = t->limits.max_udp_payload_size;
+  size_t datagram_size = t->limits.max_udp_payload_bytes;
   if (datagram_size > UINT16_MAX)
     datagram_size = UINT16_MAX;
   qlinq_wire_hello_t hello = {
       .role = t->is_server ? QLINQ_WIRE_ROLE_SERVER : QLINQ_WIRE_ROLE_CLIENT,
       .max_paths = (uint16_t)t->socket_count,
       .capabilities = local_capabilities(t),
-      .max_reliable_object_size = (uint32_t)t->limits.max_reliable_object_size,
-      .max_fec_object_size = (uint32_t)t->limits.max_fec_object_size,
-      .max_subscriptions = (uint16_t)t->limits.max_subscriptions_per_connection,
+      .max_reliable_object_size = (uint32_t)t->limits.max_reliable_record_bytes,
+      .max_fec_object_size = (uint32_t)t->limits.max_fec_record_bytes,
+      .max_subscriptions = (uint16_t)t->limits.max_subscriptions_per_peer,
       .max_datagram_size = (uint16_t)datagram_size};
   uint8_t payload[QLINQ_WIRE_HELLO_SIZE];
   if (qlinq_wire_encode_hello(payload, sizeof(payload), &hello) !=
@@ -70,7 +70,7 @@ void transport_protocol_maybe_emit_connected(transport_conn_t *conn) {
     t->stats.reconnect_succeeded++;
     t->reconnect_in_progress = false;
     t->reconnect_current_delay_ms = t->reconnect_initial_delay_ms;
-    transport_log(t, TRANSPORT_LOG_INFO, "connection", conn->id, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_INFO, "connection", conn->id, SIZE_MAX,
                   "reconnect completed");
   }
   transport_event_t event = {.type = TRANSPORT_EVENT_CONNECTED, .conn = conn};
@@ -94,23 +94,23 @@ static bool receive_hello(transport_conn_t *conn, const uint8_t *payload,
 
   conn->peer_capabilities = hello.capabilities;
   conn->negotiated_limits = t->limits;
-  if (conn->negotiated_limits.max_reliable_object_size >
+  if (conn->negotiated_limits.max_reliable_record_bytes >
       hello.max_reliable_object_size)
-    conn->negotiated_limits.max_reliable_object_size =
+    conn->negotiated_limits.max_reliable_record_bytes =
         hello.max_reliable_object_size;
-  if (conn->negotiated_limits.max_fec_object_size > hello.max_fec_object_size)
-    conn->negotiated_limits.max_fec_object_size = hello.max_fec_object_size;
-  if (conn->negotiated_limits.max_subscriptions_per_connection >
+  if (conn->negotiated_limits.max_fec_record_bytes > hello.max_fec_object_size)
+    conn->negotiated_limits.max_fec_record_bytes = hello.max_fec_object_size;
+  if (conn->negotiated_limits.max_subscriptions_per_peer >
       hello.max_subscriptions)
-    conn->negotiated_limits.max_subscriptions_per_connection =
+    conn->negotiated_limits.max_subscriptions_per_peer =
         hello.max_subscriptions;
-  if (conn->negotiated_limits.max_udp_payload_size > hello.max_datagram_size)
-    conn->negotiated_limits.max_udp_payload_size = hello.max_datagram_size;
+  if (conn->negotiated_limits.max_udp_payload_bytes > hello.max_datagram_size)
+    conn->negotiated_limits.max_udp_payload_bytes = hello.max_datagram_size;
   /* Older peers advertised this ceiling only in HELLO. Keep native probes
    * and packets inside that bound without rewriting their QUIC parameters. */
   if (quicly_set_max_udp_payload_size(
-          conn->quic, (uint16_t)conn->negotiated_limits.max_udp_payload_size) !=
-      0)
+          conn->quic,
+          (uint16_t)conn->negotiated_limits.max_udp_payload_bytes) != 0)
     return false;
   conn->hello_received = true;
   if (!transport_protocol_send_hello(conn))
@@ -511,7 +511,7 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
   }
   case QLINQ_WIRE_UNICAST: {
     size_t payload_size = input.len;
-    if (payload_size > conn->negotiated_limits.max_reliable_object_size) {
+    if (payload_size > conn->negotiated_limits.max_reliable_record_bytes) {
       t->stats.resource_limit_errors++;
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                    "protocol error: payload too large");
@@ -849,7 +849,7 @@ static void parse_track_stream_messages(transport_t *t, transport_conn_t *conn,
       (void)close_protocol_error(conn, "protocol error: invalid track object");
       break;
     }
-    if (payload_size > conn->negotiated_limits.max_reliable_object_size) {
+    if (payload_size > conn->negotiated_limits.max_reliable_record_bytes) {
       t->stats.resource_limit_errors++;
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                    "protocol error: reliable object too large");
@@ -1184,7 +1184,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   size_t payload_size = qlinq_wire_fec_payload_size(&hdr);
   if (payload_size == 0 || total_symbols > QLINQ_FEC_MAX_TOTAL_SYMBOLS ||
       symbol_size > QLINQ_FEC_MAX_SYMBOL_SIZE ||
-      original_size > tconn->negotiated_limits.max_fec_object_size ||
+      original_size > tconn->negotiated_limits.max_fec_record_bytes ||
       payload.len != QLINQ_WIRE_FEC_HEADER_SIZE + payload_size)
     goto malformed_datagram;
 

@@ -187,10 +187,9 @@ static void transfer_ip(bool loss, uint8_t flags, bool driven, bool ipv6) {
     obj.object_id = i;
     for (size_t j = 0; j < sizeof(payload); j++)
       payload[j] = (uint8_t)(j + i);
-    transport_publish_result_t result =
+    qlinq_send_result_t result =
         transport_publish_ex(f->server.base.transport, &obj);
-    assert(result == TRANSPORT_PUBLISH_DELIVERED ||
-           result == TRANSPORT_PUBLISH_BUFFERED);
+    assert(result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED);
   }
   assert(transport_publish_flush(f->server.base.transport));
   if (loss)
@@ -244,7 +243,7 @@ static void deadlines_and_paths(void) {
     payload[i] = (uint8_t)i;
   moq_object_t obj = {
       .track_id = track, .data = payload, .size = sizeof(payload)};
-  assert(transport_publish_ex(t, &obj) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(t, &obj) == QLINQ_SEND_BUFFERED);
   assert(t->pending_group.started_at_ms == f->network.now_ns / 1000000U);
   int64_t now = transport_now_ms(t), deadline = transport_get_first_timeout(t);
   assert(deadline <= now + 3);
@@ -325,7 +324,7 @@ static void simulated_loss_provider(void) {
   moq_object_t object = {.track_id = track, .data = data, .size = sizeof(data)};
   size_t before = entropy_calls;
   assert(transport_publish_ex(f->server.base.transport, &object) ==
-         TRANSPORT_PUBLISH_DELIVERED);
+         QLINQ_SEND_SENT);
   for (unsigned i = 0; i < 100; i++)
     step(f);
   assert(!f->client.records && entropy_calls > before);

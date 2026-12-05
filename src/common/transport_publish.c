@@ -17,10 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-static transport_publish_result_t publish_object(transport_t *t,
-                                                 const moq_object_t *obj,
-                                                 size_t fec_limit,
-                                                 bool grouped);
+static qlinq_send_result_t publish_object(transport_t *t,
+                                          const moq_object_t *obj,
+                                          size_t fec_limit, bool grouped);
 
 /* Recovery membership must match the publication mode even while a peer is
  * closing and still owes acknowledgements for retained objects. */
@@ -83,7 +82,7 @@ static void publish_log_no_recipients(transport_t *t,
     }
   }
   transport_log(
-      t, TRANSPORT_LOG_WARNING, "publish", 0, SIZE_MAX,
+      t, QLINQ_LOG_WARNING, "publish", 0, SIZE_MAX,
       "no eligible recipients: connections=%zu absent=%zu no_quic=%zu "
       "unready=%zu unauthenticated=%zu closing=%zu unsubscribed=%zu "
       "close_raw=%" PRId64 " close_reason=%s",
@@ -119,13 +118,13 @@ static bool publication_valid(transport_t *t, const moq_object_t *obj) {
 
 static size_t publication_fec_limit(const transport_t *t,
                                     const moq_track_id_t *track) {
-  size_t limit = t->limits.max_fec_object_size;
+  size_t limit = t->limits.max_fec_record_bytes;
   size_t count = transport_connection_count(t);
   for (size_t i = 0; i < count; i++) {
     const transport_conn_t *conn = transport_connection_at(t, i);
     if (transport_publish_recipient_eligible(t, conn, track) &&
-        conn->negotiated_limits.max_fec_object_size < limit)
-      limit = conn->negotiated_limits.max_fec_object_size;
+        conn->negotiated_limits.max_fec_record_bytes < limit)
+      limit = conn->negotiated_limits.max_fec_record_bytes;
   }
   return limit;
 }
@@ -395,14 +394,14 @@ static fp_t publication_horizon(transport_t *t,
   return transport_policy_horizon_seconds(profile->policy.max_object_age_ms);
 }
 
-static transport_publish_result_t
+static qlinq_send_result_t
 plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                const transport_track_profile_t *profile,
                publication_plan_t *plan, uint16_t retained_total,
                bool grouped) {
   /* yield new datagram admission until pending control can be emitted */
   if (transport_stream_control_pending(conn->stream))
-    return TRANSPORT_PUBLISH_BACKPRESSURE;
+    return QLINQ_SEND_WOULD_BLOCK;
   uint64_t admission_now = transport_now_ns(t);
   size_t symbol_size = plan->symbol_size;
   size_t estimate_symbol_size = plan->estimate_symbol_size;
@@ -413,7 +412,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       t, conn, estimate_symbol_size, QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size,
       admission_now, paths);
   if (active_paths == 0)
-    return TRANSPORT_PUBLISH_BACKPRESSURE;
+    return QLINQ_SEND_WOULD_BLOCK;
 
   bool use_fec = profile->fec_enabled || profile->fec_rateless;
   const sent_object_cache_t *retained =
@@ -425,7 +424,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     retained_total = transport_sent_recipient_total(retained, conn->id);
   fp_t horizon = publication_horizon(t, profile, retained, grouped);
   if (horizon < 0)
-    return TRANSPORT_PUBLISH_BACKPRESSURE;
+    return QLINQ_SEND_WOULD_BLOCK;
   for (;;) {
     path_state_t states[TRANSPORT_POLICY_PATHS];
     size_t capacities[TRANSPORT_POLICY_PATHS];
@@ -448,7 +447,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
          !resize_schedule_parity(&plan->schedule, active_paths,
                                  retained_total - data_symbols, NULL, horizon,
                                  true)))
-      return TRANSPORT_PUBLISH_ERROR;
+      return QLINQ_SEND_FAILED;
 
     size_t blocked = active_paths;
     for (size_t i = 0; i < active_paths; i++) {
@@ -499,7 +498,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       }
     }
     if (--active_paths == 0)
-      return TRANSPORT_PUBLISH_BACKPRESSURE;
+      return QLINQ_SEND_WOULD_BLOCK;
     for (size_t i = blocked; i < active_paths; i++)
       paths[i] = paths[i + 1];
   }
@@ -508,7 +507,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     for (size_t i = 0; i < active_paths; i++) {
       const path_t *raw = &paths[i].sample, *used = &plan->schedule.paths[i];
       transport_log(
-          t, TRANSPORT_LOG_DEBUG, "scheduler", conn->id, paths[i].physical,
+          t, QLINQ_LOG_DEBUG, "scheduler", conn->id, paths[i].physical,
           "group=%" PRIu64 " object=%" PRIu64
           " mode=%s source=%s symbol_bytes=%zu "
           "raw_b_pps=%.3f raw_l_ms=%.3f raw_loss=%.5f raw_q=%zu "
@@ -532,15 +531,15 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   size_t parity_symbols = plan->schedule.parity_symbols;
   size_t total_symbols = data_symbols + parity_symbols;
   if (total_symbols > QLINQ_FEC_MAX_TOTAL_SYMBOLS || total_symbols > UINT16_MAX)
-    return TRANSPORT_PUBLISH_INVALID;
+    return QLINQ_SEND_INVALID;
   size_t allocated = 0;
   for (size_t i = 0; i < active_paths; i++)
     allocated += plan->schedule.paths[i].x;
   if (allocated != total_symbols)
-    return TRANSPORT_PUBLISH_ERROR;
+    return QLINQ_SEND_FAILED;
   plan->path_count = active_paths;
   plan->total_symbols = total_symbols;
-  return TRANSPORT_PUBLISH_DELIVERED;
+  return QLINQ_SEND_SENT;
 }
 
 static bool encode_symbols(transport_t *t, const moq_object_t *obj,
@@ -612,7 +611,7 @@ static bool ensure_encoded_symbols(transport_t *t, const moq_object_t *obj,
   return true;
 }
 
-static transport_publish_result_t
+static qlinq_send_result_t
 enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                 const publication_plan_t *plan,
                 const publication_symbols_t *symbols) {
@@ -624,22 +623,22 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   uint8_t alias;
   if (transport_subscriptions_find_alias(&conn->send_subscriptions,
                                          &obj->track_id, &alias) != 0)
-    return TRANSPORT_PUBLISH_NO_RECIPIENTS;
+    return QLINQ_SEND_NO_SUBSCRIBERS;
 
   uint8_t *pkt_buf = transport_arena_alloc(
       &t->arena, QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size);
   if (!pkt_buf)
-    return TRANSPORT_PUBLISH_ERROR;
+    return QLINQ_SEND_FAILED;
 
   size_t queued = 0;
   for (size_t s = 0; s < total_symbols; s++) {
     size_t scheduled =
         transport_path_select_physical(plan->schedule.paths, active_paths, s);
     if (scheduled >= active_paths)
-      return queued > 0 ? TRANSPORT_PUBLISH_PARTIAL : TRANSPORT_PUBLISH_ERROR;
+      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
     size_t mapped = paths[scheduled].quic;
     if (mapped > UINT8_MAX)
-      return queued > 0 ? TRANSPORT_PUBLISH_PARTIAL : TRANSPORT_PUBLISH_ERROR;
+      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
     qlinq_wire_fec_header_t header = {.alias = alias,
                                       .is_keyframe = obj->is_keyframe,
                                       .priority = obj->priority,
@@ -654,26 +653,25 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                                       .send_time_ns = transport_now_ns(t)};
     size_t payload_size = qlinq_wire_fec_payload_size(&header);
     if (payload_size == 0)
-      return queued > 0 ? TRANSPORT_PUBLISH_PARTIAL : TRANSPORT_PUBLISH_ERROR;
+      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
     size_t pkt_len = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
     if (qlinq_wire_encode_fec_header(pkt_buf, pkt_len, &header) !=
         QLINQ_WIRE_OK)
-      return queued > 0 ? TRANSPORT_PUBLISH_PARTIAL : TRANSPORT_PUBLISH_ERROR;
+      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
     const uint8_t *symbol =
         s < data_symbols ? symbols->data[s] : symbols->parity[s - data_symbols];
     memcpy(pkt_buf + QLINQ_WIRE_FEC_HEADER_SIZE, symbol, payload_size);
     ptls_iovec_t datagram = ptls_iovec_init(pkt_buf, pkt_len);
     if (!transport_queue_datagram_on_quic_path(
             conn, mapped, paths[scheduled].payload_limit, datagram))
-      return queued > 0 ? TRANSPORT_PUBLISH_PARTIAL
-                        : TRANSPORT_PUBLISH_BACKPRESSURE;
+      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_WOULD_BLOCK;
     transport_conn_path_t *slot =
         transport_conn_slot_for_native(conn, paths[scheduled].physical, mapped);
     if (!slot->state_overridden)
       transport_path_budget_charge(&slot->budget);
     queued++;
   }
-  return TRANSPORT_PUBLISH_DELIVERED;
+  return QLINQ_SEND_SENT;
 }
 
 static bool
@@ -690,7 +688,7 @@ flexicast_group_needs_admission(const transport_t *t,
   return false;
 }
 
-static transport_publish_result_t publish_datagram_to_flexicast(
+static qlinq_send_result_t publish_datagram_to_flexicast(
     transport_t *t, transport_flexicast_flow_t *flow, const moq_object_t *obj,
     const transport_track_profile_t *profile, size_t symbol_size,
     size_t data_symbols, publication_symbols_t *cached,
@@ -699,12 +697,12 @@ static transport_publish_result_t publish_datagram_to_flexicast(
    * entire listening cohort accepted it, including packets still paced. */
   if (flow->listening_count == 0 ||
       (grouped && !flexicast_group_needs_admission(t, flow, &obj->track_id)))
-    return TRANSPORT_PUBLISH_NO_RECIPIENTS;
+    return QLINQ_SEND_NO_SUBSCRIBERS;
   size_t packet_size = QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size;
   size_t protected_size =
       quicly_flexicast_datagram_size(flow->crypto, packet_size);
-  if (protected_size == 0 || protected_size > t->limits.max_udp_payload_size)
-    return TRANSPORT_PUBLISH_INVALID;
+  if (protected_size == 0 || protected_size > t->limits.max_udp_payload_bytes)
+    return QLINQ_SEND_INVALID;
 
   size_t parity_symbols = 0;
   bool scheduled = false;
@@ -722,14 +720,14 @@ static transport_publish_result_t publish_datagram_to_flexicast(
       uint16_t total = transport_sent_recipient_total(retained, member->id);
       /* different previous unicast geometries cannot share a fixed codeword */
       if (total && retained_total && total != retained_total)
-        return TRANSPORT_PUBLISH_NO_RECIPIENTS;
+        return QLINQ_SEND_NO_SUBSCRIBERS;
       if (total)
         retained_total = total;
     }
   }
   fp_t horizon = publication_horizon(t, profile, retained, grouped);
   if (horizon < 0)
-    return TRANSPORT_PUBLISH_BACKPRESSURE;
+    return QLINQ_SEND_WOULD_BLOCK;
 
   path_state_t worst_state = {0};
   bool worst_initialized = false;
@@ -823,7 +821,7 @@ static transport_publish_result_t publish_datagram_to_flexicast(
     }
   }
   if (!scheduled)
-    return TRANSPORT_PUBLISH_NO_RECIPIENTS;
+    return QLINQ_SEND_NO_SUBSCRIBERS;
   if (profile->proactive_fec && worst_initialized) {
     transport_schedule_t cohort_schedule;
     size_t scratch_round_robin = 0;
@@ -835,14 +833,14 @@ static transport_publish_result_t publish_datagram_to_flexicast(
          !resize_schedule_parity(&cohort_schedule, 1,
                                  cohort_schedule.parity_symbols, NULL, horizon,
                                  false)))
-      return TRANSPORT_PUBLISH_ERROR;
+      return QLINQ_SEND_FAILED;
     parity_symbols = cohort_schedule.parity_symbols;
   }
 
   size_t total_symbols =
       retained_total ? retained_total : data_symbols + parity_symbols;
   if (total_symbols > QLINQ_FEC_MAX_TOTAL_SYMBOLS || total_symbols > UINT16_MAX)
-    return TRANSPORT_PUBLISH_INVALID;
+    return QLINQ_SEND_INVALID;
   if (sent_total_symbols)
     *sent_total_symbols = (uint16_t)total_symbols;
   /* preserve per-publication backpressure bound and atomic object admission */
@@ -851,20 +849,20 @@ static transport_publish_result_t publish_datagram_to_flexicast(
       !transport_flexicast_can_queue(t, flow, total_symbols,
                                      packet_size * total_symbols)) {
     t->stats.flexicast_pacing_backpressure++;
-    return TRANSPORT_PUBLISH_BACKPRESSURE;
+    return QLINQ_SEND_WOULD_BLOCK;
   }
   if (packet_size > SIZE_MAX - protected_size ||
       !tf_reserve_queue_slots(flow, total_symbols,
                               packet_size + protected_size))
-    return TRANSPORT_PUBLISH_ERROR;
+    return QLINQ_SEND_FAILED;
 
   if (!ensure_encoded_symbols(t, obj, profile, symbol_size, data_symbols,
                               total_symbols, cached, cached_total_symbols))
-    return TRANSPORT_PUBLISH_ERROR;
+    return QLINQ_SEND_FAILED;
 
   uint8_t *packet = transport_arena_alloc(&t->arena, packet_size);
   if (!packet)
-    return TRANSPORT_PUBLISH_ERROR;
+    return QLINQ_SEND_FAILED;
 
   size_t sent = 0;
   for (size_t s = 0; s < total_symbols; s++) {
@@ -897,11 +895,11 @@ static transport_publish_result_t publish_datagram_to_flexicast(
   if (flow->data_queue.count != 0)
     t->stats.flexicast_pacing_delays++;
   if (sent == total_symbols)
-    return TRANSPORT_PUBLISH_DELIVERED;
-  return sent > 0 ? TRANSPORT_PUBLISH_PARTIAL : TRANSPORT_PUBLISH_ERROR;
+    return QLINQ_SEND_SENT;
+  return sent > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
 }
 
-static transport_publish_result_t publish_datagram_to_conn(
+static qlinq_send_result_t publish_datagram_to_conn(
     transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     const transport_track_profile_t *profile, size_t symbol_size,
     size_t estimate_symbol_size, size_t data_symbols, uint16_t retained_total,
@@ -910,18 +908,18 @@ static transport_publish_result_t publish_datagram_to_conn(
   publication_plan_t plan = {.symbol_size = symbol_size,
                              .estimate_symbol_size = estimate_symbol_size,
                              .data_symbols = data_symbols};
-  transport_publish_result_t result =
+  qlinq_send_result_t result =
       plan_datagrams(t, conn, obj, profile, &plan, retained_total, grouped);
-  if (result != TRANSPORT_PUBLISH_DELIVERED)
+  if (result != QLINQ_SEND_SENT)
     return result;
   if (sent_total_symbols)
     *sent_total_symbols = (uint16_t)plan.total_symbols;
 
   if (!ensure_encoded_symbols(t, obj, profile, symbol_size, data_symbols,
                               plan.total_symbols, cached, cached_total_symbols))
-    return TRANSPORT_PUBLISH_ERROR;
+    return QLINQ_SEND_FAILED;
   result = enqueue_symbols(t, conn, obj, &plan, cached);
-  if (result == TRANSPORT_PUBLISH_DELIVERED)
+  if (result == QLINQ_SEND_SENT)
     conn->admission_retry_at_ns = 0;
   return result;
 }
@@ -1371,17 +1369,17 @@ static void reset_pending_group(transport_pending_group_t *group) {
   group->retiring = false;
 }
 
-static transport_publish_result_t flush_group(transport_t *t, bool *expired) {
+static qlinq_send_result_t flush_group(transport_t *t, bool *expired) {
   transport_pending_group_t *group = &t->pending_group;
   if (expired)
     *expired = false;
   if (group->size == 0)
-    return TRANSPORT_PUBLISH_DELIVERED;
+    return QLINQ_SEND_SENT;
   transport_fec_track_state_t *track_state =
       find_fec_track_state(t, &group->track_id, true);
   if (!track_state) {
     reset_pending_group(group);
-    return TRANSPORT_PUBLISH_ERROR;
+    return QLINQ_SEND_FAILED;
   }
   /* A failed rolling checkpoint must be retried before admitting another
    * window. Otherwise a control-stream allocation failure can leave a gap
@@ -1389,7 +1387,7 @@ static transport_publish_result_t flush_group(transport_t *t, bool *expired) {
   if (track_state->has_objects &&
       track_state->next_object_id % QLINQ_RECOVERY_WINDOW_OBJECTS == 0 &&
       !flush_recovery_checkpoint(t, track_state))
-    return TRANSPORT_PUBLISH_BACKPRESSURE;
+    return QLINQ_SEND_WOULD_BLOCK;
   moq_object_t obj = {.track_id = group->track_id,
                       .group_id = 0,
                       .object_id = track_state->next_object_id,
@@ -1402,7 +1400,7 @@ static transport_publish_result_t flush_group(transport_t *t, bool *expired) {
   if (pending_group_expired(t)) {
     group->retiring = true;
     if (!retire_pending_group(t, track_state))
-      return TRANSPORT_PUBLISH_BACKPRESSURE;
+      return QLINQ_SEND_WOULD_BLOCK;
     if (expired)
       *expired = true;
   } else {
@@ -1412,15 +1410,13 @@ static transport_publish_result_t flush_group(transport_t *t, bool *expired) {
         track_state->has_objects = true;
       }
       reset_pending_group(group);
-      return TRANSPORT_PUBLISH_INVALID;
+      return QLINQ_SEND_INVALID;
     }
-    transport_publish_result_t result =
+    qlinq_send_result_t result =
         publish_object(t, &obj, publication_fec_limit(t, &obj.track_id), true);
-    if (result == TRANSPORT_PUBLISH_BACKPRESSURE ||
-        result == TRANSPORT_PUBLISH_PARTIAL)
+    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL)
       return result;
-    if (result != TRANSPORT_PUBLISH_DELIVERED &&
-        result != TRANSPORT_PUBLISH_NO_RECIPIENTS) {
+    if (result != QLINQ_SEND_SENT && result != QLINQ_SEND_NO_SUBSCRIBERS) {
       if (was_pending) {
         track_state->next_object_id++;
         track_state->has_objects = true;
@@ -1438,13 +1434,12 @@ static transport_publish_result_t flush_group(transport_t *t, bool *expired) {
       track_state->next_object_id % QLINQ_RECOVERY_WINDOW_OBJECTS == 0) {
     (void)flush_recovery_checkpoint(t, track_state);
   }
-  return TRANSPORT_PUBLISH_DELIVERED;
+  return QLINQ_SEND_SENT;
 }
 
 bool transport_publish_flush_grouped(transport_t *t) {
-  transport_publish_result_t result = flush_group(t, NULL);
-  return result == TRANSPORT_PUBLISH_DELIVERED ||
-         result == TRANSPORT_PUBLISH_NO_RECIPIENTS;
+  qlinq_send_result_t result = flush_group(t, NULL);
+  return result == QLINQ_SEND_SENT || result == QLINQ_SEND_NO_SUBSCRIBERS;
 }
 
 bool transport_publish_flush(transport_t *t) {
@@ -1483,15 +1478,15 @@ static bool publication_needs_group(transport_t *t, const moq_object_t *obj) {
   return false;
 }
 
-static transport_publish_result_t
-group_record(transport_t *t, const moq_object_t *obj, size_t fec_limit) {
+static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
+                                        size_t fec_limit) {
   transport_pending_group_t *group = &t->pending_group;
   size_t group_limit = fec_limit < TRANSPORT_MAX_FEC_GROUP_SIZE
                            ? fec_limit
                            : TRANSPORT_MAX_FEC_GROUP_SIZE;
   if (obj->size > TRANSPORT_MAX_FEC_RECORD_SIZE || fec_limit < 2U ||
       obj->size > fec_limit - 2U)
-    return TRANSPORT_PUBLISH_INVALID;
+    return QLINQ_SEND_INVALID;
 
   if (group->size > 0 &&
       (group->pending || pending_group_expired(t) ||
@@ -1499,14 +1494,13 @@ group_record(transport_t *t, const moq_object_t *obj, size_t fec_limit) {
        group->priority != obj->priority || group->record_count >= 4 ||
        obj->size > group_limit - 2U ||
        group->size > group_limit - 2U - obj->size)) {
-    transport_publish_result_t result = flush_group(t, NULL);
+    qlinq_send_result_t result = flush_group(t, NULL);
     /* This record has not been admitted while an earlier group is pending,
      * even when that group has already reached some recipients. */
-    if (result == TRANSPORT_PUBLISH_BACKPRESSURE ||
-        result == TRANSPORT_PUBLISH_PARTIAL)
-      return TRANSPORT_PUBLISH_BACKPRESSURE;
-    if (result != TRANSPORT_PUBLISH_DELIVERED)
-      return TRANSPORT_PUBLISH_ERROR;
+    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL)
+      return QLINQ_SEND_WOULD_BLOCK;
+    if (result != QLINQ_SEND_SENT)
+      return QLINQ_SEND_FAILED;
   }
 
   uint64_t now = transport_now_ms(t);
@@ -1526,20 +1520,20 @@ group_record(transport_t *t, const moq_object_t *obj, size_t fec_limit) {
   }
 
   if (obj->size > SIZE_MAX - 2 - group->size)
-    return TRANSPORT_PUBLISH_INVALID;
+    return QLINQ_SEND_INVALID;
   size_t needed = group->size + 2 + obj->size;
   if (needed > group->capacity) {
     size_t new_cap = group->capacity == 0 ? 4096 : group->capacity * 2;
     if (new_cap < group->capacity)
-      return TRANSPORT_PUBLISH_ERROR;
+      return QLINQ_SEND_FAILED;
     while (new_cap < needed) {
       if (new_cap > SIZE_MAX / 2)
-        return TRANSPORT_PUBLISH_ERROR;
+        return QLINQ_SEND_FAILED;
       new_cap *= 2;
     }
     uint8_t *new_buf = realloc(group->data, new_cap);
     if (!new_buf)
-      return TRANSPORT_PUBLISH_ERROR;
+      return QLINQ_SEND_FAILED;
     group->data = new_buf;
     group->capacity = new_cap;
   }
@@ -1552,21 +1546,19 @@ group_record(transport_t *t, const moq_object_t *obj, size_t fec_limit) {
 
   if (group->record_count >= 4 || group->size >= group_limit) {
     bool expired;
-    transport_publish_result_t result = flush_group(t, &expired);
-    if (result == TRANSPORT_PUBLISH_BACKPRESSURE ||
-        result == TRANSPORT_PUBLISH_PARTIAL)
-      return TRANSPORT_PUBLISH_BUFFERED;
-    return result == TRANSPORT_PUBLISH_DELIVERED && !expired
-               ? TRANSPORT_PUBLISH_DELIVERED
-               : TRANSPORT_PUBLISH_ERROR;
+    qlinq_send_result_t result = flush_group(t, &expired);
+    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL)
+      return QLINQ_SEND_BUFFERED;
+    return result == QLINQ_SEND_SENT && !expired ? QLINQ_SEND_SENT
+                                                 : QLINQ_SEND_FAILED;
   }
-  return TRANSPORT_PUBLISH_BUFFERED;
+  return QLINQ_SEND_BUFFERED;
 }
 
-static transport_publish_result_t publish_reliable(transport_t *t,
-                                                   const moq_object_t *obj) {
-  if (obj->size > t->limits.max_reliable_object_size)
-    return TRANSPORT_PUBLISH_INVALID;
+static qlinq_send_result_t publish_reliable(transport_t *t,
+                                            const moq_object_t *obj) {
+  if (obj->size > t->limits.max_reliable_record_bytes)
+    return QLINQ_SEND_INVALID;
   size_t active_count = transport_connection_count(t);
   size_t eligible = 0, reserved_bytes = 0, reserved_vectors = 0;
   /* Preflight every recipient before writing any frame. A full stream or
@@ -1575,8 +1567,8 @@ static transport_publish_result_t publish_reliable(transport_t *t,
     transport_conn_t *conn = transport_connection_at(t, i);
     if (!transport_publish_recipient_eligible(t, conn, &obj->track_id))
       continue;
-    if (obj->size > conn->negotiated_limits.max_reliable_object_size)
-      return TRANSPORT_PUBLISH_INVALID;
+    if (obj->size > conn->negotiated_limits.max_reliable_record_bytes)
+      return QLINQ_SEND_INVALID;
     eligible++;
     track_subscription_t *sub =
         transport_subscriptions_find(&conn->send_subscriptions, &obj->track_id);
@@ -1587,9 +1579,9 @@ static transport_publish_result_t publish_reliable(transport_t *t,
         sub->stream = NULL;
         int err = quicly_open_stream(conn->quic, &sub->stream, 1);
         if (err != 0 || !sub->stream) {
-          transport_log(t, TRANSPORT_LOG_ERROR, "stream", conn->id, SIZE_MAX,
+          transport_log(t, QLINQ_LOG_ERROR, "stream", conn->id, SIZE_MAX,
                         "failed to open reliable track stream: %d", err);
-          return TRANSPORT_PUBLISH_ERROR;
+          return QLINQ_SEND_FAILED;
         }
       }
       stream = sub->stream;
@@ -1597,7 +1589,7 @@ static transport_publish_result_t publish_reliable(transport_t *t,
     }
     if (!transport_stream_can_accept_batch(stream, frame_len, &reserved_bytes,
                                            &reserved_vectors))
-      return TRANSPORT_PUBLISH_BACKPRESSURE;
+      return QLINQ_SEND_WOULD_BLOCK;
   }
   size_t delivered = 0;
   for (size_t i = 0; i < active_count; i++) {
@@ -1610,17 +1602,15 @@ static transport_publish_result_t publish_reliable(transport_t *t,
         sub ? transport_stream_write_object_frame(sub->stream, sub->alias, obj)
             : transport_send_unicast(t, conn, obj->data, obj->size);
     if (!written) /* Allocation failure after preflight remains explicit. */
-      return delivered ? TRANSPORT_PUBLISH_PARTIAL : TRANSPORT_PUBLISH_ERROR;
+      return delivered ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
     delivered++;
   }
-  return eligible == 0 ? TRANSPORT_PUBLISH_NO_RECIPIENTS
-                       : TRANSPORT_PUBLISH_DELIVERED;
+  return eligible == 0 ? QLINQ_SEND_NO_SUBSCRIBERS : QLINQ_SEND_SENT;
 }
 
-static transport_publish_result_t publish_object(transport_t *t,
-                                                 const moq_object_t *obj,
-                                                 size_t fec_limit,
-                                                 bool grouped) {
+static qlinq_send_result_t publish_object(transport_t *t,
+                                          const moq_object_t *obj,
+                                          size_t fec_limit, bool grouped) {
   transport_track_profile_t profile =
       transport_get_track_profile(t, &obj->track_id);
   if (profile.reliable)
@@ -1629,7 +1619,7 @@ static transport_publish_result_t publish_object(transport_t *t,
   /* audio, video, text tracks go over unreliable datagram frames with FEC */
   size_t data_size = obj->size;
   if (data_size == 0 || data_size > fec_limit)
-    return TRANSPORT_PUBLISH_INVALID;
+    return QLINQ_SEND_INVALID;
   bool fixed_repair = profile.reactive_repair && !profile.fec_rateless;
   const sent_object_cache_t *retained =
       fixed_repair ? transport_sent_cache_find(&t->sent_cache, &obj->track_id,
@@ -1637,14 +1627,14 @@ static transport_publish_result_t publish_object(transport_t *t,
                    : NULL;
   if (retained && (retained->size != obj->size ||
                    memcmp(retained->data, obj->data, obj->size) != 0))
-    return TRANSPORT_PUBLISH_INVALID;
+    return QLINQ_SEND_INVALID;
   bool protect_repair_cache = profile.checkpoint_recovery &&
                               checkpoint_cache_is_protected(t, &obj->track_id);
   if (profile.checkpoint_recovery &&
       !transport_sent_cache_can_store(&t->sent_cache, obj,
                                       !protect_repair_cache)) {
     t->stats.recovery_cache_backpressure++;
-    return TRANSPORT_PUBLISH_BACKPRESSURE;
+    return QLINQ_SEND_WOULD_BLOCK;
   }
   /* Stored rates use full-sized symbols even when a small object shrinks its
    * payload. Resolve the cohort-wide size only once for all recipients. */
@@ -1657,14 +1647,14 @@ static transport_publish_result_t publish_object(transport_t *t,
     recipients++;
     size_t limit = transport_connection_datagram_symbol_size(conn);
     if (limit == 0 && !(grouped && conn->fec_group_delivered))
-      return TRANSPORT_PUBLISH_BACKPRESSURE;
+      return QLINQ_SEND_WOULD_BLOCK;
     if (limit != 0 &&
         (estimate_symbol_size == 0 || limit < estimate_symbol_size))
       estimate_symbol_size = limit;
   }
   if (recipients == 0) {
     publish_log_no_recipients(t, &obj->track_id);
-    return TRANSPORT_PUBLISH_NO_RECIPIENTS;
+    return QLINQ_SEND_NO_SUBSCRIBERS;
   }
   /* A partial grouped publication must keep its encoding across MTU changes
    * and retries. Newly joined recipients must accept that same geometry. */
@@ -1673,7 +1663,7 @@ static transport_publish_result_t publish_object(transport_t *t,
   if (retained)
     estimate_symbol_size = retained->symbol_size;
   if (estimate_symbol_size == 0)
-    return TRANSPORT_PUBLISH_BACKPRESSURE;
+    return QLINQ_SEND_WOULD_BLOCK;
   size_t symbol_size = estimate_symbol_size;
   /* The object envelope and repair cache retain this exact symbol size. */
   if (symbol_size > data_size)
@@ -1689,7 +1679,7 @@ static transport_publish_result_t publish_object(transport_t *t,
     if (!transport_sent_cache_store(&t->sent_cache, obj, (uint16_t)data_symbols,
                                     (uint16_t)data_symbols,
                                     (uint16_t)symbol_size, true))
-      return TRANSPORT_PUBLISH_ERROR;
+      return QLINQ_SEND_FAILED;
     sent_object_cache_t *entry = transport_sent_cache_find(
         &t->sent_cache, &obj->track_id, obj->group_id, obj->object_id);
     size_t capacity = entry->recipient_count;
@@ -1700,13 +1690,13 @@ static transport_publish_result_t publish_object(transport_t *t,
         capacity++;
     }
     if (!transport_sent_recipient_reserve(entry, capacity))
-      return TRANSPORT_PUBLISH_ERROR;
+      return QLINQ_SEND_FAILED;
   }
   size_t eligible = 0;
   size_t delivered = 0;
   uint16_t maximum_sent_symbols = (uint16_t)data_symbols;
   bool partially_queued = false;
-  transport_publish_result_t failure = TRANSPORT_PUBLISH_ERROR;
+  qlinq_send_result_t failure = QLINQ_SEND_FAILED;
   publication_symbols_t cached_symbols = {0};
   size_t cached_total_symbols = 0;
   uint16_t recipient_totals[TRANSPORT_HARD_MAX_CONNECTIONS] = {0};
@@ -1726,20 +1716,18 @@ static transport_publish_result_t publish_object(transport_t *t,
           transport_flexicast_listening_members(flow) == 0)
         continue;
       uint16_t sent_symbols = 0;
-      transport_publish_result_t result = publish_datagram_to_flexicast(
+      qlinq_send_result_t result = publish_datagram_to_flexicast(
           t, flow, obj, &profile, symbol_size, data_symbols, &cached_symbols,
           &cached_total_symbols, &sent_symbols, grouped);
-      if (result == TRANSPORT_PUBLISH_DELIVERED ||
-          result == TRANSPORT_PUBLISH_PARTIAL) {
+      if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) {
         if (sent_symbols > maximum_sent_symbols)
           maximum_sent_symbols = sent_symbols;
         sent_flows[sent_flow_count].flow = flow;
         sent_flows[sent_flow_count].total_symbols = sent_symbols;
-        sent_flows[sent_flow_count++].complete =
-            result == TRANSPORT_PUBLISH_DELIVERED;
-        partially_queued |= result == TRANSPORT_PUBLISH_PARTIAL;
-      } else if (result == TRANSPORT_PUBLISH_BACKPRESSURE) {
-        failure = TRANSPORT_PUBLISH_BACKPRESSURE;
+        sent_flows[sent_flow_count++].complete = result == QLINQ_SEND_SENT;
+        partially_queued |= result == QLINQ_SEND_PARTIAL;
+      } else if (result == QLINQ_SEND_WOULD_BLOCK) {
+        failure = QLINQ_SEND_WOULD_BLOCK;
         flexicast_backpressure = true;
         break;
       }
@@ -1773,33 +1761,32 @@ static transport_publish_result_t publish_object(transport_t *t,
      * blocked shared queue by admitting this publication over unicast. */
     if (flexicast_backpressure)
       continue;
-    if (obj->size > conn->negotiated_limits.max_fec_object_size) {
-      failure = TRANSPORT_PUBLISH_INVALID;
+    if (obj->size > conn->negotiated_limits.max_fec_record_bytes) {
+      failure = QLINQ_SEND_INVALID;
       continue;
     }
     uint16_t sent_symbols = 0;
-    transport_publish_result_t result = publish_datagram_to_conn(
+    qlinq_send_result_t result = publish_datagram_to_conn(
         t, conn, obj, &profile, symbol_size, estimate_symbol_size, data_symbols,
         fixed_repair ? recipient_totals[c] : 0, &cached_symbols,
         &cached_total_symbols, &sent_symbols, grouped);
-    if ((result == TRANSPORT_PUBLISH_DELIVERED ||
-         result == TRANSPORT_PUBLISH_PARTIAL) &&
+    if ((result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) &&
         sent_symbols > maximum_sent_symbols)
       maximum_sent_symbols = sent_symbols;
-    if (result == TRANSPORT_PUBLISH_DELIVERED) {
+    if (result == QLINQ_SEND_SENT) {
       recipient_totals[c] = sent_symbols;
       delivered++;
       if (grouped)
         conn->fec_group_delivered = true;
-    } else if (result == TRANSPORT_PUBLISH_NO_RECIPIENTS) {
+    } else if (result == QLINQ_SEND_NO_SUBSCRIBERS) {
       eligible--;
     } else {
-      if (result == TRANSPORT_PUBLISH_PARTIAL) {
+      if (result == QLINQ_SEND_PARTIAL) {
         recipient_totals[c] = sent_symbols;
         partially_queued = true;
       }
-      if (result == TRANSPORT_PUBLISH_BACKPRESSURE)
-        failure = TRANSPORT_PUBLISH_BACKPRESSURE;
+      if (result == QLINQ_SEND_WOULD_BLOCK)
+        failure = QLINQ_SEND_WOULD_BLOCK;
     }
   }
   transport_arena_reset(&t->arena);
@@ -1813,8 +1800,7 @@ static transport_publish_result_t publish_object(transport_t *t,
             &t->sent_cache, obj, maximum_sent_symbols, (uint16_t)data_symbols,
             (uint16_t)symbol_size, !protect_repair_cache)) {
       if (profile.checkpoint_recovery || fixed_repair)
-        return delivered > 0 ? TRANSPORT_PUBLISH_PARTIAL
-                             : TRANSPORT_PUBLISH_ERROR;
+        return delivered > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
     } else {
       sent_object_cache_t *cached_entry = transport_sent_cache_find(
           &t->sent_cache, &obj->track_id, obj->group_id, obj->object_id);
@@ -1824,8 +1810,7 @@ static transport_publish_result_t publish_object(transport_t *t,
               !transport_sent_recipient_store(cached_entry,
                                               transport_connection_at(t, c)->id,
                                               recipient_totals[c]))
-            return delivered > 0 ? TRANSPORT_PUBLISH_PARTIAL
-                                 : TRANSPORT_PUBLISH_ERROR;
+            return delivered > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
       if (cached_entry && !cached_entry->policy_initialized) {
         cached_entry->policy_initialized = true;
         if (profile.policy.enabled &&
@@ -1855,59 +1840,59 @@ static transport_publish_result_t publish_object(transport_t *t,
   }
 
   if (partially_queued || (delivered > 0 && delivered != eligible))
-    return TRANSPORT_PUBLISH_PARTIAL;
+    return QLINQ_SEND_PARTIAL;
   if (delivered == 0) {
     if (eligible == 0) {
       publish_log_no_recipients(t, &obj->track_id);
-      return TRANSPORT_PUBLISH_NO_RECIPIENTS;
+      return QLINQ_SEND_NO_SUBSCRIBERS;
     }
     return failure;
   }
-  return TRANSPORT_PUBLISH_DELIVERED;
+  return QLINQ_SEND_SENT;
 }
 
-static transport_publish_result_t publish_record(transport_t *t,
-                                                 const moq_object_t *obj) {
+static qlinq_send_result_t publish_record(transport_t *t,
+                                          const moq_object_t *obj) {
   if (!publication_valid(t, obj))
-    return TRANSPORT_PUBLISH_INVALID;
+    return QLINQ_SEND_INVALID;
   size_t fec_limit = publication_fec_limit(t, &obj->track_id);
   transport_track_profile_t profile =
       transport_get_track_profile(t, &obj->track_id);
   if (profile.grouped_records) {
     if (obj->size == 0 || obj->size > TRANSPORT_MAX_FEC_RECORD_SIZE ||
         fec_limit < 2U || obj->size > fec_limit - 2U)
-      return TRANSPORT_PUBLISH_INVALID;
+      return QLINQ_SEND_INVALID;
     if (publication_needs_group(t, obj))
       return group_record(t, obj, fec_limit);
   }
   return publish_object(t, obj, fec_limit, false);
 }
 
-transport_publish_result_t transport_publish_ex(transport_t *t,
-                                                const moq_object_t *obj) {
+qlinq_send_result_t transport_publish_ex(transport_t *t,
+                                         const moq_object_t *obj) {
   if (!transport_owner_ok(t))
-    return TRANSPORT_PUBLISH_INVALID;
-  transport_publish_result_t result = publish_record(t, obj);
+    return QLINQ_SEND_INVALID;
+  qlinq_send_result_t result = publish_record(t, obj);
   switch (result) {
-  case TRANSPORT_PUBLISH_DELIVERED:
+  case QLINQ_SEND_SENT:
     t->stats.publish_delivered++;
     break;
-  case TRANSPORT_PUBLISH_BUFFERED:
+  case QLINQ_SEND_BUFFERED:
     t->stats.publish_buffered++;
     break;
-  case TRANSPORT_PUBLISH_NO_RECIPIENTS:
+  case QLINQ_SEND_NO_SUBSCRIBERS:
     t->stats.publish_no_recipients++;
     break;
-  case TRANSPORT_PUBLISH_PARTIAL:
+  case QLINQ_SEND_PARTIAL:
     t->stats.publish_partial++;
     break;
-  case TRANSPORT_PUBLISH_BACKPRESSURE:
+  case QLINQ_SEND_WOULD_BLOCK:
     t->stats.publish_backpressure++;
     break;
-  case TRANSPORT_PUBLISH_INVALID:
+  case QLINQ_SEND_INVALID:
     t->stats.publish_invalid++;
     break;
-  case TRANSPORT_PUBLISH_ERROR:
+  case QLINQ_SEND_FAILED:
     t->stats.publish_errors++;
     break;
   }
@@ -1915,10 +1900,9 @@ transport_publish_result_t transport_publish_ex(transport_t *t,
 }
 
 bool transport_publish(transport_t *t, const moq_object_t *obj) {
-  transport_publish_result_t result = transport_publish_ex(t, obj);
-  return result == TRANSPORT_PUBLISH_DELIVERED ||
-         result == TRANSPORT_PUBLISH_BUFFERED ||
-         result == TRANSPORT_PUBLISH_NO_RECIPIENTS;
+  qlinq_send_result_t result = transport_publish_ex(t, obj);
+  return result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED ||
+         result == QLINQ_SEND_NO_SUBSCRIBERS;
 }
 
 bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {

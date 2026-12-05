@@ -124,7 +124,7 @@ bool transport_tls_configure_groups(transport_t *t,
   hybrid_probe_t result = probe_hybrid(&t->tls_hybrid_reason);
   if (result == HYBRID_ERROR || (result == HYBRID_UNAVAILABLE &&
                                  policy == QLINQ_TLS_GROUP_REQUIRE_HYBRID)) {
-    transport_log(t, TRANSPORT_LOG_ERROR, "tls-groups", 0, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_ERROR, "tls-groups", 0, SIZE_MAX,
                   "policy=%s reason=%s; usable X25519MLKEM768 requires a "
                   "hybrid-capable Picotls/OpenSSL build and permitted provider",
                   name, t->tls_hybrid_reason);
@@ -132,7 +132,7 @@ bool transport_tls_configure_groups(transport_t *t,
   }
   if (result == HYBRID_UNAVAILABLE) {
     transport_log(
-        t, TRANSPORT_LOG_WARNING, "tls-groups", 0, SIZE_MAX,
+        t, QLINQ_LOG_WARNING, "tls-groups", 0, SIZE_MAX,
         "policy=%s local-hybrid-unavailable reason=%s fallback=secp256r1", name,
         t->tls_hybrid_reason);
     return true;
@@ -143,7 +143,7 @@ bool transport_tls_configure_groups(transport_t *t,
   if (policy == QLINQ_TLS_GROUP_PREFER_HYBRID)
     t->tls_key_exchanges[1] = &ptls_openssl_secp256r1;
 #endif
-  transport_log(t, TRANSPORT_LOG_INFO, "tls-groups", 0, SIZE_MAX,
+  transport_log(t, QLINQ_LOG_INFO, "tls-groups", 0, SIZE_MAX,
                 "policy=%s local-hybrid=available", name);
   return true;
 }

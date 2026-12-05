@@ -149,7 +149,7 @@ struct transport_t {
   ptls_get_time_t driver_tls_now;
   transport_callback_t callback;
   void *user_data;
-  transport_log_callback_t log_callback;
+  qlinq_log_callback_t log_callback;
   void *log_user_data;
   transport_interface_callback_t interface_callback;
   void *interface_user_data;
@@ -169,7 +169,7 @@ struct transport_t {
   size_t num_configured_bind_addrs;
   char path_interface_names[TRANSPORT_MAX_PATHS][64];
   size_t num_path_interface_names;
-  transport_limits_t limits;
+  qlinq_limits_t limits;
   transport_stats_t stats;
   atomic_uint_fast64_t cross_thread_violations;
   pthread_t owner_thread;
@@ -211,7 +211,7 @@ struct transport_t {
   quicly_receive_flexicast_ack_t receive_flexicast_ack;
 
   transport_sent_cache_t sent_cache;
-  transport_repair_mode_t repair_mode;
+  qlinq_repair_mode_t repair_mode;
   qlinq_repair_policy_t repair_policy_config;
   qlinq_effective_repair_policy_t repair_policy;
   transport_track_policy_t track_policies[TRANSPORT_TRACK_DIRECTIONS]
@@ -278,7 +278,7 @@ struct transport_conn_t {
   size_t tls_deferred_bytes;
   bool fec_group_delivered; /* This peer accepted the current grouped object. */
   uint32_t peer_capabilities;
-  transport_limits_t negotiated_limits;
+  qlinq_limits_t negotiated_limits;
   uint64_t stream_frames_received;
   uint64_t datagrams_received;
   uint64_t malformed_datagrams;
@@ -461,7 +461,7 @@ void transport_drive_setup_clocks(transport_t *t);
 uint64_t transport_get_monotonic_ns(void);
 bool transport_owner_ok(transport_t *t);
 void transport_emit_event(transport_t *t, const transport_event_t *event);
-void transport_log(transport_t *t, transport_log_level_t level,
+void transport_log(transport_t *t, qlinq_log_level_t level,
                    const char *component, uint32_t connection_id,
                    size_t path_index, const char *format, ...);
 size_t transport_next_assembler(const transport_conn_t *conn, size_t first);
@@ -511,8 +511,8 @@ bool transport_reload_credentials_pair(
     transport_t *first, const char *first_cert, const char *first_key,
     transport_t *second, const char *second_cert, const char *second_key);
 
-bool transport_limits_resolve(const transport_limits_t *configured,
-                              transport_limits_t *resolved, char *error,
+bool transport_limits_resolve(const qlinq_limits_t *configured,
+                              qlinq_limits_t *resolved, char *error,
                               size_t error_capacity);
 void transport_probe_tick(transport_conn_t *conn, int64_t now_ms);
 int64_t transport_probe_deadline(transport_conn_t *conn, int64_t now_ms);

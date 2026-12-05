@@ -1297,7 +1297,7 @@ bool transport_flexicast_offer(transport_t *t, transport_conn_t *conn,
         t->flexicast_cc_maximum_rate != 0 ? t->flexicast_cc_maximum_rate
                                           : 1024U * 1024U * 1024U;
     flow->cc_config.maximum_datagram_size =
-        (uint32_t)t->limits.max_udp_payload_size;
+        (uint32_t)t->limits.max_udp_payload_bytes;
     flow->cc_config.feedback_timeout_msec =
         t->flexicast_cc_feedback_timeout_ms != 0
             ? t->flexicast_cc_feedback_timeout_ms

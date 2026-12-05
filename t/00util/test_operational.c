@@ -24,7 +24,7 @@ typedef struct {
   uint64_t log_count;
 } lifecycle_state_t;
 
-static void on_log(void *user_data, const transport_log_event_t *event) {
+static void on_log(void *user_data, const qlinq_log_event_t *event) {
   lifecycle_state_t *state = user_data;
   if (event && event->component && event->message)
     state->log_count++;
@@ -156,7 +156,7 @@ int main(void) {
   transport_path_stats_t path = {0};
   if (initial_connection_id == 0 ||
       !transport_get_path_stats(client, 0, &path) ||
-      path.lifecycle != TRANSPORT_PATH_ACTIVE) {
+      path.lifecycle != QLINQ_PATH_ACTIVE) {
     fprintf(stderr, "initial connection path never became active\n");
     transport_destroy(client);
     transport_destroy(server);

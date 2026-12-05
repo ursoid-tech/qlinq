@@ -78,7 +78,7 @@ static void ignore_event(void *data, const transport_event_t *event) {
   (void)event;
 }
 
-static void capture_log(void *data, const transport_log_event_t *event) {
+static void capture_log(void *data, const qlinq_log_event_t *event) {
   (void)data;
   if (strcmp(event->component, "crypto") == 0)
     snprintf(crypto_log, sizeof(crypto_log), "%s", event->message);

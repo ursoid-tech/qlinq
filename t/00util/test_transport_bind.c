@@ -11,7 +11,7 @@ static void ignore_event(void *data, const transport_event_t *event) {
   (void)event;
 }
 
-static void ignore_log(void *data, const transport_log_event_t *event) {
+static void ignore_log(void *data, const qlinq_log_event_t *event) {
   (void)data;
   (void)event;
 }
@@ -276,7 +276,7 @@ static int run_wildcard_stripes(const char *wildcard, const char *peer) {
       for (size_t i = 0; i < 3; i++) {
         transport_path_stats_t stats;
         if (!transport_get_path_stats(client, i, &stats) ||
-            stats.lifecycle != TRANSPORT_PATH_ACTIVE)
+            stats.lifecycle != QLINQ_PATH_ACTIVE)
           all_active = false;
       }
       if (all_active)

@@ -35,14 +35,6 @@ typedef enum {
 #define MOQ_TRACK_FLAG_FEC_ENABLED (1 << 1)
 #define MOQ_TRACK_FLAG_FEC_RATELESS (1 << 2)
 
-typedef enum {
-  /* AUTO prefers degree-of-freedom repair for a rateless track when the peer
-   * advertises support, otherwise it uses indexed repair. */
-  TRANSPORT_REPAIR_MODE_AUTO = 0,
-  TRANSPORT_REPAIR_MODE_INDEXED = 1,
-  TRANSPORT_REPAIR_MODE_RATELESS = 2
-} transport_repair_mode_t;
-
 typedef struct {
   moq_track_type_t type;
   uint8_t flags;
@@ -73,24 +65,6 @@ typedef enum {
                                        evicted */
   TRANSPORT_EVENT_TRACK_END         /* publisher announced final track object */
 } transport_event_type_t;
-
-typedef enum {
-  TRANSPORT_LOG_DEBUG,
-  TRANSPORT_LOG_INFO,
-  TRANSPORT_LOG_WARNING,
-  TRANSPORT_LOG_ERROR
-} transport_log_level_t;
-
-typedef struct {
-  transport_log_level_t level;
-  const char *component;
-  uint32_t connection_id; /* zero when not connection-specific */
-  size_t path_index;      /* SIZE_MAX when not path-specific */
-  const char *message;    /* borrowed for the duration of the callback */
-} transport_log_event_t;
-
-typedef void (*transport_log_callback_t)(void *user_data,
-                                         const transport_log_event_t *event);
 
 typedef struct {
   /* Normalized QUIC application/transport code. For an internal local error,
@@ -138,19 +112,12 @@ typedef struct {
 typedef void (*transport_callback_t)(void *user_data,
                                      const transport_event_t *event);
 
-typedef struct {
-  uint32_t interface_index;
-  const char *interface_name;
-  const char *local_address;
-  int address_family;
-} transport_interface_info_t;
-
 /* synchronous owner-thread filter for candidate interfaces; return true to bind
  * and open a path, or false to ignore it. observational: must not call
  * transport operations. explicit bind addresses bypass the filter, including
  * when they return after an interface change. */
 typedef bool (*transport_interface_callback_t)(
-    void *user_data, const transport_interface_info_t *iface);
+    void *user_data, const qlinq_interface_info_t *iface);
 
 #define TRANSPORT_MAX_PATHS QLINQ_MAX_PATHS
 #define TRANSPORT_MAX_POLL_FDS (TRANSPORT_MAX_PATHS + 3U)
@@ -197,33 +164,6 @@ enum {
 #define TRANSPORT_HARD_MAX_SUBSCRIPTIONS 256U
 #define TRANSPORT_HARD_MAX_ASSEMBLERS 1024U
 #define TRANSPORT_HARD_MAX_EGRESS_PACKETS 65536U
-
-typedef struct {
-  size_t max_connections;
-  size_t max_subscriptions_per_connection; /* independently in each direction */
-  /* Maximum live FEC receive objects per peer. The active window is derived
-   * from measured path capacity and RTT, then clamped to this value. */
-  size_t max_assemblers_per_connection;
-  size_t max_repair_requests_per_second;
-  size_t max_aggregate_repair_requests_per_second;
-  /* Receiver-wide outbound NACK budget, shared by all peers. */
-  size_t max_aggregate_nack_requests_per_second;
-  size_t max_egress_packets_per_socket;
-  size_t max_egress_bytes_per_socket;
-  size_t max_assembler_memory_bytes;
-  size_t max_codec_memory_bytes; /* shared retained codec state/workspaces */
-  /* Retained recovery payloads, in addition to the fixed cache entry table. */
-  size_t max_recovery_cache_bytes;
-  /* Frame allocations and send-vector capacity retained until QUIC releases
-   * them. */
-  size_t max_stream_egress_bytes; /* retained frames and vector capacity */
-  size_t max_total_stream_egress_bytes; /* shared across all connections */
-  size_t max_reliable_object_size;
-  size_t max_fec_object_size;
-  /* UDP ceiling including native MTU probes; default 1280, range 1200..1500. */
-  size_t max_udp_payload_size;
-  size_t max_packets_per_tick;
-} transport_limits_t;
 
 /* Wire and flow-control limits enforced by the transport. */
 #define TRANSPORT_MAX_RELIABLE_OBJECT_SIZE ((1024U * 1024U) - 16U)
@@ -276,7 +216,7 @@ typedef struct {
   void *user_data;
   /* Optional structured diagnostics. When omitted, WARNING and ERROR records
    * are written to stderr. The event and message are callback-borrowed. */
-  transport_log_callback_t log_callback;
+  qlinq_log_callback_t log_callback;
   void *log_user_data;
   uint8_t simulated_loss_rate; /* 0 to 100 representing percentage of packets to
                                   drop */
@@ -299,11 +239,11 @@ typedef struct {
   uint64_t flexicast_cc_maximum_rate;
   uint64_t flexicast_cc_aggregate_rate_limit;
   uint32_t flexicast_cc_feedback_timeout_ms;
-  transport_repair_mode_t repair_mode;
+  qlinq_repair_mode_t repair_mode;
   qlinq_repair_policy_t repair_policy;
   unsigned congestion_control;
   unsigned pacing;
-  transport_limits_t limits; /* zero fields select documented defaults */
+  qlinq_limits_t limits; /* zero fields select documented defaults */
   /* Zero selects 100 packets per QUIC path; explicit range 1..65535.
    * Quicly floors the effective window at two packets and reuses this value
    * as the temporary flight cap during path recovery. */
@@ -334,20 +274,10 @@ void transport_destroy(transport_t *t);
 /* drive the event loop and process timers */
 void transport_tick(transport_t *t);
 
-typedef enum {
-  TRANSPORT_PUBLISH_DELIVERED,
-  TRANSPORT_PUBLISH_BUFFERED,
-  TRANSPORT_PUBLISH_NO_RECIPIENTS,
-  TRANSPORT_PUBLISH_PARTIAL,
-  TRANSPORT_PUBLISH_BACKPRESSURE,
-  TRANSPORT_PUBLISH_INVALID,
-  TRANSPORT_PUBLISH_ERROR
-} transport_publish_result_t;
-
 /* Detailed publication result. PARTIAL means at least one eligible peer was
  * queued successfully and at least one failed. */
-transport_publish_result_t transport_publish_ex(transport_t *t,
-                                                const moq_object_t *obj);
+qlinq_send_result_t transport_publish_ex(transport_t *t,
+                                         const moq_object_t *obj);
 
 /* Compatibility wrapper: true only when the object was delivered, buffered,
  * or had no eligible recipients. */
@@ -408,17 +338,8 @@ bool transport_is_drained(transport_t *t);
 bool transport_reload_credentials(transport_t *t, const char *cert_file,
                                   const char *key_file);
 
-typedef enum {
-  TRANSPORT_PATH_DISCOVERED,
-  TRANSPORT_PATH_OPENING,
-  TRANSPORT_PATH_VALIDATING,
-  TRANSPORT_PATH_ACTIVE,
-  TRANSPORT_PATH_DRAINING,
-  TRANSPORT_PATH_FAILED
-} transport_path_lifecycle_t;
-
 typedef struct {
-  transport_path_lifecycle_t lifecycle;
+  qlinq_path_state_t lifecycle;
   uint32_t interface_index;
   char interface_name[64];
   char local_address[64];
@@ -546,7 +467,7 @@ typedef struct {
   qlinq_tls_info_t tls;
   size_t subscriptions; /* active send plus receive subscriptions */
   uint32_t peer_capabilities;
-  transport_limits_t negotiated_limits;
+  qlinq_limits_t negotiated_limits;
   uint64_t stream_frames_received;
   uint64_t datagrams_received;
   uint64_t malformed_datagrams;
@@ -584,7 +505,7 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
 bool transport_get_client_close(transport_t *t, transport_disconnect_t *info);
 uint32_t transport_get_conn_id(transport_t *t, transport_conn_t *conn);
 
-transport_repair_mode_t
+qlinq_repair_mode_t
 transport_get_effective_repair_mode(transport_t *t, transport_conn_t *conn,
                                     const moq_track_id_t *track_id);
 bool transport_set_repair_policy(transport_t *t,

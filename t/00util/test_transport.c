@@ -45,10 +45,10 @@ static void record_disconnect(test_state_t *state,
            event->disconnect.reason ? event->disconnect.reason : "");
 }
 
-static void on_log(void *user_data, const transport_log_event_t *event) {
+static void on_log(void *user_data, const qlinq_log_event_t *event) {
   test_state_t *state = user_data;
   state->log_records++;
-  if (event->level == TRANSPORT_LOG_WARNING &&
+  if (event->level == QLINQ_LOG_WARNING &&
       strcmp(event->component, "tls") == 0 &&
       strstr(event->message, "verification is disabled"))
     state->insecure_warnings++;
@@ -292,7 +292,7 @@ int main(void) {
                                  .data = no_peer_data,
                                  .size = sizeof(no_peer_data)};
   if (transport_publish_ex(server, &no_peer_object) !=
-      TRANSPORT_PUBLISH_NO_RECIPIENTS) {
+      QLINQ_SEND_NO_SUBSCRIBERS) {
     fprintf(stderr, "no-recipient publication result was not explicit\n");
     transport_destroy(server);
     return 1;
@@ -332,7 +332,7 @@ int main(void) {
   }
   transport_path_stats_t connected_path = {0};
   if (!transport_get_path_stats(client, 0, &connected_path) ||
-      connected_path.lifecycle != TRANSPORT_PATH_ACTIVE) {
+      connected_path.lifecycle != QLINQ_PATH_ACTIVE) {
     fprintf(stderr, "connected primary path was not reported active\n");
     transport_destroy(client);
     transport_destroy(server);
@@ -561,17 +561,16 @@ int main(void) {
                            .data = checkpoint_record,
                            .size = sizeof(checkpoint_record),
                            .priority = 1};
-    transport_publish_result_t result = TRANSPORT_PUBLISH_BACKPRESSURE;
+    qlinq_send_result_t result = QLINQ_SEND_WOULD_BLOCK;
     for (unsigned retry = 0; retry < 500; retry++) {
       result = transport_publish_ex(server, &record);
-      if (result != TRANSPORT_PUBLISH_BACKPRESSURE)
+      if (result != QLINQ_SEND_WOULD_BLOCK)
         break;
       transport_tick(server);
       transport_tick(client);
       usleep(1000);
     }
-    if (result != TRANSPORT_PUBLISH_DELIVERED &&
-        result != TRANSPORT_PUBLISH_BUFFERED) {
+    if (result != QLINQ_SEND_SENT && result != QLINQ_SEND_BUFFERED) {
       fprintf(stderr,
               "rolling checkpoint publication failed at record %" PRIu64 "\n",
               i);

@@ -117,7 +117,7 @@ static int writable_notifications(void) {
   qlinq_context_t *context = qlinq_context_create(&config);
   transport_t transport = {.owner_thread = pthread_self(),
                            .socket_count = 1,
-                           .limits = {.max_fec_object_size = 1024},
+                           .limits = {.max_fec_record_bytes = 1024},
                            .sent_cache = {.max_payload_bytes = 1}};
   transport.sockets[0].egress.capacity = 4;
   transport.sockets[0].egress.max_bytes = 1024;

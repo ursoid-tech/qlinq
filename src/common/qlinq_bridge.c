@@ -645,36 +645,26 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
   }
 }
 
-static void on_transport_log(void *user_data,
-                             const transport_log_event_t *source) {
+static void on_transport_log(void *user_data, const qlinq_log_event_t *source) {
   bridge_leg_ctx_t *leg = user_data;
   qlinq_bridge_t *bridge = leg ? leg->bridge : NULL;
   if (!bridge || !bridge->log_callback || bridge->in_callback)
     return;
 
-  qlinq_log_event_t event = {.level = (qlinq_log_level_t)source->level,
-                             .component = source->component,
-                             .peer_id = source->connection_id,
-                             .path_index = source->path_index,
-                             .message = source->message};
   bridge->in_callback = true;
-  bridge->log_callback(bridge->log_user_data, &event);
+  bridge->log_callback(bridge->log_user_data, source);
   bridge->in_callback = false;
 }
 
 static bool on_transport_interface(void *user_data,
-                                   const transport_interface_info_t *source) {
+                                   const qlinq_interface_info_t *source) {
   bridge_leg_ctx_t *leg = user_data;
   qlinq_bridge_t *bridge = leg ? leg->bridge : NULL;
   if (!bridge || !leg->interface_callback || !source || bridge->in_callback)
     return false;
 
-  qlinq_interface_info_t info = {.interface_index = source->interface_index,
-                                 .interface_name = source->interface_name,
-                                 .local_address = source->local_address,
-                                 .address_family = source->address_family};
   bridge->in_callback = true;
-  bool admit = leg->interface_callback(leg->interface_user_data, NULL, &info);
+  bool admit = leg->interface_callback(leg->interface_user_data, NULL, source);
   bridge->in_callback = false;
   return admit;
 }
@@ -771,7 +761,7 @@ static bool upstream_recovery_settled(const qlinq_bridge_t *bridge) {
         return false;
     }
     for (size_t a = transport_next_assembler(conn, 0);
-         a < bridge->upstream->limits.max_assemblers_per_connection;
+         a < bridge->upstream->limits.max_active_receive_objects_per_peer;
          a = transport_next_assembler(conn, a + 1U)) {
       const frame_assembler_t *slot = &conn->receive->assemblers[a];
       if (slot->total_symbols != 0 && slot->track_id == sub->alias &&
@@ -808,24 +798,21 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
                         .size = node->size,
                         .is_keyframe = node->keyframe,
                         .priority = node->priority};
-    transport_publish_result_t res =
-        transport_publish_ex(bridge->downstream, &obj);
-    if (res == TRANSPORT_PUBLISH_BACKPRESSURE ||
-        res == TRANSPORT_PUBLISH_NO_RECIPIENTS) {
-      if (res == TRANSPORT_PUBLISH_BACKPRESSURE)
+    qlinq_send_result_t res = transport_publish_ex(bridge->downstream, &obj);
+    if (res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS) {
+      if (res == QLINQ_SEND_WOULD_BLOCK)
         bridge->downstream_backpressure++;
       bridge->downstream_blocked = true;
       break;
     }
-    if ((res == TRANSPORT_PUBLISH_PARTIAL && lossless_downstream) ||
-        (res != TRANSPORT_PUBLISH_DELIVERED &&
-         res != TRANSPORT_PUBLISH_BUFFERED &&
-         res != TRANSPORT_PUBLISH_PARTIAL)) {
+    if ((res == QLINQ_SEND_PARTIAL && lossless_downstream) ||
+        (res != QLINQ_SEND_SENT && res != QLINQ_SEND_BUFFERED &&
+         res != QLINQ_SEND_PARTIAL)) {
       bridge->failed = true;
       bridge->failure_status = QLINQ_STATUS_IO;
       return;
     }
-    if (res == TRANSPORT_PUBLISH_PARTIAL)
+    if (res == QLINQ_SEND_PARTIAL)
       bridge->records_partial++;
 
     bridge->next_downstream_object_id++;

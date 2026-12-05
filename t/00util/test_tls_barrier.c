@@ -92,7 +92,7 @@ typedef struct {
   unsigned connected, auth, ready, objects, subscribed, disconnected;
   qlinq_tls_info_t last;
 } state_t;
-static void log_event(void *data, const transport_log_event_t *ev) {
+static void log_event(void *data, const qlinq_log_event_t *ev) {
   (void)data;
   if (!strcmp(ev->component, "crypto") &&
       strstr(ev->message, "backend=fusion requested=fusion fallback=none"))
@@ -155,7 +155,7 @@ static transport_t *create(state_t *s, unsigned policy, uint16_t port,
   transport_config_t c = {.bind_hosts = {"127.0.0.1"},
                           .num_bind_hosts = 1,
                           .port = port,
-                          .limits.max_udp_payload_size = 1200,
+                          .limits.max_udp_payload_bytes = 1200,
                           .tls_group_policy = policy,
                           .cert_file = identity ? "t/assets/untrusted.crt"
                                                 : "t/assets/verified.crt",

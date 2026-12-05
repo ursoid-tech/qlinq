@@ -189,14 +189,13 @@ static bool send_record(latency_fixture_t *f, unsigned id, size_t size) {
                       .object_id = id,
                       .data = data,
                       .size = size};
-  transport_publish_result_t result =
+  qlinq_send_result_t result =
       transport_publish_ex(f->host[f->sender].transport, &obj);
-  if (result == TRANSPORT_PUBLISH_BACKPRESSURE) {
+  if (result == QLINQ_SEND_WOULD_BLOCK) {
     f->blocked++;
     return false;
   }
-  assert(result == TRANSPORT_PUBLISH_DELIVERED ||
-         result == TRANSPORT_PUBLISH_BUFFERED);
+  assert(result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED);
   f->admitted[id] = f->net.now_ns;
   memset(data, 0, sizeof(data));
   return true;

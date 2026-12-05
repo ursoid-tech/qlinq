@@ -20,7 +20,7 @@ typedef struct {
   _Atomic(transport_interface_batch_t *) interface_updates;
   bool multihome;
   bool custom_iface_filter;
-  transport_log_callback_t log_callback;
+  qlinq_log_callback_t log_callback;
   void *log_user_data;
 } transport_poll_host_t;
 transport_drive_host_t transport_poll_host_adapter(transport_poll_host_t *host);

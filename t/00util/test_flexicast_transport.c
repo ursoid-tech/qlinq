@@ -101,7 +101,7 @@ static void test_mixed_group_retry(transport_t *server,
       .track_id = *track, .data = payload, .size = sizeof(payload)};
   uint64_t sent_before = server->stats.flexicast_packets_sent;
   flow->dispatch_retry_at_ms = INT64_MAX;
-  assert(transport_publish_ex(server, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(server, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush(server));
   size_t admitted = flow->data_queue.count;
   assert(admitted > 0 && server->stats.flexicast_packets_sent == sent_before);
@@ -798,8 +798,8 @@ int main(int argc, char **argv) {
                                                           : "127.0.0.1";
   }
   if (mixed_retry) {
-    server_config.limits.max_udp_payload_size = 1452;
-    client_a_config.limits.max_udp_payload_size = 1200;
+    server_config.limits.max_udp_payload_bytes = 1452;
+    client_a_config.limits.max_udp_payload_bytes = 1200;
   }
   transport_config_t client_b_config = client_a_config;
   if (mixed_retry)

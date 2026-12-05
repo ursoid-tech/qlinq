@@ -139,7 +139,7 @@ typedef struct {
   size_t max_connections;
   size_t max_repair_requests;
   size_t max_aggregate_repairs;
-  transport_repair_mode_t repair_mode;
+  qlinq_repair_mode_t repair_mode;
   size_t send_batch;
   double mbps;
   bool verify_peer;
@@ -557,7 +557,7 @@ static void on_event(void *user_data, const transport_event_t *event) {
   }
 }
 
-static void on_log(void *user_data, const transport_log_event_t *event) {
+static void on_log(void *user_data, const qlinq_log_event_t *event) {
   const app_t *app = user_data;
   if (!event || !event->component || !event->message)
     return;
@@ -565,7 +565,7 @@ static void on_log(void *user_data, const transport_log_event_t *event) {
                       strstr(event->message, "accepted=1") != NULL;
   bool explicit_crypto = strcmp(event->component, "crypto") == 0 &&
                          getenv("QLINQ_CRYPTO_BACKEND") != NULL;
-  if (event->level >= TRANSPORT_LOG_WARNING ||
+  if (event->level >= QLINQ_LOG_WARNING ||
       (app && app->options && app->options->verbose) || accepted_tls ||
       explicit_crypto) {
     fprintf(stderr, "qlinq[%s] %s\n", event->component, event->message);
@@ -623,13 +623,11 @@ static void service_publish(app_t *app, int64_t now) {
                            .data = app->message,
                            .size = app->pending_size,
                            .priority = 1};
-    transport_publish_result_t result =
-        transport_publish_ex(app->transport, &object);
-    if (result == TRANSPORT_PUBLISH_BACKPRESSURE)
+    qlinq_send_result_t result = transport_publish_ex(app->transport, &object);
+    if (result == QLINQ_SEND_WOULD_BLOCK)
       break;
-    if (result == TRANSPORT_PUBLISH_INVALID ||
-        result == TRANSPORT_PUBLISH_ERROR ||
-        result == TRANSPORT_PUBLISH_PARTIAL) {
+    if (result == QLINQ_SEND_INVALID || result == QLINQ_SEND_FAILED ||
+        result == QLINQ_SEND_PARTIAL) {
       fprintf(stderr, "qlinq-app: publication failed (%d)\n", result);
       app->failed = true;
       break;
@@ -983,7 +981,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
                          .congestion_control = TRANSPORT_CC_CUBIC,
                          .initial_cwnd_packets = 4096,
                          .mbps = 0.0,
-                         .repair_mode = TRANSPORT_REPAIR_MODE_AUTO,
+                         .repair_mode = QLINQ_REPAIR_AUTO,
                          .verify_peer = true};
   uint64_t parsed;
   bool mode_set = false, raw_options = false, transfer_timeout_set = false;
@@ -1250,11 +1248,11 @@ static bool parse_options(int argc, char **argv, options_t *options) {
         goto invalid;
     } else if (strcmp(arg, "--repair-mode") == 0) {
       if (strcmp(value, "auto") == 0)
-        options->repair_mode = TRANSPORT_REPAIR_MODE_AUTO;
+        options->repair_mode = QLINQ_REPAIR_AUTO;
       else if (strcmp(value, "indexed") == 0)
-        options->repair_mode = TRANSPORT_REPAIR_MODE_INDEXED;
+        options->repair_mode = QLINQ_REPAIR_INDEXED;
       else if (strcmp(value, "rateless") == 0)
-        options->repair_mode = TRANSPORT_REPAIR_MODE_RATELESS;
+        options->repair_mode = QLINQ_REPAIR_RATELESS;
       else
         goto invalid;
     } else if (strcmp(arg, "--input") == 0) {
@@ -1449,13 +1447,10 @@ static bool service_transfer(app_t *app, int64_t now) {
                            .data = data,
                            .size = size,
                            .priority = 1};
-    transport_publish_result_t result =
-        transport_publish_ex(app->transport, &object);
-    if (result == TRANSPORT_PUBLISH_BACKPRESSURE ||
-        result == TRANSPORT_PUBLISH_NO_RECIPIENTS)
+    qlinq_send_result_t result = transport_publish_ex(app->transport, &object);
+    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_NO_SUBSCRIBERS)
       break;
-    if (result != TRANSPORT_PUBLISH_DELIVERED &&
-        result != TRANSPORT_PUBLISH_BUFFERED) {
+    if (result != QLINQ_SEND_SENT && result != QLINQ_SEND_BUFFERED) {
       fprintf(stderr, "qlinq-app: transfer publication failed (%d)\n", result);
       app->failed = true;
       return false;
@@ -1809,7 +1804,7 @@ static int run_app(const options_t *options) {
   /* A transfer has one connection. Return to ACK and file-worker service
    * after a short packet turn rather than draining the full default budget. */
   if (options->transfer)
-    config.limits.max_packets_per_tick = 128;
+    config.limits.max_packets_per_service = 128;
   config.limits.max_connections = options->max_connections;
   config.limits.max_repair_requests_per_second =
       options->max_repair_requests ? options->max_repair_requests : 16384;
@@ -1817,7 +1812,7 @@ static int run_app(const options_t *options) {
       options->max_aggregate_repairs ? options->max_aggregate_repairs : 32768;
   config.limits.max_aggregate_nack_requests_per_second = 32768;
   config.initial_cwnd_packets = options->initial_cwnd_packets;
-  config.limits.max_udp_payload_size = options->max_udp_payload_size;
+  config.limits.max_udp_payload_bytes = options->max_udp_payload_size;
   if (options->jumpstart_set) {
     config.default_jumpstart_packets = options->jumpstart_packets;
     config.max_jumpstart_packets =

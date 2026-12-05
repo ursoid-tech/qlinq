@@ -222,8 +222,7 @@ typedef struct {
   bool valid;
 } scheduler_log_check_t;
 
-static void check_scheduler_log(void *data,
-                                const transport_log_event_t *event) {
+static void check_scheduler_log(void *data, const qlinq_log_event_t *event) {
   scheduler_log_check_t *check = data;
   if (strcmp(event->component, "scheduler") != 0)
     return;
@@ -231,7 +230,7 @@ static void check_scheduler_log(void *data,
   const char *raw = strstr(event->message, " raw_q=");
   const char *used = strstr(event->message, " q=");
   check->events++;
-  check->valid &= event->level == TRANSPORT_LOG_DEBUG &&
+  check->valid &= event->level == QLINQ_LOG_DEBUG &&
                   event->path_index < TRANSPORT_MAX_PATHS &&
                   strstr(event->message, "mode=greedy") != NULL &&
                   strstr(event->message, "raw_b_pps=") != NULL &&
@@ -263,7 +262,7 @@ static bool test_live_path_inputs(test_state_t *server, test_state_t *client,
     conn->paths[i].state = (path_state_t){0};
   /* A short object's shrunken payload must not seed inflated rate units. */
   object.size = 1;
-  bool ok = transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED;
+  bool ok = transport_publish_ex(t, &object) == QLINQ_SEND_SENT;
   object.size = 12 * symbol_size;
   object.object_id++;
   scheduler_log_check_t check = {.valid = true};
@@ -295,7 +294,7 @@ static bool test_live_path_inputs(test_state_t *server, test_state_t *client,
       break;
     }
     check.events = 0;
-    ok = transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED;
+    ok = transport_publish_ex(t, &object) == QLINQ_SEND_SENT;
     for (size_t i = 0; i < t->socket_count; i++)
       ok &= conn->paths[i].state.initialized &&
             conn->paths[i].state.b_ewma == initial_rate[i] &&
@@ -331,7 +330,7 @@ static bool test_live_path_inputs(test_state_t *server, test_state_t *client,
     uint8_t small_payload[2000] = {19};
     object.data = small_payload;
     object.size = sizeof(small_payload);
-    ok &= transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED;
+    ok &= transport_publish_ex(t, &object) == QLINQ_SEND_SENT;
     ok &= quicly_get_num_datagram_frames_path(conn->quic, primary) ==
           QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY;
     for (size_t i = 0;
@@ -669,7 +668,7 @@ int main(void) {
           server_state.conn->quic, mapped[i]);
     }
     bool allocation_ok =
-        transport_publish_ex(server, &chunk_obj) == TRANSPORT_PUBLISH_DELIVERED;
+        transport_publish_ex(server, &chunk_obj) == QLINQ_SEND_SENT;
     /* Data allocation is 31/2/5/12; earliest-finish parity goes to path 3. */
     const size_t expected[4] = {31, 2, 5, 13};
     for (size_t i = 0; i < 4; ++i) {

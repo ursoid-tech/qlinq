@@ -67,7 +67,7 @@ static void sample_path_window(transport_t *transport, size_t expected_paths,
   window->sampled_at_ms = now;
   for (size_t i = 0; i < expected_paths; i++) {
     if (!transport_get_path_stats(transport, i, &current[i]) ||
-        current[i].lifecycle != TRANSPORT_PATH_ACTIVE) {
+        current[i].lifecycle != QLINQ_PATH_ACTIVE) {
       window->all_active_at = 0;
       window->interrupted |= window->started;
       return;
@@ -585,7 +585,7 @@ int main(int argc, char **argv) {
       .limits = {.max_stream_egress_bytes = BENCHMARK_STREAM_EGRESS_BYTES,
                  .max_total_stream_egress_bytes =
                      BENCHMARK_TOTAL_STREAM_EGRESS_BYTES,
-                 .max_udp_payload_size = udp_payload_size,
+                 .max_udp_payload_bytes = udp_payload_size,
                  .max_recovery_cache_bytes = recovery_cache_bytes},
       .allow_insecure_peer = true,
       .congestion_control = (unsigned)congestion_control,
@@ -607,7 +607,7 @@ int main(int argc, char **argv) {
       .limits = {.max_stream_egress_bytes = BENCHMARK_STREAM_EGRESS_BYTES,
                  .max_total_stream_egress_bytes =
                      BENCHMARK_TOTAL_STREAM_EGRESS_BYTES,
-                 .max_udp_payload_size = udp_payload_size,
+                 .max_udp_payload_bytes = udp_payload_size,
                  .max_recovery_cache_bytes = recovery_cache_bytes},
       .allow_insecure_peer = true,
       .congestion_control = (unsigned)congestion_control,
@@ -708,7 +708,7 @@ int main(int argc, char **argv) {
       for (size_t i = 0; i < expected_paths; i++) {
         transport_path_stats_t stats;
         ready &= transport_get_path_stats(server, i, &stats) &&
-                 stats.lifecycle == TRANSPORT_PATH_ACTIVE;
+                 stats.lifecycle == QLINQ_PATH_ACTIVE;
       }
       usleep(500);
     }
@@ -806,14 +806,14 @@ int main(int argc, char **argv) {
         .is_keyframe = (f % 30 == 0) /* keyframe every 30 packets */
     };
 
-    transport_publish_result_t result = transport_publish_ex(server, &obj);
-    if (result == TRANSPORT_PUBLISH_BACKPRESSURE)
+    qlinq_send_result_t result = transport_publish_ex(server, &obj);
+    if (result == QLINQ_SEND_WOULD_BLOCK)
       backpressured++;
     /* retry backpressure until deadline unless discarding */
     double retry_until = client_state.packets[f].send_time + drain_ms;
     if (duration_ms)
       retry_until = fmin(retry_until, path_window.fixed_end_ms);
-    while (result == TRANSPORT_PUBLISH_BACKPRESSURE && !continue_backpressure &&
+    while (result == QLINQ_SEND_WOULD_BLOCK && !continue_backpressure &&
            get_time_ms() < retry_until && !server_state.disconnected &&
            !client_state.disconnected) {
       transport_tick(server);
@@ -823,12 +823,11 @@ int main(int argc, char **argv) {
       retry_attempts++;
       result = transport_publish_ex(server, &obj);
     }
-    if (result == TRANSPORT_PUBLISH_BACKPRESSURE &&
+    if (result == QLINQ_SEND_WOULD_BLOCK &&
         (continue_backpressure ||
          (duration_ms && get_time_ms() >= path_window.fixed_end_ms))) {
       /* counted as offered but unadmitted below */
-    } else if (result != TRANSPORT_PUBLISH_DELIVERED &&
-               result != TRANSPORT_PUBLISH_BUFFERED) {
+    } else if (result != QLINQ_SEND_SENT && result != QLINQ_SEND_BUFFERED) {
       fprintf(stderr, "publish failed at packet %d (result=%d)\n", f, result);
       publish_failed = true;
       break;

@@ -78,7 +78,7 @@ static int check_lazy_receive_state(void) {
   REQUIRE(transport_subscriptions_add(&conn->receive_subscriptions, track.type,
                                       track.flags, track.name, 8));
   conn->negotiated_limits = t->limits;
-  conn->negotiated_limits.max_fec_object_size = 1024;
+  conn->negotiated_limits.max_fec_record_bytes = 1024;
   receive_symbol(conn, 8, 0, 0, 2); /* unauthenticated */
   REQUIRE(!conn->receive);
   conn->authenticated = conn->protocol_ready = true;
@@ -97,12 +97,12 @@ static int check_lazy_receive_state(void) {
   transport_protocol_receive_datagram(conn, ptls_iovec_init(packet, 1), false);
   transport_protocol_receive_datagram(
       conn, ptls_iovec_init(packet, sizeof(packet) - 1U), false);
-  conn->negotiated_limits.max_fec_object_size = 5;
+  conn->negotiated_limits.max_fec_record_bytes = 5;
   transport_protocol_receive_datagram(
       conn, ptls_iovec_init(packet, sizeof(packet)), false);
   REQUIRE(!conn->receive &&
           t->stats.malformed_datagrams == malformed_before + 3U);
-  conn->negotiated_limits.max_fec_object_size = 1024;
+  conn->negotiated_limits.max_fec_record_bytes = 1024;
 
   transport_object_gap_state_t *gap = transport_object_gap(conn, 8);
   REQUIRE(gap && !gap->seen_initialized);
@@ -163,14 +163,14 @@ static int check_interleaved_records(void) {
       .allow_insecure_peer = true,
       .callback = count_record,
       .user_data = &records,
-      .limits = {.max_assemblers_per_connection = 8,
-                 .max_assembler_memory_bytes = 1024 * 1024}};
+      .limits = {.max_active_receive_objects_per_peer = 8,
+                 .max_receive_memory_bytes = 1024 * 1024}};
   transport_t *t = transport_create(&config);
   if (!t)
     return 1;
   transport_conn_t *conn = t->client_conn;
   conn->authenticated = true;
-  conn->negotiated_limits.max_fec_object_size = 1024;
+  conn->negotiated_limits.max_fec_record_bytes = 1024;
   int failed =
       !transport_subscriptions_init(&conn->receive_subscriptions, 2) ||
       !transport_subscriptions_add(&conn->receive_subscriptions, MOQ_TRACK_DATA,
@@ -205,21 +205,22 @@ static int check_interleaved_records(void) {
  * at the progressing one. Drive actual datagrams through the wire receiver. */
 static int check_stalled_object_eviction(void) {
   unsigned records = 0;
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .remote_hosts = {"127.0.0.1"},
-                               .num_remote_hosts = 1,
-                               .port = 19867,
-                               .allow_insecure_peer = true,
-                               .callback = count_record,
-                               .user_data = &records,
-                               .limits = {.max_assemblers_per_connection = 2}};
+  transport_config_t config = {
+      .bind_hosts = {"127.0.0.1"},
+      .num_bind_hosts = 1,
+      .remote_hosts = {"127.0.0.1"},
+      .num_remote_hosts = 1,
+      .port = 19867,
+      .allow_insecure_peer = true,
+      .callback = count_record,
+      .user_data = &records,
+      .limits = {.max_active_receive_objects_per_peer = 2}};
   transport_t *t = transport_create(&config);
   if (!t)
     return 1;
   transport_conn_t *conn = t->client_conn;
   conn->authenticated = true;
-  conn->negotiated_limits.max_fec_object_size = 1024;
+  conn->negotiated_limits.max_fec_record_bytes = 1024;
   if (!transport_subscriptions_add(&conn->receive_subscriptions,
                                    MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
                                    "eviction", 8)) {
@@ -230,7 +231,7 @@ static int check_stalled_object_eviction(void) {
   receive_symbol(conn, 8, 1, 0, 3);
   receive_symbol(conn, 8, 0, 1, 3);
   frame_assembler_t *progressing = NULL, *stalled = NULL;
-  for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++) {
+  for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++) {
     frame_assembler_t *slot = &conn->receive->assemblers[i];
     if (slot->total_symbols && slot->track_id == 8 && slot->group_id == 0) {
       if (slot->object_id == 0)
@@ -308,7 +309,7 @@ static int check_fec_loss_recovery(void) {
     return 1;
   transport_conn_t *conn = t->client_conn;
   conn->authenticated = true;
-  conn->negotiated_limits.max_fec_object_size = sizeof(record.expected);
+  conn->negotiated_limits.max_fec_record_bytes = sizeof(record.expected);
   const moq_track_type_t types[] = {MOQ_TRACK_VIDEO, MOQ_TRACK_AUDIO,
                                     MOQ_TRACK_INPUT, MOQ_TRACK_TEXT,
                                     MOQ_TRACK_DATA,  MOQ_TRACK_TELEMETRY};
@@ -423,7 +424,7 @@ static int check_callback_and_completion_lifetimes(void) {
         .allow_insecure_peer = true,
         .callback = mutate_subscription,
         .user_data = &state,
-        .limits = {.max_assemblers_per_connection = 1}};
+        .limits = {.max_active_receive_objects_per_peer = 1}};
     state.transport = transport_create(&config);
     if (!state.transport)
       return 1;
@@ -431,7 +432,7 @@ static int check_callback_and_completion_lifetimes(void) {
     transport_conn_t *conn = t->client_conn;
     conn->authenticated = conn->protocol_ready = true;
     conn->negotiated_limits = t->limits;
-    conn->negotiated_limits.max_fec_object_size = 1024;
+    conn->negotiated_limits.max_fec_record_bytes = 1024;
     moq_track_id_t track = {
         .type = mode < 2 || mode >= 4 ? MOQ_TRACK_DATA : MOQ_TRACK_VIDEO,
         .flags = mode < 2 || mode >= 4 ? MOQ_TRACK_FLAG_FEC_RATELESS

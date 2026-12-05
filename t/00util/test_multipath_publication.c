@@ -98,7 +98,7 @@ static void check_constrained_multipath(void) {
                          .object_id = 0,
                          .data = payload,
                          .size = sizeof(payload)};
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_SENT);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) ==
@@ -142,14 +142,13 @@ static void check_constrained_multipath(void) {
                                .object_id = 0,
                                .data = payload,
                                .size = sizeof(payload)};
-  assert(transport_publish_ex(t, &deadline_obj) ==
-         TRANSPORT_PUBLISH_BACKPRESSURE);
+  assert(transport_publish_ex(t, &deadline_obj) == QLINQ_SEND_WOULD_BLOCK);
 
   assert(transport_mock_path_state(t, 0, 100000, 100, 0.0f));
   assert(transport_mock_path_state(t, 1, 100000, 5, 0.0f));
   p0_before = quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic);
   p1_before = quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic);
-  assert(transport_publish_ex(t, &deadline_obj) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(t, &deadline_obj) == QLINQ_SEND_SENT);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic) ==
          p0_before);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) >
@@ -382,7 +381,7 @@ static void check_feedback(transport_fixture_t *f,
                          ptls_iovec_init(packet, sizeof(packet)));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
   /* Clear the incomplete synthetic object without affecting delivery counts. */
-  for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+  for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
     if (conn->receive->assemblers[i].total_symbols)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
 }
@@ -453,8 +452,7 @@ static void check_striped_local_sockets(const char *client_bind,
                       .object_id = 0,
                       .data = payload,
                       .size = sizeof(payload)};
-  assert(transport_publish_ex(f.client.transport, &obj) ==
-         TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(f.client.transport, &obj) == QLINQ_SEND_SENT);
   for (size_t i = 0; i < 3; i++)
     assert(quicly_get_num_datagram_frames_path(f.client.conn->quic,
                                                collected[i].quic) > before[i]);
@@ -546,7 +544,7 @@ static void check_fixed_recipient_geometry(void) {
                          .object_id = 1,
                          .data = payload,
                          .size = sizeof(payload)};
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_SENT);
   sent_object_cache_t *cached = transport_sent_cache_find(
       &sender->sent_cache, &track, object.group_id, object.object_id);
   assert(cached && cached->data_symbols == 3 && cached->recipient_count == 2);
@@ -558,7 +556,7 @@ static void check_fixed_recipient_geometry(void) {
     conn->paths[0].state.p_ewma = i ? 0 : FP_FROM_FLOAT(.5f);
   }
   assert(totals[0] < totals[1] && cached->total_symbols == totals[1]);
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_SENT);
   for (size_t i = 0; i < 2; i++) {
     transport_conn_t *conn = transport_connection_at(sender, i);
     assert(quicly_get_num_datagram_frames_path(conn->quic, 0) ==
@@ -630,7 +628,7 @@ int main(void) {
                              .data = shared_payload,
                              .size = sizeof(shared_payload)};
   assert(transport_publish_ex(f.server.transport, &shared_obj) ==
-         TRANSPORT_PUBLISH_DELIVERED);
+         QLINQ_SEND_SENT);
   assert(quicly_get_num_datagram_frames_path(f.server.conn->quic, paths[1]) >
          0);
   fixture_receive(&f, &f.client, 1);
@@ -712,11 +710,9 @@ int main(void) {
   update_measurements(&f);
   assert(physical->state.p_ewma == FP_ONE &&
          physical->measurement.quic_path == paths[0]);
-  assert(transport_publish_ex(f.server.transport, &object) !=
-         TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(f.server.transport, &object) != QLINQ_SEND_SENT);
   physical->state_overridden = false;
-  assert(transport_publish_ex(f.server.transport, &object) ==
-         TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(f.server.transport, &object) == QLINQ_SEND_SENT);
   assert(quicly_get_num_datagram_frames_path(f.server.conn->quic, paths[1]) >
          0);
   assert(physical->budget.rate > FP_ONE);
@@ -784,7 +780,7 @@ int main(void) {
                          .object_id = 0,
                          .data = spayload,
                          .size = sizeof(spayload)};
-    assert(transport_publish_ex(st, &sobj) == TRANSPORT_PUBLISH_DELIVERED);
+    assert(transport_publish_ex(st, &sobj) == QLINQ_SEND_SENT);
     assert(quicly_get_num_datagram_frames_path(sconn->quic, spaths[0]) >
            q0_before);
     assert(quicly_get_num_datagram_frames_path(sconn->quic, spaths[1]) >

@@ -140,7 +140,7 @@ static void parsers_and_limits(void) {
   assert(!transport_repair_limiter_take(&limiter, 2, 1499));
   assert(transport_repair_limiter_take(&limiter, 2, 1500));
   assert(transport_repair_limiter_wait_ms(&limiter, 0, 1500) == UINT64_MAX);
-  transport_limits_t requested = {0}, resolved;
+  qlinq_limits_t requested = {0}, resolved;
   char error[128];
   assert(transport_limits_resolve(&requested, &resolved, error, sizeof(error)));
   assert(resolved.max_aggregate_nack_requests_per_second == 16);
@@ -217,7 +217,7 @@ static void receive_fairness(void) {
                                .allow_insecure_peer = true,
                                .cert_file = "t/assets/server.crt",
                                .key_file = "t/assets/server.key",
-                               .limits = {.max_packets_per_tick = 2}};
+                               .limits = {.max_packets_per_service = 2}};
   transport_t *t = transport_create(&config);
   assert(t && t->socket_count == 2);
   int sender = socket(AF_INET, SOCK_DGRAM, 0);
@@ -367,7 +367,7 @@ static void transport_regressions(void) {
   t->receive_datagram.cb(&t->receive_datagram, a->quic,
                          ptls_iovec_init(packet, sizeof(packet)));
   frame_assembler_t *assembler = NULL;
-  for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+  for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
     if (a->receive->assemblers[i].total_symbols)
       assembler = &a->receive->assemblers[i];
   assert(assembler && t->assembler_memory_bytes > 0);
@@ -400,7 +400,7 @@ static void transport_regressions(void) {
   assert(transport_stream_write_object_frame(blocked->stream, blocked->alias,
                                              &object));
   uint64_t before = t->stats.stream_egress_frames;
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BACKPRESSURE);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
   assert(t->stats.stream_egress_frames == before);
   track_subscription_t *untouched =
       transport_subscriptions_find(&a->send_subscriptions, &admission);

@@ -401,7 +401,7 @@ static void recv_records_loop(transport_t *t1, transport_t *t2,
 static void publish_raw_obj(transport_t *src, transport_t *other,
                             qlinq_bridge_t *bridge, udp_proxy_t *proxy,
                             const moq_object_t *obj, bool flush) {
-  while (transport_publish_ex(src, obj) == TRANSPORT_PUBLISH_BACKPRESSURE) {
+  while (transport_publish_ex(src, obj) == QLINQ_SEND_WOULD_BLOCK) {
     transport_tick(src);
     if (other)
       transport_tick(other);
@@ -896,7 +896,7 @@ static void test_rateless_demand_baseline_and_unsubscribe(void) {
     memset(pre, (int)(0xa0U + r), sizeof(pre));
     moq_object_t obj = {
         .track_id = track, .object_id = r, .data = pre, .size = sizeof(pre)};
-    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    assert(transport_publish_ex(src_state.tp, &obj) != QLINQ_SEND_FAILED);
     (void)transport_publish_flush(src_state.tp);
     transport_tick(src_state.tp);
     transport_tick(tap_state.tp);
@@ -939,7 +939,7 @@ static void test_rateless_demand_baseline_and_unsubscribe(void) {
                         .object_id = 24 + r,
                         .data = batch1 + r * 128,
                         .size = 128};
-    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    assert(transport_publish_ex(src_state.tp, &obj) != QLINQ_SEND_FAILED);
   }
   assert(transport_finish_track(src_state.tp, track));
 
@@ -1060,7 +1060,7 @@ static void test_settled_track_end_across_disconnect(void) {
                         .object_id = r,
                         .data = expected + r * 128,
                         .size = 128};
-    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    assert(transport_publish_ex(src_state.tp, &obj) != QLINQ_SEND_FAILED);
   }
   assert(transport_finish_track(src_state.tp, track));
 
@@ -1294,7 +1294,7 @@ static void test_fifo_overflow_surfaces_loss(void) {
     memset(rec, (int)(r + 1U), sizeof(rec));
     moq_object_t obj = {
         .track_id = track, .object_id = r, .data = rec, .size = sizeof(rec)};
-    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    assert(transport_publish_ex(src_state.tp, &obj) != QLINQ_SEND_FAILED);
   }
   assert(transport_publish_flush(src_state.tp));
 
@@ -1467,7 +1467,7 @@ static void test_rateless_media_keyframe_and_reload(void) {
                         .data = frame,
                         .size = sizeof(frame),
                         .is_keyframe = f == 0};
-    assert(transport_publish_ex(pub.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    assert(transport_publish_ex(pub.tp, &obj) != QLINQ_SEND_FAILED);
   }
 
   qlinq_bridge_stats_t bstats = {0};
@@ -1635,8 +1635,7 @@ static void test_one_shot_fencing_and_empty_end(void) {
                             .object_id = 0,
                             .data = first_rec,
                             .size = sizeof(first_rec)};
-  assert(transport_publish_ex(src_state.tp, &first_obj) !=
-         TRANSPORT_PUBLISH_ERROR);
+  assert(transport_publish_ex(src_state.tp, &first_obj) != QLINQ_SEND_FAILED);
   assert(transport_finish_track(src_state.tp, track));
 
   /* inject a rogue post-end object_id=1 and second TRACK_END from publisher */
@@ -1932,7 +1931,7 @@ static void test_fixedrate_byte_pressure_incoming_bound(void) {
   lossy_src_t src_state = {0};
   transport_config_t src_cfg =
       make_raw_tp_cfg(true, 19898, on_lossy_src, &src_state);
-  src_cfg.limits.max_udp_payload_size = 1500;
+  src_cfg.limits.max_udp_payload_bytes = 1500;
   src_state.tp = transport_create(&src_cfg);
   assert(src_state.tp != NULL);
 
@@ -1954,7 +1953,7 @@ static void test_fixedrate_byte_pressure_incoming_bound(void) {
       make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "loss/feed");
   transport_conn_t *sconn = NULL;
   uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
-  sconn->negotiated_limits.max_fec_object_size = TRANSPORT_MAX_FEC_OBJECT_SIZE;
+  sconn->negotiated_limits.max_fec_record_bytes = TRANSPORT_MAX_FEC_OBJECT_SIZE;
 
   /* send object 0 so startup clears and reorder_next_object_id == 1 */
   uint8_t grp0[6] = {0, 4, 0xaa, 0, 0, 0};

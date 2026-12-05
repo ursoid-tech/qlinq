@@ -67,7 +67,7 @@ static uint64_t earliest_observed_id(const qlinq_reorder_t *r,
         transport_subscriptions_find_const(&conn->receive_subscriptions, track);
     if (sub) {
       for (size_t i = transport_next_assembler(conn, 0);
-           i < t->limits.max_assemblers_per_connection;
+           i < t->limits.max_active_receive_objects_per_peer;
            i = transport_next_assembler(conn, i + 1U)) {
         const frame_assembler_t *a = &conn->receive->assemblers[i];
         if (a->total_symbols != 0 && a->track_id == sub->alias &&
@@ -132,7 +132,7 @@ static void init_fixedrate_group(qlinq_reorder_t *r, const transport_t *t,
            : NULL;
   if (sub && t) {
     for (size_t i = transport_next_assembler(conn, 0);
-         i < t->limits.max_assemblers_per_connection;
+         i < t->limits.max_active_receive_objects_per_peer;
          i = transport_next_assembler(conn, i + 1U)) {
       const frame_assembler_t *a = &conn->receive->assemblers[i];
       if (a->total_symbols != 0 && a->track_id == sub->alias &&

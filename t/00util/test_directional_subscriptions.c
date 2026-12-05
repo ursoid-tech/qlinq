@@ -3,7 +3,7 @@
 
 static void run_mode(uint8_t flags) {
   transport_fixture_t fixture;
-  transport_limits_t limits = {.max_subscriptions_per_connection = 2};
+  qlinq_limits_t limits = {.max_subscriptions_per_peer = 2};
   fixture_create(&fixture, 19932, &limits, &limits);
   assert(!fixture.server.conn->receive && !fixture.client.conn->receive);
   moq_track_id_t tracks[2] = {

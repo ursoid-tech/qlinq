@@ -66,8 +66,8 @@ static inline void fixture_tick(transport_fixture_t *fixture) {
 }
 
 static inline void fixture_create(transport_fixture_t *fixture, uint16_t port,
-                                  const transport_limits_t *server_limits,
-                                  const transport_limits_t *client_limits) {
+                                  const qlinq_limits_t *server_limits,
+                                  const qlinq_limits_t *client_limits) {
   memset(fixture, 0, sizeof(*fixture));
   fixture->server.server = true;
   transport_config_t config = {.bind_hosts = {"127.0.0.1"},
@@ -85,7 +85,7 @@ static inline void fixture_create(transport_fixture_t *fixture, uint16_t port,
   config.remote_hosts[0] = "127.0.0.1";
   config.num_remote_hosts = 1;
   config.user_data = &fixture->client;
-  config.limits = client_limits ? *client_limits : (transport_limits_t){0};
+  config.limits = client_limits ? *client_limits : (qlinq_limits_t){0};
   fixture->client.transport = transport_create(&config);
   assert(fixture->client.transport);
   for (size_t i = 0; i < 2000 && !fixture->client.authenticated; i++)

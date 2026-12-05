@@ -60,7 +60,7 @@ static const struct st_ptls_key_exchange_algorithm_t test_hybrid = {
 
 bool legacy_configure_groups(transport_t *, qlinq_tls_group_policy_t);
 static char last_log[512];
-static void capture(void *data, const transport_log_event_t *event) {
+static void capture(void *data, const qlinq_log_event_t *event) {
   (void)data;
   snprintf(last_log, sizeof(last_log), "%s", event->message);
 }

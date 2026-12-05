@@ -36,7 +36,7 @@ static void test_native_window_admission(void) {
   moq_object_t object = {
       .track_id = track, .data = payload, .size = sizeof(payload)};
   assert(transport_publish_ex(f.server.transport, &object) ==
-         TRANSPORT_PUBLISH_BUFFERED);
+         QLINQ_SEND_BUFFERED);
   assert(transport_publish_flush_grouped(f.server.transport));
   assert(conn->paths[0].budget.rate > FP_FROM_INT(10));
   fixture_receive(&f, &f.client, 1);
@@ -56,9 +56,9 @@ static void test_send_service_quantum(void) {
   for (size_t i = 0; i < 16; i++) {
     object.object_id = i;
     assert(transport_publish_ex(f.server.transport, &object) ==
-           TRANSPORT_PUBLISH_DELIVERED);
+           QLINQ_SEND_SENT);
   }
-  f.server.transport->limits.max_packets_per_tick = 4;
+  f.server.transport->limits.max_packets_per_service = 4;
   transport_path_stats_t before, after;
   assert(transport_get_path_stats(f.server.transport, 0, &before));
   transport_tick(f.server.transport);
@@ -108,7 +108,7 @@ static void test_queue_boundary(void) {
       .track_id = track, .data = payload, .size = sizeof(payload)};
   fill_queue(conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 2);
   assert(transport_publish_ex(f.server.transport, &object) ==
-         TRANSPORT_PUBLISH_BACKPRESSURE);
+         QLINQ_SEND_WOULD_BLOCK);
   assert(quicly_get_num_datagram_frames_path(conn->quic, 0) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 2);
   fill_queue(conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
@@ -122,8 +122,7 @@ static void test_queue_boundary(void) {
     fixture_tick(&f);
   assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 0);
   fill_queue(conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 3);
-  assert(transport_publish_ex(f.server.transport, &object) ==
-         TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(f.server.transport, &object) == QLINQ_SEND_SENT);
   assert(quicly_get_num_datagram_frames_path(conn->quic, 0) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
   fixture_receive(&f, &f.client, 1);
@@ -193,7 +192,7 @@ static void test_partial_group_retry(void) {
   memset(next, 23, sizeof(next));
   moq_object_t object = {
       .track_id = track, .data = original, .size = sizeof(original)};
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush_grouped(
       t)); /* First peer accepted, second did not. */
   sent_object_cache_t *cached =
@@ -208,7 +207,7 @@ static void test_partial_group_retry(void) {
   assert(frozen_symbol_size > 0 && frozen_symbol_size < sizeof(original));
   object.data = next;
   for (size_t i = 0; i < 3; i++) {
-    assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BACKPRESSURE);
+    assert(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
     assert(t->pending_group.size == 2002 &&
            memcmp(t->pending_group.data + 2, original, 2000) == 0);
     assert(quicly_get_num_datagram_frames_path(first_conn->quic, 0) ==
@@ -231,8 +230,7 @@ static void test_partial_group_retry(void) {
   assert(transport_is_track_ready(t, &independent_track));
   moq_object_t other_object = object;
   other_object.track_id = other_track;
-  assert(transport_publish_ex(t, &other_object) ==
-         TRANSPORT_PUBLISH_BACKPRESSURE);
+  assert(transport_publish_ex(t, &other_object) == QLINQ_SEND_WOULD_BLOCK);
   assert(t->pending_group.symbol_size == frozen_symbol_size &&
          t->pending_group.size == 2002);
   assert(quicly_get_num_datagram_frames_path(blocked_conn->quic, 0) == 0 &&
@@ -251,7 +249,7 @@ static void test_partial_group_retry(void) {
          second.objects == 1);
   assert(memcmp(f.client.payload + 2, original, 2000) == 0 &&
          memcmp(second.payload + 2, original, 2000) == 0);
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(transport_publish_flush_grouped(t));
   for (size_t i = 0; i < 2000 && (f.client.objects < 2 || second.objects < 2);
        i++) {
@@ -269,7 +267,7 @@ static void test_partial_group_retry(void) {
   object.size =
       1000; /* Four framed records fit the fixture's receive buffer. */
   for (size_t i = 0; i < 4; i++)
-    assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BUFFERED);
+    assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(t->pending_group.size == 4008 && t->pending_group.pending);
   for (size_t i = 0; i < 2000 && (t->pending_group.size ||
                                   f.client.objects < 3 || second.objects < 3);
@@ -295,7 +293,7 @@ static void test_partial_group_retry(void) {
   transport_publish_checkpoint_member_removed(t, first_conn, &track, alias);
   fill_queue(blocked_conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 1);
   object.size = sizeof(original);
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush_grouped(t));
   uint64_t pending_object_id = t->fec_tracks[0].next_object_id;
   size_t before_join = quicly_get_num_datagram_frames_path(first_conn->quic, 0);
@@ -356,15 +354,15 @@ static void test_slow_group_admission(void) {
         .track_id = track, .data = payload, .size = sizeof(payload)};
     for (size_t i = 0; i < 3; i++)
       assert(transport_publish_ex(f.server.transport, &object) ==
-             TRANSPORT_PUBLISH_BUFFERED);
+             QLINQ_SEND_BUFFERED);
     assert(transport_publish_ex(f.server.transport, &object) ==
-           TRANSPORT_PUBLISH_DELIVERED);
+           QLINQ_SEND_SENT);
     size_t queued = quicly_get_num_datagram_frames_path(conn->quic, 0);
     assert(queued >= 27 && queued <= QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
     assert(conn->paths[0].budget.debt == FP_FROM_INT(queued));
     for (size_t i = 0; i < 4; i++)
       assert(transport_publish_ex(f.server.transport, &object) ==
-             TRANSPORT_PUBLISH_BUFFERED);
+             QLINQ_SEND_BUFFERED);
     assert(f.server.transport->pending_group.size == 32008);
     assert(!transport_publish_flush_grouped(f.server.transport));
     assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == queued);
@@ -393,7 +391,7 @@ static void test_rateless_queue_boundary(void) {
       .track_id = track, .data = payload, .size = sizeof(payload)};
   fill_queue(f.server.conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 2);
   assert(transport_publish_ex(f.server.transport, &object) ==
-         TRANSPORT_PUBLISH_BUFFERED);
+         QLINQ_SEND_BUFFERED);
   assert(transport_publish_flush_grouped(f.server.transport));
   assert(quicly_get_num_datagram_frames_path(f.server.conn->quic, 0) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
@@ -411,7 +409,7 @@ static void test_rateless_queue_boundary(void) {
  */
 static void test_xfer_recovery_protection(void) {
   transport_fixture_t f;
-  transport_limits_t limits = {.max_fec_object_size = 1024};
+  qlinq_limits_t limits = {.max_fec_record_bytes = 1024};
   fixture_create(&f, 19930, &limits, NULL);
   moq_track_id_t track = {.type = MOQ_TRACK_DATA,
                           .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
@@ -598,7 +596,7 @@ static void test_mixed_mode_recovery(uint8_t other_flags, bool legacy) {
   moq_object_t object = {
       .track_id = track, .data = payload, .size = sizeof(payload)};
   for (unsigned round = 0; round < 2; round++) {
-    assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BUFFERED);
+    assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
     assert(transport_publish_flush_grouped(t));
     sent_object_cache_t *cached =
         transport_sent_cache_find(&t->sent_cache, &track, 0, round);
@@ -657,7 +655,7 @@ static void test_mixed_mode_recovery(uint8_t other_flags, bool legacy) {
  * sender can produce a checkpoint that the receiver cannot retain. */
 static void test_recovery_history_bound(void) {
   transport_fixture_t f;
-  transport_limits_t limits = {.max_fec_object_size = 1024};
+  qlinq_limits_t limits = {.max_fec_record_bytes = 1024};
   fixture_create(&f, 19936, &limits, NULL);
   moq_track_id_t track = {.type = MOQ_TRACK_DATA,
                           .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
@@ -681,7 +679,7 @@ static void test_recovery_history_bound(void) {
       .checkpoint_initialized = true,
       .last_checkpoint_object_id = t->sent_cache.capacity - 1};
   assert(!transport_publish_recovery_ready(t, &track));
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush_grouped(t));
   assert(quicly_get_num_datagram_frames_path(f.server.conn->quic, 0) == 0);
   assert(transport_sent_cache_release_through(&t->sent_cache, &track, 0, 31) ==
@@ -694,7 +692,7 @@ static void test_recovery_history_bound(void) {
 
 static void test_group_timer_backpressure(void) {
   transport_fixture_t f;
-  transport_limits_t limits = {.max_fec_object_size = 1024};
+  qlinq_limits_t limits = {.max_fec_record_bytes = 1024};
   fixture_create(&f, 19937, &limits, NULL);
   moq_track_id_t track = {.type = MOQ_TRACK_DATA,
                           .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
@@ -717,7 +715,7 @@ static void test_group_timer_backpressure(void) {
       .checkpoint_initialized = true,
       .last_checkpoint_object_id = t->sent_cache.capacity - 1};
   group_timer_now = transport_get_time_ms();
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   uint64_t started = t->pending_group.started_at_ms;
   group_timer_now += 3;
   uint64_t blocked = t->stats.recovery_cache_backpressure;
@@ -754,7 +752,7 @@ static void test_group_timer_backpressure(void) {
   assert(transport_is_track_ready(t, &track));
   assert(transport_publish_flush_grouped(t));
   assert(t->pending_group.size == 0 && t->pending_group.flush_retry_at_ms == 0);
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BUFFERED &&
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED &&
          t->pending_group.started_at_ms == group_timer_now &&
          t->pending_group.flush_retry_at_ms == 0);
   group_timer_now += 3;
@@ -810,7 +808,7 @@ static void test_checkpoint_progress_under_datagram_pressure(bool drop_first) {
   assert(control->sendstate.size_inflight ==
          ctx->streambuf.egress.bytes_written);
   assert(transport_mock_path_state(f.server.transport, 0, 100000, 1, 0));
-  f.server.transport->limits.max_packets_per_tick = 1;
+  f.server.transport->limits.max_packets_per_service = 1;
   uint8_t payload[1024] = {77};
   moq_object_t object = {.track_id = track,
                          .data = payload,
@@ -819,7 +817,7 @@ static void test_checkpoint_progress_under_datagram_pressure(bool drop_first) {
   size_t accepted = 0;
   for (size_t i = 0; i < 32; i++) {
     assert(transport_publish_ex(f.server.transport, &object) ==
-           TRANSPORT_PUBLISH_BUFFERED);
+           QLINQ_SEND_BUFFERED);
     accepted++;
     assert(transport_publish_flush_grouped(f.server.transport));
   }
@@ -834,14 +832,13 @@ static void test_checkpoint_progress_under_datagram_pressure(bool drop_first) {
   size_t blocked = 0;
   for (size_t turn = 0; turn < 600; turn++) {
     for (size_t i = 0; i < 64; i++) {
-      transport_publish_result_t result =
+      qlinq_send_result_t result =
           transport_publish_ex(f.server.transport, &object);
-      if (result == TRANSPORT_PUBLISH_BACKPRESSURE) {
+      if (result == QLINQ_SEND_WOULD_BLOCK) {
         blocked++;
         break;
       }
-      assert(result == TRANSPORT_PUBLISH_BUFFERED ||
-             result == TRANSPORT_PUBLISH_DELIVERED);
+      assert(result == QLINQ_SEND_BUFFERED || result == QLINQ_SEND_SENT);
       accepted++;
       if (!transport_publish_flush_grouped(f.server.transport))
         break;
@@ -857,10 +854,9 @@ static void test_checkpoint_progress_under_datagram_pressure(bool drop_first) {
                     packet, sizeof(packet), MSG_DONTWAIT) > 0);
         discarded = true;
       }
-      transport_publish_result_t result =
+      qlinq_send_result_t result =
           transport_publish_ex(f.server.transport, &object);
-      assert(result == TRANSPORT_PUBLISH_BUFFERED ||
-             result == TRANSPORT_PUBLISH_DELIVERED);
+      assert(result == QLINQ_SEND_BUFFERED || result == QLINQ_SEND_SENT);
       accepted++;
       assert(transport_publish_flush_grouped(f.server.transport));
       resumed_before_ack = true;
@@ -912,7 +908,7 @@ int main(void) {
   test_group_timer_backpressure();
   test_partial_group_retry();
   transport_fixture_t fixture;
-  transport_limits_t limits = {.max_fec_object_size = 32};
+  qlinq_limits_t limits = {.max_fec_record_bytes = 32};
   fixture_create(&fixture, 19931, NULL, &limits);
   moq_track_id_t track = {.type = MOQ_TRACK_DATA,
                           .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
@@ -922,7 +918,7 @@ int main(void) {
   memset(payload, 17, sizeof(payload));
   moq_object_t object = {.track_id = track, .data = payload, .size = 31};
   assert(transport_publish_ex(fixture.server.transport, &object) ==
-         TRANSPORT_PUBLISH_INVALID);
+         QLINQ_SEND_INVALID);
   assert(fixture.server.transport->pending_group.size == 0);
   object.size = 10;
   /* Three framed records cannot share one 32-byte object: flush the first
@@ -941,7 +937,7 @@ int main(void) {
   object.track_id = track;
   object.size = 33;
   assert(transport_publish_ex(fixture.server.transport, &object) ==
-         TRANSPORT_PUBLISH_INVALID);
+         QLINQ_SEND_INVALID);
   const uint8_t flags[] = {0, MOQ_TRACK_FLAG_FEC_ENABLED,
                            MOQ_TRACK_FLAG_FEC_RATELESS};
   for (size_t i = 0; i < sizeof(flags); i++) {

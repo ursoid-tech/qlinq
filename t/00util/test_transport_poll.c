@@ -29,7 +29,7 @@ static void enqueue(fixture_t *f, size_t socket_index, size_t count) {
                   (struct sockaddr *)&address, length) == 1);
 }
 
-static void log_event(void *data, const transport_log_event_t *event) {
+static void log_event(void *data, const qlinq_log_event_t *event) {
   fixture_t *f = data;
   if (f->inject_added_socket && strcmp(event->component, "ifmon") == 0 &&
       strncmp(event->message, "opened socket", 13) == 0) {
@@ -47,7 +47,7 @@ static void init_fixture(fixture_t *f) {
   t->owner_thread = pthread_self();
   t->is_server = true;
   t->shutting_down = true; /* Invalid input must not create a QUIC peer. */
-  t->limits.max_packets_per_tick = 8;
+  t->limits.max_packets_per_service = 8;
   t->limits.max_egress_packets_per_socket = 64;
   t->limits.max_egress_bytes_per_socket = 65536;
   t->limits.max_aggregate_nack_requests_per_second = 16;
@@ -124,7 +124,7 @@ static void ready_filter(void) {
          t->sockets[1].bytes_received == 2);
 
   /* Filtering does not give a lone ready socket another socket's quantum. */
-  t->limits.max_packets_per_tick = 2;
+  t->limits.max_packets_per_service = 2;
   enqueue(&f, 0, 3);
   count = transport_get_poll_fds(t, fds, TRANSPORT_MAX_POLL_FDS);
   assert(poll(fds, count, 0) == 1);
@@ -200,7 +200,7 @@ static void gro_buffered_input(void) {
     return;
   }
   transport_t *t = &f.transport;
-  t->limits.max_packets_per_tick = 2; /* One logical datagram per socket. */
+  t->limits.max_packets_per_service = 2; /* One logical datagram per socket. */
   enqueue_gso(&f, 0);
   enqueue_gso(&f, 1);
   transport_tick(t);
@@ -215,14 +215,14 @@ static void gro_buffered_input(void) {
 
   /* A one-packet total budget rotates fairly over both buffered sockets,
    * despite a poll snapshot with no readable descriptors. */
-  t->limits.max_packets_per_tick = 1;
+  t->limits.max_packets_per_service = 1;
   transport_tick_ready(t, fds, count);
   assert(t->sockets[0].bytes_received == 1280 &&
          t->sockets[1].bytes_received == 2560);
   transport_tick_ready(t, fds, count);
   assert(t->sockets[0].bytes_received == 2560 &&
          t->sockets[1].bytes_received == 2560);
-  t->limits.max_packets_per_tick = 2;
+  t->limits.max_packets_per_service = 2;
   transport_tick(t); /* Direct full scans consume the same logical quantum. */
   for (size_t i = 0; i < 3; i++) {
     assert(transport_get_first_timeout(t) == 0);
@@ -236,7 +236,7 @@ static void gro_buffered_input(void) {
 
   /* Four ordinary messages fill the raw receive batch but are fewer than
    * this socket's quantum. The fifth must be consumed in the same tick. */
-  t->limits.max_packets_per_tick = 32;
+  t->limits.max_packets_per_service = 32;
   enqueue(&f, 0, 5);
   transport_tick(t);
   assert(t->sockets[0].bytes_received == 6 * 1280 + 5);
@@ -253,7 +253,7 @@ static void gro_interface_compaction(void) {
     return;
   }
   transport_t *t = &f.transport;
-  t->limits.max_packets_per_tick = 2;
+  t->limits.max_packets_per_service = 2;
   enqueue_gso(&f, 0);
   enqueue_gso(&f, 1);
   transport_tick(t);
@@ -286,7 +286,7 @@ static void gro_interface_compaction(void) {
          transport_poll_host(t)->sockets[1].fd == removed_fd);
   assert(t->sockets[0].bytes_received == 3 * 1280 &&
          t->sockets[1].bytes_received == 1 && f.added_socket_injections == 1);
-  t->limits.max_packets_per_tick = 32;
+  t->limits.max_packets_per_service = 32;
   transport_tick(t);
   assert(t->sockets[0].bytes_received == 6 * 1280 &&
          t->sockets[1].bytes_received == 1);

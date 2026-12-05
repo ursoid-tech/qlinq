@@ -75,7 +75,7 @@ static bool dispose(transport_t *t) {
     transport_subscriptions_destroy(&conn->send_subscriptions);
     transport_subscriptions_destroy(&conn->receive_subscriptions);
     if (conn->receive) {
-      for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+      for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
         transport_release_assembler(t, &conn->receive->assemblers[i]);
       free(conn->receive);
     }
@@ -233,22 +233,22 @@ static int byte_limits_and_recovery(void) {
   moq_object_t object = {.track_id = track,
                          .data = payload,
                          .size = TRANSPORT_MAX_RELIABLE_OBJECT_SIZE};
-  CHECK(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  CHECK(transport_publish_ex(t, &object) == QLINQ_SEND_SENT);
   quicly_stream_t *stream =
       transport_subscriptions_find(&conn->send_subscriptions, &track)->stream;
   CHECK(stream);
-  CHECK(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BACKPRESSURE);
+  CHECK(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
   size_t retained = t->stats.stream_egress_bytes;
   CHECK(retained <= TRANSPORT_STREAM_MAX_BYTES);
   size_t frame_size = QLINQ_WIRE_FRAME_HEADER_SIZE +
                       QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE + object.size;
   CHECK(acknowledge(stream, frame_size / 2));
   CHECK(t->stats.stream_egress_bytes == retained);
-  CHECK(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BACKPRESSURE);
+  CHECK(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
   CHECK(acknowledge(stream, frame_size - frame_size / 2));
   CHECK(t->stats.stream_egress_bytes == 0 &&
         t->stats.stream_egress_vector_capacity == 0);
-  CHECK(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  CHECK(transport_publish_ex(t, &object) == QLINQ_SEND_SENT);
   /* Open independent streams so endpoint pressure cannot be mistaken for the
    * per-stream byte or frame limits. No socket service/ACKs occur in this part.
    */
@@ -360,13 +360,13 @@ cleanup:
 static int configurable_limits(void) {
   int failed = 0;
   transport_t *t = NULL;
-  transport_limits_t requested = {
-      .max_reliable_object_size = 64U * 1024U,
+  qlinq_limits_t requested = {
+      .max_reliable_record_bytes = 64U * 1024U,
       .max_stream_egress_bytes = 128U * 1024U + 1024U,
       .max_total_stream_egress_bytes =
           128U * 1024U + 1024U +
           TRANSPORT_STREAM_ENDPOINT_CONTROL_BYTE_RESERVE};
-  transport_limits_t resolved;
+  qlinq_limits_t resolved;
   char error[256];
   CHECK(transport_limits_resolve(&requested, &resolved, error, sizeof(error)));
   requested.max_stream_egress_bytes--;
@@ -419,7 +419,7 @@ static int configured_frame_capacity(size_t stream_bytes, size_t expected) {
       .port = 19869,
       .allow_insecure_peer = true,
       .callback = ignore_event,
-      .limits = {.max_reliable_object_size = 1024,
+      .limits = {.max_reliable_record_bytes = 1024,
                  .max_stream_egress_bytes = stream_bytes}};
   transport_t *t = transport_create(&config);
   CHECK(t && t->client_conn);
@@ -457,8 +457,7 @@ static int retained_nack_retries(bool rateless) {
   moq_track_id_t track = {
       .type = MOQ_TRACK_DATA, .flags = flags, .name = "nack-one"};
   CHECK(transport_get_effective_repair_mode(t, conn, &track) ==
-        (rateless ? TRANSPORT_REPAIR_MODE_RATELESS
-                  : TRANSPORT_REPAIR_MODE_INDEXED));
+        (rateless ? QLINQ_REPAIR_RATELESS : QLINQ_REPAIR_INDEXED));
   CHECK(transport_subscriptions_add(&conn->receive_subscriptions,
                                     MOQ_TRACK_DATA, flags, "nack-one", 1));
   CHECK(transport_subscriptions_add(&conn->receive_subscriptions,
@@ -568,8 +567,7 @@ static int retained_nack_ack_gap(bool rateless) {
   moq_track_id_t track = {
       .type = MOQ_TRACK_DATA, .flags = flags, .name = "ack-gap"};
   CHECK(transport_get_effective_repair_mode(t, conn, &track) ==
-        (rateless ? TRANSPORT_REPAIR_MODE_RATELESS
-                  : TRANSPORT_REPAIR_MODE_INDEXED));
+        (rateless ? QLINQ_REPAIR_RATELESS : QLINQ_REPAIR_INDEXED));
   quicly_stream_t *stream = conn->stream;
   quicly_sendbuf_t *sb =
       &((transport_stream_ctx_t *)stream->data)->streambuf.egress;
@@ -621,8 +619,7 @@ static int repair_pressure(bool endpoint, bool rateless) {
   moq_track_id_t track = {
       .type = MOQ_TRACK_DATA, .flags = flags, .name = "pressure"};
   CHECK(transport_get_effective_repair_mode(t, conn, &track) ==
-        (rateless ? TRANSPORT_REPAIR_MODE_RATELESS
-                  : TRANSPORT_REPAIR_MODE_INDEXED));
+        (rateless ? QLINQ_REPAIR_RATELESS : QLINQ_REPAIR_INDEXED));
   quicly_stream_t *release = conn->stream;
   if (endpoint) {
     /* Fill independent streams to exhaust endpoint capacity while the actual
@@ -1137,7 +1134,7 @@ static int control_error_accounting(void) {
     conn->authenticated = cases[i].authenticated;
     conn->negotiated_limits = t->limits;
     if (cases[i].error == 0x102)
-      conn->negotiated_limits.max_reliable_object_size = 0;
+      conn->negotiated_limits.max_reliable_record_bytes = 0;
     uint8_t payload[20] = {2}, frame[64];
     size_t payload_size = 1, frame_size = 0;
     if (cases[i].valid_nack)
@@ -1257,7 +1254,7 @@ static int checkpoint_retires_redundant_recovery(void) {
 cleanup:
   if (t) {
     if (t->client_conn->receive)
-      for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+      for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
         transport_release_assembler(t, &t->client_conn->receive->assemblers[i]);
     if (t->assembler_memory_bytes != 0 || !dispose(t))
       failed = 1;

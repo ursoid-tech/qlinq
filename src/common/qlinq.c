@@ -211,35 +211,25 @@ static void add_counter(uint64_t *counter, size_t value) {
     *counter += value;
 }
 
-static void on_transport_log(void *user_data,
-                             const transport_log_event_t *source) {
+static void on_transport_log(void *user_data, const qlinq_log_event_t *source) {
   qlinq_endpoint_t *endpoint = user_data;
   if (!endpoint || !source || !endpoint->context ||
       !endpoint->context->log_callback)
     return;
-  qlinq_log_event_t event = {.level = (qlinq_log_level_t)source->level,
-                             .component = source->component,
-                             .peer_id = source->connection_id,
-                             .path_index = source->path_index,
-                             .message = source->message};
   endpoint->context->in_log = true;
-  endpoint->context->log_callback(endpoint->context->log_user_data, &event);
+  endpoint->context->log_callback(endpoint->context->log_user_data, source);
   endpoint->context->in_log = false;
 }
 
 static bool on_transport_interface(void *user_data,
-                                   const transport_interface_info_t *source) {
+                                   const qlinq_interface_info_t *source) {
   qlinq_endpoint_t *endpoint = user_data;
   if (!endpoint || !source || !endpoint->context ||
       !endpoint->interface_callback)
     return true;
-  qlinq_interface_info_t info = {.interface_index = source->interface_index,
-                                 .interface_name = source->interface_name,
-                                 .local_address = source->local_address,
-                                 .address_family = source->address_family};
   endpoint->context->in_interface_callback = true;
   bool allowed = endpoint->interface_callback(endpoint->interface_user_data,
-                                              endpoint, &info);
+                                              endpoint, source);
   endpoint->context->in_interface_callback = false;
   return allowed;
 }
@@ -626,42 +616,6 @@ static void on_transport_event(void *user_data,
   }
 }
 
-void qlinq_map_limits(const qlinq_limits_t *input, transport_limits_t *output) {
-  output->max_connections = input->max_connections;
-  output->max_subscriptions_per_connection = input->max_subscriptions_per_peer;
-  output->max_assemblers_per_connection =
-      input->max_active_receive_objects_per_peer;
-  output->max_repair_requests_per_second =
-      input->max_repair_requests_per_second;
-  output->max_aggregate_repair_requests_per_second =
-      input->max_aggregate_repair_requests_per_second;
-  output->max_aggregate_nack_requests_per_second =
-      input->max_aggregate_nack_requests_per_second;
-  output->max_egress_packets_per_socket = input->max_egress_packets_per_socket;
-  output->max_egress_bytes_per_socket = input->max_egress_bytes_per_socket;
-  output->max_assembler_memory_bytes = input->max_receive_memory_bytes;
-  output->max_codec_memory_bytes = input->max_codec_memory_bytes;
-  output->max_recovery_cache_bytes = input->max_recovery_cache_bytes;
-  output->max_stream_egress_bytes = input->max_stream_egress_bytes;
-  output->max_total_stream_egress_bytes = input->max_total_stream_egress_bytes;
-  output->max_reliable_object_size = input->max_reliable_record_bytes;
-  output->max_fec_object_size = input->max_fec_record_bytes;
-  output->max_udp_payload_size = input->max_udp_payload_bytes;
-  output->max_packets_per_tick = input->max_packets_per_service;
-}
-
-transport_repair_mode_t qlinq_map_repair_mode(qlinq_repair_mode_t mode) {
-  switch (mode) {
-  case QLINQ_REPAIR_INDEXED:
-    return TRANSPORT_REPAIR_MODE_INDEXED;
-  case QLINQ_REPAIR_RATELESS:
-    return TRANSPORT_REPAIR_MODE_RATELESS;
-  case QLINQ_REPAIR_AUTO:
-    return TRANSPORT_REPAIR_MODE_AUTO;
-  }
-  return TRANSPORT_REPAIR_MODE_AUTO;
-}
-
 bool qlinq_validate_endpoint_config(const qlinq_endpoint_config_t *config,
                                     bool listener) {
   if (!config || config->port == 0 || config->bind_address_count == 0 ||
@@ -747,7 +701,7 @@ void qlinq_populate_transport_config(const qlinq_endpoint_config_t *config,
       config->group_delivery.aggregate_rate_bytes_per_second;
   out->flexicast_cc_feedback_timeout_ms =
       config->group_delivery.feedback_timeout_ms;
-  out->repair_mode = qlinq_map_repair_mode(config->repair_mode);
+  out->repair_mode = config->repair_mode;
   out->repair_policy = config->repair_policy;
   out->congestion_control = config->congestion_control;
   out->pacing = config->pacing;
@@ -755,7 +709,7 @@ void qlinq_populate_transport_config(const qlinq_endpoint_config_t *config,
   out->default_jumpstart_packets = config->default_jumpstart_packets;
   out->max_jumpstart_packets = config->max_jumpstart_packets;
   out->multihome = config->multihome;
-  qlinq_map_limits(&config->limits, &out->limits);
+  out->limits = config->limits;
 }
 
 static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
@@ -1205,26 +1159,6 @@ bool qlinq_stream_is_writable(qlinq_stream_t *stream) {
          transport_is_track_ready(stream->endpoint->transport, &stream->track);
 }
 
-static qlinq_send_result_t map_send_result(transport_publish_result_t result) {
-  switch (result) {
-  case TRANSPORT_PUBLISH_DELIVERED:
-    return QLINQ_SEND_SENT;
-  case TRANSPORT_PUBLISH_BUFFERED:
-    return QLINQ_SEND_BUFFERED;
-  case TRANSPORT_PUBLISH_NO_RECIPIENTS:
-    return QLINQ_SEND_NO_SUBSCRIBERS;
-  case TRANSPORT_PUBLISH_PARTIAL:
-    return QLINQ_SEND_PARTIAL;
-  case TRANSPORT_PUBLISH_BACKPRESSURE:
-    return QLINQ_SEND_WOULD_BLOCK;
-  case TRANSPORT_PUBLISH_INVALID:
-    return QLINQ_SEND_INVALID;
-  case TRANSPORT_PUBLISH_ERROR:
-    return QLINQ_SEND_FAILED;
-  }
-  return QLINQ_SEND_FAILED;
-}
-
 qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                                       const qlinq_record_t *record) {
   if (!stream_access(stream))
@@ -1243,17 +1177,16 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                          .is_keyframe = record->keyframe,
                          .priority = record->priority};
   stream->endpoint->service_pending = true;
-  transport_publish_result_t result =
+  qlinq_send_result_t result =
       transport_publish_ex(stream->endpoint->transport, &object);
-  qlinq_send_result_t mapped = map_send_result(result);
-  if (mapped == QLINQ_SEND_SENT || mapped == QLINQ_SEND_BUFFERED ||
-      mapped == QLINQ_SEND_PARTIAL)
+  if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED ||
+      result == QLINQ_SEND_PARTIAL)
     stream->records_sent++;
-  if (mapped == QLINQ_SEND_WOULD_BLOCK) {
+  if (result == QLINQ_SEND_WOULD_BLOCK) {
     stream->writable_announced = false;
     stream->endpoint->context->writable_pending = true;
   }
-  return mapped;
+  return result;
 }
 
 qlinq_status_t qlinq_stream_finish(qlinq_stream_t *stream) {

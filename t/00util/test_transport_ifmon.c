@@ -50,13 +50,13 @@ static void fixture_event(void *context, const transport_event_t *event) {
   (void)event;
 }
 
-static void fixture_log(void *context, const transport_log_event_t *event) {
+static void fixture_log(void *context, const qlinq_log_event_t *event) {
   (void)context;
   (void)event;
 }
 
 static bool fixture_candidate(void *context,
-                              const transport_interface_info_t *info) {
+                              const qlinq_interface_info_t *info) {
   ifmon_fixture_t *f = context;
   f->callbacks++;
   if (strcmp(info->interface_name, "lo") == 0)

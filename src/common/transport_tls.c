@@ -79,14 +79,13 @@ bool transport_tls_configure_crypto_backend(transport_t *t) {
 #endif
   } else if (strcmp(requested, "openssl") != 0) {
     transport_log(
-        t, TRANSPORT_LOG_ERROR, "crypto", 0, SIZE_MAX,
+        t, QLINQ_LOG_ERROR, "crypto", 0, SIZE_MAX,
         "invalid QLINQ_CRYPTO_BACKEND=%s (expected openssl or fusion)",
         requested);
     return false;
   }
   transport_log(
-      t, fallback ? TRANSPORT_LOG_WARNING : TRANSPORT_LOG_INFO, "crypto", 0,
-      SIZE_MAX,
+      t, fallback ? QLINQ_LOG_WARNING : QLINQ_LOG_INFO, "crypto", 0, SIZE_MAX,
       "backend=%s requested=%s fallback=%s aes_preference=AES-256-GCM",
       selected, requested, fallback ? fallback : "none");
   return true;
