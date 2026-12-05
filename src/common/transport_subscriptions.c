@@ -68,6 +68,19 @@ int transport_subscriptions_find_by_alias(
   return 0;
 }
 
+int transport_subscriptions_find_retired_by_alias(
+    const transport_subscription_table_t *table, uint8_t alias,
+    moq_track_id_t *out_track) {
+  if (!table || !out_track)
+    return -1;
+  memset(out_track, 0, sizeof(*out_track));
+  if (table->alias_entry[alias] != 0 || !table->retired_alias[alias])
+    return -1;
+  out_track->type = (moq_track_type_t)table->retired_type[alias];
+  out_track->flags = table->retired_flags[alias];
+  return 0;
+}
+
 int transport_subscriptions_find_alias(
     const transport_subscription_table_t *table, const moq_track_id_t *track,
     uint8_t *out_alias) {
@@ -118,6 +131,9 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
       if (entry->track_id.flags != flags)
         return false; /* An active subscription has one immutable mode. */
       if (entry->alias != alias) {
+        table->retired_alias[entry->alias] = true;
+        table->retired_type[entry->alias] = (uint8_t)entry->track_id.type;
+        table->retired_flags[entry->alias] = entry->track_id.flags;
         table->states[alias] = table->states[entry->alias];
         table->states[entry->alias] = NULL;
         memset(table->states[alias], 0, sizeof(*table->states[alias]));
@@ -125,6 +141,7 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
       }
       table->alias_entry[entry->alias] = 0;
       table->alias_entry[alias] = (uint16_t)(i + 1U);
+      table->retired_alias[alias] = false;
       entry->alias = alias;
       if (alias >= 8U)
         table->next_dynamic_alias =
@@ -147,6 +164,7 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
       entry->alias = alias;
       entry->active = true;
       table->alias_entry[alias] = (uint16_t)(i + 1U);
+      table->retired_alias[alias] = false;
       if (alias >= 8U)
         table->next_dynamic_alias =
             alias == UINT8_MAX ? 8U : (uint8_t)(alias + 1U);
@@ -154,6 +172,17 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
     }
   }
   return false;
+}
+
+void transport_subscriptions_retire(transport_subscription_table_t *table,
+                                    uint8_t alias) {
+  if (!table || table->alias_entry[alias] == 0)
+    return;
+  const track_subscription_t *entry =
+      &table->entries[table->alias_entry[alias] - 1U];
+  table->retired_alias[alias] = true;
+  table->retired_type[alias] = (uint8_t)entry->track_id.type;
+  table->retired_flags[alias] = entry->track_id.flags;
 }
 
 void transport_subscriptions_remove(transport_subscription_table_t *table,

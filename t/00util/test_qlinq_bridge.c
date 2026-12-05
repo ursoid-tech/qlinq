@@ -2,10 +2,13 @@
 
 #include "transport.h"
 #include "transport_wire.h"
+#include <arpa/inet.h>
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 static void test_config_validation(void) {
@@ -76,6 +79,15 @@ static void test_config_validation(void) {
   bad = base;
   bad.downstream.endpoint.security.certificate_file = NULL;
   bad.downstream.endpoint.security.private_key_file = NULL;
+  assert(qlinq_bridge_open(&bad) == NULL);
+
+  /* reject listening upstream leg allowing multiple publishers */
+  bad = base;
+  bad.upstream.listen = true;
+  bad.upstream.endpoint.remote_address_count = 0;
+  bad.upstream.endpoint.security.certificate_file = "t/assets/server.crt";
+  bad.upstream.endpoint.security.private_key_file = "t/assets/server.key";
+  bad.upstream.endpoint.limits.max_connections = 2;
   assert(qlinq_bridge_open(&bad) == NULL);
 }
 
@@ -501,6 +513,8 @@ static void on_lossy_src(void *user_data, const transport_event_t *ev) {
     (void)transport_respond_auth(st->tp, ev->conn, true);
   else if (ev->type == TRANSPORT_EVENT_SUBSCRIBE)
     st->subscribers++;
+  else if (ev->type == TRANSPORT_EVENT_UNSUBSCRIBE && st->subscribers > 0)
+    st->subscribers--;
 }
 
 typedef struct {
@@ -795,6 +809,1121 @@ static void test_same_mode_hop(bool multicast, uint16_t base_port) {
   qlinq_context_destroy(ctx);
 }
 
+/* test rateless demand unsubscribe with in-flight checkpoints, finished track,
+ * and baseline resume */
+static void test_rateless_demand_baseline_and_unsubscribe(void) {
+  lossy_src_t src_state = {0};
+  transport_config_t src_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .port = 19860,
+                                .cert_file = "t/assets/server.crt",
+                                .key_file = "t/assets/server.key",
+                                .allow_insecure_peer = true,
+                                .callback = on_lossy_src,
+                                .user_data = &src_state};
+  src_state.tp = transport_create(&src_cfg);
+  assert(src_state.tp != NULL);
+
+  /* keep a standing subscriber on src so mid-stream objects advance baseline */
+  raw_rx_t tap_state = {0};
+  transport_config_t tap_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .remote_hosts = {"127.0.0.1"},
+                                .num_remote_hosts = 1,
+                                .port = 19860,
+                                .allow_insecure_peer = true,
+                                .callback = on_raw_rx,
+                                .user_data = &tap_state};
+  tap_state.tp = transport_create(&tap_cfg);
+  assert(tap_state.tp != NULL);
+
+  for (int i = 0; i < 300 && src_state.subscribers < 1; i++) {
+    transport_tick(src_state.tp);
+    transport_tick(tap_state.tp);
+    usleep(1000);
+  }
+  assert(src_state.subscribers == 1);
+
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "loss/feed"};
+  /* advance upstream object_id before bridge ever subscribes */
+  for (size_t r = 0; r < 24; r++) {
+    uint8_t pre[64];
+    memset(pre, (int)(0xa0U + r), sizeof(pre));
+    moq_object_t obj = {
+        .track_id = track, .object_id = r, .data = pre, .size = sizeof(pre)};
+    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    (void)transport_publish_flush(src_state.tp);
+    transport_tick(src_state.tp);
+    transport_tick(tap_state.tp);
+  }
+
+  qlinq_bridge_config_t bcfg = {
+      .min_downstream_subscribers = 1,
+      .ordered_fec_data = true,
+      .propagate_track_end = false,
+      .upstream = {.listen = false,
+                   .endpoint = {.bind_addresses = {"127.0.0.1"},
+                                .bind_address_count = 1,
+                                .remote_addresses = {"127.0.0.1"},
+                                .remote_address_count = 1,
+                                .port = 19860,
+                                .security = {.shared_secret = "loss-test",
+                                             .shared_secret_size = 9,
+                                             .allow_insecure_peer = true}},
+                   .stream = {.content_type = QLINQ_CONTENT_DATA,
+                              .delivery = QLINQ_DELIVERY_RATELESS,
+                              .name = "loss/feed"}},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19861,
+                       .security = {.shared_secret = "loss-test",
+                                    .shared_secret_size = 9,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = {.content_type = QLINQ_CONTENT_DATA,
+                     .delivery = QLINQ_DELIVERY_RATELESS,
+                     .name = "loss/feed"}}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx != NULL);
+  qlinq_endpoint_config_t rx_cfg = {.bind_addresses = {"127.0.0.1"},
+                                    .bind_address_count = 1,
+                                    .remote_addresses = {"127.0.0.1"},
+                                    .remote_address_count = 1,
+                                    .port = 19861,
+                                    .security = {.shared_secret = "loss-test",
+                                                 .shared_secret_size = 9,
+                                                 .allow_insecure_peer = true}};
+  qlinq_endpoint_t *rx_ep = qlinq_connect(ctx, &rx_cfg);
+  assert(rx_ep != NULL);
+  qlinq_stream_config_t st_cfg = {.content_type = QLINQ_CONTENT_DATA,
+                                  .delivery = QLINQ_DELIVERY_RATELESS,
+                                  .name = "loss/feed"};
+  qlinq_stream_t *sub = qlinq_subscribe(rx_ep, &st_cfg);
+  assert(sub != NULL);
+
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 300; i++) {
+    transport_tick(src_state.tp);
+    transport_tick(tap_state.tp);
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream_subscribed && src_state.subscribers == 2)
+      break;
+  }
+  assert(bstats.upstream_subscribed && src_state.subscribers == 2);
+
+  /* send first batch after baseline and finish track on non-propagating bridge
+   */
+  uint8_t batch1[16 * 128];
+  for (size_t r = 0; r < 16; r++) {
+    memset(batch1 + r * 128, (int)(0x10U + r), 128);
+    moq_object_t obj = {.track_id = track,
+                        .object_id = 24 + r,
+                        .data = batch1 + r * 128,
+                        .size = 128};
+    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+  }
+  assert(transport_finish_track(src_state.tp, track));
+
+  uint8_t got1[sizeof(batch1)];
+  size_t off1 = 0, cnt1 = 0;
+  for (int i = 0; i < 400 && cnt1 < 16; i++) {
+    transport_tick(src_state.tp);
+    transport_tick(tap_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    (void)qlinq_bridge_flush(bridge);
+    (void)qlinq_service(ctx, 2);
+    cnt1 += drain_rx_records(ctx, sub, got1, sizeof(got1), &off1);
+  }
+  assert(cnt1 == 16 && off1 == sizeof(batch1));
+  assert(memcmp(got1, batch1, sizeof(batch1)) == 0);
+
+  /* close downstream so bridge unsubscribes upstream while src still sends a
+   * checkpoint on the retired alias */
+  (void)qlinq_bridge_flush(bridge);
+  qlinq_stream_close(sub);
+  for (int i = 0; i < 100; i++) {
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (!bstats.upstream_subscribed)
+      break;
+  }
+  assert(!bstats.upstream_subscribed);
+
+  uint8_t inflight[64] = {0x55};
+  moq_object_t inf_obj = {.track_id = track,
+                          .object_id = 40,
+                          .data = inflight,
+                          .size = sizeof(inflight)};
+  (void)transport_publish_ex(src_state.tp, &inf_obj);
+  (void)transport_publish_flush(src_state.tp);
+
+  for (int i = 0; i < 300; i++) {
+    transport_tick(src_state.tp);
+    transport_tick(tap_state.tp);
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (src_state.subscribers == 1)
+      break;
+  }
+  /* demand gating must unsubscribe even after TRACK_END, with 0 protocol errors
+   */
+  assert(!bstats.upstream_subscribed);
+  assert(src_state.subscribers == 1);
+  assert(bstats.upstream_unsubscriptions == 1);
+  assert(bstats.upstream.protocol_errors == 0);
+  assert(bstats.downstream.protocol_errors == 0);
+
+  /* publish while unsubscribed, then re-subscribe and verify second baseline */
+  for (size_t r = 0; r < 10; r++) {
+    uint8_t skip[64];
+    memset(skip, (int)(0xc0U + r), sizeof(skip));
+    moq_object_t obj = {.track_id = track,
+                        .object_id = 50 + r,
+                        .data = skip,
+                        .size = sizeof(skip)};
+    (void)transport_publish_ex(src_state.tp, &obj);
+    (void)transport_publish_flush(src_state.tp);
+    transport_tick(src_state.tp);
+    transport_tick(tap_state.tp);
+  }
+
+  sub = qlinq_subscribe(rx_ep, &st_cfg);
+  assert(sub != NULL);
+  for (int i = 0; i < 300; i++) {
+    transport_tick(src_state.tp);
+    transport_tick(tap_state.tp);
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream_subscribed && src_state.subscribers == 2)
+      break;
+  }
+  assert(bstats.upstream_subscribed && src_state.subscribers == 2);
+  assert(bstats.upstream_subscriptions == 2);
+
+  uint8_t batch2[8 * 96];
+  for (size_t r = 0; r < 8; r++) {
+    memset(batch2 + r * 96, (int)(0x30U + r), 96);
+    moq_object_t obj = {.track_id = track,
+                        .object_id = 60 + r,
+                        .data = batch2 + r * 96,
+                        .size = 96};
+    while (transport_publish_ex(src_state.tp, &obj) ==
+           TRANSPORT_PUBLISH_BACKPRESSURE) {
+      transport_tick(src_state.tp);
+      transport_tick(tap_state.tp);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    }
+    while (!transport_publish_flush(src_state.tp)) {
+      transport_tick(src_state.tp);
+      transport_tick(tap_state.tp);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    }
+  }
+  uint8_t got2[sizeof(batch2)];
+  size_t off2 = 0, cnt2 = 0;
+  for (int i = 0; i < 400 && cnt2 < 8; i++) {
+    transport_tick(src_state.tp);
+    transport_tick(tap_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    (void)qlinq_bridge_flush(bridge);
+    (void)qlinq_service(ctx, 2);
+    cnt2 += drain_rx_records(ctx, sub, got2, sizeof(got2), &off2);
+  }
+  assert(cnt2 == 8 && off2 == sizeof(batch2));
+  assert(memcmp(got2, batch2, sizeof(batch2)) == 0);
+  qlinq_endpoint_stats_t rx_estats = {0};
+  assert(qlinq_endpoint_get_stats(rx_ep, &rx_estats));
+  assert(rx_estats.protocol_errors == 0);
+  assert(rx_estats.connections_closed == 0);
+
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(tap_state.tp);
+  transport_destroy(src_state.tp);
+}
+
+/* test settled TRACK_END survives upstream disconnect while queue drains */
+static void test_settled_track_end_across_disconnect(void) {
+  lossy_src_t src_state = {0};
+  transport_config_t src_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .port = 19864,
+                                .cert_file = "t/assets/server.crt",
+                                .key_file = "t/assets/server.key",
+                                .allow_insecure_peer = true,
+                                .callback = on_lossy_src,
+                                .user_data = &src_state};
+  src_state.tp = transport_create(&src_cfg);
+  assert(src_state.tp != NULL);
+
+  /* eager_subscribe buffers all records + TRACK_END before downstream joins */
+  qlinq_bridge_config_t bcfg = {
+      .eager_subscribe = true,
+      .ordered_fec_data = true,
+      .propagate_track_end = true,
+      .upstream = {.listen = false,
+                   .endpoint = {.bind_addresses = {"127.0.0.1"},
+                                .bind_address_count = 1,
+                                .remote_addresses = {"127.0.0.1"},
+                                .remote_address_count = 1,
+                                .port = 19864,
+                                .security = {.shared_secret = "loss-test",
+                                             .shared_secret_size = 9,
+                                             .allow_insecure_peer = true}},
+                   .stream = {.content_type = QLINQ_CONTENT_DATA,
+                              .delivery = QLINQ_DELIVERY_RATELESS,
+                              .name = "loss/feed"}},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19865,
+                       .security = {.shared_secret = "loss-test",
+                                    .shared_secret_size = 9,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = {.content_type = QLINQ_CONTENT_DATA,
+                     .delivery = QLINQ_DELIVERY_RATELESS,
+                     .name = "loss/feed"}}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  for (int i = 0; i < 300 && src_state.subscribers == 0; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+  }
+  assert(src_state.subscribers == 1);
+
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "loss/feed"};
+  uint8_t expected[20 * 128];
+  for (size_t r = 0; r < 20; r++) {
+    memset(expected + r * 128, (int)(0x40U + r), 128);
+    moq_object_t obj = {.track_id = track,
+                        .object_id = r,
+                        .data = expected + r * 128,
+                        .size = 128};
+    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+  }
+  assert(transport_finish_track(src_state.tp, track));
+
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 300; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.records_received == 20 && bstats.track_ends_received == 1)
+      break;
+  }
+  assert(bstats.records_received == 20);
+  assert(bstats.queued_records == 20);
+  assert(bstats.track_ends_received == 1);
+  assert(!bstats.completed);
+
+  /* disconnect upstream before any downstream subscriber drains the queue */
+  transport_shutdown(src_state.tp, "publisher done");
+  for (int i = 0; i < 200; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream_connections == 0)
+      break;
+  }
+  assert(bstats.upstream_connections == 0);
+  transport_destroy(src_state.tp);
+  src_state.tp = NULL;
+
+  raw_rx_t rx_state = {0};
+  transport_config_t rx_cfg = {.bind_hosts = {"127.0.0.1"},
+                               .num_bind_hosts = 1,
+                               .remote_hosts = {"127.0.0.1"},
+                               .num_remote_hosts = 1,
+                               .port = 19865,
+                               .allow_insecure_peer = true,
+                               .callback = on_raw_rx,
+                               .user_data = &rx_state};
+  rx_state.tp = transport_create(&rx_cfg);
+  assert(rx_state.tp != NULL);
+
+  for (int i = 0; i < 400; i++) {
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    transport_tick(rx_state.tp);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.completed && rx_state.records == 20 && rx_state.track_ends >= 1)
+      break;
+    usleep(1000);
+  }
+  assert(bstats.completed);
+  assert(bstats.track_ends_forwarded == 1);
+  assert(rx_state.records == 20);
+  assert(rx_state.track_ends >= 1);
+  assert(memcmp(rx_state.buf, expected, sizeof(expected)) == 0);
+
+  transport_destroy(rx_state.tp);
+  qlinq_bridge_close(bridge);
+}
+
+typedef struct {
+  int fd;
+  struct sockaddr_in server_addr;
+  struct sockaddr_in client_addr;
+  bool has_client;
+  unsigned drop_every_s2c;
+  uint64_t s2c_packets;
+} udp_proxy_t;
+
+static void udp_proxy_open(udp_proxy_t *p, uint16_t listen_port,
+                           uint16_t server_port) {
+  memset(p, 0, sizeof(*p));
+  p->fd = socket(AF_INET, SOCK_DGRAM, 0);
+  assert(p->fd >= 0);
+  int flags = fcntl(p->fd, F_GETFL, 0);
+  assert(flags >= 0 && fcntl(p->fd, F_SETFL, flags | O_NONBLOCK) == 0);
+  struct sockaddr_in bind_addr = {.sin_family = AF_INET,
+                                  .sin_port = htons(listen_port),
+                                  .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  assert(bind(p->fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) == 0);
+  p->server_addr.sin_family = AF_INET;
+  p->server_addr.sin_port = htons(server_port);
+  p->server_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+}
+
+static void udp_proxy_pump(udp_proxy_t *p) {
+  uint8_t buf[2048];
+  for (int i = 0; i < 256; i++) {
+    struct sockaddr_in from = {0};
+    socklen_t flen = sizeof(from);
+    ssize_t n =
+        recvfrom(p->fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+    if (n <= 0)
+      break;
+    if (from.sin_port == p->server_addr.sin_port) {
+      if (!p->has_client)
+        continue;
+      p->s2c_packets++;
+      if (p->drop_every_s2c != 0 && (p->s2c_packets % p->drop_every_s2c) == 0)
+        continue;
+      (void)sendto(p->fd, buf, (size_t)n, 0,
+                   (const struct sockaddr *)&p->client_addr,
+                   sizeof(p->client_addr));
+    } else {
+      p->client_addr = from;
+      p->has_client = true;
+      (void)sendto(p->fd, buf, (size_t)n, 0,
+                   (const struct sockaddr *)&p->server_addr,
+                   sizeof(p->server_addr));
+    }
+  }
+}
+
+/* test fixed-rate ordered forwarding advances past wholly lost objects */
+static void test_fixedrate_wholly_lost_progress(void) {
+  udp_proxy_t proxy;
+  udp_proxy_open(&proxy, 19868, 19867);
+
+  lossy_src_t lossy_src = {0};
+  transport_config_t src_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .port = 19867,
+                                .cert_file = "t/assets/server.crt",
+                                .key_file = "t/assets/server.key",
+                                .allow_insecure_peer = true,
+                                .callback = on_lossy_src,
+                                .user_data = &lossy_src};
+  lossy_src.tp = transport_create(&src_cfg);
+  assert(lossy_src.tp != NULL);
+
+  qlinq_bridge_config_t bcfg = {
+      .min_downstream_subscribers = 1,
+      .ordered_fec_data = true,
+      .upstream = {.listen = false,
+                   .endpoint = {.bind_addresses = {"127.0.0.1"},
+                                .bind_address_count = 1,
+                                .remote_addresses = {"127.0.0.1"},
+                                .remote_address_count = 1,
+                                .port = 19868,
+                                .receive_object_timeout_ms = 20,
+                                .security = {.shared_secret = "fixed",
+                                             .shared_secret_size = 5,
+                                             .allow_insecure_peer = true}},
+                   .stream = {.content_type = QLINQ_CONTENT_DATA,
+                              .delivery = QLINQ_DELIVERY_FIXEDRATE,
+                              .name = "fixed/feed",
+                              .repair_policy = {.present =
+                                                    QLINQ_REPAIR_CONFIDENCE,
+                                                .proactive_confidence = 0}}},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19869,
+                       .security = {.shared_secret = "fixed",
+                                    .shared_secret_size = 5,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = {.content_type = QLINQ_CONTENT_DATA,
+                     .delivery = QLINQ_DELIVERY_RELIABLE,
+                     .name = "fixed/feed"}}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  /* disable proactive parity on source so single-symbol drops are wholly lost
+   */
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "fixed/feed"};
+  qlinq_repair_policy_t uncoded = {.present = QLINQ_REPAIR_CONFIDENCE,
+                                   .proactive_confidence = 0};
+  assert(transport_set_track_repair_policy(lossy_src.tp, &track, &uncoded));
+
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx != NULL);
+  qlinq_endpoint_config_t rx_cfg = {.bind_addresses = {"127.0.0.1"},
+                                    .bind_address_count = 1,
+                                    .remote_addresses = {"127.0.0.1"},
+                                    .remote_address_count = 1,
+                                    .port = 19869,
+                                    .security = {.shared_secret = "fixed",
+                                                 .shared_secret_size = 5,
+                                                 .allow_insecure_peer = true}};
+  qlinq_endpoint_t *rx_ep = qlinq_connect(ctx, &rx_cfg);
+  assert(rx_ep != NULL);
+  qlinq_stream_config_t st_cfg = {.content_type = QLINQ_CONTENT_DATA,
+                                  .delivery = QLINQ_DELIVERY_RELIABLE,
+                                  .name = "fixed/feed"};
+  qlinq_stream_t *sub = qlinq_subscribe(rx_ep, &st_cfg);
+  assert(sub != NULL);
+
+  for (int i = 0; i < 400 && lossy_src.subscribers == 0; i++) {
+    udp_proxy_pump(&proxy);
+    transport_tick(lossy_src.tp);
+    udp_proxy_pump(&proxy);
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    udp_proxy_pump(&proxy);
+    usleep(1000);
+  }
+  assert(lossy_src.subscribers == 1);
+
+  /* deterministically drop every 4th source-to-bridge packet */
+  proxy.drop_every_s2c = 4;
+  for (size_t r = 0; r < 24; r++) {
+    uint8_t msg[64];
+    memset(msg, (int)(r + 1U), sizeof(msg));
+    moq_object_t obj = {
+        .track_id = track, .object_id = r, .data = msg, .size = sizeof(msg)};
+    (void)transport_publish_ex(lossy_src.tp, &obj);
+    (void)transport_publish_flush(lossy_src.tp);
+    transport_tick(lossy_src.tp);
+    udp_proxy_pump(&proxy);
+    assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
+    udp_proxy_pump(&proxy);
+  }
+
+  uint8_t got[24 * 64];
+  size_t off = 0, cnt = 0;
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 200; i++) {
+    udp_proxy_pump(&proxy);
+    transport_tick(lossy_src.tp);
+    udp_proxy_pump(&proxy);
+    assert(qlinq_bridge_service(bridge, 5) == QLINQ_STATUS_OK);
+    (void)qlinq_service(ctx, 2);
+    cnt += drain_rx_records(ctx, sub, got, sizeof(got), &off);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream_objects_lost > 0 && cnt >= 16 &&
+        bstats.queued_records == 0 && cnt == bstats.records_received)
+      break;
+  }
+  assert(bstats.upstream_objects_lost > 0);
+  assert(cnt >= 16);
+  assert(cnt == bstats.records_forwarded);
+  /* verify monotonic record ordering across skipped holes */
+  uint8_t prev = 0;
+  for (size_t i = 0; i < cnt; i++) {
+    uint8_t cur = got[i * 64];
+    assert(cur > prev);
+    prev = cur;
+  }
+
+  close(proxy.fd);
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(lossy_src.tp);
+}
+
+/* test non-terminal assembler eviction recovers via whole-object repair */
+static void test_assembler_loss_vs_terminal_retirement(void) {
+  udp_proxy_t proxy;
+  udp_proxy_open(&proxy, 19872, 19871);
+
+  lossy_src_t src_state = {0};
+  transport_config_t src_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .port = 19871,
+                                .cert_file = "t/assets/server.crt",
+                                .key_file = "t/assets/server.key",
+                                .allow_insecure_peer = true,
+                                .callback = on_lossy_src,
+                                .user_data = &src_state};
+  src_state.tp = transport_create(&src_cfg);
+  assert(src_state.tp != NULL);
+
+  /* 1 assembler slot + 4 KiB multi-symbol objects forces LRU assembler eviction
+   */
+  qlinq_bridge_config_t bcfg = {
+      .min_downstream_subscribers = 1,
+      .ordered_fec_data = true,
+      .propagate_track_end = true,
+      .upstream =
+          {.listen = false,
+           .endpoint = {.bind_addresses = {"127.0.0.1"},
+                        .bind_address_count = 1,
+                        .remote_addresses = {"127.0.0.1"},
+                        .remote_address_count = 1,
+                        .port = 19872,
+                        .receive_object_timeout_ms = 15,
+                        .limits = {.max_active_receive_objects_per_peer = 1},
+                        .security = {.shared_secret = "loss-test",
+                                     .shared_secret_size = 9,
+                                     .allow_insecure_peer = true}},
+           .stream = {.content_type = QLINQ_CONTENT_DATA,
+                      .delivery = QLINQ_DELIVERY_RATELESS,
+                      .name = "loss/feed"}},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19873,
+                       .security = {.shared_secret = "loss-test",
+                                    .shared_secret_size = 9,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = {.content_type = QLINQ_CONTENT_DATA,
+                     .delivery = QLINQ_DELIVERY_RELIABLE,
+                     .name = "loss/feed"}}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx != NULL);
+  qlinq_endpoint_config_t rx_cfg = {.bind_addresses = {"127.0.0.1"},
+                                    .bind_address_count = 1,
+                                    .remote_addresses = {"127.0.0.1"},
+                                    .remote_address_count = 1,
+                                    .port = 19873,
+                                    .security = {.shared_secret = "loss-test",
+                                                 .shared_secret_size = 9,
+                                                 .allow_insecure_peer = true}};
+  qlinq_endpoint_t *rx_ep = qlinq_connect(ctx, &rx_cfg);
+  assert(rx_ep != NULL);
+  qlinq_stream_config_t st_cfg = {.content_type = QLINQ_CONTENT_DATA,
+                                  .delivery = QLINQ_DELIVERY_RELIABLE,
+                                  .name = "loss/feed"};
+  qlinq_stream_t *sub = qlinq_subscribe(rx_ep, &st_cfg);
+  assert(sub != NULL);
+
+  for (int i = 0; i < 400 && src_state.subscribers == 0; i++) {
+    udp_proxy_pump(&proxy);
+    transport_tick(src_state.tp);
+    udp_proxy_pump(&proxy);
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    udp_proxy_pump(&proxy);
+    usleep(1000);
+  }
+  assert(src_state.subscribers == 1);
+
+  proxy.drop_every_s2c = 5;
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "loss/feed"};
+  enum { NREC = 12, RECSZ = 4096 };
+  uint8_t *expected = malloc(NREC * RECSZ);
+  uint8_t *got = malloc(NREC * RECSZ);
+  assert(expected && got);
+
+  for (size_t r = 0; r < NREC; r++) {
+    for (size_t b = 0; b < RECSZ; b++)
+      expected[r * RECSZ + b] = (uint8_t)((r * 37U + b) & 0xffU);
+    moq_object_t obj = {.track_id = track,
+                        .object_id = r,
+                        .data = expected + r * RECSZ,
+                        .size = RECSZ};
+    while (transport_publish_ex(src_state.tp, &obj) ==
+           TRANSPORT_PUBLISH_BACKPRESSURE) {
+      transport_tick(src_state.tp);
+      udp_proxy_pump(&proxy);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+      udp_proxy_pump(&proxy);
+    }
+    while (!transport_publish_flush(src_state.tp)) {
+      transport_tick(src_state.tp);
+      udp_proxy_pump(&proxy);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+      udp_proxy_pump(&proxy);
+    }
+    transport_tick(src_state.tp);
+    udp_proxy_pump(&proxy);
+    assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
+    udp_proxy_pump(&proxy);
+  }
+  /* stop dropping during repair tail so recovery completes deterministically */
+  proxy.drop_every_s2c = 0;
+  while (!transport_finish_track(src_state.tp, track)) {
+    transport_tick(src_state.tp);
+    udp_proxy_pump(&proxy);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    udp_proxy_pump(&proxy);
+  }
+
+  size_t off = 0, cnt = 0;
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 1500; i++) {
+    udp_proxy_pump(&proxy);
+    transport_tick(src_state.tp);
+    udp_proxy_pump(&proxy);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    udp_proxy_pump(&proxy);
+    (void)qlinq_service(ctx, 2);
+    cnt += drain_rx_records(ctx, sub, got, NREC * RECSZ, &off);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.completed && cnt == NREC)
+      break;
+    usleep(1000);
+  }
+  assert(bstats.completed);
+  assert(cnt == NREC && off == NREC * RECSZ);
+  assert(memcmp(got, expected, NREC * RECSZ) == 0);
+  /* partial assemblers were evicted, yet 0 terminal upstream losses occurred */
+  assert(bstats.upstream.fec_objects_lost > 0);
+  assert(bstats.upstream_objects_lost == 0);
+
+  close(proxy.fd);
+  free(got);
+  free(expected);
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src_state.tp);
+}
+
+/* test forwarding FIFO overflow surfaces QLINQ_STATUS_RESOURCE_LIMIT + drops */
+static void test_fifo_overflow_surfaces_loss(void) {
+  lossy_src_t src_state = {0};
+  transport_config_t src_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .port = 19876,
+                                .cert_file = "t/assets/server.crt",
+                                .key_file = "t/assets/server.key",
+                                .allow_insecure_peer = true,
+                                .callback = on_lossy_src,
+                                .user_data = &src_state};
+  src_state.tp = transport_create(&src_cfg);
+  assert(src_state.tp != NULL);
+
+  qlinq_bridge_config_t bcfg = {
+      .eager_subscribe = true,
+      .ordered_fec_data = true,
+      .max_queued_records = 3,
+      .upstream = {.listen = false,
+                   .endpoint = {.bind_addresses = {"127.0.0.1"},
+                                .bind_address_count = 1,
+                                .remote_addresses = {"127.0.0.1"},
+                                .remote_address_count = 1,
+                                .port = 19876,
+                                .security = {.shared_secret = "fifo",
+                                             .shared_secret_size = 4,
+                                             .allow_insecure_peer = true}},
+                   .stream = {.content_type = QLINQ_CONTENT_DATA,
+                              .delivery = QLINQ_DELIVERY_RATELESS,
+                              .name = "fifo/feed"}},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19877,
+                       .security = {.shared_secret = "fifo",
+                                    .shared_secret_size = 4,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = {.content_type = QLINQ_CONTENT_DATA,
+                     .delivery = QLINQ_DELIVERY_RATELESS,
+                     .name = "fifo/feed"}}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  for (int i = 0; i < 300 && src_state.subscribers == 0; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+  }
+  assert(src_state.subscribers == 1);
+
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "fifo/feed"};
+  /* send 2 grouped coding objects (4 records each = 8 records > cap 3) */
+  for (size_t r = 0; r < 8; r++) {
+    uint8_t rec[32];
+    memset(rec, (int)(r + 1U), sizeof(rec));
+    moq_object_t obj = {
+        .track_id = track, .object_id = r, .data = rec, .size = sizeof(rec)};
+    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+  }
+  assert(transport_publish_flush(src_state.tp));
+
+  qlinq_status_t st = QLINQ_STATUS_OK;
+  for (int i = 0; i < 200; i++) {
+    transport_tick(src_state.tp);
+    st = qlinq_bridge_service(bridge, 2);
+    if (st != QLINQ_STATUS_OK)
+      break;
+  }
+  assert(st == QLINQ_STATUS_RESOURCE_LIMIT);
+
+  qlinq_bridge_stats_t bstats = {0};
+  assert(qlinq_bridge_get_stats(bridge, &bstats));
+  assert(bstats.records_received == 3);
+  assert(bstats.records_dropped >= 1);
+
+  qlinq_bridge_close(bridge);
+  transport_destroy(src_state.tp);
+}
+
+typedef struct {
+  transport_t *tp;
+  bool authed;
+  size_t subscribers;
+  size_t keyframe_requests;
+  char last_keyframe_track[64];
+} video_pub_t;
+
+static void on_video_pub(void *user_data, const transport_event_t *ev) {
+  video_pub_t *pub = user_data;
+  if (ev->type == TRANSPORT_EVENT_CONNECTED) {
+    (void)transport_send_auth(pub->tp, ev->conn, (const uint8_t *)"vid-up", 6);
+  } else if (ev->type == TRANSPORT_EVENT_AUTH_COMPLETE && ev->auth.success) {
+    pub->authed = true;
+  } else if (ev->type == TRANSPORT_EVENT_SUBSCRIBE) {
+    pub->subscribers++;
+  } else if (ev->type == TRANSPORT_EVENT_KEYFRAME_REQUEST) {
+    pub->keyframe_requests++;
+    strcpy(pub->last_keyframe_track, ev->track_id.name);
+  }
+}
+
+typedef struct {
+  transport_t *tp;
+  transport_conn_t *conn;
+  bool authed;
+  size_t frames;
+} video_rx_t;
+
+static void on_video_rx(void *user_data, const transport_event_t *ev) {
+  video_rx_t *rx = user_data;
+  if (ev->type == TRANSPORT_EVENT_CONNECTED) {
+    rx->conn = ev->conn;
+    (void)transport_send_auth(rx->tp, ev->conn, (const uint8_t *)"vid-down", 8);
+  } else if (ev->type == TRANSPORT_EVENT_AUTH_COMPLETE && ev->auth.success) {
+    rx->authed = true;
+    moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
+                            .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                            .name = "cam/down"};
+    (void)transport_subscribe_conn(rx->tp, ev->conn, track);
+  } else if (ev->type == TRANSPORT_EVENT_OBJECT) {
+    rx->frames++;
+  }
+}
+
+/* test rateless media finish, keyframe routing to listening publisher, and
+ * atomic two-leg credential reload */
+static void test_rateless_media_keyframe_and_reload(void) {
+  qlinq_bridge_config_t bcfg = {
+      .min_downstream_subscribers = 1,
+      .record_limit = 4,
+      .upstream =
+          {.listen = true,
+           .endpoint = {.bind_addresses = {"127.0.0.1"},
+                        .bind_address_count = 1,
+                        .port = 19880,
+                        .security = {.shared_secret = "vid-up",
+                                     .shared_secret_size = 6,
+                                     .certificate_file = "t/assets/server.crt",
+                                     .private_key_file = "t/assets/server.key",
+                                     .allow_insecure_peer = true}},
+           .stream = {.content_type = QLINQ_CONTENT_VIDEO,
+                      .delivery = QLINQ_DELIVERY_RATELESS,
+                      .name = "cam/up"}},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19881,
+                       .security = {.shared_secret = "vid-down",
+                                    .shared_secret_size = 8,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = {.content_type = QLINQ_CONTENT_VIDEO,
+                     .delivery = QLINQ_DELIVERY_RATELESS,
+                     .name = "cam/down"}}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  /* failed downstream reload must not mutate upstream identity */
+  assert(qlinq_bridge_reload_credentials(
+             bridge, "t/assets/untrusted.crt", "t/assets/untrusted.key",
+             "t/assets/does-not-exist.crt",
+             "t/assets/does-not-exist.key") == QLINQ_STATUS_IO);
+  /* reload both legs atomically to verified.crt */
+  assert(qlinq_bridge_reload_credentials(
+             bridge, "t/assets/verified.crt", "t/assets/verified.key",
+             "t/assets/verified.crt",
+             "t/assets/verified.key") == QLINQ_STATUS_OK);
+  /* fail again and verify verified.crt was retained on upstream */
+  assert(qlinq_bridge_reload_credentials(
+             bridge, "t/assets/untrusted.crt", "t/assets/untrusted.key",
+             "t/assets/does-not-exist.crt",
+             "t/assets/does-not-exist.key") == QLINQ_STATUS_IO);
+
+  video_pub_t pub = {0};
+  transport_config_t pub_cfg = {.bind_hosts = {"127.0.0.1"},
+                                .num_bind_hosts = 1,
+                                .remote_hosts = {"127.0.0.1"},
+                                .num_remote_hosts = 1,
+                                .port = 19880,
+                                .ca_file = "t/assets/verified.crt",
+                                .cert_file = "t/assets/verified.crt",
+                                .key_file = "t/assets/verified.key",
+                                .verify_peer = true,
+                                .callback = on_video_pub,
+                                .user_data = &pub};
+  pub.tp = transport_create(&pub_cfg);
+  assert(pub.tp != NULL);
+
+  video_rx_t rx = {0};
+  transport_config_t rx_cfg = {.bind_hosts = {"127.0.0.1"},
+                               .num_bind_hosts = 1,
+                               .remote_hosts = {"127.0.0.1"},
+                               .num_remote_hosts = 1,
+                               .port = 19881,
+                               .ca_file = "t/assets/verified.crt",
+                               .cert_file = "t/assets/verified.crt",
+                               .key_file = "t/assets/verified.key",
+                               .verify_peer = true,
+                               .callback = on_video_rx,
+                               .user_data = &rx};
+  rx.tp = transport_create(&rx_cfg);
+  assert(rx.tp != NULL);
+
+  for (int i = 0; i < 400 && pub.subscribers == 0; i++) {
+    transport_tick(pub.tp);
+    transport_tick(rx.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    usleep(1000);
+  }
+  assert(pub.subscribers == 1);
+
+  /* unrelated downstream track keyframe request must not forward */
+  moq_track_id_t wrong_track = {.type = MOQ_TRACK_VIDEO, .name = "other/cam"};
+  assert(transport_request_keyframe(rx.tp, wrong_track));
+  for (int i = 0; i < 40; i++) {
+    transport_tick(rx.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    transport_tick(pub.tp);
+  }
+  assert(pub.keyframe_requests == 0);
+
+  /* matching downstream track keyframe request routes to listening publisher */
+  moq_track_id_t right_track = {.type = MOQ_TRACK_VIDEO, .name = "cam/down"};
+  assert(transport_request_keyframe(rx.tp, right_track));
+  for (int i = 0; i < 100 && pub.keyframe_requests == 0; i++) {
+    transport_tick(rx.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    transport_tick(pub.tp);
+    usleep(1000);
+  }
+  assert(pub.keyframe_requests == 1);
+  assert(strcmp(pub.last_keyframe_track, "cam/up") == 0);
+
+  /* send 4 rateless video frames and verify record_limit completes cleanly */
+  moq_track_id_t up_track = {.type = MOQ_TRACK_VIDEO,
+                             .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                             .name = "cam/up"};
+  for (size_t f = 0; f < 4; f++) {
+    uint8_t frame[256];
+    memset(frame, (int)(0x70U + f), sizeof(frame));
+    moq_object_t obj = {.track_id = up_track,
+                        .group_id = f,
+                        .object_id = 0,
+                        .data = frame,
+                        .size = sizeof(frame),
+                        .is_keyframe = f == 0};
+    assert(transport_publish_ex(pub.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+  }
+
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 300; i++) {
+    transport_tick(pub.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    transport_tick(rx.tp);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.completed && rx.frames == 4)
+      break;
+    usleep(1000);
+  }
+  assert(bstats.completed);
+  assert(bstats.track_ends_forwarded == 0);
+  assert(rx.frames == 4);
+
+  transport_destroy(rx.tp);
+  transport_destroy(pub.tp);
+  qlinq_bridge_close(bridge);
+}
+
+/* test partial downstream publication accounting when one peer backpressures */
+static void test_partial_downstream_publication(void) {
+  udp_proxy_t stall_proxy;
+  udp_proxy_open(&stall_proxy, 19886, 19885);
+
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx != NULL);
+
+  qlinq_endpoint_config_t src_cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = 19884,
+      .security = {.shared_secret = "part",
+                   .shared_secret_size = 4,
+                   .certificate_file = "t/assets/server.crt",
+                   .private_key_file = "t/assets/server.key",
+                   .allow_insecure_peer = true}};
+  qlinq_endpoint_t *src = qlinq_listen(ctx, &src_cfg);
+  assert(src != NULL);
+  qlinq_stream_config_t st_cfg = {.content_type = QLINQ_CONTENT_VIDEO,
+                                  .delivery = QLINQ_DELIVERY_DATAGRAM,
+                                  .name = "vid/part"};
+  qlinq_stream_t *pub = qlinq_publish(src, &st_cfg);
+  assert(pub != NULL);
+
+  /* small initial_cwnd_packets so blackholed peer backpressures quickly */
+  qlinq_bridge_config_t bcfg = {
+      .min_downstream_subscribers = 2,
+      .upstream = {.listen = false,
+                   .endpoint = {.bind_addresses = {"127.0.0.1"},
+                                .bind_address_count = 1,
+                                .remote_addresses = {"127.0.0.1"},
+                                .remote_address_count = 1,
+                                .port = 19884,
+                                .security = {.shared_secret = "part",
+                                             .shared_secret_size = 4,
+                                             .allow_insecure_peer = true}},
+                   .stream = st_cfg},
+      .downstream = {
+          .listen = true,
+          .endpoint = {.bind_addresses = {"127.0.0.1"},
+                       .bind_address_count = 1,
+                       .port = 19885,
+                       .initial_cwnd_packets = 4,
+                       .security = {.shared_secret = "part",
+                                    .shared_secret_size = 4,
+                                    .certificate_file = "t/assets/server.crt",
+                                    .private_key_file = "t/assets/server.key",
+                                    .allow_insecure_peer = true}},
+          .stream = st_cfg}};
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  qlinq_endpoint_config_t rx_ok_cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .remote_addresses = {"127.0.0.1"},
+      .remote_address_count = 1,
+      .port = 19885,
+      .security = {.shared_secret = "part",
+                   .shared_secret_size = 4,
+                   .allow_insecure_peer = true}};
+  qlinq_endpoint_config_t rx_stall_cfg = rx_ok_cfg;
+  rx_stall_cfg.port = 19886;
+
+  qlinq_endpoint_t *rx_ok = qlinq_connect(ctx, &rx_ok_cfg);
+  qlinq_endpoint_t *rx_stall = qlinq_connect(ctx, &rx_stall_cfg);
+  assert(rx_ok && rx_stall);
+  qlinq_stream_t *sub_ok = qlinq_subscribe(rx_ok, &st_cfg);
+  qlinq_stream_t *sub_stall = qlinq_subscribe(rx_stall, &st_cfg);
+  assert(sub_ok && sub_stall);
+
+  qlinq_bridge_stats_t bstats = {0};
+  qlinq_stream_stats_t pstats = {0};
+  for (int i = 0; i < 400; i++) {
+    udp_proxy_pump(&stall_proxy);
+    (void)qlinq_service(ctx, 2);
+    udp_proxy_pump(&stall_proxy);
+    drain_other_events(ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    udp_proxy_pump(&stall_proxy);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    assert(qlinq_stream_get_stats(pub, &pstats));
+    if (bstats.downstream_subscribers == 2 && pstats.subscribers == 1)
+      break;
+  }
+  assert(bstats.downstream_subscribers == 2 && pstats.subscribers == 1);
+
+  /* blackhole rx_stall so its 64-frame datagram queue saturates */
+  stall_proxy.drop_every_s2c = 1;
+  for (size_t f = 0; f < 96; f++) {
+    uint8_t frame[900];
+    memset(frame, (int)(0x20U + f), sizeof(frame));
+    qlinq_record_t rec = {
+        .group_id = f, .sequence = 0, .data = frame, .size = sizeof(frame)};
+    (void)qlinq_stream_send(pub, &rec);
+    (void)qlinq_service(ctx, 1);
+    udp_proxy_pump(&stall_proxy);
+    assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
+    udp_proxy_pump(&stall_proxy);
+  }
+
+  for (int i = 0; i < 100; i++) {
+    (void)qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    udp_proxy_pump(&stall_proxy);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    udp_proxy_pump(&stall_proxy);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.records_partial > 0)
+      break;
+  }
+  assert(bstats.records_partial > 0);
+  assert(bstats.records_partial == bstats.downstream.publish_partial);
+
+  close(stall_proxy.fd);
+  qlinq_bridge_close(bridge);
+  qlinq_context_destroy(ctx);
+}
+
 int main(void) {
   test_config_validation();
   test_p2p_to_flexicast_demand_gate();
@@ -802,6 +1931,13 @@ int main(void) {
   test_same_mode_hop(false, 19850);
   test_same_mode_hop(true, 19854);
   test_lossy_track_end_propagation();
+  test_rateless_demand_baseline_and_unsubscribe();
+  test_settled_track_end_across_disconnect();
+  test_fixedrate_wholly_lost_progress();
+  test_assembler_loss_vs_terminal_retirement();
+  test_fifo_overflow_surfaces_loss();
+  test_rateless_media_keyframe_and_reload();
+  test_partial_downstream_publication();
   printf("===QLINQ BRIDGE OK===\n");
   return 0;
 }

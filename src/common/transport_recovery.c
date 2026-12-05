@@ -371,6 +371,7 @@ bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
   transport_event_t event = {.type = TRANSPORT_EVENT_OBJECT_LOST,
                              .conn = conn,
                              .track_id = track,
+                             .loss_terminal = true,
                              .object = {.track_id = track,
                                         .group_id = group_id,
                                         .object_id = object_id}};
@@ -545,6 +546,9 @@ transport_recovery_checkpoint(transport_conn_t *conn,
       return "protocol error: invalid recovery baseline";
     gap->checkpoint_initialized = true;
     gap->last_checkpoint_object_id = checkpoint->final_object_id;
+    gap->baseline_initialized = true;
+    gap->baseline_group_id = checkpoint->group_id;
+    gap->baseline_object_id = checkpoint->final_object_id;
   } else if (!receive_recovery_checkpoint(conn, checkpoint->alias,
                                           checkpoint->group_id,
                                           checkpoint->first_object_id,
@@ -794,9 +798,14 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
                                             asm_slot->object_id);
             continue;
           }
+          bool terminal = !profile.checkpoint_recovery ||
+                          (!profile.reactive_repair &&
+                           (conn->peer_capabilities &
+                            QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0);
           transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT_LOST,
                                   .conn = conn,
                                   .track_id = resolved_track,
+                                  .loss_terminal = terminal,
                                   .object = {.track_id = resolved_track,
                                              .group_id = asm_slot->group_id,
                                              .object_id = asm_slot->object_id}};

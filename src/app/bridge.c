@@ -190,12 +190,14 @@ int app_bridge_run(const app_bridge_options_t *options) {
 
   int64_t shutdown_started = monotonic_ms();
   (void)qlinq_bridge_shutdown(bridge, bridge_stopping ? "signal shutdown"
+                                      : failed        ? "bridge error"
                                                       : "bridge complete");
-  while (!qlinq_bridge_is_drained(bridge)) {
+  while (!failed && !qlinq_bridge_is_drained(bridge)) {
     int64_t now = monotonic_ms();
     if (now < 0 || now - shutdown_started >= (int64_t)options->drain_ms)
       break;
-    (void)qlinq_bridge_service(bridge, 5);
+    if (qlinq_bridge_service(bridge, 5) < 0)
+      break;
   }
 
   int64_t ended_at = monotonic_ms();

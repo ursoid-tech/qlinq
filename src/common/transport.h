@@ -109,6 +109,7 @@ typedef struct {
   transport_conn_t *conn;
   moq_track_id_t track_id; /* valid for subscribe / unsubscribe / object */
   moq_object_t object;     /* valid for object events */
+  bool loss_terminal;      /* valid for TRANSPORT_EVENT_OBJECT_LOST */
   struct {
     const uint8_t *token;
     size_t token_len;

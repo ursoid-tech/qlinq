@@ -590,11 +590,32 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     if (!conn->authenticated ||
         (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0 ||
         qlinq_wire_decode_track_checkpoint(input.base, input.len,
-                                           &checkpoint) != QLINQ_WIRE_OK ||
-        transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
+                                           &checkpoint) != QLINQ_WIRE_OK) {
+      return close_protocol_error(
+          conn, "protocol error: invalid recovery checkpoint");
+    }
+    if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
                                               checkpoint.alias,
-                                              &resolved_track) != 0 ||
-        !transport_get_receive_track_profile(t, &resolved_track)
+                                              &resolved_track) != 0) {
+      /* ignore in-flight checkpoints for a recently unsubscribed alias */
+      bool valid_shape =
+          checkpoint.first_object_id <= checkpoint.final_object_id &&
+          ((checkpoint.flags & QLINQ_WIRE_CHECKPOINT_BASELINE)
+               ? checkpoint.first_object_id == checkpoint.final_object_id
+               : checkpoint.final_object_id - checkpoint.first_object_id <
+                     QLINQ_RECOVERY_WINDOW_OBJECTS);
+      if (valid_shape &&
+          transport_subscriptions_find_retired_by_alias(
+              &conn->receive_subscriptions, checkpoint.alias,
+              &resolved_track) == 0 &&
+          transport_track_profile(&resolved_track).checkpoint_recovery) {
+        t->stats.recovery_checkpoints_received++;
+        return true;
+      }
+      return close_protocol_error(
+          conn, "protocol error: invalid recovery checkpoint");
+    }
+    if (!transport_get_receive_track_profile(t, &resolved_track)
              .checkpoint_recovery) {
       return close_protocol_error(
           conn, "protocol error: invalid recovery checkpoint");
@@ -630,12 +651,19 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     if (!conn->authenticated ||
         !(conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) ||
         qlinq_wire_decode_object_retire(input.base, input.len, &retire) !=
-            QLINQ_WIRE_OK ||
-        transport_subscriptions_find_by_alias(from_sender
+            QLINQ_WIRE_OK)
+      return close_protocol_error(conn, "protocol error: invalid retirement");
+    if (transport_subscriptions_find_by_alias(from_sender
                                                   ? &conn->receive_subscriptions
                                                   : &conn->send_subscriptions,
-                                              retire.alias, &track) != 0)
+                                              retire.alias, &track) != 0) {
+      if (from_sender &&
+          transport_subscriptions_find_retired_by_alias(
+              &conn->receive_subscriptions, retire.alias, &track) == 0 &&
+          transport_track_profile(&track).checkpoint_recovery)
+        return true;
       return close_protocol_error(conn, "protocol error: invalid retirement");
+    }
     transport_track_profile_t profile =
         from_sender ? transport_get_receive_track_profile(t, &track)
                     : transport_get_track_profile(t, &track);
@@ -655,10 +683,22 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     moq_track_id_t resolved_track;
     if (!conn->authenticated ||
         qlinq_wire_decode_track_end(input.base, input.len, &end) !=
-            QLINQ_WIRE_OK ||
-        transport_subscriptions_find_by_alias(
-            &conn->receive_subscriptions, end.alias, &resolved_track) != 0 ||
-        !transport_get_receive_track_profile(t, &resolved_track)
+            QLINQ_WIRE_OK) {
+      return close_protocol_error(conn,
+                                  "protocol error: invalid track completion");
+    }
+    if (transport_subscriptions_find_by_alias(
+            &conn->receive_subscriptions, end.alias, &resolved_track) != 0) {
+      if (transport_subscriptions_find_retired_by_alias(
+              &conn->receive_subscriptions, end.alias, &resolved_track) == 0 &&
+          transport_track_profile(&resolved_track).checkpoint_recovery) {
+        t->stats.track_ends_received++;
+        return true;
+      }
+      return close_protocol_error(conn,
+                                  "protocol error: invalid track completion");
+    }
+    if (!transport_get_receive_track_profile(t, &resolved_track)
              .checkpoint_recovery) {
       return close_protocol_error(conn,
                                   "protocol error: invalid track completion");
@@ -1246,9 +1286,16 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       if (transport_subscriptions_find_by_alias(&tconn->receive_subscriptions,
                                                 evicted_alias,
                                                 &evicted_track) == 0) {
+        transport_track_profile_t evicted_profile =
+            transport_get_receive_track_profile(t, &evicted_track);
+        bool terminal = !evicted_profile.checkpoint_recovery ||
+                        (!evicted_profile.reactive_repair &&
+                         (tconn->peer_capabilities &
+                          QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0);
         transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT_LOST,
                                 .conn = tconn,
                                 .track_id = evicted_track,
+                                .loss_terminal = terminal,
                                 .object = {.track_id = evicted_track,
                                            .group_id = evicted_group,
                                            .object_id = evicted_object}};

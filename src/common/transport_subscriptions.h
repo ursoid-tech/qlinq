@@ -19,6 +19,9 @@ typedef struct {
   uint64_t next_generation;
   uint8_t next_dynamic_alias;
   uint16_t alias_entry[UINT8_MAX + 1U]; /* entry index plus one */
+  bool retired_alias[UINT8_MAX + 1U];
+  uint8_t retired_type[UINT8_MAX + 1U];
+  uint8_t retired_flags[UINT8_MAX + 1U];
   transport_subscription_state_t *states[UINT8_MAX + 1U];
 } transport_subscription_table_t;
 
@@ -37,6 +40,9 @@ transport_subscriptions_count(const transport_subscription_table_t *table);
 int transport_subscriptions_find_by_alias(
     const transport_subscription_table_t *table, uint8_t alias,
     moq_track_id_t *out_track);
+int transport_subscriptions_find_retired_by_alias(
+    const transport_subscription_table_t *table, uint8_t alias,
+    moq_track_id_t *out_track);
 int transport_subscriptions_find_alias(
     const transport_subscription_table_t *table, const moq_track_id_t *track,
     uint8_t *out_alias);
@@ -51,6 +57,8 @@ bool transport_subscriptions_contains(
 bool transport_subscriptions_add(transport_subscription_table_t *table,
                                  moq_track_type_t type, uint8_t flags,
                                  const char *name, uint8_t alias);
+void transport_subscriptions_retire(transport_subscription_table_t *table,
+                                    uint8_t alias);
 void transport_subscriptions_remove(transport_subscription_table_t *table,
                                     moq_track_type_t type, const char *name);
 void transport_subscriptions_clear_stream(transport_subscription_table_t *table,

@@ -40,6 +40,7 @@ typedef struct {
   uint64_t bytes_received;
   uint64_t records_forwarded;
   uint64_t bytes_forwarded;
+  uint64_t records_partial;
   uint64_t records_dropped;
   uint64_t upstream_objects_lost;
   uint64_t downstream_backpressure;
@@ -63,6 +64,8 @@ typedef struct {
 qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config);
 qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms);
 qlinq_status_t qlinq_bridge_flush(qlinq_bridge_t *bridge);
+/* reloads requested leg identities atomically; retains existing identities if
+ * either fails */
 qlinq_status_t qlinq_bridge_reload_credentials(qlinq_bridge_t *bridge,
                                                const char *upstream_cert_file,
                                                const char *upstream_key_file,

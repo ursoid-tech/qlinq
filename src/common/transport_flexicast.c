@@ -1431,8 +1431,12 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
     return true;
   moq_track_id_t track;
   if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
-                                            bind->alias, &track) != 0 ||
-      (track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
+                                            bind->alias, &track) != 0) {
+    return transport_subscriptions_find_retired_by_alias(
+               &conn->receive_subscriptions, bind->alias, &track) == 0 &&
+           (track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0;
+  }
+  if ((track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
     return false;
   transport_flexicast_flow_t *flow = find_flow(t, bind->flow_id);
   if (!flow) {

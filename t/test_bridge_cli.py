@@ -1,6 +1,8 @@
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
+import time
 
 app = "./qlinq-app"
 
@@ -242,5 +244,144 @@ with tempfile.TemporaryDirectory(prefix="qlinq-bridge-cli-") as d:
                 p.kill()
         for f in logs:
             f.close()
+
+    # 4. Reject conflicting ports on repeated bridge peer arguments
+    for flag in ("--upstream-peer", "--downstream-peer"):
+        base_args = [
+            app,
+            "--network-mode", "bridge",
+            "--auth-token", "tok",
+            "--insecure-no-verify",
+            "--cert", "t/assets/server.crt",
+            "--key", "t/assets/server.key",
+        ]
+        if flag == "--upstream-peer":
+            cmd = base_args + [
+                "--upstream-peer", "127.0.0.1:19640",
+                "--upstream-peer", "127.0.0.1:19641",
+                "--downstream-listen", "19642",
+            ]
+        else:
+            cmd = base_args + [
+                "--upstream-listen", "19642",
+                "--downstream-peer", "127.0.0.1:19640",
+                "--downstream-peer", "127.0.0.1:19641",
+            ]
+        res = subprocess.run(cmd, capture_output=True, timeout=5)
+        assert res.returncode != 0
+
+    # 5. Fatal bridge error exits promptly without spinning drain_ms
+    oversize_file = root / "oversize.bin"
+    oversize_file.write_bytes(b"x" * 66000)
+    fatal_srv = subprocess.Popen(
+        [
+            app,
+            "--network-mode", "p2p",
+            "--listen", "19644",
+            "--bind", "127.0.0.1",
+            "--cert", "t/assets/server.crt",
+            "--key", "t/assets/server.key",
+            "--auth-token", "fatal-tok",
+            "--insecure-no-verify",
+            "--mode", "reliable",
+            "--input", str(oversize_file),
+            "--message-size", "66000",
+            "--count", "1",
+            "--wait-subscribers", "1",
+        ],
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        t0 = time.monotonic()
+        bad_br = subprocess.run(
+            [
+                app,
+                "--network-mode", "bridge",
+                "--eager-subscribe",
+                "--upstream-peer", "127.0.0.1:19644",
+                "--upstream-bind", "127.0.0.1",
+                "--upstream-mode", "reliable",
+                "--downstream-listen", "19645",
+                "--downstream-bind", "127.0.0.1",
+                "--downstream-mode", "rateless",
+                "--auth-token", "fatal-tok",
+                "--cert", "t/assets/server.crt",
+                "--key", "t/assets/server.key",
+                "--insecure-no-verify",
+                "--drain-ms", "4000",
+            ],
+            capture_output=True,
+            timeout=6,
+        )
+        elapsed = time.monotonic() - t0
+        assert bad_br.returncode != 0
+        assert elapsed < 2.5, f"bridge spun during fatal drain: {elapsed:.2f}s"
+    finally:
+        fatal_srv.kill()
+        fatal_srv.wait()
+
+    # 6. IPv6 multicast-fanout source selects :: default bind without --bind
+    has_v6 = False
+    try:
+        s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        s6.bind(("::1", 0))
+        s6.close()
+        has_v6 = True
+    except OSError:
+        has_v6 = False
+
+    if has_v6:
+        procs = []
+        logs = []
+        v6_payload = payload[: 16 * 512]
+        v6_in = root / "v6-in.bin"
+        v6_out = root / "v6-out.bin"
+        v6_in.write_bytes(v6_payload)
+        try:
+            v6_src = [
+                app,
+                "--network-mode", "multicast-fanout",
+                "--listen", "19646",
+                "--group", "ff3e::4242:64",
+                "--group-port", "19746",
+                "--group-interface", "::1",
+                "--cert", "t/assets/verified-v6.crt",
+                "--key", "t/assets/verified-v6.key",
+                "--auth-token", "v6-mcast",
+                "--insecure-no-verify",
+                "--mode", "rateless",
+                "--input", str(v6_in),
+                "--message-size", "512",
+                "--count", "16",
+                "--wait-subscribers", "1",
+                "--interval-ms", "2",
+                "--drain-ms", "200",
+                "--one-shot",
+            ]
+            v6_rx = [
+                app,
+                "--network-mode", "multicast-fanout",
+                "--peer", "[::1]:19646",
+                "--group-interface", "::1",
+                "--auth-token", "v6-mcast",
+                "--insecure-no-verify",
+                "--mode", "rateless",
+                "--output", str(v6_out),
+                "--receive-count", "16",
+                "--drain-ms", "150",
+            ]
+            for name, cmd in [("v6-src", v6_src), ("v6-rx", v6_rx)]:
+                fh = (root / f"{name}.log").open("wb")
+                logs.append(fh)
+                procs.append(subprocess.Popen(cmd, stderr=fh))
+            for p in procs:
+                assert p.wait(timeout=12) == 0
+            assert v6_out.read_bytes() == v6_payload
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+            for f in logs:
+                f.close()
 
 print("===BRIDGE CLI OK===")

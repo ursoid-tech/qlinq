@@ -791,6 +791,26 @@ static bool parse_net_mode_leg(const char *value, network_mode_t *out) {
   return false;
 }
 
+static bool parse_peer_list(const char *const *peers, size_t count,
+                            char hosts[][256], uint16_t *out_port) {
+  uint16_t port = 8888;
+  for (size_t i = 0; i < count; i++) {
+    uint16_t p = i == 0 ? 8888 : port;
+    bool has_port = false;
+    if (!cli_parse_endpoint(peers[i], hosts[i], sizeof(hosts[i]), &p,
+                            &has_port) ||
+        p == 0)
+      return false;
+    if (i == 0)
+      port = p;
+    else if (has_port && p != port)
+      return false;
+  }
+  if (out_port)
+    *out_port = port;
+  return true;
+}
+
 static bool validate_bridge_options(options_t *options) {
   if (options->congestion_control == TRANSPORT_CC_CUBACK ||
       (options->eager_subscribe && options->wait_subscribers_set) ||
@@ -804,22 +824,15 @@ static bool validate_bridge_options(options_t *options) {
           (options->num_downstream_peers != 0))
     return false;
 
-  for (size_t i = 0; i < options->num_upstream_peers; i++) {
-    char host[256];
-    uint16_t port = 8888;
-    if (!cli_parse_endpoint(options->upstream_peers[i], host, sizeof(host),
-                            &port, NULL) ||
-        port == 0)
-      return false;
-  }
-  for (size_t i = 0; i < options->num_downstream_peers; i++) {
-    char host[256];
-    uint16_t port = 8888;
-    if (!cli_parse_endpoint(options->downstream_peers[i], host, sizeof(host),
-                            &port, NULL) ||
-        port == 0)
-      return false;
-  }
+  char peer_hosts[QLINQ_MAX_PATHS][256];
+  if (options->num_upstream_peers != 0 &&
+      !parse_peer_list(options->upstream_peers, options->num_upstream_peers,
+                       peer_hosts, NULL))
+    return false;
+  if (options->num_downstream_peers != 0 &&
+      !parse_peer_list(options->downstream_peers, options->num_downstream_peers,
+                       peer_hosts, NULL))
+    return false;
 
   const char *d_group =
       options->downstream_group ? options->downstream_group : options->group;
@@ -1684,7 +1697,11 @@ static int run_app(const options_t *options) {
   config.flexicast_interface = options->group_interface;
   config.multihome = options->multihome;
   const char *default_bind =
-      (num_remotes > 0 && strchr(peer_hosts[0], ':')) ? "::" : "0.0.0.0";
+      ((num_remotes > 0 && strchr(peer_hosts[0], ':')) ||
+       (options->group && strchr(options->group, ':')) ||
+       (options->group_interface && strchr(options->group_interface, ':')))
+          ? "::"
+          : "0.0.0.0";
   size_t effective_stripes = options->stripes ? options->stripes : 1;
   if (options->num_bind_hosts > 0) {
     for (size_t i = 0; i < options->num_bind_hosts; i++)
@@ -1862,22 +1879,21 @@ static int run_bridge_app(const options_t *options) {
   up->listen = options->upstream_listen_port != 0;
   uint16_t up_port = options->upstream_listen_port;
   if (!up->listen) {
-    up_port = 8888;
-    for (size_t i = 0; i < options->num_upstream_peers; i++) {
-      uint16_t p = 8888;
-      if (!cli_parse_endpoint(options->upstream_peers[i], up_hosts[i],
-                              sizeof(up_hosts[i]), &p, NULL))
-        return 1;
-      if (i == 0)
-        up_port = p;
+    if (!parse_peer_list(options->upstream_peers, options->num_upstream_peers,
+                         up_hosts, &up_port))
+      return 1;
+    for (size_t i = 0; i < options->num_upstream_peers; i++)
       up->endpoint.remote_addresses[i] = up_hosts[i];
-    }
     up->endpoint.remote_address_count = options->num_upstream_peers;
     up->endpoint.reconnect_enabled = true;
   }
   up->endpoint.port = up_port;
   const char *up_default_bind =
-      (!up->listen && strchr(up_hosts[0], ':')) ? "::" : "0.0.0.0";
+      ((!up->listen && strchr(up_hosts[0], ':')) ||
+       (options->upstream_group_interface &&
+        strchr(options->upstream_group_interface, ':')))
+          ? "::"
+          : "0.0.0.0";
   populate_bridge_leg_binds(&up->endpoint, options->upstream_binds,
                             options->num_upstream_binds, options,
                             up_default_bind);
@@ -1916,23 +1932,20 @@ static int run_bridge_app(const options_t *options) {
   down->listen = options->downstream_listen_port != 0;
   uint16_t down_port = options->downstream_listen_port;
   if (!down->listen) {
-    down_port = 8888;
-    for (size_t i = 0; i < options->num_downstream_peers; i++) {
-      uint16_t p = 8888;
-      if (!cli_parse_endpoint(options->downstream_peers[i], down_hosts[i],
-                              sizeof(down_hosts[i]), &p, NULL))
-        return 1;
-      if (i == 0)
-        down_port = p;
+    if (!parse_peer_list(options->downstream_peers,
+                         options->num_downstream_peers, down_hosts, &down_port))
+      return 1;
+    for (size_t i = 0; i < options->num_downstream_peers; i++)
       down->endpoint.remote_addresses[i] = down_hosts[i];
-    }
     down->endpoint.remote_address_count = options->num_downstream_peers;
     down->endpoint.reconnect_enabled = true;
   }
   down->endpoint.port = down_port;
   const char *down_default_bind =
       ((!down->listen && strchr(down_hosts[0], ':')) ||
-       (options->downstream_group && strchr(options->downstream_group, ':')))
+       (options->downstream_group && strchr(options->downstream_group, ':')) ||
+       (options->downstream_group_interface &&
+        strchr(options->downstream_group_interface, ':')))
           ? "::"
           : "0.0.0.0";
   populate_bridge_leg_binds(&down->endpoint, options->downstream_binds,
