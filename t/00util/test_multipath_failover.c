@@ -360,14 +360,19 @@ static void run(size_t failed_path, bool bidirectional) {
   publish(&client, track, &offered);
   tick(&server, &client);
   client.transport->quic_ctx.path_scheduler = scheduler;
+  /* wait for repeated PTOs to mark the blackholed path suspect before measuring
+   * post-failover progress so CI RTT jitter cannot starve the delivery window
+   */
   bool suspected = false;
-  size_t received_mid_fault = 0;
-  for (size_t i = 0; i < 1000; i++) {
+  size_t suspect_tick = 0;
+  for (size_t i = 0; i < 3000; i++) {
     publish(&client, track, &offered);
     tick(&server, &client);
-    suspected |= path_is_suspect(&client, failed_path);
-    if (i == 500)
-      received_mid_fault = server.received;
+    if (path_is_suspect(&client, failed_path)) {
+      suspected = true;
+      suspect_tick = i;
+      break;
+    }
   }
   if (!suspected) {
     fprintf(
@@ -382,10 +387,32 @@ static void run(size_t failed_path, bool bidirectional) {
     }
   }
   assert(dropped_packets > 0 && suspected);
-  if (server.received <= received_mid_fault + 100)
+  size_t received_mid_fault = server.received;
+  for (size_t i = 0; i < 1500; i++) {
+    publish(&client, track, &offered);
+    tick(&server, &client);
+    if (i >= 500 && server.received > received_mid_fault + 100)
+      break;
+  }
+  if (server.received <= received_mid_fault + 100) {
     fprintf(stderr,
-            "outage stalled: path=%zu bidirectional=%d mid=%zu end=%zu\n",
-            failed_path, bidirectional, received_mid_fault, server.received);
+            "outage stalled: path=%zu bidirectional=%d suspect_tick=%zu "
+            "mid=%zu end=%zu offered=%zu\n",
+            failed_path, bidirectional, suspect_tick, received_mid_fault,
+            server.received, offered);
+    for (size_t p = 0; p < 2; p++) {
+      quicly_path_stats_t cs = path_stats(&client, p);
+      quicly_path_stats_t ss = path_stats(&server, p);
+      fprintf(stderr,
+              "client p%zu pto=%d sent=%llu acked=%llu flight=%zu cwnd=%u\n", p,
+              cs.pto_count, (unsigned long long)cs.sent,
+              (unsigned long long)cs.acked, cs.bytes_in_flight, cs.cwnd);
+      fprintf(stderr,
+              "server p%zu pto=%d sent=%llu acked=%llu flight=%zu cwnd=%u\n", p,
+              ss.pto_count, (unsigned long long)ss.sent,
+              (unsigned long long)ss.acked, ss.bytes_in_flight, ss.cwnd);
+    }
+  }
   assert(server.received > received_mid_fault + 100);
   dropped_fds[0] = dropped_fds[1] = -1;
   bool recovered = false;

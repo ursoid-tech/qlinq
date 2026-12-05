@@ -2128,11 +2128,14 @@ static void test_disconnect_flush_and_backpressure_wait(void) {
   for (int i = 0; i < 4; i++)
     assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
 
+  /* verify backpressure sleeps in poll instead of busy-spinning; allow a few
+   * extra calls for legitimate QUIC PTO / delayed-ACK wakeups while downstream
+   * rx is withheld */
   int64_t t0 = transport_get_time_ms();
-  for (int i = 0; i < 3; i++)
+  for (int i = 0; i < 10 && transport_get_time_ms() - t0 < 40; i++)
     assert(qlinq_bridge_service(bridge, 20) == QLINQ_STATUS_OK);
   int64_t waited = transport_get_time_ms() - t0;
-  assert(waited >= 25);
+  assert(waited >= 40);
 
   qlinq_context_destroy(ctx);
   qlinq_bridge_close(bridge);
