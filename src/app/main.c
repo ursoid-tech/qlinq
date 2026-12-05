@@ -517,7 +517,7 @@ static uint64_t earliest_app_observed_id(const app_t *app,
       for (size_t i = transport_next_assembler(conn, 0);
            i < app->transport->limits.max_assemblers_per_connection;
            i = transport_next_assembler(conn, i + 1U)) {
-        const frame_assembler_t *a = &conn->assemblers[i];
+        const frame_assembler_t *a = &conn->receive->assemblers[i];
         if (a->total_symbols != 0 && a->track_id == sub->alias &&
             a->group_id == app->reorder_group_id &&
             a->object_id >= app->reorder_next_object_id && a->object_id < best)
@@ -652,7 +652,7 @@ static void init_app_fixedrate_group(app_t *app, transport_conn_t *conn,
     for (size_t i = transport_next_assembler(conn, 0);
          i < app->transport->limits.max_assemblers_per_connection;
          i = transport_next_assembler(conn, i + 1U)) {
-      const frame_assembler_t *a = &conn->assemblers[i];
+      const frame_assembler_t *a = &conn->receive->assemblers[i];
       if (a->total_symbols != 0 && a->track_id == sub->alias &&
           a->group_id == group_id && a->object_id < floor_id &&
           object_id - a->object_id < APP_REORDER_OBJECTS)

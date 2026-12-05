@@ -657,7 +657,7 @@ static uint64_t earliest_observed_reorder_id(const qlinq_bridge_t *bridge,
       for (size_t i = transport_next_assembler(conn, 0);
            i < bridge->upstream->limits.max_assemblers_per_connection;
            i = transport_next_assembler(conn, i + 1U)) {
-        const frame_assembler_t *a = &conn->assemblers[i];
+        const frame_assembler_t *a = &conn->receive->assemblers[i];
         if (a->total_symbols != 0 && a->track_id == sub->alias &&
             a->group_id == bridge->reorder_group_id &&
             a->object_id >= bridge->reorder_next_object_id &&
@@ -767,7 +767,7 @@ static void init_fixedrate_reorder_group(qlinq_bridge_t *bridge,
     for (size_t i = transport_next_assembler(conn, 0);
          i < bridge->upstream->limits.max_assemblers_per_connection;
          i = transport_next_assembler(conn, i + 1U)) {
-      const frame_assembler_t *a = &conn->assemblers[i];
+      const frame_assembler_t *a = &conn->receive->assemblers[i];
       if (a->total_symbols != 0 && a->track_id == sub->alias &&
           a->group_id == group_id && a->object_id < floor_id &&
           object_id - a->object_id < BRIDGE_REORDER_OBJECTS)
@@ -1444,7 +1444,7 @@ static bool upstream_recovery_settled(const qlinq_bridge_t *bridge) {
     for (size_t a = transport_next_assembler(conn, 0);
          a < bridge->upstream->limits.max_assemblers_per_connection;
          a = transport_next_assembler(conn, a + 1U)) {
-      const frame_assembler_t *slot = &conn->assemblers[a];
+      const frame_assembler_t *slot = &conn->receive->assemblers[a];
       if (slot->total_symbols != 0 && slot->track_id == sub->alias &&
           slot->group_id == bridge->upstream_end_group_id &&
           slot->object_id <= bridge->upstream_end_object_id)
