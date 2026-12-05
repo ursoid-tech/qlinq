@@ -1,0 +1,82 @@
+#ifndef QLINQ_BRIDGE_H
+#define QLINQ_BRIDGE_H
+
+#include "qlinq.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct qlinq_bridge qlinq_bridge_t;
+
+typedef struct {
+  /* true: listen for peers; false: connect to remote peer(s) */
+  bool listen;
+  qlinq_endpoint_config_t endpoint;
+  qlinq_stream_config_t stream;
+} qlinq_bridge_leg_config_t;
+
+typedef struct {
+  qlinq_bridge_leg_config_t upstream;
+  qlinq_bridge_leg_config_t downstream;
+  /* subscribe upstream once downstream subscribers reach threshold (0: 1) */
+  size_t min_downstream_subscribers;
+  bool eager_subscribe;
+  /* reorder upstream FEC DATA coding objects before unpacking records */
+  bool ordered_fec_data;
+  /* finish downstream after upstream track end and recovery drain */
+  bool propagate_track_end;
+  /* optional forwarding cap; 0 means unlimited */
+  uint64_t record_limit;
+  /* bounded forwarding FIFO; 0 selects 4096 records and 64 MiB */
+  size_t max_queued_records;
+  size_t max_queued_bytes;
+  qlinq_log_callback_t log_callback;
+  void *log_user_data;
+} qlinq_bridge_config_t;
+
+typedef struct {
+  uint64_t records_received;
+  uint64_t bytes_received;
+  uint64_t records_forwarded;
+  uint64_t bytes_forwarded;
+  uint64_t records_dropped;
+  uint64_t upstream_objects_lost;
+  uint64_t downstream_backpressure;
+  uint64_t upstream_subscriptions;
+  uint64_t upstream_unsubscriptions;
+  uint64_t track_ends_received;
+  uint64_t track_ends_forwarded;
+  size_t queued_records;
+  size_t queued_bytes;
+  size_t peak_queued_records;
+  size_t peak_queued_bytes;
+  size_t upstream_connections;
+  size_t downstream_connections;
+  size_t downstream_subscribers;
+  bool upstream_subscribed;
+  bool completed;
+  qlinq_endpoint_stats_t upstream;
+  qlinq_endpoint_stats_t downstream;
+} qlinq_bridge_stats_t;
+
+qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config);
+qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms);
+qlinq_status_t qlinq_bridge_flush(qlinq_bridge_t *bridge);
+qlinq_status_t qlinq_bridge_reload_credentials(qlinq_bridge_t *bridge,
+                                               const char *upstream_cert_file,
+                                               const char *upstream_key_file,
+                                               const char *downstream_cert_file,
+                                               const char *downstream_key_file);
+qlinq_status_t qlinq_bridge_shutdown(qlinq_bridge_t *bridge,
+                                     const char *reason);
+bool qlinq_bridge_is_drained(const qlinq_bridge_t *bridge);
+bool qlinq_bridge_get_stats(qlinq_bridge_t *bridge,
+                            qlinq_bridge_stats_t *stats);
+void qlinq_bridge_close(qlinq_bridge_t *bridge);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

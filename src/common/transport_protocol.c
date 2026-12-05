@@ -669,6 +669,13 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
       return close_protocol_error(conn, reason);
     }
     t->stats.track_ends_received++;
+    transport_event_t ev = {.type = TRANSPORT_EVENT_TRACK_END,
+                            .conn = conn,
+                            .track_id = resolved_track,
+                            .object = {.track_id = resolved_track,
+                                       .group_id = end.group_id,
+                                       .object_id = end.final_object_id}};
+    transport_emit_event(t, &ev);
     return true;
   }
   case QLINQ_WIRE_SUBSCRIBE:

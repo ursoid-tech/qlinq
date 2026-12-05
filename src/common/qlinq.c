@@ -619,6 +619,8 @@ static void on_transport_event(void *user_data,
     (void)queue_event(endpoint->context, &event, NULL, 0, NULL);
     break;
   }
+  case TRANSPORT_EVENT_TRACK_END:
+    break;
   }
 }
 

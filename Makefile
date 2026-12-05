@@ -144,11 +144,11 @@ ENGINE_OBJS = src/common/transport_flexicast.o \
 
 
 POLL_HOST_OBJS = src/common/transport_flexicast_host.o src/common/transport_poll_host.o src/common/transport_udp.o $(IFMON_OBJS)
-TRANSPORT_OBJS = src/common/qlinq.o $(ENGINE_OBJS) $(POLL_HOST_OBJS)
+TRANSPORT_OBJS = src/common/qlinq.o src/common/qlinq_bridge.o $(ENGINE_OBJS) $(POLL_HOST_OBJS)
 
 COMMON_OBJS = $(TRANSPORT_OBJS)
 
-APP_OBJS = src/app/main.o src/app/xfer.o src/app/xfer_file.o
+APP_OBJS = src/app/bridge.o src/app/main.o src/app/xfer.o src/app/xfer_file.o
 
 FEC_OBJS = src/common/fec.o \
            deps/nanors/rs.o \
@@ -371,6 +371,7 @@ $(filter-out $(QUICLY_INTEGRATION_TEST) t/00util/test_multipath_failover t/00uti
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 API_TESTS = t/00util/test_qlinq_policy \
+	t/00util/test_qlinq_bridge \
 	t/00util/test_qlinq_event_overflow \
 	t/00util/test_qlinq_compat \
 	t/00util/test_qlinq_reconnect \
@@ -488,6 +489,7 @@ CHECK_BINARIES = t/00util/test_flexicast_transport $(TLS_BARRIER_TEST) t/00util/
 	t/00util/test_path_probe \
 	t/00util/test_crypto_backend \
 	t/00util/test_qlinq_policy \
+	t/00util/test_qlinq_bridge \
 	t/00util/test_egress_errors t/00util/test_transport_bind t/00util/test_transport_poll t/00util/test_transport_ifmon \
 	t/00util/test_interleaved_receive t/00util/test_publication_limits \
 	t/00util/test_directional_subscriptions \

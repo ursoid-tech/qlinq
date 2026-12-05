@@ -35,6 +35,7 @@ t/assets/
 /t/00util/test_publication_deadlines
 /t/00util/test_publication_limits
 /t/00util/test_qlinq_api
+/t/00util/test_qlinq_bridge
 /t/00util/test_qlinq_compat
 /t/00util/test_qlinq_delivery
 /t/00util/test_qlinq_event_overflow
