@@ -13,21 +13,55 @@
 #include <time.h>
 #include <unistd.h>
 
-static volatile sig_atomic_t bridge_stopping = 0;
-static volatile sig_atomic_t bridge_reload_requested = 0;
+static volatile sig_atomic_t app_stopping_flag = 0;
+static volatile sig_atomic_t app_reload_flag = 0;
 
-static void handle_bridge_signal(int sig) {
+static void handle_app_signal(int sig) {
 #ifdef SIGHUP
   if (sig == SIGHUP) {
-    bridge_reload_requested = 1;
+    app_reload_flag = 1;
     return;
   }
 #endif
   (void)sig;
-  bridge_stopping = 1;
+  app_stopping_flag = 1;
 }
 
-static int64_t monotonic_ms(void) {
+void app_signals_install(app_signals_t *saved) {
+  app_stopping_flag = 0;
+  app_reload_flag = 0;
+  struct sigaction act = {0};
+  act.sa_handler = handle_app_signal;
+  sigemptyset(&act.sa_mask);
+  (void)sigaction(SIGINT, &act, saved ? &saved->prev_int : NULL);
+  (void)sigaction(SIGTERM, &act, saved ? &saved->prev_term : NULL);
+#ifdef SIGHUP
+  (void)sigaction(SIGHUP, &act, saved ? &saved->prev_hup : NULL);
+#endif
+}
+
+void app_signals_restore(const app_signals_t *saved) {
+  if (!saved)
+    return;
+  (void)sigaction(SIGINT, &saved->prev_int, NULL);
+  (void)sigaction(SIGTERM, &saved->prev_term, NULL);
+#ifdef SIGHUP
+  (void)sigaction(SIGHUP, &saved->prev_hup, NULL);
+#endif
+}
+
+bool app_signal_stopping(void) {
+  return app_stopping_flag != 0;
+}
+
+bool app_signal_consume_reload(void) {
+  if (!app_reload_flag)
+    return false;
+  app_reload_flag = 0;
+  return true;
+}
+
+int64_t app_monotonic_ms(void) {
   struct timespec ts;
   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
     return -1;
@@ -122,27 +156,17 @@ int app_bridge_run(const app_bridge_options_t *options) {
     return 1;
   }
 
-  bridge_stopping = 0;
-  bridge_reload_requested = 0;
-  struct sigaction act = {0}, prev_int, prev_term;
-  act.sa_handler = handle_bridge_signal;
-  sigemptyset(&act.sa_mask);
-  (void)sigaction(SIGINT, &act, &prev_int);
-  (void)sigaction(SIGTERM, &act, &prev_term);
-#ifdef SIGHUP
-  struct sigaction prev_hup;
-  (void)sigaction(SIGHUP, &act, &prev_hup);
-#endif
+  app_signals_t saved_signals;
+  app_signals_install(&saved_signals);
 
-  int64_t started_at = monotonic_ms();
+  int64_t started_at = app_monotonic_ms();
   int64_t next_stats_at = started_at + options->stats_ms;
   int64_t completed_at = 0;
   bool failed = false;
 
-  while (!bridge_stopping && !failed) {
+  while (!app_signal_stopping() && !failed) {
 #ifdef SIGHUP
-    if (bridge_reload_requested) {
-      bridge_reload_requested = 0;
+    if (app_signal_consume_reload()) {
       if (!options->upstream_cert_file && !options->downstream_cert_file) {
         fprintf(stderr, "qlinq-app: TLS credential reload skipped; no identity "
                         "configured\n");
@@ -168,7 +192,7 @@ int app_bridge_run(const app_bridge_options_t *options) {
       break;
     }
 
-    int64_t now = monotonic_ms();
+    int64_t now = app_monotonic_ms();
     if (now < 0) {
       failed = true;
       break;
@@ -190,28 +214,24 @@ int app_bridge_run(const app_bridge_options_t *options) {
     }
   }
 
-  int64_t shutdown_started = monotonic_ms();
-  (void)qlinq_bridge_shutdown(bridge, bridge_stopping ? "signal shutdown"
-                                      : failed        ? "bridge error"
-                                                      : "bridge complete");
+  int64_t shutdown_started = app_monotonic_ms();
+  (void)qlinq_bridge_shutdown(bridge, app_signal_stopping() ? "signal shutdown"
+                                      : failed ? "bridge error"
+                                               : "bridge complete");
   while (!failed && !qlinq_bridge_is_drained(bridge)) {
-    int64_t now = monotonic_ms();
+    int64_t now = app_monotonic_ms();
     if (now < 0 || now - shutdown_started >= (int64_t)options->drain_ms)
       break;
     if (qlinq_bridge_service(bridge, 5) < 0)
       break;
   }
 
-  int64_t ended_at = monotonic_ms();
+  int64_t ended_at = app_monotonic_ms();
   emit_bridge_stats(bridge, options, stats_output,
                     ended_at >= started_at ? ended_at - started_at : 0, true);
   qlinq_bridge_close(bridge);
 
-  (void)sigaction(SIGINT, &prev_int, NULL);
-  (void)sigaction(SIGTERM, &prev_term, NULL);
-#ifdef SIGHUP
-  (void)sigaction(SIGHUP, &prev_hup, NULL);
-#endif
+  app_signals_restore(&saved_signals);
 
   if (stats_output && fclose(stats_output) != 0)
     failed = true;
