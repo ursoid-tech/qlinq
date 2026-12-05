@@ -170,11 +170,19 @@ the scope ID.
   describe scheduling decisions, including plans subsequently backpressured.
 - Incoming FEC assemblers share a 64 MiB transport-wide memory budget and retain
   recently released symbol arrays in a bounded pool to avoid per-object heap
-  churn. Each connection starts with a small receive window, with an eight-object
-  floor when the configured cap permits it, and grows according to observed receive
-  rate and RTT up to its configured cap (1,024 objects by default). Growth must
-  fit both the old buffers and their replacements within that budget until
-  copying completes.
+  churn. Reassembly metadata and the completed-object duplicate history are
+  allocated together, at their full fixed capacity, when the first validated
+  data datagram arrives for a live subscription. Idle, send-only, reliable-only,
+  and telemetry-only connections do not allocate this state. Allocation failure
+  drops the datagram and records a resource-limit error without advancing object
+  recovery or completion state, allowing later symbols or repairs to retry.
+  Metadata stays allocated until disconnect, including across unsubscribe, so
+  the existing duplicate-history capacity and subscription generations retain
+  their behavior. Each connection starts with a small receive window, with an
+  eight-object floor when the configured cap permits it, and grows according to
+  observed receive rate and RTT up to its configured cap (1,024 objects by
+  default). Growing symbol buffers must fit both the old buffers and their
+  replacements within that budget until copying completes.
   Rejected growth preserves partial data; reusing existing capacity requires
   no additional allocation allowance.
 - NACK handling sends at most 64 requested symbols per repair and accepts at

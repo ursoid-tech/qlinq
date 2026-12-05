@@ -367,7 +367,7 @@ t/00util/test_quicly_integration: t/00util/test_quicly_integration.o $(COMMON_OB
 	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=quicly_send,--wrap=quicly_receive,--wrap=quicly_close
 endif
 
-$(filter-out $(QUICLY_INTEGRATION_TEST) t/00util/test_multipath_failover t/00util/test_multipath_feedback t/00util/test_publication_limits,$(TRANSPORT_TESTS)): %: %.o $(COMMON_OBJS)
+$(filter-out $(QUICLY_INTEGRATION_TEST) t/00util/test_multipath_failover t/00util/test_multipath_feedback t/00util/test_publication_limits t/00util/test_interleaved_receive,$(TRANSPORT_TESTS)): %: %.o $(COMMON_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 API_TESTS = t/00util/test_qlinq_policy \
@@ -526,6 +526,15 @@ t/00util/transport_quicly_feedback.o: src/common/transport_quicly.c Makefile .bu
 		-Dquicly_send_on_path=test_quicly_send_on_path -c $< -o $@
 
 t/00util/test_multipath_feedback: t/00util/test_multipath_feedback.o t/00util/transport_quicly_feedback.o $(filter-out src/common/transport_quicly.o,$(COMMON_OBJS))
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+# Redirect only the lazy receive-state allocation for portable failure/retry
+# coverage while retaining the production protocol object in the library.
+t/00util/transport_protocol_receive_alloc.o: src/common/transport_protocol.c Makefile .build-config
+	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) \
+		-Dcalloc=test_receive_calloc -c $< -o $@
+
+t/00util/test_interleaved_receive: t/00util/test_interleaved_receive.o t/00util/transport_protocol_receive_alloc.o $(filter-out src/common/transport_protocol.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check: all $(CHECK_BINARIES) gencerts check-reports

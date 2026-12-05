@@ -484,17 +484,18 @@ static int test_path_pacing_inputs(void) {
           resolved.max_assemblers_per_connection == 64,
       "application can set a lower receive-object cap");
   transport_t receiver = {.limits = resolved};
+  transport_receive_state_t receive = {.assembler_rx_rate = 100000000};
   transport_conn_t receiver_conn = {.transport = &receiver,
-                                    .assembler_rx_rate = 100000000};
+                                    .receive = &receive};
   CHECK(transport_assembler_window(&receiver_conn, 8, 1000) == 64,
         "derived BDP receive window is clamped by configured cap");
   receiver.limits.max_assemblers_per_connection = 1024;
-  receiver_conn.assembler_limit = 0;
+  receive.assembler_limit = 0;
   CHECK(transport_assembler_window(&receiver_conn, 8, 1000) == 633,
         "derived receive window keeps two BDPs plus reorder floor");
 
-  receiver_conn.assembler_limit = 0;
-  receiver_conn.assembler_rx_rate = UINT64_MAX;
+  receive.assembler_limit = 0;
+  receive.assembler_rx_rate = UINT64_MAX;
   CHECK(
       transport_assembler_window(&receiver_conn, 1, 1) == 1024,
       "saturated receive BDP clamps to cap without wrapping the reorder floor");

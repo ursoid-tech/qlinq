@@ -5,6 +5,7 @@ static void run_mode(uint8_t flags) {
   transport_fixture_t fixture;
   transport_limits_t limits = {.max_subscriptions_per_connection = 2};
   fixture_create(&fixture, 19932, &limits, &limits);
+  assert(!fixture.server.conn->receive && !fixture.client.conn->receive);
   moq_track_id_t tracks[2] = {
       {.type = MOQ_TRACK_DATA, .flags = flags, .name = "alpha"},
       {.type = MOQ_TRACK_DATA, .flags = flags, .name = "beta"}};
@@ -13,6 +14,7 @@ static void run_mode(uint8_t flags) {
   fixture_subscribe(&fixture, &fixture.client, tracks[1]);
   fixture_subscribe(&fixture, &fixture.server, tracks[1]);
   fixture_subscribe(&fixture, &fixture.server, tracks[0]);
+  assert(!fixture.server.conn->receive && !fixture.client.conn->receive);
   for (size_t round = 0; round < 3; round++) {
     for (size_t side = 0; side < 2; side++) {
       fixture_endpoint_t *source = side ? &fixture.client : &fixture.server;
@@ -25,7 +27,14 @@ static void run_mode(uint8_t flags) {
                                .object_id = round};
         size_t expected = receiver->objects + 1;
         assert(transport_publish(source->transport, &object));
+        /* Sending alone needs no receive table. */
+        if (round == 0 && side == 0 && track == 0)
+          assert(!source->conn->receive);
         fixture_receive(&fixture, receiver, expected);
+        if (flags & MOQ_TRACK_FLAG_RELIABLE)
+          assert(!source->conn->receive && !receiver->conn->receive);
+        else
+          assert(receiver->conn->receive);
         assert(strcmp(receiver->last_track.name, tracks[track].name) == 0);
         assert(receiver->last_track.flags == flags);
         size_t prefix =

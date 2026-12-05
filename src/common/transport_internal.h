@@ -110,6 +110,28 @@ typedef struct {
   bool state_overridden;
 } transport_conn_path_t;
 
+/* Full fixed-capacity receive metadata, allocated on the first accepted data
+ * datagram and retained until disconnect to preserve duplicate history. */
+typedef struct {
+  frame_assembler_t assemblers[TRANSPORT_HARD_MAX_ASSEMBLERS];
+  size_t assembler_index;
+  size_t assembler_limit;
+  size_t assembler_count;
+  uint64_t assembler_rx_rate;
+  uint64_t assembler_rx_window_started_ms;
+  size_t assembler_rx_window_bytes;
+  uint64_t active_assemblers[(TRANSPORT_HARD_MAX_ASSEMBLERS + 63U) / 64U];
+  uint16_t assembler_buckets[QLINQ_ASSEMBLER_BUCKETS];
+  struct {
+    uint64_t generation, group_id, object_id;
+    uint8_t alias;
+    bool active;
+    uint16_t hash_next;
+  } completed_objects[QLINQ_COMPLETED_OBJECTS];
+  size_t completed_cursor;
+  uint16_t completed_buckets[QLINQ_ASSEMBLER_BUCKETS];
+} transport_receive_state_t;
+
 struct transport_t {
   transport_drive_host_t drive_host;
   bool host_callback_active, turn_active;
@@ -251,23 +273,7 @@ struct transport_conn_t {
   uint64_t telemetry_reply_at_ns[TRANSPORT_MAX_QUIC_PATHS];
 
   quicly_stream_t *stream;
-  frame_assembler_t assemblers[TRANSPORT_HARD_MAX_ASSEMBLERS];
-  size_t assembler_index;
-  size_t assembler_limit;
-  size_t assembler_count;
-  uint64_t assembler_rx_rate;
-  uint64_t assembler_rx_window_started_ms;
-  size_t assembler_rx_window_bytes;
-  uint64_t active_assemblers[(TRANSPORT_HARD_MAX_ASSEMBLERS + 63U) / 64U];
-  uint16_t assembler_buckets[QLINQ_ASSEMBLER_BUCKETS];
-  struct {
-    uint64_t generation, group_id, object_id;
-    uint8_t alias;
-    bool active;
-    uint16_t hash_next;
-  } completed_objects[QLINQ_COMPLETED_OBJECTS];
-  size_t completed_cursor;
-  uint16_t completed_buckets[QLINQ_ASSEMBLER_BUCKETS];
+  transport_receive_state_t *receive;
   transport_conn_path_t paths[TRANSPORT_MAX_PATHS];
   transport_conn_path_t native_paths[TRANSPORT_MAX_SEND_PATHS];
   transport_probe_state_t path_probes[TRANSPORT_MAX_QUIC_PATHS];

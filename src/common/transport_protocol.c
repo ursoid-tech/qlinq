@@ -982,15 +982,17 @@ static quicly_error_t on_stream_open(quicly_stream_open_t *self,
 static bool completed_contains(const transport_conn_t *conn, uint8_t alias,
                                uint64_t generation, uint64_t group_id,
                                uint64_t object_id) {
+  if (!conn->receive)
+    return false;
   size_t bucket = transport_receive_bucket(alias, group_id, object_id);
-  for (uint16_t ref = conn->completed_buckets[bucket]; ref != 0;) {
+  for (uint16_t ref = conn->receive->completed_buckets[bucket]; ref != 0;) {
     size_t i = ref - 1U;
-    ref = conn->completed_objects[i].hash_next;
-    if (conn->completed_objects[i].active &&
-        conn->completed_objects[i].alias == alias &&
-        conn->completed_objects[i].generation == generation &&
-        conn->completed_objects[i].group_id == group_id &&
-        conn->completed_objects[i].object_id == object_id)
+    ref = conn->receive->completed_objects[i].hash_next;
+    if (conn->receive->completed_objects[i].active &&
+        conn->receive->completed_objects[i].alias == alias &&
+        conn->receive->completed_objects[i].generation == generation &&
+        conn->receive->completed_objects[i].group_id == group_id &&
+        conn->receive->completed_objects[i].object_id == object_id)
       return true;
   }
   return false;
@@ -999,28 +1001,28 @@ static bool completed_contains(const transport_conn_t *conn, uint8_t alias,
 static void completed_remember(transport_conn_t *conn, uint8_t alias,
                                uint64_t generation, uint64_t group_id,
                                uint64_t object_id) {
-  size_t completed = conn->completed_cursor;
-  conn->completed_cursor = (completed + 1U) % QLINQ_COMPLETED_OBJECTS;
-  if (conn->completed_objects[completed].active) {
-    size_t bucket =
-        transport_receive_bucket(conn->completed_objects[completed].alias,
-                                 conn->completed_objects[completed].group_id,
-                                 conn->completed_objects[completed].object_id);
-    uint16_t *link = &conn->completed_buckets[bucket];
+  size_t completed = conn->receive->completed_cursor;
+  conn->receive->completed_cursor = (completed + 1U) % QLINQ_COMPLETED_OBJECTS;
+  if (conn->receive->completed_objects[completed].active) {
+    size_t bucket = transport_receive_bucket(
+        conn->receive->completed_objects[completed].alias,
+        conn->receive->completed_objects[completed].group_id,
+        conn->receive->completed_objects[completed].object_id);
+    uint16_t *link = &conn->receive->completed_buckets[bucket];
     while (*link != 0 && *link != completed + 1U)
-      link = &conn->completed_objects[*link - 1U].hash_next;
+      link = &conn->receive->completed_objects[*link - 1U].hash_next;
     if (*link != 0)
-      *link = conn->completed_objects[completed].hash_next;
+      *link = conn->receive->completed_objects[completed].hash_next;
   }
   size_t bucket = transport_receive_bucket(alias, group_id, object_id);
-  conn->completed_objects[completed].hash_next =
-      conn->completed_buckets[bucket];
-  conn->completed_buckets[bucket] = (uint16_t)(completed + 1U);
-  conn->completed_objects[completed].active = true;
-  conn->completed_objects[completed].alias = alias;
-  conn->completed_objects[completed].generation = generation;
-  conn->completed_objects[completed].group_id = group_id;
-  conn->completed_objects[completed].object_id = object_id;
+  conn->receive->completed_objects[completed].hash_next =
+      conn->receive->completed_buckets[bucket];
+  conn->receive->completed_buckets[bucket] = (uint16_t)(completed + 1U);
+  conn->receive->completed_objects[completed].active = true;
+  conn->receive->completed_objects[completed].alias = alias;
+  conn->receive->completed_objects[completed].generation = generation;
+  conn->receive->completed_objects[completed].group_id = group_id;
+  conn->receive->completed_objects[completed].object_id = object_id;
 }
 
 void transport_protocol_receive_datagram(transport_conn_t *tconn,
@@ -1165,6 +1167,16 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
                                         track_id);
   if (!subscription_state)
     return;
+  /* Only validated data for a live subscription needs receive metadata.
+   * Leave recovery and completion state untouched if allocation fails so a
+   * later symbol or repair can retry the object. */
+  if (!tconn->receive) {
+    tconn->receive = calloc(1, sizeof(*tconn->receive));
+    if (!tconn->receive) {
+      t->stats.resource_limit_errors++;
+      return;
+    }
+  }
   uint64_t generation = subscription_state->generation;
   transport_object_gap_state_t *object_state = &subscription_state->object_gap;
   transport_assembler_observe_receive(tconn, symbol_size);
@@ -1200,20 +1212,22 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
      * Equal timestamps retain the rotating cursor's tie-breaking order. */
     size_t assembler_limit =
         transport_assembler_window(tconn, total_symbols, symbol_size);
-    size_t selected = tconn->assembler_index % assembler_limit;
+    size_t selected = tconn->receive->assembler_index % assembler_limit;
     for (size_t offset = 0; offset < assembler_limit; offset++) {
-      size_t index = (tconn->assembler_index + offset) % assembler_limit;
-      if (tconn->assemblers[index].total_symbols == 0) {
+      size_t index =
+          (tconn->receive->assembler_index + offset) % assembler_limit;
+      if (tconn->receive->assemblers[index].total_symbols == 0) {
         selected = index;
         break;
       }
-      if (tconn->assemblers[index].last_activity_time_ms <
-          tconn->assemblers[selected].last_activity_time_ms)
+      if (tconn->receive->assemblers[index].last_activity_time_ms <
+          tconn->receive->assemblers[selected].last_activity_time_ms)
         selected = index;
     }
-    tconn->assembler_index = selected;
-    asm_slot = &tconn->assemblers[tconn->assembler_index];
-    tconn->assembler_index = (tconn->assembler_index + 1) % assembler_limit;
+    tconn->receive->assembler_index = selected;
+    asm_slot = &tconn->receive->assemblers[tconn->receive->assembler_index];
+    tconn->receive->assembler_index =
+        (tconn->receive->assembler_index + 1) % assembler_limit;
 
     transport_unindex_assembler(asm_slot);
     if (asm_slot->total_symbols > 0) {

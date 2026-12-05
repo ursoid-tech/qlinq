@@ -383,8 +383,8 @@ static void check_feedback(transport_fixture_t *f,
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
   /* Clear the incomplete synthetic object without affecting delivery counts. */
   for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
-    if (conn->assemblers[i].total_symbols)
-      transport_release_assembler(t, &conn->assemblers[i]);
+    if (conn->receive->assemblers[i].total_symbols)
+      transport_release_assembler(t, &conn->receive->assemblers[i]);
 }
 
 static void check_striped_local_sockets(const char *client_bind,

@@ -55,26 +55,30 @@ size_t transport_receive_bucket(uint8_t alias, uint64_t group,
 }
 
 size_t transport_next_assembler(const transport_conn_t *conn, size_t first) {
-  if (conn->assembler_count == 0 || first >= TRANSPORT_HARD_MAX_ASSEMBLERS)
+  if (!conn->receive || conn->receive->assembler_count == 0 ||
+      first >= TRANSPORT_HARD_MAX_ASSEMBLERS)
     return TRANSPORT_HARD_MAX_ASSEMBLERS;
   size_t word = first / 64U;
-  uint64_t bits = conn->active_assemblers[word] & (UINT64_MAX << (first % 64U));
+  uint64_t bits =
+      conn->receive->active_assemblers[word] & (UINT64_MAX << (first % 64U));
   for (;;) {
     if (bits != 0)
       return word * 64U + (size_t)__builtin_ctzll(bits);
-    if (++word ==
-        sizeof(conn->active_assemblers) / sizeof(conn->active_assemblers[0]))
+    if (++word == sizeof(conn->receive->active_assemblers) /
+                      sizeof(conn->receive->active_assemblers[0]))
       return TRANSPORT_HARD_MAX_ASSEMBLERS;
-    bits = conn->active_assemblers[word];
+    bits = conn->receive->active_assemblers[word];
   }
 }
 
 frame_assembler_t *transport_find_assembler(transport_conn_t *conn,
                                             uint8_t alias, uint64_t group_id,
                                             uint64_t object_id) {
+  if (!conn->receive)
+    return NULL;
   size_t bucket = transport_receive_bucket(alias, group_id, object_id);
-  for (uint16_t ref = conn->assembler_buckets[bucket]; ref != 0;) {
-    frame_assembler_t *a = &conn->assemblers[ref - 1U];
+  for (uint16_t ref = conn->receive->assembler_buckets[bucket]; ref != 0;) {
+    frame_assembler_t *a = &conn->receive->assemblers[ref - 1U];
     if (a->track_id == alias && a->group_id == group_id &&
         a->object_id == object_id)
       return a;
@@ -89,15 +93,16 @@ void transport_unindex_assembler(frame_assembler_t *a) {
     return;
   size_t bucket =
       transport_receive_bucket(a->track_id, a->group_id, a->object_id);
-  uint16_t ref = (uint16_t)(a - conn->assemblers + 1U);
-  uint16_t *link = &conn->assembler_buckets[bucket];
+  uint16_t ref = (uint16_t)(a - conn->receive->assemblers + 1U);
+  uint16_t *link = &conn->receive->assembler_buckets[bucket];
   while (*link != ref && *link != 0)
-    link = &conn->assemblers[*link - 1U].hash_next;
+    link = &conn->receive->assemblers[*link - 1U].hash_next;
   if (*link == ref) {
     *link = a->hash_next;
-    conn->assembler_count--;
+    conn->receive->assembler_count--;
     size_t slot = ref - 1U;
-    conn->active_assemblers[slot / 64U] &= ~(UINT64_C(1) << (slot % 64U));
+    conn->receive->active_assemblers[slot / 64U] &=
+        ~(UINT64_C(1) << (slot % 64U));
   }
   a->owner = NULL;
   a->hash_next = 0;
@@ -107,11 +112,12 @@ void transport_index_assembler(transport_conn_t *conn, frame_assembler_t *a) {
   size_t bucket =
       transport_receive_bucket(a->track_id, a->group_id, a->object_id);
   a->owner = conn;
-  a->hash_next = conn->assembler_buckets[bucket];
-  conn->assembler_buckets[bucket] = (uint16_t)(a - conn->assemblers + 1U);
-  conn->assembler_count++;
-  size_t slot = (size_t)(a - conn->assemblers);
-  conn->active_assemblers[slot / 64U] |= UINT64_C(1) << (slot % 64U);
+  a->hash_next = conn->receive->assembler_buckets[bucket];
+  conn->receive->assembler_buckets[bucket] =
+      (uint16_t)(a - conn->receive->assemblers + 1U);
+  conn->receive->assembler_count++;
+  size_t slot = (size_t)(a - conn->receive->assemblers);
+  conn->receive->active_assemblers[slot / 64U] |= UINT64_C(1) << (slot % 64U);
 }
 
 /* A receiver observes payload arrival, not the sender's congestion window.
@@ -128,6 +134,8 @@ size_t transport_assembler_window(transport_conn_t *conn,
   size_t cap = t->limits.max_assemblers_per_connection;
   size_t minimum =
       cap < QLINQ_MIN_ASSEMBLER_WINDOW ? cap : QLINQ_MIN_ASSEMBLER_WINDOW;
+  if (!conn->receive)
+    return minimum;
   size_t object_bytes = (size_t)total_symbols * symbol_size;
   uint32_t rtt_ms = 25;
   if (conn->quic) {
@@ -140,9 +148,9 @@ size_t transport_assembler_window(transport_conn_t *conn,
       }
     }
   }
-  uint64_t bdp_bytes = conn->assembler_rx_rate > UINT64_MAX / rtt_ms
+  uint64_t bdp_bytes = conn->receive->assembler_rx_rate > UINT64_MAX / rtt_ms
                            ? UINT64_MAX
-                           : conn->assembler_rx_rate * rtt_ms / 1000U;
+                           : conn->receive->assembler_rx_rate * rtt_ms / 1000U;
   uint64_t target = minimum;
   if (bdp_bytes != 0) {
     uint64_t double_bdp =
@@ -153,41 +161,42 @@ size_t transport_assembler_window(transport_conn_t *conn,
   }
   if (target > cap)
     target = cap;
-  if (conn->assembler_limit < target)
-    conn->assembler_limit = (size_t)target;
-  if (conn->assembler_limit < minimum)
-    conn->assembler_limit = minimum;
-  return conn->assembler_limit;
+  if (conn->receive->assembler_limit < target)
+    conn->receive->assembler_limit = (size_t)target;
+  if (conn->receive->assembler_limit < minimum)
+    conn->receive->assembler_limit = minimum;
+  return conn->receive->assembler_limit;
 }
 
 void transport_assembler_observe_receive(transport_conn_t *conn,
                                          size_t payload_bytes) {
-  if (!conn || payload_bytes == 0)
+  if (!conn || !conn->receive || payload_bytes == 0)
     return;
   uint64_t now_ms = (uint64_t)transport_now_ms(conn->transport);
-  if (conn->assembler_rx_window_started_ms == 0 ||
-      now_ms < conn->assembler_rx_window_started_ms) {
-    conn->assembler_rx_window_started_ms = now_ms;
-    conn->assembler_rx_window_bytes = payload_bytes;
+  if (conn->receive->assembler_rx_window_started_ms == 0 ||
+      now_ms < conn->receive->assembler_rx_window_started_ms) {
+    conn->receive->assembler_rx_window_started_ms = now_ms;
+    conn->receive->assembler_rx_window_bytes = payload_bytes;
     return;
   }
-  if (payload_bytes > SIZE_MAX - conn->assembler_rx_window_bytes)
-    conn->assembler_rx_window_bytes = SIZE_MAX;
+  if (payload_bytes > SIZE_MAX - conn->receive->assembler_rx_window_bytes)
+    conn->receive->assembler_rx_window_bytes = SIZE_MAX;
   else
-    conn->assembler_rx_window_bytes += payload_bytes;
-  uint64_t elapsed = now_ms - conn->assembler_rx_window_started_ms;
+    conn->receive->assembler_rx_window_bytes += payload_bytes;
+  uint64_t elapsed = now_ms - conn->receive->assembler_rx_window_started_ms;
   if (elapsed == 0)
     return;
-  uint64_t rate = conn->assembler_rx_window_bytes > UINT64_MAX / 1000U
-                      ? UINT64_MAX
-                      : conn->assembler_rx_window_bytes * 1000U / elapsed;
-  if (rate > conn->assembler_rx_rate)
-    conn->assembler_rx_rate = rate;
+  uint64_t rate =
+      conn->receive->assembler_rx_window_bytes > UINT64_MAX / 1000U
+          ? UINT64_MAX
+          : conn->receive->assembler_rx_window_bytes * 1000U / elapsed;
+  if (rate > conn->receive->assembler_rx_rate)
+    conn->receive->assembler_rx_rate = rate;
   /* Bound the observation interval so a later sparse packet cannot dilute
    * the startup delivery measurement that sizes this connection's window. */
   if (elapsed >= 25U) {
-    conn->assembler_rx_window_started_ms = now_ms;
-    conn->assembler_rx_window_bytes = 0;
+    conn->receive->assembler_rx_window_started_ms = now_ms;
+    conn->receive->assembler_rx_window_bytes = 0;
   }
 }
 
@@ -252,10 +261,10 @@ static void reclaim_pooled_assemblers(transport_t *t,
             limit - t->assembler_memory_bytes - t->assembler_pool_bytes)
       return;
     transport_conn_t *conn = transport_connection_at(t, c);
-    if (!conn)
+    if (!conn || !conn->receive)
       continue;
     for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++) {
-      frame_assembler_t *slot = &conn->assemblers[i];
+      frame_assembler_t *slot = &conn->receive->assemblers[i];
       if (slot == keep || !slot->pooled)
         continue;
       transport_release_assembler(t, slot);
@@ -1509,8 +1518,11 @@ Fail:
 static void destroy_connection(transport_conn_t *conn) {
   transport_t *t = conn->transport;
   quicly_free(conn->quic);
-  for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
-    transport_release_assembler(t, &conn->assemblers[i]);
+  if (conn->receive) {
+    for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+      transport_release_assembler(t, &conn->receive->assemblers[i]);
+    free(conn->receive);
+  }
   destroy_connection_subscriptions(conn);
   free(conn);
 }
@@ -2366,9 +2378,9 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
   for (size_t i = transport_next_assembler(conn, 0);
        i < t->limits.max_assemblers_per_connection;
        i = transport_next_assembler(conn, i + 1))
-    if (conn->assemblers[i].total_symbols &&
-        conn->assemblers[i].track_id == alias)
-      transport_release_assembler(t, &conn->assemblers[i]);
+    if (conn->receive->assemblers[i].total_symbols &&
+        conn->receive->assemblers[i].track_id == alias)
+      transport_release_assembler(t, &conn->receive->assemblers[i]);
   transport_subscriptions_remove(&conn->receive_subscriptions,
                                  subscribed_track.type, subscribed_track.name);
   return true;
