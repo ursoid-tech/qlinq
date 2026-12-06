@@ -431,6 +431,7 @@ static void test_config_validation(void) {
   assert(qlinq_bridge_open(&bad) == NULL);
 }
 
+#if QUICLY_HAVE_FLEXICAST
 /* test p2p reliable -> flexicast rateless with demand gating and separate PKI
  */
 static void test_p2p_to_flexicast_demand_gate(void) {
@@ -726,6 +727,7 @@ static void test_lossy_track_end_propagation(void) {
   qlinq_bridge_close(bridge);
   transport_destroy(src_state.tp);
 }
+#endif
 
 /* test p2p -> p2p and multicast-fanout -> multicast-fanout hops */
 static void test_same_mode_hop(bool multicast, uint16_t base_port) {
@@ -2072,11 +2074,15 @@ static void test_disconnect_flush_and_backpressure_wait(void) {
 
 int main(void) {
   test_config_validation();
+#if QUICLY_HAVE_FLEXICAST
   test_p2p_to_flexicast_demand_gate();
   test_mesh_chain_and_eager_subscribe();
+#endif
   test_same_mode_hop(false, 19850);
+#if QUICLY_HAVE_FLEXICAST
   test_same_mode_hop(true, 19854);
   test_lossy_track_end_propagation();
+#endif
   test_rateless_demand_baseline_and_unsubscribe();
   test_settled_track_end_across_disconnect();
   test_fixedrate_wholly_lost_progress();

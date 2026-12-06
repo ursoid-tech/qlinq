@@ -157,7 +157,7 @@ else
 FLEXICAST_OBJS =
 FC_STUB_OBJS =
 FLEXICAST_CHECK_BINARIES =
-CHECK_TESTS = $(filter-out t/21flexicast.t t/24bridge.t,$(wildcard t/*.t))
+CHECK_TESTS = $(filter-out t/21flexicast.t,$(wildcard t/*.t))
 endif
 
 ENGINE_OBJS = $(ENGINE_CORE_OBJS) $(FC_STUB_OBJS)
@@ -563,7 +563,7 @@ t/00util/test_interleaved_receive: t/00util/test_interleaved_receive.o t/00util/
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check: all $(CHECK_BINARIES) gencerts check-reports
-	prove -I. -v $(CHECK_TESTS)
+	WITH_FLEXICAST=$(WITH_FLEXICAST) prove -I. -v $(CHECK_TESTS)
 
 clean:
 	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp libqlinq_unicast.a libqlinq_unicast.a.tmp libqlinq_flexicast.a libqlinq_flexicast.a.tmp .build-config .build-config.tmp tmp/fusion-config
