@@ -33,6 +33,10 @@ void qlinq_fc_register_ops(const qlinq_fc_ops_t *ops) {
   g_fc_ops = ops;
 }
 const qlinq_fc_ops_t *qlinq_fc_get_ops(void) {
+#if QUICLY_HAVE_FLEXICAST
+  if (!g_fc_ops)
+    qlinq_fc_init_ops();
+#endif
   return g_fc_ops;
 }
 void qlinq_fc_register_poll_io(const transport_flexicast_io_t *io) {

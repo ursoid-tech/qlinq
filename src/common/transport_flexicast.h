@@ -302,6 +302,8 @@ typedef struct {
   void (*collect_stats)(transport_t *t, transport_stats_t *stats);
 } qlinq_fc_ops_t;
 
+void qlinq_fc_init_ops(void);
+void qlinq_fc_init_poll_io(void);
 void qlinq_fc_register_ops(const qlinq_fc_ops_t *ops);
 const qlinq_fc_ops_t *qlinq_fc_get_ops(void);
 void qlinq_fc_register_poll_io(const transport_flexicast_io_t *io);

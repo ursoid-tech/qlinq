@@ -342,11 +342,13 @@ int main(void) {
       run_delivery(QLINQ_DELIVERY_DATAGRAM, QLINQ_CONTENT_DATA, false,
                    QLINQ_CC_BBR))
     return 1;
+#if QUICLY_HAVE_FLEXICAST
   for (size_t m = 0; m < 3; m++)
     for (size_t callback = 0; callback < 2; callback++)
       if (run_delivery_mode(modes[m], QLINQ_CONTENT_DATA, callback != 0,
                             QLINQ_CC_DEFAULT, true))
         return 1;
+#endif
   puts("===QLINQ DELIVERY MATRIX OK===");
   return 0;
 }

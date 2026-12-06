@@ -2021,6 +2021,6 @@ static const qlinq_fc_ops_t fc_ops = {
     .close_socket = transport_flexicast_close_socket,
     .collect_stats = fc_collect_stats};
 
-static void __attribute__((constructor)) fc_module_register(void) {
+void qlinq_fc_init_ops(void) {
   qlinq_fc_register_ops(&fc_ops);
 }
