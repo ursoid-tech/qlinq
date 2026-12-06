@@ -13,7 +13,6 @@ libqlinq.a
 # Test binaries and generated test assets
 t/assets/
 /t/00util/fuzz_transport_wire
-/t/00util/test_benchmark
 /t/00util/test_crypto_backend
 /t/00util/test_datagram_mtu
 /t/00util/test_directional_subscriptions
@@ -44,14 +43,12 @@ t/assets/
 /t/00util/test_qlinq_reconnect
 /t/00util/test_quicly_flexicast
 /t/00util/test_quicly_integration
-/t/00util/test_rateless_benchmark
 /t/00util/test_recovery_latency
 /t/00util/test_recovery_schedule
 /t/00util/test_reliable_bidirectional
 /t/00util/test_repair_policy
 /t/00util/test_service_schedule
 /t/00util/test_stream_budget
-/t/00util/test_tc_benchmark
 /t/00util/test_tls
 /t/00util/test_tls_barrier
 /t/00util/test_tls_groups
@@ -80,7 +77,6 @@ t/assets/
 /t/00util/test_xfer_protocol
 
 # Examples and build directories
-/examples/data_multipath_benchmark
 /examples/transit_benchmark
 /examples/transit_udp_calibration
 /examples/mtcp/.build/

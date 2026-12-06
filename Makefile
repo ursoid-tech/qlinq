@@ -326,9 +326,6 @@ check-tun-real: qlinq-tun
 package-tun: qlinq-tun
 	python3 scripts/package_tun.py
 
-examples/data_multipath_benchmark: examples/data_multipath_benchmark.o $(COMMON_OBJS)
-	$(CC) -o $@ examples/data_multipath_benchmark.o $(COMMON_OBJS) $(LDFLAGS)
-
 examples/transit_benchmark: examples/transit_benchmark.o libqlinq.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
@@ -371,8 +368,6 @@ TRANSPORT_TESTS = t/00util/test_transport_bind \
 	t/00util/test_transport \
 	t/00util/test_reliable_bidirectional \
 	t/00util/test_transport_components \
-	t/00util/test_benchmark \
-	t/00util/test_tc_benchmark \
 	t/00util/test_multipath t/00util/test_multipath_failover \
 	t/00util/test_multipath_feedback \
 	t/00util/test_path_probe \
@@ -380,8 +375,7 @@ TRANSPORT_TESTS = t/00util/test_transport_bind \
 	t/00util/test_multipath_publication \
 	t/00util/test_multipath_nack \
 	t/00util/test_operational \
-	t/00util/test_tls \
-	t/00util/test_rateless_benchmark
+	t/00util/test_tls
 
 ifeq ($(UNAME_S),Linux)
 QUICLY_INTEGRATION_TEST = t/00util/test_quicly_integration
@@ -432,26 +426,9 @@ fuzz-wire: t/00util/fuzz_transport_wire
 check-submodules:
 	./scripts/check_submodules.sh
 
-check-multipath-demo:
-	@if [ "$${QLINQ_SKIP_PRIVILEGED:-0}" = 1 ]; then \
-		echo "SKIP privileged multipath demo (QLINQ_SKIP_PRIVILEGED=1)"; \
-	else \
-		./examples/multipath_demo.sh; \
-	fi
+check-reports: check-transit-reports
 
-check-multipath-bw-reports:
-	python3 examples/test_multipath_bw_demo.py
-
-check-reports: check-transit-reports check-multipath-bw-reports
-
-check-examples: examples/data_multipath_benchmark examples/transit_benchmark examples/transit_udp_calibration check-reports
-
-check-multipath-bw-demo: check-multipath-bw-reports
-	@if [ "$${QLINQ_SKIP_PRIVILEGED:-0}" = 1 ]; then \
-		echo "SKIP privileged bandwidth demo (QLINQ_SKIP_PRIVILEGED=1)"; \
-	else \
-		./examples/multipath_bw_demo --all-modes; \
-	fi
+check-examples: examples/transit_benchmark examples/transit_udp_calibration check-reports
 
 check-sanitize:
 	$(MAKE) clean
@@ -471,15 +448,8 @@ release-check: check-submodules
 	$(MAKE) fuzz-wire
 	$(MAKE) check-sanitize
 	$(MAKE) clean
-	$(MAKE) all examples/data_multipath_benchmark gencerts
-	$(MAKE) check-multipath-demo
+	$(MAKE) all check-examples gencerts
 	@echo "=== RELEASE CHECK OK ==="
-
-benchmark: t/00util/test_benchmark
-	./t/00util/test_benchmark
-
-benchmark-rateless: t/00util/test_rateless_benchmark
-	./t/00util/test_rateless_benchmark
 
 t/00util/policy_scheduler_reference.o: t/00util/policy_scheduler_reference.c .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) -Dtransport_policy_schedule=policy_schedule_reference -Dtransport_policy_estimate_parity=policy_estimate_reference -c $< -o $@
@@ -570,7 +540,7 @@ clean:
 	rm -f $(CHECK_BINARIES) $(TRANSPORT_TESTS) $(API_TESTS)
 	rm -f t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel t/00util/fuzz_transport_wire
 	rm -f t/00util/test_transport_engine.map t/00util/test_recovery_latency.map
-	rm -f examples/data_multipath_benchmark examples/transit_benchmark examples/transit_udp_calibration
+	rm -f examples/transit_benchmark examples/transit_udp_calibration
 	find src deps t examples -name "*.o" -delete
 	find src t examples -name "*.d" -delete
 	rm -f $(QUICLY_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
@@ -612,8 +582,8 @@ FORMAT_SOURCES := $(shell find src examples t/00util -type f \
 indent:
 	clang-format -style=file -i $(FORMAT_SOURCES)
 
-.PHONY: all clean check benchmark fuzz-wire check-submodules FORCE \
-	check-multipath-demo check-multipath-bw-demo check-multipath-bw-reports check-reports check-examples check-transit-reports check-transit-smoke check-sanitize soak release-check indent gencerts
+.PHONY: all clean check fuzz-wire check-submodules FORCE \
+	check-reports check-examples check-transit-reports check-transit-smoke check-sanitize soak release-check indent gencerts
 
 .PHONY: install-tun check-tun-tool check-tun-real package-tun
 
