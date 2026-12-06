@@ -256,6 +256,6 @@ const transport_flexicast_io_t transport_poll_flexicast_io = {
     .close = close_multicast,
     .receive = receive_native};
 
-void qlinq_fc_init_poll_io(void) {
-  qlinq_fc_register_poll_io(&transport_poll_flexicast_io);
+const transport_flexicast_io_t *qlinq_fc_get_poll_io(void) {
+  return &transport_poll_flexicast_io;
 }

@@ -317,6 +317,8 @@ typedef struct {
   qlinq_repair_policy_t repair_policy;
   /* reorder FEC coding objects before delivery on subscribed DATA streams */
   bool ordered_delivery;
+  /* subscribe only one ready peer at a time; fail over on disconnect */
+  bool single_publisher;
 } qlinq_stream_config_t;
 
 /* Payload bytes retain transport.h wire compatibility. FEC DATA records are

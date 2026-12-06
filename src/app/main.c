@@ -1552,7 +1552,9 @@ static int run_app(const options_t *options) {
     }
   }
   if (app_wants_receive(options) || options->transfer) {
-    app.sub_stream = qlinq_subscribe(app.endpoint, &sc);
+    qlinq_stream_config_t sub_sc = sc;
+    sub_sc.single_publisher = !options->transfer && app_wants_receive(options);
+    app.sub_stream = qlinq_subscribe(app.endpoint, &sub_sc);
     if (!app.sub_stream) {
       fprintf(stderr, "qlinq-app: unable to subscribe to '%s'\n",
               options->track_name);

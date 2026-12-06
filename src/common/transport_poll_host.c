@@ -415,10 +415,6 @@ static void host_dispose(void *context) {
 }
 transport_drive_host_t
 transport_poll_host_adapter(transport_poll_host_t *host) {
-#if QUICLY_HAVE_FLEXICAST
-  if (!qlinq_fc_get_poll_io())
-    qlinq_fc_init_poll_io();
-#endif
   return (transport_drive_host_t){.context = host,
                                   .flexicast_io = qlinq_fc_get_poll_io(),
                                   .initial_time_ns = host_now(host),

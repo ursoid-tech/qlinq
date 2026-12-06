@@ -61,6 +61,8 @@ struct qlinq_stream {
   bool writable_announced;
   bool ordered;
   bool ordered_checkpoint_recovery;
+  bool single_publisher;
+  transport_conn_t *active_sub_conn;
   qlinq_stream_reorder_t *reorders;
 };
 
@@ -463,25 +465,31 @@ static bool deliver_record(qlinq_endpoint_t *endpoint, transport_conn_t *conn,
   return true;
 }
 
-static void reject_received_record(qlinq_endpoint_t *endpoint,
-                                   const transport_event_t *source,
-                                   const char *reason) {
+static void reject_stream_record(qlinq_endpoint_t *endpoint,
+                                 transport_conn_t *conn,
+                                 const moq_track_id_t *track,
+                                 const char *reason) {
   queue_error(endpoint, QLINQ_STATUS_RESOURCE_LIMIT, reason);
   /* Error-event admission can fail under the same pressure. The receiver's
    * rejection remains observable through this service call either way. */
   endpoint->context->service_status = QLINQ_STATUS_RESOURCE_LIMIT;
   set_status(endpoint->context, QLINQ_STATUS_RESOURCE_LIMIT);
-  if ((source->track_id.flags &
-       (MOQ_TRACK_FLAG_RELIABLE | MOQ_TRACK_FLAG_FEC_ENABLED |
-        MOQ_TRACK_FLAG_FEC_RATELESS)) != 0) {
+  if ((track->flags & (MOQ_TRACK_FLAG_RELIABLE | MOQ_TRACK_FLAG_FEC_ENABLED |
+                       MOQ_TRACK_FLAG_FEC_RATELESS)) != 0) {
     /* The transport callback is synchronous: closing here prevents queued
      * recovery receipts from reaching the publisher for an application record
      * we could not retain. Report the failed peer instead of false completion.
      * The context status remains observable even when its error queue is full.
      */
-    transport_close_conn_with_error(endpoint->transport, source->conn,
+    transport_close_conn_with_error(endpoint->transport, conn,
                                     TRANSPORT_APP_ERROR_RESOURCE_LIMIT, reason);
   }
+}
+
+static void reject_received_record(qlinq_endpoint_t *endpoint,
+                                   const transport_event_t *source,
+                                   const char *reason) {
+  reject_stream_record(endpoint, source->conn, &source->track_id, reason);
 }
 
 static bool deliver_grouped_payload(qlinq_endpoint_t *endpoint,
@@ -634,6 +642,45 @@ static void queue_received_object(qlinq_endpoint_t *endpoint,
                                 source->object.size, source);
 }
 
+static bool conn_is_open(const transport_conn_t *conn) {
+  return conn && conn->quic &&
+         quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING;
+}
+
+static bool activate_stream_for_peer(qlinq_endpoint_t *endpoint,
+                                     qlinq_stream_t *stream,
+                                     transport_conn_t *connection) {
+  if (stream->single_publisher) {
+    if (conn_is_open(stream->active_sub_conn))
+      return true;
+    stream->active_sub_conn = connection;
+  }
+  if (!transport_subscribe_conn(endpoint->transport, connection,
+                                stream->track)) {
+    if (stream->single_publisher && stream->active_sub_conn == connection)
+      stream->active_sub_conn = NULL;
+    queue_error(endpoint, QLINQ_STATUS_STATE,
+                "unable to activate stream subscription");
+    return false;
+  }
+  return true;
+}
+
+static void failover_single_publisher(qlinq_endpoint_t *endpoint,
+                                      qlinq_stream_t *stream) {
+  if (!stream->single_publisher || stream->state != QLINQ_STREAM_OPEN ||
+      stream->direction != QLINQ_STREAM_SUBSCRIBE ||
+      conn_is_open(stream->active_sub_conn))
+    return;
+  stream->active_sub_conn = NULL;
+  for (qlinq_peer_state_t *peer = endpoint->peers; peer; peer = peer->next) {
+    if (peer->ready && conn_is_open(peer->connection)) {
+      (void)activate_stream_for_peer(endpoint, stream, peer->connection);
+      return;
+    }
+  }
+}
+
 static void activate_subscriptions(qlinq_endpoint_t *endpoint,
                                    transport_conn_t *connection) {
   for (qlinq_stream_t *stream = endpoint->streams; stream;
@@ -641,10 +688,7 @@ static void activate_subscriptions(qlinq_endpoint_t *endpoint,
     if (stream->state != QLINQ_STREAM_OPEN ||
         stream->direction != QLINQ_STREAM_SUBSCRIBE)
       continue;
-    if (!transport_subscribe_conn(endpoint->transport, connection,
-                                  stream->track))
-      queue_error(endpoint, QLINQ_STATUS_STATE,
-                  "unable to activate stream subscription");
+    (void)activate_stream_for_peer(endpoint, stream, connection);
   }
 }
 
@@ -729,6 +773,13 @@ static void on_transport_event(void *user_data,
         remove_stream_reorder(stream, source->conn, true);
     }
     remove_peer(endpoint, source->conn);
+    for (qlinq_stream_t *stream = endpoint->streams; stream;
+         stream = stream->next) {
+      if (stream->active_sub_conn == source->conn) {
+        stream->active_sub_conn = NULL;
+        failover_single_publisher(endpoint, stream);
+      }
+    }
     break;
   }
   case TRANSPORT_EVENT_SUBSCRIBE:
@@ -1152,11 +1203,14 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   stream->repair_policy = config->repair_policy;
   stream->direction = direction;
   stream->state = QLINQ_STREAM_OPEN;
-  if (direction == QLINQ_STREAM_SUBSCRIBE && config->ordered_delivery) {
-    transport_track_profile_t prof = transport_track_profile(&track);
-    if (prof.grouped_records) {
-      stream->ordered = true;
-      stream->ordered_checkpoint_recovery = prof.checkpoint_recovery;
+  if (direction == QLINQ_STREAM_SUBSCRIBE) {
+    stream->single_publisher = config->single_publisher;
+    if (config->ordered_delivery) {
+      transport_track_profile_t prof = transport_track_profile(&track);
+      if (prof.grouped_records) {
+        stream->ordered = true;
+        stream->ordered_checkpoint_recovery = prof.checkpoint_recovery;
+      }
     }
   }
   stream->next = endpoint->streams;
@@ -1168,12 +1222,11 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   bool activation_failed = false;
   if (direction == QLINQ_STREAM_SUBSCRIBE) {
     for (qlinq_peer_state_t *peer = endpoint->peers; peer; peer = peer->next) {
-      if (peer->ready &&
-          !transport_subscribe_conn(endpoint->transport, peer->connection,
-                                    stream->track)) {
-        activation_failed = true;
-        queue_error(endpoint, QLINQ_STATUS_STATE,
-                    "unable to activate stream subscription");
+      if (peer->ready && conn_is_open(peer->connection)) {
+        if (!activate_stream_for_peer(endpoint, stream, peer->connection))
+          activation_failed = true;
+        if (stream->single_publisher && stream->active_sub_conn)
+          break;
       }
     }
   }
@@ -1209,6 +1262,7 @@ void qlinq_stream_close(qlinq_stream_t *stream) {
                                                   : TRANSPORT_TRACK_RECEIVE);
   }
   destroy_stream_reorders(stream);
+  stream->active_sub_conn = NULL;
   stream->state = QLINQ_STREAM_CLOSED;
   qlinq_stream_t **cursor = &stream->endpoint->streams;
   while (*cursor) {
@@ -1333,15 +1387,24 @@ static void service_endpoint(qlinq_endpoint_t *endpoint,
   int64_t now = transport_now_ms(endpoint->transport);
   for (qlinq_stream_t *stream = endpoint->streams; stream;
        stream = stream->next) {
+    if (stream->single_publisher && stream->active_sub_conn &&
+        !conn_is_open(stream->active_sub_conn))
+      failover_single_publisher(endpoint, stream);
     if (!stream->ordered)
       continue;
-    for (qlinq_stream_reorder_t *entry = stream->reorders; entry;
-         entry = entry->next) {
-      (void)qlinq_reorder_sync_baseline(&entry->reorder, entry->conn,
-                                        &stream->track);
-      (void)qlinq_reorder_advance_fixedrate(&entry->reorder,
-                                            endpoint->transport, entry->conn,
-                                            &stream->track, now, false);
+    for (qlinq_stream_reorder_t *entry = stream->reorders; entry;) {
+      qlinq_stream_reorder_t *next = entry->next;
+      if (!qlinq_reorder_sync_baseline(&entry->reorder, entry->conn,
+                                       &stream->track) ||
+          !qlinq_reorder_advance_fixedrate(&entry->reorder, endpoint->transport,
+                                           entry->conn, &stream->track, now,
+                                           false)) {
+        reject_stream_record(endpoint, entry->conn, &stream->track,
+                             endpoint->context->record_callback
+                                 ? "record callback rejected deferred record"
+                                 : "unable to queue deferred record");
+      }
+      entry = next;
     }
   }
 }

@@ -302,11 +302,16 @@ typedef struct {
   void (*collect_stats)(transport_t *t, transport_stats_t *stats);
 } qlinq_fc_ops_t;
 
-void qlinq_fc_init_ops(void);
-void qlinq_fc_init_poll_io(void);
-void qlinq_fc_register_ops(const qlinq_fc_ops_t *ops);
+#if QUICLY_HAVE_FLEXICAST
 const qlinq_fc_ops_t *qlinq_fc_get_ops(void);
-void qlinq_fc_register_poll_io(const transport_flexicast_io_t *io);
 const transport_flexicast_io_t *qlinq_fc_get_poll_io(void);
+#else
+static inline const qlinq_fc_ops_t *qlinq_fc_get_ops(void) {
+  return NULL;
+}
+static inline const transport_flexicast_io_t *qlinq_fc_get_poll_io(void) {
+  return NULL;
+}
+#endif
 
 #endif
