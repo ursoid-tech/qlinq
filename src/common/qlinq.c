@@ -118,22 +118,6 @@ struct qlinq_context {
 
 _Static_assert(TRANSPORT_MAX_PATHS == QLINQ_MAX_PATHS,
                "public and transport local path limits must match");
-_Static_assert((int)QLINQ_CC_DEFAULT == TRANSPORT_CC_DEFAULT,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_CC_RENO == TRANSPORT_CC_RENO,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_CC_PICO == TRANSPORT_CC_PICO,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_CC_CUBIC == TRANSPORT_CC_CUBIC,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_CC_BBR == TRANSPORT_CC_BBR,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_PACING_DEFAULT == TRANSPORT_PACING_DEFAULT,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_PACING_DISABLED == TRANSPORT_PACING_DISABLED,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_PACING_ENABLED == TRANSPORT_PACING_ENABLED,
-               "public and transport policy values must match");
 
 static bool context_access(const qlinq_context_t *context) {
   return context && pthread_equal(context->owner_thread, pthread_self()) &&

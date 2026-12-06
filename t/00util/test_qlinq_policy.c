@@ -271,7 +271,7 @@ int main(void) {
     assert(!transport_create(&native_config));
   }
   native_config.ep.initial_cwnd_packets = 0;
-  native_config.ep.congestion_control = TRANSPORT_CC_BBR;
+  native_config.ep.congestion_control = QLINQ_CC_BBR;
   native = transport_create(&native_config);
   assert(native && native->client_conn);
   quicly_stats_t native_stats;
@@ -279,7 +279,7 @@ int main(void) {
   assert(native_stats.cc.type == &quicly_cc_type_bbr);
   assert(native->quic_ctx.egress[0].pacing == 1);
   transport_destroy(native);
-  native_config.ep.pacing = TRANSPORT_PACING_DISABLED;
+  native_config.ep.pacing = QLINQ_PACING_DISABLED;
   native_config.ep.default_jumpstart_packets = 256;
   assert(!transport_create(&native_config));
   config.congestion_control = (qlinq_congestion_control_t)-1;

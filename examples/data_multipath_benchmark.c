@@ -547,7 +547,7 @@ int main(int argc, char **argv) {
     }
     packet_count = (int)count;
   }
-  if (abba == 2 && congestion_control != TRANSPORT_CC_CUBIC) {
+  if (abba == 2 && congestion_control != QLINQ_CC_CUBIC) {
     fprintf(stderr, "--abba on requires --congestion-control cubic\n");
     return 2;
   }

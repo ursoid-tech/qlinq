@@ -18,40 +18,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* source-compatible aliases for unified qlinq.h types and constants */
-typedef qlinq_repair_mode_t transport_repair_mode_t;
-#define TRANSPORT_REPAIR_MODE_AUTO QLINQ_REPAIR_AUTO
-#define TRANSPORT_REPAIR_MODE_INDEXED QLINQ_REPAIR_INDEXED
-#define TRANSPORT_REPAIR_MODE_RATELESS QLINQ_REPAIR_RATELESS
-
-typedef qlinq_log_level_t transport_log_level_t;
-#define TRANSPORT_LOG_DEBUG QLINQ_LOG_DEBUG
-#define TRANSPORT_LOG_INFO QLINQ_LOG_INFO
-#define TRANSPORT_LOG_WARNING QLINQ_LOG_WARNING
-#define TRANSPORT_LOG_ERROR QLINQ_LOG_ERROR
-
-typedef qlinq_log_event_t transport_log_event_t;
-typedef qlinq_log_callback_t transport_log_callback_t;
-typedef qlinq_interface_info_t transport_interface_info_t;
-typedef qlinq_limits_t transport_limits_t;
-
-typedef qlinq_send_result_t transport_publish_result_t;
-#define TRANSPORT_PUBLISH_DELIVERED QLINQ_SEND_SENT
-#define TRANSPORT_PUBLISH_BUFFERED QLINQ_SEND_BUFFERED
-#define TRANSPORT_PUBLISH_NO_RECIPIENTS QLINQ_SEND_NO_SUBSCRIBERS
-#define TRANSPORT_PUBLISH_PARTIAL QLINQ_SEND_PARTIAL
-#define TRANSPORT_PUBLISH_BACKPRESSURE QLINQ_SEND_WOULD_BLOCK
-#define TRANSPORT_PUBLISH_INVALID QLINQ_SEND_INVALID
-#define TRANSPORT_PUBLISH_ERROR QLINQ_SEND_ERROR
-
-typedef qlinq_path_state_t transport_path_lifecycle_t;
-#define TRANSPORT_PATH_DISCOVERED QLINQ_PATH_DISCOVERED
-#define TRANSPORT_PATH_OPENING QLINQ_PATH_OPENING
-#define TRANSPORT_PATH_VALIDATING QLINQ_PATH_VALIDATING
-#define TRANSPORT_PATH_ACTIVE QLINQ_PATH_ACTIVE
-#define TRANSPORT_PATH_DRAINING QLINQ_PATH_DRAINING
-#define TRANSPORT_PATH_FAILED QLINQ_PATH_FAILED
-
 /* opaque handles for transport state and connections */
 typedef struct transport_t transport_t;
 typedef struct transport_conn_t transport_conn_t;
@@ -147,19 +113,7 @@ typedef bool (*transport_interface_callback_t)(
 
 #define TRANSPORT_MAX_PATHS QLINQ_MAX_PATHS
 #define TRANSPORT_MAX_POLL_FDS (TRANSPORT_MAX_PATHS + 3U)
-enum {
-  TRANSPORT_CC_DEFAULT,
-  TRANSPORT_CC_RENO,
-  TRANSPORT_CC_PICO,
-  TRANSPORT_CC_CUBIC,
-  TRANSPORT_CC_CUBACK,
-  TRANSPORT_CC_BBR
-};
-enum {
-  TRANSPORT_PACING_DEFAULT,
-  TRANSPORT_PACING_DISABLED,
-  TRANSPORT_PACING_ENABLED
-};
+#define TRANSPORT_CC_CUBACK 4U
 
 /* Zero-valued limit fields select these defaults. Limits are deliberately
  * transport-level bounds, not application schemas or track hierarchies. */

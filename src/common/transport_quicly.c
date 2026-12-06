@@ -1269,19 +1269,19 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   t->quic_ctx.ack_frequency = 128;
   unsigned cc = ep->experimental_cuback ? TRANSPORT_CC_CUBACK
                                         : (unsigned)ep->congestion_control;
-  if (cc == TRANSPORT_CC_RENO)
+  if (cc == QLINQ_CC_RENO)
     t->quic_ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
-  else if (cc == TRANSPORT_CC_PICO)
+  else if (cc == QLINQ_CC_PICO)
     t->quic_ctx.egress[0].cc.init_cc = &quicly_cc_pico_init;
-  else if (cc == TRANSPORT_CC_CUBIC)
+  else if (cc == QLINQ_CC_CUBIC)
     t->quic_ctx.egress[0].cc.init_cc = &quicly_cc_cubic_init;
   else if (cc == TRANSPORT_CC_CUBACK)
     t->quic_ctx.egress[0].cc.init_cc = &quicly_cc_cuback_init;
-  else if (cc == TRANSPORT_CC_BBR)
+  else if (cc == QLINQ_CC_BBR)
     t->quic_ctx.egress[0].cc.init_cc = &quicly_cc_bbr_init;
   if (ep->pacing != QLINQ_PACING_DEFAULT)
     t->quic_ctx.egress[0].pacing = ep->pacing == QLINQ_PACING_ENABLED;
-  if (cc == TRANSPORT_CC_BBR) {
+  if (cc == QLINQ_CC_BBR) {
     /* Native BBR owns its pacing rate and supports classic ECN, not L4S. */
     if (t->quic_ctx.egress[0].ecn == QUICLY_ECN_MODE_L4S)
       goto Fail;

@@ -26,7 +26,7 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
       ep->simulated_loss_rate > 100 ||
       ep->initial_cwnd_packets > TRANSPORT_MAX_INITIAL_CWND_PACKETS ||
       !qlinq_tls_group_policy_name(ep->security.tls_group_policy) ||
-      (unsigned)ep->congestion_control > TRANSPORT_CC_BBR ||
+      (unsigned)ep->congestion_control > QLINQ_CC_BBR ||
       (!allow_raw_cuback &&
        (unsigned)ep->congestion_control == TRANSPORT_CC_CUBACK) ||
       (ep->experimental_cuback && ep->congestion_control != QLINQ_CC_DEFAULT) ||
