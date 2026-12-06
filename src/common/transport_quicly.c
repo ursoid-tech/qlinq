@@ -345,7 +345,7 @@ bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
       t->assembler_pool_bytes > limit - t->assembler_memory_bytes ||
       additional_bytes >
           limit - t->assembler_memory_bytes - t->assembler_pool_bytes) {
-    t->stats.resource_limit_errors++;
+    t->stats.ep.resource_limit_errors++;
     return false;
   }
   if (!transport_assembler_grow(assembler, symbols, symbol_size))
@@ -425,16 +425,16 @@ static void accumulate_egress_stats(transport_stats_t *stats,
                                     bool dropping_pending) {
   stats->udp_packets_sent += egress->packets_sent;
   stats->udp_bytes_sent += egress->bytes_sent;
-  stats->udp_would_block += egress->would_block;
-  stats->udp_send_errors += egress->send_errors;
+  stats->ep.udp_would_block += egress->would_block;
+  stats->ep.udp_send_errors += egress->send_errors;
   stats->egress_packets_queued += egress->packets_queued;
   stats->egress_bytes_queued += egress->bytes_queued;
-  stats->egress_packets_dropped +=
+  stats->ep.egress_packets_dropped +=
       egress->packets_dropped + (dropping_pending ? egress->count : 0U);
-  if (egress->peak_count > stats->egress_peak_packets)
-    stats->egress_peak_packets = egress->peak_count;
-  if (egress->peak_bytes > stats->egress_peak_bytes)
-    stats->egress_peak_bytes = egress->peak_bytes;
+  if (egress->peak_count > stats->ep.egress_peak_packets)
+    stats->ep.egress_peak_packets = egress->peak_count;
+  if (egress->peak_bytes > stats->ep.egress_peak_bytes)
+    stats->ep.egress_peak_bytes = egress->peak_bytes;
 }
 
 /* Resolve local ownership independently of peer wire IDs. Prefer an empty
@@ -1803,14 +1803,15 @@ static transport_disconnect_t describe_disconnect(transport_conn_t *conn,
   uint64_t code = quic        ? QUICLY_ERROR_GET_ERROR_CODE(error)
                   : tls_alert ? 0x100U + (uint64_t)PTLS_ERROR_TO_ALERT(error)
                               : (uint64_t)error;
-  return (transport_disconnect_t){.error_code = code,
-                                  .raw_error = (int64_t)error,
-                                  .application_error =
-                                      QUICLY_ERROR_IS_QUIC_APPLICATION(error),
-                                  .offending_frame_type = frame_type,
-                                  .remote = remote != 0,
-                                  .reason = reason ? reason : "",
-                                  .quic_error = quic || tls_alert};
+  return (transport_disconnect_t){
+      .info = {.error_code = code,
+               .raw_error = (int64_t)error,
+               .application_error = QUICLY_ERROR_IS_QUIC_APPLICATION(error),
+               .offending_frame_type = frame_type,
+               .remote = remote != 0,
+               .outgoing = !conn->transport->is_server,
+               .reason = reason ? reason : ""},
+      .quic_error = quic || tls_alert};
 }
 
 bool transport_get_client_close(transport_t *t, transport_disconnect_t *info) {
@@ -1839,16 +1840,17 @@ static void discard_connection(transport_conn_t *conn, quicly_error_t error,
                           .disconnect =
                               describe_disconnect(conn, error, failure_reason)};
   const transport_disconnect_t *close = &ev.disconnect;
-  transport_log(
-      t, QLINQ_LOG_INFO, "connection", conn->id, SIZE_MAX,
-      "closed origin=%s class=%s error=%" PRIu64 " raw=%" PRId64 " reason=%s",
-      close->remote ? "remote" : "local",
-      close->application_error ? "application"
-                               : (close->quic_error ? "transport" : "internal"),
-      close->error_code, close->raw_error,
-      close->reason[0] ? close->reason : "none");
+  transport_log(t, QLINQ_LOG_INFO, "connection", conn->id, SIZE_MAX,
+                "closed origin=%s class=%s error=%" PRIu64 " raw=%" PRId64
+                " reason=%s",
+                close->info.remote ? "remote" : "local",
+                close->info.application_error
+                    ? "application"
+                    : (close->quic_error ? "transport" : "internal"),
+                close->info.error_code, close->info.raw_error,
+                close->info.reason[0] ? close->info.reason : "none");
   transport_emit_event(t, &ev);
-  t->stats.connections_closed++;
+  t->stats.ep.connections_closed++;
 
   const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
   if (fc)
@@ -1949,7 +1951,7 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
           target = calloc(1, sizeof(transport_conn_t));
           if (!target) {
             quicly_free(new_quic);
-            t->stats.connections_rejected++;
+            t->stats.ep.connections_rejected++;
             continue;
           }
           target->transport = t;
@@ -1960,16 +1962,16 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
             quicly_free(new_quic);
             free(target);
             target = NULL;
-            t->stats.connections_rejected++;
+            t->stats.ep.connections_rejected++;
             continue;
           }
           *quicly_get_data(new_quic) = target;
           t->conns[t->conn_count++] = target;
           transport_connection_cache_remember(t, target);
-          t->stats.connections_accepted++;
+          t->stats.ep.connections_accepted++;
         }
       } else if (!target && !t->shutting_down) {
-        t->stats.connections_rejected++;
+        t->stats.ep.connections_rejected++;
       }
     } else {
       target = t->client_conn;
@@ -2216,7 +2218,7 @@ static void service_connections(transport_t *t, uint64_t now) {
         }
 
         if (out_fd_index == SIZE_MAX) {
-          t->stats.udp_send_errors += num_dgrams;
+          t->stats.ep.udp_send_errors += num_dgrams;
           transport_log(t, QLINQ_LOG_ERROR, "udp", conn->id, SIZE_MAX,
                         "no socket matches QUIC source address");
           continue;
@@ -2283,7 +2285,8 @@ static int64_t group_flush_deadline(const transport_t *t) {
   int64_t deadline = (int64_t)group->started_at_ms + QLINQ_GROUP_FLUSH_MS;
   /* a checkpoint ACK can make room before the retry timer; only actual cache
    * releases bypass backoff, not repeated readiness or timeout queries */
-  if (group->flush_retry_cache_releases == t->stats.recovery_cache_releases &&
+  if (group->flush_retry_cache_releases ==
+          t->stats.ep.recovery_cache_releases &&
       group->flush_retry_at_ms > deadline)
     deadline = group->flush_retry_at_ms;
   return deadline;
@@ -2304,7 +2307,7 @@ static void flush_group_on_timer(transport_t *t) {
           ? INT64_MAX
           : now + QLINQ_GROUP_FLUSH_RETRY_MS;
   t->pending_group.flush_retry_cache_releases =
-      t->stats.recovery_cache_releases;
+      t->stats.ep.recovery_cache_releases;
 }
 
 bool transport_engine_begin_turn(transport_t *t) {
@@ -2322,10 +2325,10 @@ bool transport_engine_begin_turn(transport_t *t) {
   int64_t now_nack_ms = transport_now_ms(t);
   if (!t->is_server && !t->client_conn && t->reconnect_enabled &&
       !t->shutting_down && now_nack_ms >= t->reconnect_at_ms) {
-    t->stats.reconnect_attempts++;
+    t->stats.ep.reconnect_attempts++;
     t->reconnect_in_progress = true;
     if (!start_client_connection(t)) {
-      t->stats.reconnect_failed++;
+      t->stats.ep.reconnect_failed++;
       t->reconnect_in_progress = false;
       schedule_client_reconnect(t, now_nack_ms);
       transport_log(t, QLINQ_LOG_WARNING, "connection", 0, SIZE_MAX,
@@ -2346,7 +2349,7 @@ void transport_engine_end_turn(transport_t *t) {
   t->tick_active = true;
   if (t->pending_group.size != 0 && t->pending_group.flush_retry_at_ms != 0 &&
       t->pending_group.flush_retry_cache_releases !=
-          t->stats.recovery_cache_releases)
+          t->stats.ep.recovery_cache_releases)
     flush_group_on_timer(t);
   const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
   if (fc)
@@ -2575,7 +2578,7 @@ void transport_close_conn_with_error(transport_t *t, transport_conn_t *conn,
   if (transport_has_connection(t, conn) && conn->quic &&
       quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING) {
     if (error == TRANSPORT_APP_ERROR_RESOURCE_LIMIT)
-      t->stats.resource_limit_errors++;
+      t->stats.ep.resource_limit_errors++;
     quicly_close(conn->quic, error, reason ? reason : "application close");
   }
 }
@@ -2722,19 +2725,20 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
   if (!transport_owner_ok(t) || !stats)
     return false;
   *stats = t->stats;
-  stats->codec_memory_bytes = t->fec_cache.memory.current;
+  stats->ep.codec_memory_bytes = t->fec_cache.memory.current;
   stats->codec_peak_memory_bytes = t->fec_cache.memory.peak;
   stats->codec_memory_refusals = t->fec_cache.memory.refusals;
-  stats->recovery_cache_payload_bytes = t->sent_cache.payload_bytes;
-  stats->recovery_cache_peak_payload_bytes = t->sent_cache.peak_payload_bytes;
-  stats->recovery_cache_entries = t->sent_cache.count;
-  stats->recovery_cache_peak_entries = t->sent_cache.peak_count;
+  stats->ep.recovery_cache_payload_bytes = t->sent_cache.payload_bytes;
+  stats->ep.recovery_cache_peak_payload_bytes =
+      t->sent_cache.peak_payload_bytes;
+  stats->ep.recovery_cache_entries = t->sent_cache.count;
+  stats->ep.recovery_cache_peak_entries = t->sent_cache.peak_count;
   stats->api_thread_violations +=
       atomic_load_explicit(&t->cross_thread_violations, memory_order_relaxed);
-  stats->active_connections = transport_connection_count(t);
-  stats->assembler_memory_bytes = t->assembler_memory_bytes;
-  stats->flexicast_active_flows = 0;
-  stats->flexicast_active_members = 0;
+  stats->ep.active_connections = transport_connection_count(t);
+  stats->ep.assembler_memory_bytes = t->assembler_memory_bytes;
+  stats->ep.active_group_flows = 0;
+  stats->ep.active_group_members = 0;
   int64_t now_ms = transport_now_ms(t);
   size_t active_count = transport_connection_count(t);
   for (size_t i = 0; i < active_count; i++) {
@@ -2753,12 +2757,12 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
            ack->acked_group_id == ack->sent_group_id &&
            ack->acked_object_id >= ack->sent_object_id))
         continue;
-      stats->recovery_checkpoints_pending++;
+      stats->ep.recovery_checkpoints_pending++;
       if (ack->oldest_unacked_sent_at_ms > 0 &&
           now_ms > ack->oldest_unacked_sent_at_ms &&
           (uint64_t)(now_ms - ack->oldest_unacked_sent_at_ms) >
-              stats->recovery_oldest_checkpoint_age_ms)
-        stats->recovery_oldest_checkpoint_age_ms =
+              stats->ep.recovery_oldest_checkpoint_age_ms)
+        stats->ep.recovery_oldest_checkpoint_age_ms =
             (uint64_t)(now_ms - ack->oldest_unacked_sent_at_ms);
     }
   }
@@ -2768,8 +2772,8 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
   for (size_t i = 0; i < t->socket_count; i++) {
     const transport_egress_t *egress = &t->sockets[i].egress;
     accumulate_egress_stats(stats, egress, false);
-    stats->egress_current_packets += egress->count;
-    stats->egress_current_bytes += egress->bytes;
+    stats->ep.queued_packets += egress->count;
+    stats->ep.queued_bytes += egress->bytes;
   }
   return true;
 }
@@ -2779,12 +2783,15 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
   if (!transport_owner_ok(t) || !stats || !transport_has_connection(t, conn))
     return false;
   memset(stats, 0, sizeof(*stats));
-  stats->id = conn->id;
-  stats->quic_ready = conn->quic_ready;
+  stats->peer.peer_id = conn->id;
+  stats->peer.outgoing = !t->is_server;
+  stats->peer.closing =
+      !conn->quic || quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING;
+  stats->peer.quic_ready = conn->quic_ready;
   stats->multipath_negotiated = quicly_is_multipath(conn->quic) != 0;
-  stats->protocol_ready = conn->protocol_ready;
-  stats->authenticated = conn->authenticated;
-  transport_tls_get_info(conn, &stats->tls);
+  stats->peer.protocol_ready = conn->protocol_ready;
+  stats->peer.authenticated = conn->authenticated;
+  transport_tls_get_info(conn, &stats->peer.tls);
   stats->subscriptions =
       transport_subscriptions_count(&conn->receive_subscriptions) +
       transport_subscriptions_count(&conn->send_subscriptions);
@@ -2793,8 +2800,8 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
   stats->stream_frames_received = conn->stream_frames_received;
   stats->datagrams_received = conn->datagrams_received;
   stats->malformed_datagrams = conn->malformed_datagrams;
-  quicly_get_max_data(conn->quic, &stats->quic_send_permitted,
-                      &stats->quic_stream_bytes_sent, NULL, NULL);
+  quicly_get_max_data(conn->quic, &stats->peer.quic_send_permitted,
+                      &stats->peer.quic_stream_bytes_sent, NULL, NULL);
   for (size_t i = 0; i < conn->send_subscriptions.capacity; i++) {
     const track_subscription_t *sub = &conn->send_subscriptions.entries[i];
     quicly_stream_t *stream = sub->stream;
@@ -2804,32 +2811,34 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
     uint64_t written = ctx->streambuf.egress.bytes_written;
     uint64_t sent = stream->sendstate.size_inflight;
     uint64_t acked = stream->sendstate.acked.ranges[0].end;
-    stats->track_streams++;
+    stats->peer.track_streams++;
     if (written > acked)
-      stats->track_retained_bytes += written - acked;
+      stats->peer.track_retained_bytes += written - acked;
     if (written > sent) {
-      stats->track_unsent_bytes += written - sent;
+      stats->peer.track_unsent_bytes += written - sent;
       if (sent >= stream->_send_aux.max_stream_data)
-        stats->track_flow_limited_streams++;
+        stats->peer.track_flow_limited_streams++;
     }
   }
   quicly_stats_t quic_stats;
   if (quicly_get_stats(conn->quic, &quic_stats) == 0) {
-    stats->quic_packets_sent = quic_stats.num_packets.sent;
-    stats->quic_packets_lost = quic_stats.num_packets.lost;
-    stats->quic_packets_lost_time_threshold =
+    stats->peer.quic_packets_sent = quic_stats.num_packets.sent;
+    stats->peer.quic_packets_lost = quic_stats.num_packets.lost;
+    stats->peer.quic_packets_lost_time_threshold =
         quic_stats.num_packets.lost_time_threshold;
-    stats->quic_packets_late_acked = quic_stats.num_packets.late_acked;
-    stats->quic_data_blocked_frames = quic_stats.num_frames_sent.data_blocked;
-    stats->quic_stream_data_blocked_frames =
+    stats->peer.quic_packets_late_acked = quic_stats.num_packets.late_acked;
+    stats->peer.quic_data_blocked_frames =
+        quic_stats.num_frames_sent.data_blocked;
+    stats->peer.quic_stream_data_blocked_frames =
         quic_stats.num_frames_sent.stream_data_blocked;
-    snprintf(stats->congestion_control, sizeof(stats->congestion_control), "%s",
+    snprintf(stats->peer.congestion_control,
+             sizeof(stats->peer.congestion_control), "%s",
              quic_stats.cc.type->name);
-    stats->jumpstart_applicable = quic_stats.num_jumpstart_applicable;
-    stats->primary_jumpstart_cwnd = quic_stats.jumpstart.cwnd;
+    stats->peer.jumpstart_applicable = quic_stats.num_jumpstart_applicable;
+    stats->peer.primary_jumpstart_cwnd = quic_stats.jumpstart.cwnd;
     stats->quic_paths_created = quic_stats.num_paths.created;
-    stats->quic_paths_validated = quic_stats.num_paths.validated;
-    stats->quic_paths_validation_failed =
+    stats->peer.paths_validated = quic_stats.num_paths.validated;
+    stats->peer.paths_validation_failed =
         quic_stats.num_paths.validation_failed;
   }
   return true;
@@ -2859,7 +2868,6 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
     return false;
 
   memset(stats, 0, sizeof(*stats));
-  stats->interface_index = t->sockets[path_idx].interface_index;
   copy_interface_name(stats->interface_name,
                       t->sockets[path_idx].interface_name);
   const void *address = NULL;
@@ -2879,42 +2887,41 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
 
   transport_conn_t *target =
       t->is_server ? (t->conn_count > 0 ? t->conns[0] : NULL) : t->client_conn;
-  stats->lifecycle = t->shutting_down
-                         ? QLINQ_PATH_DRAINING
-                         : (target ? QLINQ_PATH_DISCOVERED
-                                   : (t->is_server ? QLINQ_PATH_DISCOVERED
-                                                   : QLINQ_PATH_FAILED));
+  stats->state = t->shutting_down
+                     ? QLINQ_PATH_DRAINING
+                     : (target ? QLINQ_PATH_DISCOVERED
+                               : (t->is_server ? QLINQ_PATH_DISCOVERED
+                                               : QLINQ_PATH_FAILED));
   if (target && target->quic) {
     quicly_path_stats_t path_stats;
     size_t mapped_path_idx = transport_path_get_stats_by_local(
         target->quic, &t->sockets[path_idx].local_addr, &path_stats);
     if (quicly_get_state(target->quic) >= QUICLY_STATE_CLOSING) {
-      stats->lifecycle = QLINQ_PATH_DRAINING;
+      stats->state = QLINQ_PATH_DRAINING;
     } else if (mapped_path_idx >= TRANSPORT_MAX_QUIC_PATHS) {
-      stats->lifecycle = t->sockets[path_idx].open_pending
-                             ? QLINQ_PATH_OPENING
-                             : QLINQ_PATH_DISCOVERED;
+      stats->state = t->sockets[path_idx].open_pending ? QLINQ_PATH_OPENING
+                                                       : QLINQ_PATH_DISCOVERED;
     } else if (!quicly_is_path_available(target->quic, mapped_path_idx)) {
-      stats->lifecycle = QLINQ_PATH_VALIDATING;
+      stats->state = QLINQ_PATH_VALIDATING;
     } else {
-      stats->lifecycle = QLINQ_PATH_ACTIVE;
-      stats->sent = path_stats.sent;
-      stats->acked = path_stats.acked;
+      stats->state = QLINQ_PATH_ACTIVE;
+      stats->packets_sent = path_stats.sent;
+      stats->packets_acked = path_stats.acked;
       stats->bytes_acked = path_stats.bytes_acked;
-      stats->cwnd = path_stats.cwnd;
+      stats->congestion_window_bytes = path_stats.cwnd;
       stats->bytes_in_flight = path_stats.bytes_in_flight > UINT32_MAX
                                    ? UINT32_MAX
                                    : (uint32_t)path_stats.bytes_in_flight;
-      stats->lost = path_stats.lost;
-      stats->rtt = transport_path_rtt_ms(&path_stats);
+      stats->packets_lost = path_stats.lost;
+      stats->smoothed_rtt_ms = transport_path_rtt_ms(&path_stats);
     }
   }
 
-  stats->relative_owd =
+  stats->relative_one_way_delay_ms =
       target
           ? (double)FP_TO_FLOAT(target->paths[path_idx].latest_owd_fp) * 1000.0
           : 0.0;
-  stats->ewma_latency =
+  stats->ewma_latency_ms =
       target
           ? (double)FP_TO_FLOAT(target->paths[path_idx].state.l_ewma) * 1000.0
           : 0.0;

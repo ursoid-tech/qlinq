@@ -92,7 +92,7 @@ int main(void) {
   transport_path_stats_t path = {0};
   if (initial_connection_id == 0 ||
       !transport_get_path_stats(client, 0, &path) ||
-      path.lifecycle != QLINQ_PATH_ACTIVE) {
+      path.state != QLINQ_PATH_ACTIVE) {
     fprintf(stderr, "initial connection path never became active\n");
     goto cleanup;
   }
@@ -136,9 +136,9 @@ int main(void) {
   }
 
   transport_stats_t stats = {0};
-  if (!transport_get_stats(client, &stats) || stats.reconnect_attempts == 0 ||
-      stats.reconnect_succeeded != 1 || stats.reconnect_failed != 0 ||
-      client_state.last_connection_id == 0 ||
+  if (!transport_get_stats(client, &stats) ||
+      stats.ep.reconnect_attempts == 0 || stats.ep.reconnect_succeeded != 1 ||
+      stats.ep.reconnect_failed != 0 || client_state.last_connection_id == 0 ||
       client_state.last_connection_id == initial_connection_id) {
     fprintf(stderr, "reconnect observability failed\n");
     goto cleanup;

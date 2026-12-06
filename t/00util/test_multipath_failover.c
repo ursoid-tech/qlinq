@@ -235,7 +235,7 @@ static void run(size_t failed_path, bool bidirectional) {
     fixture_tick(&f);
     transport_conn_stats_t stats;
     if (transport_get_conn_stats(f.client.transport, f.client.conn, &stats) &&
-        stats.quic_paths_validated >= 2)
+        stats.peer.paths_validated >= 2)
       break;
   }
   moq_track_id_t track = transport_test_track(

@@ -493,19 +493,19 @@ int main(void) {
   assert(transport_subscriptions_find_alias(
              &client->transport->client_conn->receive_subscriptions,
              &fixed_sub->track, &fixed_alias) == 0);
-  uint64_t prev_sent = server->transport->stats.repair_symbols_sent;
-  uint64_t prev_misses = server->transport->stats.repair_cache_misses;
+  uint64_t prev_sent = server->transport->stats.ep.repair_symbols_sent;
+  uint64_t prev_misses = server->transport->stats.ep.repair_cache_misses;
   uint16_t missing_sym = 0;
   assert(transport_recovery_send_nack(client->transport->client_conn,
                                       fixed_alias, 2, 10, &missing_sym, 1,
                                       false));
   for (int i = 0; i < 200; i++) {
     assert(qlinq_test_service_drain(context, 2) == QLINQ_STATUS_OK);
-    if (server->transport->stats.repair_symbols_sent > prev_sent)
+    if (server->transport->stats.ep.repair_symbols_sent > prev_sent)
       break;
   }
-  assert(server->transport->stats.repair_symbols_sent == prev_sent + 1);
-  assert(server->transport->stats.repair_cache_misses == prev_misses);
+  assert(server->transport->stats.ep.repair_symbols_sent == prev_sent + 1);
+  assert(server->transport->stats.ep.repair_cache_misses == prev_misses);
   assert(cached_fixed->remaining_repair_symbols == 0);
 
   /* second repair request exceeds max_extra_percent budget and is rejected */
@@ -515,11 +515,11 @@ int main(void) {
                                       false));
   for (int i = 0; i < 200; i++) {
     assert(qlinq_test_service_drain(context, 2) == QLINQ_STATUS_OK);
-    if (server->transport->stats.repair_cache_misses > prev_misses)
+    if (server->transport->stats.ep.repair_cache_misses > prev_misses)
       break;
   }
-  assert(server->transport->stats.repair_cache_misses == prev_misses + 1);
-  assert(server->transport->stats.repair_symbols_sent == prev_sent + 1);
+  assert(server->transport->stats.ep.repair_cache_misses == prev_misses + 1);
+  assert(server->transport->stats.ep.repair_symbols_sent == prev_sent + 1);
 
   qlinq_context_destroy(context);
   puts("===QLINQ POLICY OK===");

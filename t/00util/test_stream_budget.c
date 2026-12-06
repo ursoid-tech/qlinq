@@ -62,9 +62,9 @@ static bool dispose(transport_t *t) {
     free(conn);
     t->client_conn = NULL;
   }
-  bool released = t->stats.stream_egress_bytes == 0 &&
-                  t->stats.stream_egress_frames == 0 &&
-                  t->stats.stream_egress_vector_capacity == 0;
+  bool released = t->stats.ep.stream_egress_bytes == 0 &&
+                  t->stats.ep.stream_egress_frames == 0 &&
+                  t->stats.ep.stream_egress_vector_capacity == 0;
   transport_destroy(t);
   return released;
 }
@@ -168,15 +168,15 @@ static int entry_limit_and_control_failure(void) {
     accepted++;
   CHECK(accepted > 0 && accepted < TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
   CHECK(quicly_get_state(stream->conn) < QUICLY_STATE_CLOSING);
-  size_t retained = t->stats.stream_egress_bytes;
-  size_t vectors = t->stats.stream_egress_vector_capacity;
+  size_t retained = t->stats.ep.stream_egress_bytes;
+  size_t vectors = t->stats.ep.stream_egress_vector_capacity;
   CHECK(acknowledge(stream, 1));
-  CHECK(t->stats.stream_egress_bytes == retained &&
-        t->stats.stream_egress_frames == accepted);
+  CHECK(t->stats.ep.stream_egress_bytes == retained &&
+        t->stats.ep.stream_egress_frames == accepted);
   CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
   CHECK(acknowledge(stream, QLINQ_WIRE_FRAME_HEADER_SIZE));
-  CHECK(t->stats.stream_egress_bytes < retained &&
-        t->stats.stream_egress_vector_capacity == vectors);
+  CHECK(t->stats.ep.stream_egress_bytes < retained &&
+        t->stats.ep.stream_egress_vector_capacity == vectors);
   CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
   size_t controls = 0;
   while (controls < TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS &&
@@ -186,8 +186,8 @@ static int entry_limit_and_control_failure(void) {
   CHECK(controls > 0 &&
         accepted + controls <= TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
   CHECK(quicly_get_state(stream->conn) >= QUICLY_STATE_CLOSING &&
-        t->stats.stream_control_failures == 1 &&
-        t->stats.resource_limit_errors == 1);
+        t->stats.ep.stream_control_failures == 1 &&
+        t->stats.ep.resource_limit_errors == 1);
   CHECK(QUICLY_ERROR_GET_ERROR_CODE(
             quicly_get_close_reason(stream->conn, NULL, NULL, NULL)) == 0x102);
 cleanup:
@@ -218,16 +218,16 @@ static int byte_limits_and_recovery(void) {
       transport_subscriptions_find(&conn->send_subscriptions, &track)->stream;
   CHECK(stream);
   CHECK(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
-  size_t retained = t->stats.stream_egress_bytes;
+  size_t retained = t->stats.ep.stream_egress_bytes;
   CHECK(retained <= TRANSPORT_STREAM_MAX_BYTES);
   size_t frame_size = QLINQ_WIRE_FRAME_HEADER_SIZE +
                       QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE + object.size;
   CHECK(acknowledge(stream, frame_size / 2));
-  CHECK(t->stats.stream_egress_bytes == retained);
+  CHECK(t->stats.ep.stream_egress_bytes == retained);
   CHECK(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
   CHECK(acknowledge(stream, frame_size - frame_size / 2));
-  CHECK(t->stats.stream_egress_bytes == 0 &&
-        t->stats.stream_egress_vector_capacity == 0);
+  CHECK(t->stats.ep.stream_egress_bytes == 0 &&
+        t->stats.ep.stream_egress_vector_capacity == 0);
   CHECK(transport_publish_ex(t, &object) == QLINQ_SEND_SENT);
   /* Open independent streams so endpoint pressure cannot be mistaken for the
    * per-stream byte or frame limits. No socket service/ACKs occur in this part.
@@ -240,7 +240,7 @@ static int byte_limits_and_recovery(void) {
     streams++;
   }
   CHECK(streams >= 8 && streams < 32);
-  CHECK(t->stats.stream_egress_bytes <= TRANSPORT_STREAM_ENDPOINT_MAX_BYTES);
+  CHECK(t->stats.ep.stream_egress_bytes <= TRANSPORT_STREAM_ENDPOINT_MAX_BYTES);
   CHECK(quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING);
   CHECK(transport_stream_write_track_checkpoint_frame(conn->stream, 1, 0, 0, 0,
                                                       false));
@@ -270,8 +270,8 @@ static int endpoint_vector_limit(void) {
       break;
   }
   CHECK(accepted > 256 && accepted < TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
-  CHECK(t->stats.stream_egress_bytes < 1024 * 1024 &&
-        t->stats.stream_egress_vector_capacity <=
+  CHECK(t->stats.ep.stream_egress_bytes < 1024 * 1024 &&
+        t->stats.ep.stream_egress_vector_capacity <=
             TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
   CHECK(transport_stream_write_track_checkpoint_frame(t->client_conn->stream, 1,
                                                       0, 0, 0, false));
@@ -297,12 +297,12 @@ static int single_stream_vector_headroom(void) {
   CHECK(accepted >= 5000);
   CHECK(accepted <= TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS -
                         TRANSPORT_STREAM_ENDPOINT_CONTROL_VECTOR_RESERVE);
-  CHECK(t->stats.stream_egress_vector_capacity <=
+  CHECK(t->stats.ep.stream_egress_vector_capacity <=
         TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS -
             TRANSPORT_STREAM_ENDPOINT_CONTROL_VECTOR_RESERVE);
   CHECK(transport_stream_write_track_checkpoint_frame(t->client_conn->stream, 1,
                                                       0, 0, 0, false));
-  CHECK(t->stats.stream_egress_vector_capacity <=
+  CHECK(t->stats.ep.stream_egress_vector_capacity <=
         TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
   const size_t frame_size = QLINQ_WIRE_FRAME_HEADER_SIZE + 1;
   CHECK(acknowledge(stream, (accepted - 5000) * frame_size));
@@ -323,14 +323,14 @@ static int vector_capacity_compaction(void) {
   const size_t frame_size = QLINQ_WIRE_FRAME_HEADER_SIZE + 1;
   for (size_t i = 0; i < 129; i++)
     CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
-  CHECK(t->stats.stream_egress_frames == 129 &&
-        t->stats.stream_egress_vector_capacity == 256);
+  CHECK(t->stats.ep.stream_egress_frames == 129 &&
+        t->stats.ep.stream_egress_vector_capacity == 256);
   CHECK(acknowledge(stream, 120 * frame_size));
-  CHECK(t->stats.stream_egress_frames == 9 &&
-        t->stats.stream_egress_vector_capacity == 16);
+  CHECK(t->stats.ep.stream_egress_frames == 9 &&
+        t->stats.ep.stream_egress_vector_capacity == 16);
   CHECK(acknowledge(stream, 9 * frame_size));
-  CHECK(t->stats.stream_egress_frames == 0 &&
-        t->stats.stream_egress_vector_capacity == 0);
+  CHECK(t->stats.ep.stream_egress_frames == 0 &&
+        t->stats.ep.stream_egress_vector_capacity == 0);
 cleanup:
   if (!dispose(t))
     failed = 1;
@@ -369,10 +369,10 @@ static int configurable_limits(void) {
                                      sizeof(payload)));
   CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, payload,
                                       sizeof(payload)));
-  CHECK(t->stats.stream_egress_bytes <= requested.max_stream_egress_bytes);
+  CHECK(t->stats.ep.stream_egress_bytes <= requested.max_stream_egress_bytes);
   CHECK(acknowledge(stream,
                     2U * (sizeof(payload) + QLINQ_WIRE_FRAME_HEADER_SIZE)));
-  CHECK(t->stats.stream_egress_bytes == 0);
+  CHECK(t->stats.ep.stream_egress_bytes == 0);
   CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, payload,
                                      sizeof(payload)));
 cleanup:
@@ -397,8 +397,8 @@ static int configured_frame_capacity(size_t stream_bytes, size_t expected) {
   for (size_t i = 0; i < expected; i++)
     CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
   CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
-  CHECK(t->stats.stream_egress_frames == expected &&
-        t->stats.stream_egress_bytes < stream_bytes);
+  CHECK(t->stats.ep.stream_egress_frames == expected &&
+        t->stats.ep.stream_egress_bytes < stream_bytes);
   CHECK(acknowledge(stream, QLINQ_WIRE_FRAME_HEADER_SIZE + 1));
   CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
   CHECK(transport_stream_write_track_checkpoint_frame(t->client_conn->stream, 1,
@@ -433,22 +433,23 @@ static int retained_nack_retries(bool rateless) {
                                     MOQ_TRACK_DATA, flags, "nack-two", 2));
   CHECK(transport_recovery_send_nack(conn, 1, 7, 11, NULL, 0, true));
   size_t first_size = sb->bytes_written;
-  CHECK(t->stats.stream_egress_frames == 1);
+  CHECK(t->stats.ep.stream_egress_frames == 1);
   /* Repeated timer callbacks cannot multiply a request which has not had a
    * chance to leave this reliable stream. No packet service occurs here. */
   for (size_t i = 0; i < 512; i++) {
     CHECK(transport_recovery_send_nack(conn, 1, 7, 11, NULL, 0, true));
-    CHECK(t->stats.stream_egress_frames == 1 &&
+    CHECK(t->stats.ep.stream_egress_frames == 1 &&
           sb->bytes_written == first_size);
   }
-  CHECK(t->stats.repair_requests_sent == 1);
-  CHECK(t->stats.repair_requests_coalesced == 512 &&
-        t->stats.repair_requests_deferred == 0);
+  CHECK(t->stats.ep.repair_requests_sent == 1);
+  CHECK(t->stats.ep.repair_requests_coalesced == 512 &&
+        t->stats.ep.repair_requests_deferred == 0);
   fprintf(stderr,
           "%s: 512 unsent retries retained %zu frame, %zu vector slots, %zu "
           "bytes\n",
-          rateless ? "rateless" : "fixed", t->stats.stream_egress_frames,
-          t->stats.stream_egress_vector_capacity, t->stats.stream_egress_bytes);
+          rateless ? "rateless" : "fixed", t->stats.ep.stream_egress_frames,
+          t->stats.ep.stream_egress_vector_capacity,
+          t->stats.ep.stream_egress_bytes);
   CHECK(quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING);
   /* QUIC owns reliable retransmission until the request is acknowledged.
    * Repeated application timers must not append another identical frame even
@@ -456,29 +457,29 @@ static int retained_nack_retries(bool rateless) {
   for (size_t i = 0; i < 512; i++) {
     stream->sendstate.size_inflight = sb->bytes_written;
     CHECK(transport_recovery_send_nack(conn, 1, 7, 11, NULL, 0, true));
-    CHECK(t->stats.stream_egress_frames == 1 &&
+    CHECK(t->stats.ep.stream_egress_frames == 1 &&
           sb->bytes_written == first_size);
   }
-  CHECK(t->stats.repair_requests_sent == 1 &&
-        t->stats.repair_requests_coalesced == 1024);
+  CHECK(t->stats.ep.repair_requests_sent == 1 &&
+        t->stats.ep.repair_requests_coalesced == 1024);
   /* A partial ACK retains the entire original frame and must still coalesce. */
   CHECK(acknowledge(stream, 1));
   CHECK(transport_recovery_send_nack(conn, 1, 7, 11, NULL, 0, true));
-  CHECK(t->stats.stream_egress_frames == 1);
+  CHECK(t->stats.ep.stream_egress_frames == 1);
   CHECK(acknowledge(stream, first_size - 1));
-  CHECK(t->stats.stream_egress_bytes == 0 &&
-        t->stats.stream_egress_vector_capacity == 0);
+  CHECK(t->stats.ep.stream_egress_bytes == 0 &&
+        t->stats.ep.stream_egress_vector_capacity == 0);
   /* The request arrived, but its repair response can be lost. After QUIC
    * releases that request, the existing application retry can enqueue again. */
   CHECK(transport_recovery_send_nack(conn, 1, 7, 11, NULL, 0, true));
-  CHECK(t->stats.repair_requests_sent == 2 &&
-        t->stats.stream_egress_frames == 1);
+  CHECK(t->stats.ep.repair_requests_sent == 2 &&
+        t->stats.ep.stream_egress_frames == 1);
   stream->sendstate.size_inflight = sb->bytes_written;
   CHECK(acknowledge(stream, first_size));
-  CHECK(t->stats.stream_egress_bytes == 0 &&
-        t->stats.stream_egress_vector_capacity == 0);
+  CHECK(t->stats.ep.stream_egress_bytes == 0 &&
+        t->stats.ep.stream_egress_vector_capacity == 0);
   CHECK(transport_recovery_send_nack(conn, 1, 7, 11, NULL, 0, true));
-  CHECK(t->stats.repair_requests_sent == 3);
+  CHECK(t->stats.ep.repair_requests_sent == 3);
   /* Different aliases, groups, objects, request scopes and missing symbols
    * are independent requests, even when none has been transmitted. */
   CHECK(transport_recovery_send_nack(conn, 2, 7, 11, NULL, 0, true));
@@ -490,16 +491,16 @@ static int retained_nack_retries(bool rateless) {
   missing[1] = 6;
   CHECK(transport_recovery_send_nack(conn, 1, 7, 11, rateless ? NULL : missing,
                                      rateless ? 3 : 2, false));
-  CHECK(t->stats.repair_requests_sent == 8 &&
-        t->stats.stream_egress_frames == 6);
+  CHECK(t->stats.ep.repair_requests_sent == 8 &&
+        t->stats.ep.stream_egress_frames == 6);
   uint16_t maximum_missing[QLINQ_WIRE_MAX_NACK_SYMBOLS];
   for (size_t i = 0; i < QLINQ_WIRE_MAX_NACK_SYMBOLS; i++)
     maximum_missing[i] = (uint16_t)i;
   const uint16_t *indices = rateless ? NULL : maximum_missing;
   CHECK(!transport_recovery_send_nack(conn, 1, 7, 13, indices,
                                       QLINQ_WIRE_MAX_NACK_SYMBOLS + 1U, false));
-  CHECK(t->stats.repair_requests_sent == 8 &&
-        t->stats.stream_egress_frames == 6);
+  CHECK(t->stats.ep.repair_requests_sent == 8 &&
+        t->stats.ep.stream_egress_frames == 6);
   CHECK(transport_recovery_send_nack(conn, 1, 7, 13, indices,
                                      QLINQ_WIRE_MAX_NACK_SYMBOLS, false));
   uint8_t payload[20U + 2U * QLINQ_WIRE_MAX_NACK_SYMBOLS];
@@ -551,21 +552,21 @@ static int retained_nack_ack_gap(bool rateless) {
         shift == 0);
   stream->callbacks->on_send_shift(stream, shift);
   CHECK(transport_recovery_send_nack(conn, 1, 7, 12, NULL, 0, true));
-  CHECK(t->stats.stream_egress_frames == 2 &&
-        t->stats.repair_requests_sent == 2);
+  CHECK(t->stats.ep.stream_egress_frames == 2 &&
+        t->stats.ep.repair_requests_sent == 2);
   CHECK(transport_recovery_send_nack(conn, 1, 7, 11, NULL, 0, true));
-  CHECK(t->stats.stream_egress_frames == 2 &&
-        t->stats.repair_requests_coalesced == 2);
+  CHECK(t->stats.ep.stream_egress_frames == 2 &&
+        t->stats.ep.repair_requests_coalesced == 2);
   quicly_sendstate_sent_t first = {.start = 0, .end = first_size};
   CHECK(quicly_sendstate_acked(&stream->sendstate, &first, &shift) == 0 &&
         shift == sb->bytes_written);
   stream->callbacks->on_send_shift(stream, shift);
-  CHECK(t->stats.stream_egress_frames == 0 &&
-        t->stats.stream_egress_bytes == 0 &&
-        t->stats.stream_egress_vector_capacity == 0);
+  CHECK(t->stats.ep.stream_egress_frames == 0 &&
+        t->stats.ep.stream_egress_bytes == 0 &&
+        t->stats.ep.stream_egress_vector_capacity == 0);
   CHECK(transport_recovery_send_nack(conn, 1, 7, 12, NULL, 0, true));
-  CHECK(t->stats.stream_egress_frames == 1 &&
-        t->stats.repair_requests_sent == 3);
+  CHECK(t->stats.ep.stream_egress_frames == 1 &&
+        t->stats.ep.repair_requests_sent == 3);
 cleanup:
   if (!dispose(t))
     failed = 1;
@@ -613,32 +614,32 @@ static int repair_pressure(bool endpoint, bool rateless) {
       total++;
     CHECK(total > 256 && total < TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
   }
-  size_t bytes = t->stats.stream_egress_bytes;
-  size_t frames = t->stats.stream_egress_frames;
-  size_t vectors = t->stats.stream_egress_vector_capacity;
+  size_t bytes = t->stats.ep.stream_egress_bytes;
+  size_t frames = t->stats.ep.stream_egress_frames;
+  size_t vectors = t->stats.ep.stream_egress_vector_capacity;
   /* Repair timers own retry state. Queue pressure must neither consume the
    * essential-control reserve nor turn an unanswered request into a close. */
   for (unsigned n = 0; n < 512; n++) {
     CHECK(!transport_recovery_send_nack(conn, 1, 7, 11, NULL, 0, true));
-    CHECK(t->stats.stream_egress_bytes == bytes &&
-          t->stats.stream_egress_frames == frames &&
-          t->stats.stream_egress_vector_capacity == vectors);
+    CHECK(t->stats.ep.stream_egress_bytes == bytes &&
+          t->stats.ep.stream_egress_frames == frames &&
+          t->stats.ep.stream_egress_vector_capacity == vectors);
     CHECK(quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING);
   }
-  CHECK(t->stats.repair_requests_sent == 0 &&
-        t->stats.repair_requests_deferred == 512 &&
-        t->stats.stream_control_failures == 0 &&
-        t->stats.resource_limit_errors == 0);
+  CHECK(t->stats.ep.repair_requests_sent == 0 &&
+        t->stats.ep.repair_requests_deferred == 512 &&
+        t->stats.ep.stream_control_failures == 0 &&
+        t->stats.ep.resource_limit_errors == 0);
   CHECK(transport_stream_write_track_checkpoint_frame(conn->stream, 1, 7, 0, 11,
                                                       false));
   quicly_sendbuf_t *sb =
       &((transport_stream_ctx_t *)release->data)->streambuf.egress;
   CHECK(acknowledge(release, sb->bytes_written));
   CHECK(transport_recovery_send_nack(conn, 1, 7, 11, NULL, 0, true));
-  CHECK(t->stats.repair_requests_sent == 1 &&
-        t->stats.repair_requests_deferred == 512 &&
-        t->stats.stream_control_failures == 0 &&
-        t->stats.resource_limit_errors == 0);
+  CHECK(t->stats.ep.repair_requests_sent == 1 &&
+        t->stats.ep.repair_requests_deferred == 512 &&
+        t->stats.ep.stream_control_failures == 0 &&
+        t->stats.ep.resource_limit_errors == 0);
   fprintf(stderr,
           "%s %s: 512 deferred requests, essential checkpoint accepted, retry "
           "after ACK accepted\n",
@@ -745,7 +746,7 @@ static int ingress_compaction(void) {
         ingress_matches(stream, data, 131073, 0));
   CHECK(transport_stream_ingress_receive(stream, SIZE_MAX, data, 1) == -1 &&
         quicly_get_state(stream->conn) >= QUICLY_STATE_CLOSING);
-  CHECK(t->stats.resource_limit_errors == 1 &&
+  CHECK(t->stats.ep.resource_limit_errors == 1 &&
         QUICLY_ERROR_GET_ERROR_CODE(
             quicly_get_close_reason(stream->conn, NULL, NULL, NULL)) == 0x102);
 cleanup:
@@ -794,14 +795,14 @@ static int repair_response_outcomes(void) {
   CHECK(qlinq_wire_encode_nack(payload, sizeof(payload), 8, 0, 3, 9, &missing,
                                1, &payload_size) == QLINQ_WIRE_OK);
   CHECK(receive_control(conn->stream, QLINQ_WIRE_NACK, payload, payload_size));
-  CHECK(t->stats.repair_requests_received == 1 &&
-        t->stats.repair_cache_misses == 0);
+  CHECK(t->stats.ep.repair_requests_received == 1 &&
+        t->stats.ep.repair_cache_misses == 0);
   CHECK(qlinq_wire_encode_nack(payload, sizeof(payload), 7, 0, 3, 9, &missing,
                                1, &payload_size) == QLINQ_WIRE_OK);
   CHECK(receive_control(conn->stream, QLINQ_WIRE_NACK, payload, payload_size));
-  CHECK(t->stats.repair_cache_misses == 1 &&
-        t->stats.repair_build_failures == 0 &&
-        t->stats.repair_queue_failures == 0);
+  CHECK(t->stats.ep.repair_cache_misses == 1 &&
+        t->stats.ep.repair_build_failures == 0 &&
+        t->stats.ep.repair_queue_failures == 0);
 
   const uint8_t data[] = {1, 2, 3, 4};
   moq_object_t object = {.track_id = {.type = MOQ_TRACK_DATA,
@@ -817,25 +818,26 @@ static int repair_response_outcomes(void) {
   CHECK(qlinq_wire_encode_nack(payload, sizeof(payload), 7, 0, 3, 9, &missing,
                                1, &payload_size) == QLINQ_WIRE_OK);
   CHECK(receive_control(conn->stream, QLINQ_WIRE_NACK, payload, payload_size));
-  CHECK(t->stats.repair_build_failures == 1 &&
-        t->stats.repair_symbols_sent == 0 &&
-        t->stats.repair_queue_failures == 0);
+  CHECK(t->stats.ep.repair_build_failures == 1 &&
+        t->stats.ep.repair_symbols_sent == 0 &&
+        t->stats.ep.repair_queue_failures == 0);
   /* A later valid response queues normally without another failure. */
   missing = 0;
   CHECK(qlinq_wire_encode_nack(payload, sizeof(payload), 7, 0, 3, 9, &missing,
                                1, &payload_size) == QLINQ_WIRE_OK);
   CHECK(receive_control(conn->stream, QLINQ_WIRE_NACK, payload, payload_size));
-  CHECK(t->stats.repair_symbols_sent == 1 &&
+  CHECK(t->stats.ep.repair_symbols_sent == 1 &&
         quicly_get_num_datagram_frames_path(conn->quic, 0) == 1);
 
   transport_stats_t stats;
   CHECK(transport_get_stats(t, &stats));
-  CHECK(stats.repair_requests_received == 4 &&
-        stats.repair_indexed_requests_received == 3 &&
-        stats.repair_requests_throttled == 0 &&
-        stats.repair_cache_misses == 1 && stats.repair_build_failures == 1 &&
-        stats.repair_queue_failures == 0 && stats.repair_symbols_sent == 1 &&
-        stats.protocol_errors == 0);
+  CHECK(stats.ep.repair_requests_received == 4 &&
+        stats.ep.repair_indexed_requests_received == 3 &&
+        stats.ep.repair_requests_throttled == 0 &&
+        stats.ep.repair_cache_misses == 1 &&
+        stats.ep.repair_build_failures == 1 &&
+        stats.ep.repair_queue_failures == 0 &&
+        stats.ep.repair_symbols_sent == 1 && stats.ep.protocol_errors == 0);
 cleanup:
   if (!dispose(t))
     failed = 1;
@@ -901,17 +903,18 @@ static int repair_queue_preflight(size_t queued, uint16_t first_esi) {
           QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
     CHECK(cached->next_repair_symbol == first_esi + (fallback ? 0 : admitted) &&
           cached->next_systematic_repair_symbol == (fallback ? admitted : 0));
-    CHECK(t->stats.repair_requests_received == request + 1 &&
-          t->stats.repair_rateless_requests_received == request + 1 &&
-          t->stats.repair_symbols_sent == admitted &&
-          t->stats.repair_rateless_symbols_sent == admitted &&
-          t->stats.repair_rateless_exhausted == (fallback ? request + 1 : 0) &&
-          t->stats.repair_queue_failures == request + 1 &&
-          t->stats.repair_cache_misses == 0 &&
-          t->stats.repair_build_failures == 0 &&
-          t->stats.repair_requests_throttled == 0 &&
-          t->stats.repair_requests_aggregate_throttled == 0 &&
-          t->stats.protocol_errors == 0);
+    CHECK(t->stats.ep.repair_requests_received == request + 1 &&
+          t->stats.ep.repair_rateless_requests_received == request + 1 &&
+          t->stats.ep.repair_symbols_sent == admitted &&
+          t->stats.ep.repair_rateless_symbols_sent == admitted &&
+          t->stats.ep.repair_rateless_exhausted ==
+              (fallback ? request + 1 : 0) &&
+          t->stats.ep.repair_queue_failures == request + 1 &&
+          t->stats.ep.repair_cache_misses == 0 &&
+          t->stats.ep.repair_build_failures == 0 &&
+          t->stats.ep.repair_requests_throttled == 0 &&
+          t->stats.ep.repair_requests_aggregate_throttled == 0 &&
+          t->stats.ep.protocol_errors == 0);
     size_t fec_contexts = 0;
     for (size_t i = 0; i < TRANSPORT_FEC_CACHE_SIZE; i++) {
       const transport_fec_cache_entry_t *entry = &t->fec_cache.entries[i];
@@ -1013,8 +1016,8 @@ static int track_dispatch_consumption(void) {
         tail.len == frame_size &&
         memcmp(tail.base, frames + 130 * frame_size, tail.len) == 0);
   CHECK(quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING &&
-        t->stats.protocol_errors == 1 &&
-        t->stats.stream_frames_received == 131);
+        t->stats.ep.protocol_errors == 1 &&
+        t->stats.ep.stream_frames_received == 131);
 cleanup:
   free(frames);
   if (!dispose(t))
@@ -1060,14 +1063,14 @@ static int control_dispatch_consumption(void) {
                                 "x", 1, TRANSPORT_WIRE_MAX_STREAM_PAYLOAD,
                                 &second_size) == QLINQ_WIRE_OK);
   CHECK(receive_bytes(conn->stream, frames, 3));
-  CHECK(t->stats.stream_frames_received == 0 && delivered == 0);
+  CHECK(t->stats.ep.stream_frames_received == 0 && delivered == 0);
   CHECK(receive_bytes(conn->stream, frames + 3, first_size + second_size - 3));
   CHECK(quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING &&
         transport_stream_ingress_get(conn->stream).len == 0);
-  CHECK(t->stats.stream_frames_received == 2 && delivered == 1 &&
-        t->stats.repair_requests_received == 1 &&
-        t->stats.repair_requests_aggregate_throttled == 1 &&
-        t->stats.protocol_errors == 0);
+  CHECK(t->stats.ep.stream_frames_received == 2 && delivered == 1 &&
+        t->stats.ep.repair_requests_received == 1 &&
+        t->stats.ep.repair_requests_aggregate_throttled == 1 &&
+        t->stats.ep.protocol_errors == 0);
 cleanup:
   if (!dispose(t))
     failed = 1;
@@ -1120,8 +1123,8 @@ static int control_error_accounting(void) {
     CHECK(quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING &&
           QUICLY_ERROR_GET_ERROR_CODE(error) == cases[i].error && reason &&
           strcmp(reason, cases[i].reason) == 0);
-    CHECK(t->stats.protocol_errors == (cases[i].error == 0x100) &&
-          t->stats.resource_limit_errors == (cases[i].error == 0x102));
+    CHECK(t->stats.ep.protocol_errors == (cases[i].error == 0x100) &&
+          t->stats.ep.resource_limit_errors == (cases[i].error == 0x102));
     bool released = dispose(t);
     t = NULL;
     CHECK(released);
@@ -1172,7 +1175,8 @@ static int checkpoint_retires_redundant_recovery(void) {
                                            &checkpoint) == QLINQ_WIRE_OK);
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT, payload,
                         sizeof(payload)));
-  CHECK(t->stats.recovery_checkpoint_acks_sent == 1 && gap->pending_mask == 4);
+  CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 1 &&
+        gap->pending_mask == 4);
   CHECK(conn->receive->assemblers[0].total_symbols == 0 &&
         t->assembler_memory_bytes < memory);
   for (unsigned i = 1; i < 4; i++)
@@ -1193,7 +1197,8 @@ static int checkpoint_retires_redundant_recovery(void) {
         QLINQ_WIRE_OK);
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_END, end_payload,
                         sizeof(end_payload)));
-  CHECK(t->stats.recovery_checkpoint_acks_sent == 2 && gap->pending_mask == 4 &&
+  CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 2 &&
+        gap->pending_mask == 4 &&
         conn->receive->assemblers[0].total_symbols == 0);
   /* An incomplete next window retains recovery until the actual data arrives.
    */
@@ -1202,7 +1207,8 @@ static int checkpoint_retires_redundant_recovery(void) {
                                            &checkpoint) == QLINQ_WIRE_OK);
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT, payload,
                         sizeof(payload)));
-  CHECK(t->stats.recovery_checkpoint_acks_sent == 2 && gap->pending_mask == 4);
+  CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 2 &&
+        gap->pending_mask == 4);
   uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
   qlinq_wire_fec_header_t header = {.alias = 7,
                                     .group_id = 3,
@@ -1216,8 +1222,9 @@ static int checkpoint_retires_redundant_recovery(void) {
   memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, "abc", 3);
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                          ptls_iovec_init(datagram, sizeof(datagram)));
-  CHECK(t->stats.recovery_checkpoint_acks_sent == 3 && gap->pending_mask == 0);
-  CHECK(t->stats.fec_objects_recovered == 1);
+  CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 3 &&
+        gap->pending_mask == 0);
+  CHECK(t->stats.ep.fec_objects_recovered == 1);
   for (unsigned i = 1; i < 4; i++)
     CHECK(conn->receive->assemblers[i].total_symbols == 2);
 cleanup:
@@ -1260,8 +1267,8 @@ static int checkpoint_repair_batch(size_t peer_limit, size_t aggregate_limit) {
   if (expected > 32)
     expected = 32;
   transport_tick(t);
-  CHECK(t->stats.repair_requests_sent == expected);
-  CHECK(t->stats.repair_whole_object_requests_sent == expected);
+  CHECK(t->stats.ep.repair_requests_sent == expected);
+  CHECK(t->stats.ep.repair_whole_object_requests_sent == expected);
   CHECK(gap->recovery_windows[0].cursor == (13 + expected) % 32);
   CHECK(gap->recovery_windows[0].last_request_ms > 0);
   CHECK(gap->recovery_windows[1].last_request_ms == 0);
@@ -1312,8 +1319,9 @@ static int checkpoint_ack_pressure(void) {
   while (transport_stream_can_accept(conn->stream, frame_size, false))
     CHECK(transport_stream_write_track_checkpoint_frame(conn->stream, 7, 3, 0,
                                                         31, false));
-  CHECK(t->stats.stream_egress_frames > 256 &&
-        t->stats.stream_egress_frames <= TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
+  CHECK(t->stats.ep.stream_egress_frames > 256 &&
+        t->stats.ep.stream_egress_frames <=
+            TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
   uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
   qlinq_wire_fec_header_t header = {.alias = 7,
                                     .group_id = 3,
@@ -1328,8 +1336,8 @@ static int checkpoint_ack_pressure(void) {
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                          ptls_iovec_init(datagram, sizeof(datagram)));
   CHECK(quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING);
-  CHECK(t->stats.stream_control_failures == 0 &&
-        t->stats.recovery_checkpoint_acks_sent == 0);
+  CHECK(t->stats.ep.stream_control_failures == 0 &&
+        t->stats.ep.recovery_checkpoint_acks_sent == 0);
   CHECK(gap->recovery_windows[4].active &&
         gap->recovery_windows[4].missing_mask == 0);
   CHECK(transport_get_first_timeout(t) <=
@@ -1340,8 +1348,8 @@ static int checkpoint_ack_pressure(void) {
   t->aggregate_nack_limiter.last_refill_ms = transport_get_time_ms();
   t->aggregate_nack_limiter.tokens_milli = 0;
   transport_tick(t);
-  CHECK(t->stats.recovery_checkpoint_acks_sent == 1 &&
-        t->stats.stream_control_failures == 0);
+  CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 1 &&
+        t->stats.ep.stream_control_failures == 0);
   for (size_t i = 2; i < 5; i++)
     CHECK(!gap->recovery_windows[i].active);
   CHECK(gap->recovery_windows[1].active &&
@@ -1355,7 +1363,7 @@ static int checkpoint_ack_pressure(void) {
   CHECK(transport_stream_has_retained_frame(
       conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT_ACK, payload, sizeof(payload)));
   transport_recovery_flush_acks(conn);
-  CHECK(t->stats.recovery_checkpoint_acks_sent == 1);
+  CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 1);
   /* Once the gap closes, two groups require two separate cumulative ACKs. */
   header.object_id = 96;
   CHECK(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
@@ -1363,10 +1371,10 @@ static int checkpoint_ack_pressure(void) {
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                          ptls_iovec_init(datagram, sizeof(datagram)));
   CHECK(quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING &&
-        t->stats.recovery_checkpoint_acks_sent == 1);
+        t->stats.ep.recovery_checkpoint_acks_sent == 1);
   CHECK(acknowledge(conn->stream, 2 * frame_size));
   transport_recovery_flush_acks(conn);
-  CHECK(t->stats.recovery_checkpoint_acks_sent == 3 &&
+  CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 3 &&
         !gap->recovery_windows[0].active && !gap->recovery_windows[1].active);
   for (unsigned group = 3; group <= 4; group++) {
     ack.group_id = group;

@@ -122,7 +122,7 @@ static void test_unsent_expiry(bool attempted, bool receiver_pressure) {
     receiver->limits.max_stream_egress_bytes = 1;
   assert(transport_publish_flush_grouped(sender));
   assert(sender->pending_group.size == 0 && sender->sent_cache.count == 0);
-  assert(sender->stats.publish_delivered == 0);
+  assert(sender->stats.ep.publish_delivered == 0);
   advance(f, 100);
   if (receiver_pressure) {
     assert(f->endpoints[1].lost == 0);
@@ -131,7 +131,7 @@ static void test_unsent_expiry(bool attempted, bool receiver_pressure) {
   }
   assert(f->endpoints[1].lost == 1 && f->endpoints[1].lost_object_id == 0 &&
          f->endpoints[1].endpoint.objects == 0);
-  assert(sender->stats.recovery_checkpoint_acks_received != 0);
+  assert(sender->stats.ep.recovery_checkpoint_acks_received != 0);
   set_age(sender, &track, 25, true);
   assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(transport_publish_flush(sender));
@@ -173,7 +173,7 @@ static void test_partial_expiry(void) {
   sender->limits.max_stream_egress_bytes = limit;
   assert(transport_publish_flush_grouped(sender));
   assert(sender->pending_group.size == 0 && sender->sent_cache.count == 1);
-  assert(sender->stats.publish_delivered == 0);
+  assert(sender->stats.ep.publish_delivered == 0);
   advance(f, 100);
   assert(sender->sent_cache.count == 0);
   for (size_t i = 1; i < f->count; i++)
@@ -331,7 +331,8 @@ static void test_zero_start(void) {
   assert(transport_publish_flush_grouped(sender));
   assert(sender->fec_tracks[0].next_object_id == 1 &&
          sender->fec_tracks[0].checkpoint_initialized &&
-         sender->stats.publish_delivered == 0 && !sender->pending_group.size);
+         sender->stats.ep.publish_delivered == 0 &&
+         !sender->pending_group.size);
   transport_destroy(sender);
   free(net);
 }

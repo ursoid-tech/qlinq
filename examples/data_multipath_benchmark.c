@@ -67,7 +67,7 @@ static void sample_path_window(transport_t *transport, size_t expected_paths,
   window->sampled_at_ms = now;
   for (size_t i = 0; i < expected_paths; i++) {
     if (!transport_get_path_stats(transport, i, &current[i]) ||
-        current[i].lifecycle != QLINQ_PATH_ACTIVE) {
+        current[i].state != QLINQ_PATH_ACTIVE) {
       window->all_active_at = 0;
       window->interrupted |= window->started;
       return;
@@ -265,9 +265,10 @@ static bool report_path_window(const path_window_t *window, size_t paths,
     printf("path %zu: interface=%s address=%s sent=%lu bytes=%lu "
            "rate=%.0f B/s share=%.1f%% quic_rtt=%u ms\n",
            i, end->interface_name, end->local_address,
-           (unsigned long)(end->sent - window->start[i].sent),
+           (unsigned long)(end->packets_sent - window->start[i].packets_sent),
            (unsigned long)bytes, bytes / seconds,
-           total_bytes ? 100.0 * bytes / total_bytes : 0.0, end->rtt);
+           total_bytes ? 100.0 * bytes / total_bytes : 0.0,
+           end->smoothed_rtt_ms);
     if (preferred_interface &&
         strcmp(end->interface_name, preferred_interface) == 0) {
       preferred_bytes = bytes;
@@ -291,28 +292,31 @@ static void report_transport_pressure(const char *role,
   printf("--- %s TRANSPORT PRESSURE ---\n", role);
   printf("publish: delivered=%" PRIu64 " buffered=%" PRIu64 " partial=%" PRIu64
          " backpressure=%" PRIu64 " errors=%" PRIu64 "\n",
-         stats.publish_delivered, stats.publish_buffered, stats.publish_partial,
-         stats.publish_backpressure, stats.publish_errors);
+         stats.ep.publish_delivered, stats.ep.publish_buffered,
+         stats.ep.publish_partial, stats.ep.publish_backpressure,
+         stats.ep.publish_errors);
   printf("egress: peak_packets=%zu peak_bytes=%zu dropped=%" PRIu64
          " would_block=%" PRIu64 "\n",
-         stats.egress_peak_packets, stats.egress_peak_bytes,
-         stats.egress_packets_dropped, stats.udp_would_block);
+         stats.ep.egress_peak_packets, stats.ep.egress_peak_bytes,
+         stats.ep.egress_packets_dropped, stats.ep.udp_would_block);
   printf("streams: blocked=%" PRIu64 " peak_frames=%zu peak_bytes=%zu"
          " peak_vectors=%zu\n",
-         stats.stream_egress_blocked, stats.stream_egress_peak_frames,
-         stats.stream_egress_peak_bytes, stats.stream_egress_peak_vectors);
-  printf("recovery: cache_backpressure=%" PRIu64 " peak_bytes=%zu"
-         " peak_entries=%zu checkpoints_sent=%" PRIu64
-         " checkpoints_received=%" PRIu64 " checkpoint_acks_sent=%" PRIu64
-         " checkpoint_acks_received=%" PRIu64 " cache_releases=%" PRIu64
-         " checkpoints_pending=%zu\n",
-         stats.recovery_cache_backpressure,
-         stats.recovery_cache_peak_payload_bytes,
-         stats.recovery_cache_peak_entries, stats.recovery_checkpoints_sent,
-         stats.recovery_checkpoints_received,
-         stats.recovery_checkpoint_acks_sent,
-         stats.recovery_checkpoint_acks_received, stats.recovery_cache_releases,
-         stats.recovery_checkpoints_pending);
+         stats.ep.stream_egress_blocked, stats.ep.stream_egress_peak_frames,
+         stats.ep.stream_egress_peak_bytes,
+         stats.ep.stream_egress_peak_vectors);
+  printf(
+      "recovery: cache_backpressure=%" PRIu64 " peak_bytes=%zu"
+      " peak_entries=%zu checkpoints_sent=%" PRIu64
+      " checkpoints_received=%" PRIu64 " checkpoint_acks_sent=%" PRIu64
+      " checkpoint_acks_received=%" PRIu64 " cache_releases=%" PRIu64
+      " checkpoints_pending=%zu\n",
+      stats.ep.recovery_cache_backpressure,
+      stats.ep.recovery_cache_peak_payload_bytes,
+      stats.ep.recovery_cache_peak_entries, stats.ep.recovery_checkpoints_sent,
+      stats.ep.recovery_checkpoints_received,
+      stats.ep.recovery_checkpoint_acks_sent,
+      stats.ep.recovery_checkpoint_acks_received,
+      stats.ep.recovery_cache_releases, stats.ep.recovery_checkpoints_pending);
 }
 
 static void on_server_event(void *user_data, const transport_event_t *event) {
@@ -330,12 +334,13 @@ static void on_server_event(void *user_data, const transport_event_t *event) {
     transport_respond_auth(state->transport, event->conn, true);
     break;
   case TRANSPORT_EVENT_DISCONNECTED:
-    fprintf(stderr,
-            "disconnected: code=%" PRIu64 " raw=%" PRId64
-            " remote=%d application=%d reason=%s\n",
-            event->disconnect.error_code, event->disconnect.raw_error,
-            event->disconnect.remote, event->disconnect.application_error,
-            event->disconnect.reason ? event->disconnect.reason : "none");
+    fprintf(
+        stderr,
+        "disconnected: code=%" PRIu64 " raw=%" PRId64
+        " remote=%d application=%d reason=%s\n",
+        event->disconnect.info.error_code, event->disconnect.info.raw_error,
+        event->disconnect.info.remote, event->disconnect.info.application_error,
+        event->disconnect.info.reason ? event->disconnect.info.reason : "none");
     state->connected = false;
     state->disconnected = true;
     break;
@@ -395,12 +400,13 @@ static void on_client_event(void *user_data, const transport_event_t *event) {
     }
     break;
   case TRANSPORT_EVENT_DISCONNECTED:
-    fprintf(stderr,
-            "disconnected: code=%" PRIu64 " raw=%" PRId64
-            " remote=%d application=%d reason=%s\n",
-            event->disconnect.error_code, event->disconnect.raw_error,
-            event->disconnect.remote, event->disconnect.application_error,
-            event->disconnect.reason ? event->disconnect.reason : "none");
+    fprintf(
+        stderr,
+        "disconnected: code=%" PRIu64 " raw=%" PRId64
+        " remote=%d application=%d reason=%s\n",
+        event->disconnect.info.error_code, event->disconnect.info.raw_error,
+        event->disconnect.info.remote, event->disconnect.info.application_error,
+        event->disconnect.info.reason ? event->disconnect.info.reason : "none");
     state->connected = false;
     state->disconnected = true;
     break;
@@ -708,7 +714,7 @@ int main(int argc, char **argv) {
       for (size_t i = 0; i < expected_paths; i++) {
         transport_path_stats_t stats;
         ready &= transport_get_path_stats(server, i, &stats) &&
-                 stats.lifecycle == QLINQ_PATH_ACTIVE;
+                 stats.state == QLINQ_PATH_ACTIVE;
       }
       usleep(500);
     }
@@ -946,8 +952,9 @@ int main(int argc, char **argv) {
              "quic_rtt=%u ms relative_owd=%.3f ms "
              "ewma_latency=%.3f ms\n",
              i, pstats.interface_name, pstats.local_address,
-             (unsigned long)pstats.sent, (unsigned long)pstats.lost, pstats.rtt,
-             pstats.relative_owd, pstats.ewma_latency);
+             (unsigned long)pstats.packets_sent,
+             (unsigned long)pstats.packets_lost, pstats.smoothed_rtt_ms,
+             pstats.relative_one_way_delay_ms, pstats.ewma_latency_ms);
     }
   }
   printf("\n--- MULTIPATH PATH STATISTICS (SERVER) ---\n");
@@ -958,8 +965,9 @@ int main(int argc, char **argv) {
              "quic_rtt=%u ms relative_owd=%.3f ms "
              "ewma_latency=%.3f ms\n",
              i, pstats.interface_name, pstats.local_address,
-             (unsigned long)pstats.sent, (unsigned long)pstats.lost, pstats.rtt,
-             pstats.relative_owd, pstats.ewma_latency);
+             (unsigned long)pstats.packets_sent,
+             (unsigned long)pstats.packets_lost, pstats.smoothed_rtt_ms,
+             pstats.relative_one_way_delay_ms, pstats.ewma_latency_ms);
     }
   }
   printf("==========================================\n");

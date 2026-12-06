@@ -64,8 +64,9 @@ static void test_send_service_quantum(void) {
   transport_tick(f.server.transport);
   assert(transport_get_path_stats(f.server.transport, 0, &after));
   fprintf(stderr, "send service generated %llu packets with budget 4\n",
-          (unsigned long long)(after.sent - before.sent));
-  assert(after.sent > before.sent && after.sent - before.sent <= 4);
+          (unsigned long long)(after.packets_sent - before.packets_sent));
+  assert(after.packets_sent > before.packets_sent &&
+         after.packets_sent - before.packets_sent <= 4);
   /* Exhausting a send turn must yield to the owner without sleeping while
    * more work may be runnable. Normal ACK/timer service still drains it. */
   assert(transport_get_first_timeout(f.server.transport) == 0);
@@ -212,7 +213,7 @@ static void test_partial_group_retry(void) {
            memcmp(t->pending_group.data + 2, original, 2000) == 0);
     assert(quicly_get_num_datagram_frames_path(first_conn->quic, 0) ==
            first_queued);
-    assert(t->stats.recovery_cache_backpressure == 0);
+    assert(t->stats.ep.recovery_cache_backpressure == 0);
     assert(t->pending_group.symbol_size == frozen_symbol_size);
   }
   /* Once another recipient accepted these symbols, lowering this peer's MTU
@@ -259,7 +260,7 @@ static void test_partial_group_retry(void) {
   assert(f.client.objects == 2 && second.objects == 2 && !second.failed);
   assert(memcmp(f.client.payload + 2, next, 2000) == 0 &&
          memcmp(second.payload + 2, next, 2000) == 0);
-  assert(t->stats.recovery_cache_backpressure == 0);
+  assert(t->stats.ep.recovery_cache_backpressure == 0);
   /* The record triggering a partial flush is itself retained, so it must be
    * reported as BUFFERED rather than failed or rejected. */
   fill_queue(blocked_conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 1);
@@ -453,13 +454,13 @@ static void test_short_flush_recovery(void) {
   size_t stream_limit = f.server.transport->limits.max_stream_egress_bytes;
   f.server.transport->limits.max_stream_egress_bytes = 1;
   assert(!transport_publish_flush(f.server.transport));
-  assert(f.server.transport->stats.recovery_checkpoints_sent == 0);
+  assert(f.server.transport->stats.ep.recovery_checkpoints_sent == 0);
   f.server.transport->limits.max_stream_egress_bytes = stream_limit;
   assert(transport_publish_flush(f.server.transport));
   fixture_receive(&f, &f.client, 1);
   assert(f.client.payload_size == sizeof(payload) + 2 &&
          memcmp(f.client.payload + 2, payload, sizeof(payload)) == 0);
-  assert(f.server.transport->stats.track_ends_sent == 0);
+  assert(f.server.transport->stats.ep.track_ends_sent == 0);
   /* Continue through the next automatic boundary. Partial checkpoints must
    * remain contiguous with later rolling checkpoints. */
   for (unsigned i = 0; i < 128; i++)
@@ -472,8 +473,8 @@ static void test_short_flush_recovery(void) {
   }
   assert(flushed);
   fixture_receive(&f, &f.client, 33);
-  assert(f.server.transport->stats.recovery_checkpoints_sent == 3 &&
-         f.client.transport->stats.recovery_checkpoints_received == 3);
+  assert(f.server.transport->stats.ep.recovery_checkpoints_sent == 3 &&
+         f.client.transport->stats.ep.recovery_checkpoints_received == 3);
   fixture_destroy(&f);
 }
 
@@ -603,10 +604,10 @@ static void test_mixed_mode_recovery(uint8_t other_flags, bool legacy) {
     assert(cached && cached->recovery_protected && t->sent_cache.count == 1);
     if (round == 0) {
       assert(transport_publish_flush(t));
-      assert(t->stats.recovery_checkpoints_sent == 1);
+      assert(t->stats.ep.recovery_checkpoints_sent == 1);
     } else {
       assert(transport_finish_track(t, track));
-      assert(t->stats.track_ends_sent == 1);
+      assert(t->stats.ep.track_ends_sent == 1);
     }
     for (unsigned i = 0;
          i < 2000 && (f.client.objects < round + 1 || t->sent_cache.count);
@@ -618,12 +619,12 @@ static void test_mixed_mode_recovery(uint8_t other_flags, bool legacy) {
     assert(f.client.payload_size == sizeof(payload) + 2 &&
            memcmp(f.client.payload + 2, payload, sizeof(payload)) == 0);
     assert(!second.failed && second.objects == 0 &&
-           second.transport->stats.protocol_errors == 0 &&
-           second.transport->stats.recovery_checkpoints_received == 0 &&
-           second.transport->stats.track_ends_received == 0);
+           second.transport->stats.ep.protocol_errors == 0 &&
+           second.transport->stats.ep.recovery_checkpoints_received == 0 &&
+           second.transport->stats.ep.track_ends_received == 0);
   }
-  assert(f.client.transport->stats.recovery_checkpoints_received == 1 &&
-         f.client.transport->stats.track_ends_received == 1);
+  assert(f.client.transport->stats.ep.recovery_checkpoints_received == 1 &&
+         f.client.transport->stats.ep.track_ends_received == 1);
 
   /* The other mode remains usable after the rateless track ends. */
   object.track_id = other;
@@ -718,15 +719,15 @@ static void test_group_timer_backpressure(void) {
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   uint64_t started = t->pending_group.started_at_ms;
   group_timer_now += 3;
-  uint64_t blocked = t->stats.recovery_cache_backpressure;
+  uint64_t blocked = t->stats.ep.recovery_cache_backpressure;
   transport_tick(t);
-  assert(t->stats.recovery_cache_backpressure == blocked + 1 &&
+  assert(t->stats.ep.recovery_cache_backpressure == blocked + 1 &&
          t->pending_group.flush_retry_at_ms == (int64_t)group_timer_now + 1 &&
          t->pending_group.started_at_ms == started);
-  blocked = t->stats.recovery_cache_backpressure;
+  blocked = t->stats.ep.recovery_cache_backpressure;
   for (size_t i = 0; i < 64; i++)
     transport_tick(t);
-  assert(t->stats.recovery_cache_backpressure == blocked &&
+  assert(t->stats.ep.recovery_cache_backpressure == blocked &&
          t->pending_group.size == 1002 &&
          memcmp(t->pending_group.data + 2, payload, sizeof(payload)) == 0);
 
@@ -735,14 +736,15 @@ static void test_group_timer_backpressure(void) {
   assert(timer_view);
   timer_view->owner_thread = pthread_self();
   timer_view->pending_group = t->pending_group;
-  timer_view->stats.recovery_cache_releases = t->stats.recovery_cache_releases;
+  timer_view->stats.ep.recovery_cache_releases =
+      t->stats.ep.recovery_cache_releases;
   assert(transport_get_first_timeout(timer_view) ==
          (int64_t)group_timer_now + 1);
   assert(!transport_publish_flush_grouped(t));
-  assert(t->stats.recovery_cache_backpressure == blocked + 1);
+  assert(t->stats.ep.recovery_cache_backpressure == blocked + 1);
   group_timer_now++;
   transport_tick(t);
-  assert(t->stats.recovery_cache_backpressure == blocked + 2 &&
+  assert(t->stats.ep.recovery_cache_backpressure == blocked + 2 &&
          t->pending_group.flush_retry_at_ms == (int64_t)group_timer_now + 1);
 
   /* explicit readiness and flush bypass the timer, even without a release
@@ -772,17 +774,17 @@ static void test_group_timer_backpressure(void) {
   ack->sent_object_id = t->sent_cache.capacity;
   assert(transport_stream_write_track_checkpoint_ack_frame(
       f.client.conn->stream, alias, 0, 31));
-  uint64_t releases = t->stats.recovery_cache_releases;
-  blocked = t->stats.recovery_cache_backpressure;
-  for (size_t i = 0; i < 100 && t->stats.recovery_cache_releases == releases;
+  uint64_t releases = t->stats.ep.recovery_cache_releases;
+  blocked = t->stats.ep.recovery_cache_backpressure;
+  for (size_t i = 0; i < 100 && t->stats.ep.recovery_cache_releases == releases;
        i++) {
     transport_tick(f.client.transport);
     transport_tick(t);
-    if (t->stats.recovery_cache_releases == releases)
+    if (t->stats.ep.recovery_cache_releases == releases)
       usleep(1000);
   }
-  assert(t->stats.recovery_cache_releases == releases + 31 &&
-         t->stats.recovery_cache_backpressure == blocked &&
+  assert(t->stats.ep.recovery_cache_releases == releases + 31 &&
+         t->stats.ep.recovery_cache_backpressure == blocked &&
          t->pending_group.size == 0 &&
          t->pending_group.flush_retry_at_ms == 0 && !f.server.failed &&
          !f.client.failed);

@@ -39,10 +39,10 @@ typedef struct {
 static void record_disconnect(test_state_t *state,
                               const transport_event_t *event) {
   state->disconnected = true;
-  state->disconnect_remote = event->disconnect.remote;
-  state->disconnect_error = event->disconnect.error_code;
+  state->disconnect_remote = event->disconnect.info.remote;
+  state->disconnect_error = event->disconnect.info.error_code;
   snprintf(state->disconnect_reason, sizeof(state->disconnect_reason), "%s",
-           event->disconnect.reason ? event->disconnect.reason : "");
+           event->disconnect.info.reason ? event->disconnect.info.reason : "");
 }
 
 static void on_log(void *user_data, const qlinq_log_event_t *event) {
@@ -57,7 +57,7 @@ static void on_log(void *user_data, const qlinq_log_event_t *event) {
 static void record_connection(test_state_t *state, transport_conn_t *conn) {
   transport_conn_stats_t stats;
   if (transport_get_conn_stats(state->transport, conn, &stats)) {
-    state->protocol_ready_observed = stats.protocol_ready;
+    state->protocol_ready_observed = stats.peer.protocol_ready;
     state->connection_id = transport_get_conn_id(state->transport, conn);
   }
 }
@@ -302,7 +302,7 @@ int main(void) {
           "protocol handshake was not observable at connect time");
   transport_path_stats_t connected_path = {0};
   FAIL_IF(!transport_get_path_stats(client, 0, &connected_path) ||
-              connected_path.lifecycle != QLINQ_PATH_ACTIVE,
+              connected_path.state != QLINQ_PATH_ACTIVE,
           "connected primary path was not reported active");
 
   /* client subscribes to the catalog track */
@@ -393,12 +393,12 @@ int main(void) {
   transport_stats_t indexed_source_stats = {0}, indexed_receiver_stats = {0};
   FAIL_IF(!transport_get_stats(server, &indexed_source_stats) ||
               !transport_get_stats(client, &indexed_receiver_stats) ||
-              indexed_source_stats.active_connections != 1 ||
-              indexed_receiver_stats.active_connections != 1 ||
-              indexed_source_stats.recovery_checkpoints_sent != 0 ||
-              indexed_receiver_stats.recovery_checkpoints_received != 0 ||
-              indexed_source_stats.protocol_errors != 0 ||
-              indexed_receiver_stats.protocol_errors != 0,
+              indexed_source_stats.ep.active_connections != 1 ||
+              indexed_receiver_stats.ep.active_connections != 1 ||
+              indexed_source_stats.ep.recovery_checkpoints_sent != 0 ||
+              indexed_receiver_stats.ep.recovery_checkpoints_received != 0 ||
+              indexed_source_stats.ep.protocol_errors != 0 ||
+              indexed_receiver_stats.ep.protocol_errors != 0,
           "indexed FEC incorrectly entered checkpoint recovery");
 
   moq_track_id_t checkpoint_track = transport_test_track(
@@ -442,18 +442,19 @@ int main(void) {
     (void)transport_get_stats(server, &cp_src);
     (void)transport_get_stats(client, &cp_rx);
     if (client_state.checkpoint_objects_received == 65 &&
-        cp_src.recovery_checkpoint_acks_received >= 3 &&
-        cp_src.recovery_cache_releases >= 65)
+        cp_src.ep.recovery_checkpoint_acks_received >= 3 &&
+        cp_src.ep.recovery_cache_releases >= 65)
       break;
     usleep(10 * 1000);
   }
   FAIL_IF(client_state.checkpoint_objects_received != 65 ||
-              cp_src.recovery_checkpoints_sent != 2 ||
-              cp_rx.recovery_checkpoints_received != 2 ||
-              cp_src.recovery_checkpoint_acks_received < 3 ||
-              cp_rx.recovery_checkpoint_acks_sent < 3 ||
-              cp_src.recovery_cache_releases < 65 ||
-              cp_src.track_ends_sent != 1 || cp_rx.track_ends_received != 1,
+              cp_src.ep.recovery_checkpoints_sent != 2 ||
+              cp_rx.ep.recovery_checkpoints_received != 2 ||
+              cp_src.ep.recovery_checkpoint_acks_received < 3 ||
+              cp_rx.ep.recovery_checkpoint_acks_sent < 3 ||
+              cp_src.ep.recovery_cache_releases < 65 ||
+              cp_src.ep.track_ends_sent != 1 ||
+              cp_rx.ep.track_ends_received != 1,
           "rolling checkpoint lifecycle failed");
   FAIL_IF(!transport_unsubscribe(client, checkpoint_track),
           "checkpoint unsubscribe failed");
@@ -483,14 +484,14 @@ int main(void) {
               !transport_get_stats(server, &server_stats) ||
               client_stats.protocol_handshakes_completed != 1 ||
               server_stats.protocol_handshakes_completed != 1 ||
-              client_stats.stream_frames_received == 0 ||
-              server_stats.stream_frames_received == 0 ||
-              client_stats.active_connections != 1 ||
-              server_stats.active_connections != 1 ||
-              server_stats.publish_no_recipients == 0 ||
-              server_stats.publish_delivered == 0 ||
-              server_stats.publish_invalid == 0 ||
-              server_stats.publish_backpressure == 0 ||
+              client_stats.ep.stream_frames_received == 0 ||
+              server_stats.ep.stream_frames_received == 0 ||
+              client_stats.ep.active_connections != 1 ||
+              server_stats.ep.active_connections != 1 ||
+              server_stats.ep.publish_no_recipients == 0 ||
+              server_stats.ep.publish_delivered == 0 ||
+              server_stats.ep.publish_invalid == 0 ||
+              server_stats.ep.publish_backpressure == 0 ||
               client_state.insecure_warnings != 1 ||
               server_state.insecure_warnings != 1,
           "transport observability snapshot was incomplete");

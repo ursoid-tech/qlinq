@@ -1103,7 +1103,7 @@ static bool rekey_source_flow(transport_t *t,
         3 * (int64_t)flow->cc_config.feedback_timeout_msec;
     member->key_pending = !send_current_key(flow, member);
   }
-  t->stats.flexicast_rekeys++;
+  t->stats.ep.group_rekeys++;
   return true;
 }
 
@@ -1119,7 +1119,7 @@ static void fallback_source_flow(transport_t *t,
     (void)send_state(member->conn, flow->flow_id, flow->key_epoch,
                      QUICLY_FLEXICAST_STATE_LEAVE);
     demote_source_member(flow, member, transport_now_ms(t));
-    t->stats.flexicast_fallbacks++;
+    t->stats.ep.group_fallbacks++;
   }
 }
 
@@ -1556,7 +1556,7 @@ receive_quic_announce(transport_t *t, transport_conn_t *conn,
     restart_receiver_offer(t, flow);
   if (!join_announced_group(t, flow, announce)) {
     flow->multicast_unavailable = true;
-    t->stats.flexicast_fallbacks++;
+    t->stats.ep.group_fallbacks++;
   }
   flow->key_epoch = (uint32_t)announce->sequence;
   flow->ack_delay_msec = announce->ack_delay_msec > UINT32_MAX
@@ -1855,7 +1855,7 @@ bool transport_flexicast_receive_packet_ecn(transport_t *t, uint8_t *packet,
         type == QLINQ_WIRE_DATAGRAM_FEC) {
       payload->base[4] = flow->alias;
     }
-    t->stats.flexicast_packets_received++;
+    t->stats.ep.group_packets_received++;
     if (quicly_flexicast_ack_is_due(flow->crypto, now) &&
         !transport_simulated_loss(t, t->simulated_flexicast_feedback_loss_rate))
       (void)quicly_flexicast_send_pending_ack(
@@ -1944,7 +1944,7 @@ void transport_flexicast_tick(transport_t *t) {
       (void)send_state(member->conn, flow->flow_id, flow->key_epoch,
                        QUICLY_FLEXICAST_STATE_LEAVE);
       demote_source_member(flow, member, now);
-      t->stats.flexicast_fallbacks++;
+      t->stats.ep.group_fallbacks++;
       t->stats.flexicast_feedback_fallbacks++;
       removed = true;
     }
@@ -1976,9 +1976,9 @@ static void fc_collect_stats(transport_t *t, transport_stats_t *stats) {
     const transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
     if (!flow->active)
       continue;
-    stats->flexicast_active_flows++;
+    stats->ep.active_group_flows++;
     if (flow->source)
-      stats->flexicast_active_members +=
+      stats->ep.active_group_members +=
           transport_flexicast_listening_members(flow);
     stats->flexicast_queued_packets += flow->data_queue.count;
     if (flow->pacing_rate_bytes_per_second != 0 &&

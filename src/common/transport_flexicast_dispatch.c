@@ -400,7 +400,7 @@ account_protected_packet(transport_t *t, transport_flexicast_flow_t *flow,
                                         queued->packet_number, now, &ctx);
   tf_record_delivery_submission(t, flow, recipient, !queued->counted);
   if (!queued->counted) {
-    t->stats.flexicast_packets_sent++;
+    t->stats.ep.group_packets_sent++;
     t->stats.flexicast_paced_packets++;
     flow->pacing_tokens = queued->packet_size <= flow->pacing_tokens
                               ? flow->pacing_tokens - queued->packet_size
@@ -413,7 +413,7 @@ account_protected_packet(transport_t *t, transport_flexicast_flow_t *flow,
     queued->counted = true;
   }
   if (!recipient)
-    t->stats.flexicast_native_packets_sent++;
+    t->stats.ep.group_native_packets_sent++;
   flow->last_payload_sent_ms = now;
 }
 
@@ -502,7 +502,7 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
       flow->dispatch_retry_at_ms = now + 10;
       return FLEXICAST_DISPATCH_BLOCKED;
     }
-    t->stats.flexicast_fallbacks++;
+    t->stats.ep.group_fallbacks++;
   }
   queued->replicated = true;
   uint32_t fanout = 0;
@@ -541,7 +541,7 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
       int complete;
       (void)quicly_flexicast_abandon_datagram(flow->crypto, member->conn->id,
                                               queued->packet_number, &complete);
-      t->stats.flexicast_fallbacks++;
+      t->stats.ep.group_fallbacks++;
       t->stats.flexicast_pacing_dropped++;
     }
     member->payload_delivery_id = queued->delivery_id;

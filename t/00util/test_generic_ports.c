@@ -138,10 +138,10 @@ static void telemetry_and_wakeup(transport_t *t, transport_conn_t *conn) {
   receive_telemetry(t, conn, wire, 15000000, 1000000);
   assert(conn->paths[1].latest_owd_fp == latest &&
          conn->paths[1].last_telemetry_s_ns == 20000000);
-  uint64_t invalid = t->stats.malformed_datagrams;
+  uint64_t invalid = t->stats.ep.malformed_datagrams;
   receive_telemetry(t, conn, wire, UINT64_C(1) << 63, 1);
   receive_telemetry(t, conn, wire, 1, UINT64_MAX);
-  assert(t->stats.malformed_datagrams == invalid + 2);
+  assert(t->stats.ep.malformed_datagrams == invalid + 2);
   conn->paths[1].owd_initialized = false;
   receive_telemetry(t, conn, wire, INT64_MAX - 1, 0);
   receive_telemetry(t, conn, wire, INT64_MAX, INT64_MAX);
@@ -282,8 +282,8 @@ static void transport_regressions(void) {
          b->nack_request_limiter.tokens_milli ==
              t->limits.max_repair_requests_per_second * 1000);
   assert(transport_recovery_send_nack(a, 8, 0, 100, NULL, 0, true));
-  assert(t->stats.repair_requests_sent == 1 &&
-         t->stats.repair_requests_coalesced == 1);
+  assert(t->stats.ep.repair_requests_sent == 1 &&
+         t->stats.ep.repair_requests_coalesced == 1);
 
   /* Only one fresh request can be admitted per refill; the second peer gets
    * the next turn even while the first peer still has missing objects. */
@@ -297,7 +297,7 @@ static void transport_regressions(void) {
   for (size_t turn = 0; turn < 2; turn++) {
     t->aggregate_nack_limiter.last_refill_ms = transport_get_time_ms() - 1000;
     transport_tick(t);
-    assert(t->stats.repair_requests_sent == turn + 2);
+    assert(t->stats.ep.repair_requests_sent == turn + 2);
     assert(t->recovery_conn_cursor == (turn + 1) % 2);
     assert(t->aggregate_nack_retry_at_ms > transport_get_time_ms());
     assert(transport_get_first_timeout(t) <= t->aggregate_nack_retry_at_ms);
@@ -349,9 +349,9 @@ static void transport_regressions(void) {
                          .size = TRANSPORT_MAX_RELIABLE_OBJECT_SIZE};
   assert(transport_stream_write_object_frame(blocked->stream, blocked->alias,
                                              &object));
-  uint64_t before = t->stats.stream_egress_frames;
+  uint64_t before = t->stats.ep.stream_egress_frames;
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
-  assert(t->stats.stream_egress_frames == before);
+  assert(t->stats.ep.stream_egress_frames == before);
   track_subscription_t *untouched =
       transport_subscriptions_find(&a->send_subscriptions, &admission);
   assert(untouched->stream &&
@@ -368,7 +368,7 @@ static void transport_regressions(void) {
                                   "application capacity");
   transport_close_conn_with_error(t, b, TRANSPORT_APP_ERROR_PROTOCOL,
                                   "replace");
-  assert(t->stats.resource_limit_errors == 1);
+  assert(t->stats.ep.resource_limit_errors == 1);
   assert(quicly_get_close_reason(b->quic, NULL, NULL, NULL) ==
          TRANSPORT_APP_ERROR_RESOURCE_LIMIT);
   /* Pending recovery requests need no further peer service in this fixture. */

@@ -67,7 +67,7 @@ void transport_protocol_maybe_emit_connected(transport_conn_t *conn) {
   transport_t *t = conn->transport;
   t->stats.protocol_handshakes_completed++;
   if (t->reconnect_in_progress) {
-    t->stats.reconnect_succeeded++;
+    t->stats.ep.reconnect_succeeded++;
     t->reconnect_in_progress = false;
     t->reconnect_current_delay_ms = t->reconnect_initial_delay_ms;
     transport_log(t, QLINQ_LOG_INFO, "connection", conn->id, SIZE_MAX,
@@ -121,7 +121,7 @@ static bool receive_hello(transport_conn_t *conn, const uint8_t *payload,
 }
 
 static bool close_protocol_error(transport_conn_t *conn, const char *reason) {
-  conn->transport->stats.protocol_errors++;
+  conn->transport->stats.ep.protocol_errors++;
   quicly_close(conn->quic, TRANSPORT_APP_ERROR_PROTOCOL, reason);
   return false;
 }
@@ -136,11 +136,11 @@ static void close_wire_error(transport_conn_t *conn,
 
 static bool repair_request_allowed(transport_conn_t *conn) {
   int64_t now = transport_now_ms(conn->transport);
-  conn->transport->stats.repair_requests_received++;
+  conn->transport->stats.ep.repair_requests_received++;
   if (!transport_repair_limiter_take(
           &conn->repair_request_limiter,
           conn->transport->limits.max_repair_requests_per_second, now)) {
-    conn->transport->stats.repair_requests_throttled++;
+    conn->transport->stats.ep.repair_requests_throttled++;
     return false;
   }
   return true;
@@ -199,7 +199,7 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
     if (!transport_subscriptions_add(&conn->send_subscriptions,
                                      (moq_track_type_t)track_type, flags,
                                      wire_track.name, alias)) {
-      t->stats.resource_limit_errors++;
+      t->stats.ep.resource_limit_errors++;
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                    "protocol error: too many tracks");
       return false;
@@ -374,11 +374,11 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
        (conn->peer_capabilities & QLINQ_WIRE_CAP_RATELESS_REPAIR) == 0))
     return close_protocol_error(conn, "protocol error: repair mode mismatch");
   if (rateless)
-    t->stats.repair_rateless_requests_received++;
+    t->stats.ep.repair_rateless_requests_received++;
   else
-    t->stats.repair_indexed_requests_received++;
+    t->stats.ep.repair_indexed_requests_received++;
   if (!profile.reactive_repair) {
-    t->stats.repair_cache_misses++;
+    t->stats.ep.repair_cache_misses++;
     if (profile.checkpoint_recovery)
       (void)transport_recovery_send_retire(conn, nack.alias, nack.group_id,
                                            nack.object_id);
@@ -389,7 +389,7 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
       &t->sent_cache, &track, nack.group_id, nack.object_id);
   if (!cached || (cached->expires_at_ms > 0 && now >= cached->expires_at_ms) ||
       cached->remaining_repair_symbols == 0) {
-    t->stats.repair_cache_misses++;
+    t->stats.ep.repair_cache_misses++;
     const transport_checkpoint_ack_state_t *ack =
         transport_checkpoint_ack(conn, nack.alias);
     /* An expired group may be checkpointed without ever allocating source
@@ -435,7 +435,7 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   if (!transport_repair_limiter_take(
           &t->aggregate_repair_limiter,
           t->limits.max_aggregate_repair_requests_per_second, now)) {
-    t->stats.repair_requests_aggregate_throttled++;
+    t->stats.ep.repair_requests_aggregate_throttled++;
     return true;
   }
   /* charge the request, but avoid encoding when no eligible path can deliver */
@@ -446,8 +446,8 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   bool can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
   if (indices_valid && missing_count != 0 && !can_queue) {
     if (rateless && cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS)
-      t->stats.repair_rateless_exhausted++;
-    t->stats.repair_queue_failures++;
+      t->stats.ep.repair_rateless_exhausted++;
+    t->stats.ep.repair_queue_failures++;
     return true;
   }
 
@@ -461,13 +461,13 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
                                missing, missing_count, &repair));
   if (!built && indices_valid && rateless &&
       cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS) {
-    t->stats.repair_rateless_exhausted++;
+    t->stats.ep.repair_rateless_exhausted++;
     built = transport_repair_build_systematic_fallback(&t->fec_cache, cached,
                                                        missing_count, &repair);
     systematic_fallback = built;
   }
   if (!built) {
-    t->stats.repair_build_failures++;
+    t->stats.ep.repair_build_failures++;
     return true;
   }
   if (repair.count > cached->remaining_repair_symbols)
@@ -476,7 +476,7 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   size_t queued =
       queue_repairs(conn, nack.alias, cached, &repair, &plan, horizon);
   if (queued < repair.count)
-    t->stats.repair_queue_failures++;
+    t->stats.ep.repair_queue_failures++;
   if (cached->remaining_repair_symbols != UINT32_MAX) {
     cached->remaining_repair_symbols =
         queued < cached->remaining_repair_symbols
@@ -490,11 +490,11 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
                                                           queued)
             : transport_repair_commit_rateless(cached, &repair, queued);
     if (!committed)
-      t->stats.protocol_errors++;
+      t->stats.ep.protocol_errors++;
   }
-  t->stats.repair_symbols_sent += queued;
+  t->stats.ep.repair_symbols_sent += queued;
   if (rateless)
-    t->stats.repair_rateless_symbols_sent += queued;
+    t->stats.ep.repair_rateless_symbols_sent += queued;
   transport_repair_batch_destroy(&repair);
   return true;
 }
@@ -515,7 +515,7 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
   case QLINQ_WIRE_UNICAST: {
     size_t payload_size = input.len;
     if (payload_size > conn->negotiated_limits.max_reliable_record_bytes) {
-      t->stats.resource_limit_errors++;
+      t->stats.ep.resource_limit_errors++;
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                    "protocol error: payload too large");
       return false;
@@ -542,7 +542,7 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
   case QLINQ_WIRE_AUTH_REQUEST: {
     size_t token_len = input.len;
     if (token_len > UINT16_MAX) {
-      t->stats.resource_limit_errors++;
+      t->stats.ep.resource_limit_errors++;
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                    "protocol error: auth token too large");
       return false;
@@ -612,7 +612,7 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
               &conn->receive_subscriptions, checkpoint.alias,
               &resolved_track) == 0 &&
           transport_track_profile(&resolved_track).checkpoint_recovery) {
-        t->stats.recovery_checkpoints_received++;
+        t->stats.ep.recovery_checkpoints_received++;
         return true;
       }
       return close_protocol_error(
@@ -629,7 +629,7 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     if (reason) {
       return close_protocol_error(conn, reason);
     }
-    t->stats.recovery_checkpoints_received++;
+    t->stats.ep.recovery_checkpoints_received++;
     return true;
   }
   case QLINQ_WIRE_TRACK_CHECKPOINT_ACK: {
@@ -645,7 +645,7 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
       return close_protocol_error(
           conn, "protocol error: invalid recovery checkpoint ACK");
     }
-    t->stats.recovery_checkpoint_acks_received++;
+    t->stats.ep.recovery_checkpoint_acks_received++;
     return true;
   }
   case QLINQ_WIRE_OBJECT_RETIRE:
@@ -700,7 +700,7 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
       if (transport_subscriptions_find_retired_by_alias(
               &conn->receive_subscriptions, end.alias, &resolved_track) == 0 &&
           transport_track_profile(&resolved_track).checkpoint_recovery) {
-        t->stats.track_ends_received++;
+        t->stats.ep.track_ends_received++;
         return true;
       }
       return close_protocol_error(conn,
@@ -718,7 +718,7 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     if (reason) {
       return close_protocol_error(conn, reason);
     }
-    t->stats.track_ends_received++;
+    t->stats.ep.track_ends_received++;
     transport_event_t ev = {.type = TRANSPORT_EVENT_TRACK_END,
                             .conn = conn,
                             .track_id = resolved_track,
@@ -771,7 +771,7 @@ static void parse_control_messages(transport_t *t, transport_conn_t *conn,
       close_wire_error(conn, result);
       return;
     }
-    t->stats.stream_frames_received++;
+    t->stats.ep.stream_frames_received++;
     conn->stream_frames_received++;
     if (frame.type != QLINQ_WIRE_HELLO && !conn->hello_received) {
       (void)close_protocol_error(conn, "protocol error: HELLO must be first");
@@ -829,7 +829,7 @@ static void parse_track_stream_messages(transport_t *t, transport_conn_t *conn,
       close_wire_error(conn, result);
       break;
     }
-    t->stats.stream_frames_received++;
+    t->stats.ep.stream_frames_received++;
     conn->stream_frames_received++;
     if (frame.type != QLINQ_WIRE_TRACK_OBJECT ||
         frame.payload_len < QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE) {
@@ -854,7 +854,7 @@ static void parse_track_stream_messages(transport_t *t, transport_conn_t *conn,
       break;
     }
     if (payload_size > conn->negotiated_limits.max_reliable_record_bytes) {
-      t->stats.resource_limit_errors++;
+      t->stats.ep.resource_limit_errors++;
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                    "protocol error: reliable object too large");
       break;
@@ -937,7 +937,7 @@ static void on_receive(quicly_stream_t *stream, size_t off, const void *src,
       CONNECTION_PENDING_MAX = 256 * 1024
     };
     if (off > STREAM_PENDING_MAX || len > STREAM_PENDING_MAX - off) {
-      conn->transport->stats.resource_limit_errors++;
+      conn->transport->stats.ep.resource_limit_errors++;
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                    "pending TLS stream bound exceeded");
       return;
@@ -947,7 +947,7 @@ static void on_receive(quicly_stream_t *stream, size_t off, const void *src,
                         : ctx->tls_deferred_extent;
     size_t growth = extent - ctx->tls_deferred_extent;
     if (growth > CONNECTION_PENDING_MAX - conn->tls_deferred_bytes) {
-      conn->transport->stats.resource_limit_errors++;
+      conn->transport->stats.ep.resource_limit_errors++;
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                    "pending TLS connection bound exceeded");
       return;
@@ -1090,7 +1090,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     return;
 
   transport_t *t = tconn->transport;
-  t->stats.datagrams_received++;
+  t->stats.ep.datagrams_received++;
   tconn->datagrams_received++;
   if (!transport_tls_application_allowed(tconn) || !tconn->authenticated)
     return;
@@ -1231,7 +1231,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   if (!tconn->receive) {
     tconn->receive = calloc(1, sizeof(*tconn->receive));
     if (!tconn->receive) {
-      t->stats.resource_limit_errors++;
+      t->stats.ep.resource_limit_errors++;
       return;
     }
   }
@@ -1312,7 +1312,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
                                 .object = {.track_id = evicted_track,
                                            .group_id = evicted_group,
                                            .object_id = evicted_object}};
-        t->stats.fec_objects_lost++;
+        t->stats.ep.fec_objects_lost++;
         transport_emit_event(tconn->transport, &ev);
         /* A loss callback may unsubscribe and reuse this alias. Never retain
          * state across that boundary without checking its lifetime. */
@@ -1455,16 +1455,16 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       if (rateless_data) {
         transport_recovery_delivered(tconn, track_id, group_id, object_id);
       }
-      t->stats.fec_objects_recovered++;
+      t->stats.ep.fec_objects_recovered++;
       if (!got_all_data)
-        t->stats.fec_objects_decoded++;
+        t->stats.ep.fec_objects_decoded++;
       transport_emit_event(t, &ev);
     }
   }
   return;
 
 malformed_datagram:
-  t->stats.malformed_datagrams++;
+  t->stats.ep.malformed_datagrams++;
   tconn->malformed_datagrams++;
 }
 

@@ -181,13 +181,13 @@ static inline void fixture_event(void *data, const transport_event_t *event) {
     break;
   case TRANSPORT_EVENT_DISCONNECTED:
     endpoint->disconnected++;
-    endpoint->disconnect_remote = event->disconnect.remote;
-    endpoint->disconnect_error = event->disconnect.error_code;
-    if (event->disconnect.reason) {
-      size_t len = strlen(event->disconnect.reason);
+    endpoint->disconnect_remote = event->disconnect.info.remote;
+    endpoint->disconnect_error = event->disconnect.info.error_code;
+    if (event->disconnect.info.reason) {
+      size_t len = strlen(event->disconnect.info.reason);
       if (len >= sizeof(endpoint->disconnect_reason))
         len = sizeof(endpoint->disconnect_reason) - 1;
-      memcpy(endpoint->disconnect_reason, event->disconnect.reason, len);
+      memcpy(endpoint->disconnect_reason, event->disconnect.info.reason, len);
       endpoint->disconnect_reason[len] = '\0';
     }
     if (!endpoint->allow_disconnect)

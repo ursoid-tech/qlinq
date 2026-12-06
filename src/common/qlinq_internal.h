@@ -36,7 +36,5 @@ void qlinq_stream_to_track(const qlinq_stream_config_t *config,
                            moq_track_id_t *out);
 void qlinq_populate_transport_config(const qlinq_endpoint_config_t *config,
                                      transport_config_t *out);
-void qlinq_map_endpoint_stats(const transport_stats_t *ts, uint64_t rx_records,
-                              qlinq_endpoint_stats_t *out);
 
 #endif

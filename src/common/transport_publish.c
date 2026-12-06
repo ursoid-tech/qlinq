@@ -1038,7 +1038,7 @@ static void release_acked_checkpoints(transport_t *t,
         &t->sent_cache, track_id, minimum_group_id, minimum_object_id);
   else if (!found_capable_member)
     released = transport_sent_cache_release_track(&t->sent_cache, track_id);
-  t->stats.recovery_cache_releases += released;
+  t->stats.ep.recovery_cache_releases += released;
   transport_fec_track_state_t *track = find_fec_track_state(t, track_id, false);
   if (track && track->finished && fec_track_is_reclaimable(t, track))
     memset(track, 0, sizeof(*track));
@@ -1062,7 +1062,7 @@ static bool flush_checkpoint_baseline(transport_t *t, transport_conn_t *conn,
   ack->sent_initialized = true;
   ack->sent_group_id = ack->acked_group_id;
   ack->sent_object_id = ack->acked_object_id;
-  t->stats.recovery_checkpoints_sent++;
+  t->stats.ep.recovery_checkpoints_sent++;
   return true;
 }
 
@@ -1267,7 +1267,7 @@ static bool emit_rolling_checkpoint(transport_t *t,
                               ack->pending_window_count) %
                              QLINQ_RECOVERY_MAX_WINDOWS] = final_object_id;
     ack->pending_window_count++;
-    t->stats.recovery_checkpoints_sent++;
+    t->stats.ep.recovery_checkpoints_sent++;
   }
   if (succeeded) {
     track->checkpoint_initialized = true;
@@ -1626,7 +1626,7 @@ static qlinq_send_result_t publish_object(transport_t *t,
   if (profile.checkpoint_recovery &&
       !transport_sent_cache_can_store(&t->sent_cache, obj,
                                       !protect_repair_cache)) {
-    t->stats.recovery_cache_backpressure++;
+    t->stats.ep.recovery_cache_backpressure++;
     return QLINQ_SEND_WOULD_BLOCK;
   }
   /* Stored rates use full-sized symbols even when a small object shrinks its
@@ -1873,25 +1873,25 @@ qlinq_send_result_t transport_publish_ex(transport_t *t,
   qlinq_send_result_t result = publish_record(t, obj);
   switch (result) {
   case QLINQ_SEND_SENT:
-    t->stats.publish_delivered++;
+    t->stats.ep.publish_delivered++;
     break;
   case QLINQ_SEND_BUFFERED:
-    t->stats.publish_buffered++;
+    t->stats.ep.publish_buffered++;
     break;
   case QLINQ_SEND_NO_SUBSCRIBERS:
-    t->stats.publish_no_recipients++;
+    t->stats.ep.publish_no_recipients++;
     break;
   case QLINQ_SEND_PARTIAL:
-    t->stats.publish_partial++;
+    t->stats.ep.publish_partial++;
     break;
   case QLINQ_SEND_WOULD_BLOCK:
-    t->stats.publish_backpressure++;
+    t->stats.ep.publish_backpressure++;
     break;
   case QLINQ_SEND_INVALID:
-    t->stats.publish_invalid++;
+    t->stats.ep.publish_invalid++;
     break;
   case QLINQ_SEND_FAILED:
-    t->stats.publish_errors++;
+    t->stats.ep.publish_errors++;
     break;
   }
   return result;
@@ -1980,7 +1980,7 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
       succeeded = false;
       continue;
     }
-    t->stats.track_ends_sent++;
+    t->stats.ep.track_ends_sent++;
     if (ack && has_objects)
       checkpoint_mark_sent(t, ack, 0, final_object_id);
   }

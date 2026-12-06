@@ -114,8 +114,8 @@ static void recovery_event(void *data, const transport_event_t *event) {
     break;
   case TRANSPORT_EVENT_DISCONNECTED:
     state->conn = NULL;
-    state->disconnected =
-        !event->disconnect.remote && event->disconnect.error_code == 0x10;
+    state->disconnected = !event->disconnect.info.remote &&
+                          event->disconnect.info.error_code == 0x10;
     break;
   case TRANSPORT_EVENT_OBJECT:
     state->received = event->object.size == 8 &&
@@ -247,7 +247,7 @@ static int run_wildcard_stripes(const char *wildcard, const char *peer) {
       for (size_t i = 0; i < 3; i++) {
         transport_path_stats_t stats;
         if (!transport_get_path_stats(client, i, &stats) ||
-            stats.lifecycle != QLINQ_PATH_ACTIVE)
+            stats.state != QLINQ_PATH_ACTIVE)
           all_active = false;
       }
       if (all_active)
@@ -260,8 +260,9 @@ static int run_wildcard_stripes(const char *wildcard, const char *peer) {
       transport_path_stats_t stats;
       if (transport_get_path_stats(client, i, &stats))
         fprintf(stderr, "stripe %zu state=%d tx=%llu rx=%llu rtt=%u\n", i,
-                stats.lifecycle, (unsigned long long)stats.bytes_sent,
-                (unsigned long long)stats.bytes_received, stats.rtt);
+                stats.state, (unsigned long long)stats.bytes_sent,
+                (unsigned long long)stats.bytes_received,
+                stats.smoothed_rtt_ms);
     }
   }
   transport_destroy(client);

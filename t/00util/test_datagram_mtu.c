@@ -386,10 +386,10 @@ static void mtu_blackhole_fallback(void) {
   assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,
                                             &alias) == 0);
   size_t queued = quicly_get_num_datagram_frames_path(conn->quic, path);
-  uint64_t failures = t->stats.repair_queue_failures;
+  uint64_t failures = t->stats.ep.repair_queue_failures;
   inject_nack(conn->stream, alias, 54, 0, 0);
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == queued &&
-         t->stats.repair_queue_failures > failures &&
+         t->stats.ep.repair_queue_failures > failures &&
          cached->symbol_size == original_symbol);
   assert(transport_mock_path_state(t, 0, 100000, 10, 0));
   object.group_id = 55;
@@ -566,7 +566,7 @@ static void implicit_source_tails(void) {
       assert(receiver->observed_symbols == before + 1);
       assert(receiver->observed_source_bytes == 17);
     }
-    assert(f->endpoints[1].base.transport->stats.malformed_datagrams == 0);
+    assert(f->endpoints[1].base.transport->stats.ep.malformed_datagrams == 0);
     destroy(f);
   }
 }
@@ -619,12 +619,12 @@ static void implicit_tail_recovery(void) {
     const size_t invalid_sizes[] = {0, 2, 700, 701};
     for (size_t i = 0; i < sizeof(invalid_sizes) / sizeof(invalid_sizes[0]);
          i++) {
-      uint64_t before = t->stats.malformed_datagrams;
+      uint64_t before = t->stats.ep.malformed_datagrams;
       t->receive_datagram.cb(
           &t->receive_datagram, conn->quic,
           ptls_iovec_init(packet,
                           QLINQ_WIRE_FEC_HEADER_SIZE + invalid_sizes[i]));
-      assert(t->stats.malformed_datagrams == before + 1);
+      assert(t->stats.ep.malformed_datagrams == before + 1);
       assert(f->endpoints[1].base.objects == 0);
     }
     /* lose source zero; keep the compact tail and enough repair equations */
@@ -640,7 +640,7 @@ static void implicit_tail_recovery(void) {
           ptls_iovec_init(packet, QLINQ_WIRE_FEC_HEADER_SIZE + bytes));
     }
     receive_object(f, 1, expected, sizeof(expected));
-    assert(t->stats.fec_objects_decoded > 0);
+    assert(t->stats.ep.fec_objects_decoded > 0);
     destroy(f);
   }
 }

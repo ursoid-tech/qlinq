@@ -101,15 +101,7 @@ typedef enum {
 } transport_event_type_t;
 
 typedef struct {
-  /* Normalized QUIC application/transport code. For an internal local error,
-   * this is the raw value and raw_error has the same value. */
-  uint64_t error_code;
-  int64_t raw_error;
-  bool application_error;
-  uint64_t offending_frame_type;
-  bool remote;
-  /* borrowed for the callback duration, or as specified by the query below */
-  const char *reason;
+  qlinq_disconnect_t info;
   bool quic_error; /* error_code is a QUIC transport or application code */
 } transport_disconnect_t;
 
@@ -372,84 +364,13 @@ bool transport_is_drained(transport_t *t);
 bool transport_reload_credentials(transport_t *t, const char *cert_file,
                                   const char *key_file);
 
-typedef struct {
-  qlinq_path_state_t lifecycle;
-  uint32_t interface_index;
-  char interface_name[64];
-  char local_address[64];
-  uint64_t bytes_sent;
-  uint64_t bytes_received;
-  uint64_t sent;
-  uint64_t acked;
-  uint64_t lost;
-  uint64_t bytes_acked;
-  uint32_t rtt;
-  uint32_t cwnd;
-  uint32_t bytes_in_flight;
-  double relative_owd;
-  double ewma_latency;
-} transport_path_stats_t;
+typedef qlinq_path_info_t transport_path_stats_t;
 
 typedef struct {
-  uint64_t connections_accepted;
-  uint64_t connections_rejected;
-  uint64_t connections_closed;
-  uint64_t reconnect_attempts;
-  uint64_t reconnect_succeeded;
-  uint64_t reconnect_failed;
+  qlinq_endpoint_stats_t ep;
   uint64_t protocol_handshakes_completed;
-  uint64_t protocol_errors;
-  uint64_t resource_limit_errors;
-  uint64_t stream_egress_blocked, stream_control_failures;
-  size_t stream_egress_bytes, stream_egress_frames,
-      stream_egress_vector_capacity;
-  size_t stream_egress_peak_bytes, stream_egress_peak_frames,
-      stream_egress_peak_vectors;
-  uint64_t stream_frames_received;
-  uint64_t datagrams_received;
-  uint64_t malformed_datagrams;
-  uint64_t fec_objects_recovered;
-  /* Completed objects that required successful FEC decoding. */
-  uint64_t fec_objects_decoded;
-  uint64_t fec_objects_lost;
   uint64_t fec_duplicate_objects_suppressed;
-  uint64_t repair_requests_received;
-  uint64_t repair_indexed_requests_received;
-  uint64_t repair_rateless_requests_received;
-  uint64_t repair_requests_throttled;
-  uint64_t repair_requests_aggregate_throttled;
-  /* Request outcomes after admission and track validation. Queue failures
-   * include partially admitted responses and count once per request. */
-  uint64_t repair_cache_misses;
-  uint64_t repair_build_failures;
-  uint64_t repair_queue_failures;
-  uint64_t repair_requests_sent;
-  uint64_t repair_indexed_requests_sent;
-  uint64_t repair_rateless_requests_sent;
-  uint64_t repair_requests_coalesced;
-  uint64_t repair_requests_deferred;
-  uint64_t repair_whole_object_requests_sent;
-  uint64_t repair_symbols_sent;
-  uint64_t repair_rateless_symbols_sent;
-  uint64_t repair_rateless_exhausted;
-  uint64_t track_ends_sent;
-  uint64_t track_ends_received;
-  uint64_t recovery_checkpoints_sent;
-  uint64_t recovery_checkpoints_received;
-  uint64_t recovery_checkpoint_acks_sent;
-  uint64_t recovery_checkpoint_acks_received;
-  uint64_t recovery_cache_releases;
-  uint64_t recovery_cache_backpressure;
-  size_t recovery_cache_payload_bytes, recovery_cache_peak_payload_bytes;
-  size_t recovery_cache_entries, recovery_cache_peak_entries;
-  size_t recovery_checkpoints_pending;
-  uint64_t recovery_oldest_checkpoint_age_ms;
-  uint64_t flexicast_packets_sent;
-  uint64_t flexicast_native_packets_sent;
-  uint64_t flexicast_packets_received;
   uint64_t flexicast_acks_received;
-  uint64_t flexicast_fallbacks;
-  uint64_t flexicast_rekeys;
   uint64_t flexicast_feedback_fallbacks;
   uint64_t flexicast_control_frames_throttled;
   uint64_t flexicast_paced_packets;
@@ -463,42 +384,20 @@ typedef struct {
   uint64_t flexicast_interface_fallbacks;
   uint64_t flexicast_interface_rejoins;
   size_t flexicast_active_memberships;
-  size_t flexicast_active_flows;
-  size_t flexicast_active_members;
   uint64_t events_emitted;
   uint64_t api_thread_violations;
   uint64_t recursive_tick_rejections;
   uint64_t callback_destroy_rejections;
   uint64_t udp_packets_sent;
   uint64_t udp_bytes_sent;
-  uint64_t udp_would_block;
-  uint64_t udp_send_errors;
   uint64_t egress_packets_queued;
   uint64_t egress_bytes_queued;
-  uint64_t egress_packets_dropped;
-  uint64_t publish_delivered;
-  uint64_t publish_buffered;
-  uint64_t publish_no_recipients;
-  uint64_t publish_partial;
-  uint64_t publish_backpressure;
-  uint64_t publish_invalid;
-  uint64_t publish_errors;
-  size_t egress_current_packets;
-  size_t egress_current_bytes;
-  size_t egress_peak_packets;
-  size_t egress_peak_bytes;
-  size_t active_connections;
-  size_t assembler_memory_bytes;
-  size_t codec_memory_bytes, codec_peak_memory_bytes;
+  size_t codec_peak_memory_bytes;
   uint64_t codec_memory_refusals;
 } transport_stats_t;
 
 typedef struct {
-  uint32_t id;
-  bool quic_ready;
-  bool protocol_ready;
-  bool authenticated;
-  qlinq_tls_info_t tls;
+  qlinq_peer_info_t peer;
   size_t subscriptions; /* active send plus receive subscriptions */
   uint32_t peer_capabilities;
   qlinq_limits_t negotiated_limits;
@@ -506,24 +405,6 @@ typedef struct {
   uint64_t datagrams_received;
   uint64_t malformed_datagrams;
   uint64_t quic_paths_created;
-  uint64_t quic_paths_validated;
-  uint64_t quic_paths_validation_failed;
-  char congestion_control[24];   /* primary path's native controller */
-  uint64_t jumpstart_applicable; /* any path in this connection */
-  uint32_t
-      primary_jumpstart_cwnd; /* primary path only, bytes; zero if unused */
-  /* Native connection totals across all paths. Late ACKs acknowledge packets
-   * previously declared lost; they are not an estimate of injected loss. */
-  uint64_t quic_packets_sent;
-  uint64_t quic_packets_lost;
-  uint64_t quic_packets_lost_time_threshold;
-  uint64_t quic_packets_late_acked;
-  /* Read-only flow snapshots. Track bytes exclude the control stream;
-   * retained includes sent but not contiguously acknowledged bytes. */
-  uint64_t quic_send_permitted, quic_stream_bytes_sent;
-  uint64_t quic_data_blocked_frames, quic_stream_data_blocked_frames;
-  uint64_t track_unsent_bytes, track_retained_bytes;
-  size_t track_streams, track_flow_limited_streams;
   bool multipath_negotiated; /* peer negotiated QUIC multipath */
 } transport_conn_stats_t;
 

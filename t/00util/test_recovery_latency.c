@@ -275,7 +275,7 @@ static void tail(uint8_t flags, bool loss, bool ipv6, unsigned delay_ms) {
       if (flags & MOQ_TRACK_FLAG_FEC_RATELESS) {
         transport_stats_t stats;
         assert(transport_get_stats(f->host[1].transport, &stats));
-        assert(stats.repair_whole_object_requests_sent);
+        assert(stats.ep.repair_whole_object_requests_sent);
       }
     }
   }
@@ -330,7 +330,7 @@ static void fixed_repair(void) {
   assert(f->net.dropped);
   transport_stats_t stats;
   assert(transport_get_stats(f->host[1].transport, &stats));
-  assert(stats.fec_objects_decoded);
+  assert(stats.ep.fec_objects_decoded);
   report(f, "fixed-parity-repair", 4, 100);
   destroy(f);
 }
@@ -419,7 +419,7 @@ static void policy_retirement(qlinq_repair_policy_t policy, unsigned sides,
       transport_object_gap(conn, sub->alias), 0));
   if ((sides & 2U) && (policy.present & QLINQ_REPAIR_REACTIVE) &&
       !policy.reactive_repair)
-    assert(receiver->stats.repair_requests_sent == 0);
+    assert(receiver->stats.ep.repair_requests_sent == 0);
 
   /* More than the entire checkpoint-window table must continue flowing. The
    * payload record ID is reused; coding-object IDs remain distinct. */
@@ -484,7 +484,7 @@ static void retired_gap_reobservation(bool receiver_disabled) {
   assert(gap->last_seen == 0 && gap->pending_mask == 0);
   assert(transport_recovery_was_retired(gap, 1) &&
          !transport_recovery_was_delivered(gap, 1));
-  uint64_t nacks = receiver->stats.repair_requests_sent;
+  uint64_t nacks = receiver->stats.ep.repair_requests_sent;
   assert(!receiver_disabled || nacks == 0);
 
   /* Let the normal group timer publish the next object. Explicit flush would
@@ -493,11 +493,11 @@ static void retired_gap_reobservation(bool receiver_disabled) {
   advance(f, 1000);
   assert(f->endpoint[1].received == 2 && f->endpoint[1].lost == 1);
   assert(gap->last_seen == 2 && gap->pending_mask == 0);
-  assert(receiver->stats.repair_requests_sent == nacks);
+  assert(receiver->stats.ep.repair_requests_sent == nacks);
   assert(transport_recovery_deadline(conn) == INT64_MAX);
   advance(f, 2000);
   assert(gap->pending_mask == 0 && f->endpoint[1].lost == 1);
-  assert(receiver->stats.repair_requests_sent == nacks);
+  assert(receiver->stats.ep.repair_requests_sent == nacks);
   assert(transport_recovery_deadline(conn) == INT64_MAX);
 
   /* Even stale state must reconcile idempotently. Leave a genuine missing
@@ -505,8 +505,8 @@ static void retired_gap_reobservation(bool receiver_disabled) {
   transport_recovery_window_t *window = &gap->recovery_windows[0];
   assert(!window->active);
   uint64_t pending_base = gap->pending_base;
-  size_t frames = receiver->stats.stream_egress_frames;
-  uint64_t checkpoint_acks = receiver->stats.recovery_checkpoint_acks_sent;
+  size_t frames = receiver->stats.ep.stream_egress_frames;
+  uint64_t checkpoint_acks = receiver->stats.ep.recovery_checkpoint_acks_sent;
   for (uint64_t object_id = 1; object_id <= 2; object_id++) {
     gap->pending_base = object_id;
     gap->pending_mask = 1U | (1U << (3U - object_id));
@@ -518,8 +518,8 @@ static void retired_gap_reobservation(bool receiver_disabled) {
     assert(transport_recovery_retire(conn, sub->alias, 0, object_id));
     assert(gap->pending_mask == (1U << (3U - object_id)));
     assert(window->active && window->missing_mask == gap->pending_mask);
-    assert(receiver->stats.stream_egress_frames == frames);
-    assert(receiver->stats.recovery_checkpoint_acks_sent == checkpoint_acks);
+    assert(receiver->stats.ep.stream_egress_frames == frames);
+    assert(receiver->stats.ep.recovery_checkpoint_acks_sent == checkpoint_acks);
     assert(f->endpoint[1].lost == 1);
   }
   assert(transport_recovery_was_retired(gap, 1) &&
@@ -678,7 +678,7 @@ static void beyond_history_and_group_advance(void) {
   receiver->receive_datagram.cb(&receiver->receive_datagram, conn->quic,
                                 ptls_iovec_init(datagram, sizeof(datagram)));
   assert(f->seen[0] && !gap->recovery_windows[0].active);
-  assert(receiver->stats.recovery_checkpoint_acks_sent == 1);
+  assert(receiver->stats.ep.recovery_checkpoint_acks_sent == 1);
   /* once cumulatively ACKed, ancient duplicates before watermark are dropped */
   assert(transport_recovery_is_terminal(gap, 0, 0));
 

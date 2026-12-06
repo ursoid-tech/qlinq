@@ -375,7 +375,7 @@ static int test_assembler_growth_budget(void) {
   CHECK(
       !transport_grow_assembler(transport, &assembler, 16, symbol_size),
       "assembler growth reserves new allocation before crediting old storage");
-  CHECK(transport->stats.resource_limit_errors == 1 &&
+  CHECK(transport->stats.ep.resource_limit_errors == 1 &&
             transport->assembler_memory_bytes == 2 * small &&
             assembler.buffer_storage == old_storage &&
             assembler.buffers == old_pointers &&
@@ -385,7 +385,7 @@ static int test_assembler_growth_budget(void) {
             assembler.buffers[7][symbol_size - 1] == 29,
         "rejected growth preserves incomplete data, allocation and charge");
   CHECK(transport_grow_assembler(transport, &assembler, 8, symbol_size) &&
-            transport->stats.resource_limit_errors == 1,
+            transport->stats.ep.resource_limit_errors == 1,
         "capacity reuse needs no duplicate allocation allowance");
   transport_release_assembler(transport, &other);
   CHECK(transport->assembler_memory_bytes == small &&

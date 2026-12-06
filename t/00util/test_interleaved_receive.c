@@ -85,7 +85,7 @@ static int check_lazy_receive_state(void) {
                                     .original_size = 6};
   REQUIRE(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
           QLINQ_WIRE_OK);
-  uint64_t malformed_before = t->stats.malformed_datagrams;
+  uint64_t malformed_before = t->stats.ep.malformed_datagrams;
   transport_protocol_receive_datagram(conn, ptls_iovec_init(packet, 1), false);
   transport_protocol_receive_datagram(
       conn, ptls_iovec_init(packet, sizeof(packet) - 1U), false);
@@ -93,19 +93,19 @@ static int check_lazy_receive_state(void) {
   transport_protocol_receive_datagram(
       conn, ptls_iovec_init(packet, sizeof(packet)), false);
   REQUIRE(!conn->receive &&
-          t->stats.malformed_datagrams == malformed_before + 3U);
+          t->stats.ep.malformed_datagrams == malformed_before + 3U);
   conn->negotiated_limits.max_fec_record_bytes = 1024;
 
   transport_object_gap_state_t *gap = transport_object_gap(conn, 8);
   REQUIRE(gap && !gap->seen_initialized);
-  uint64_t refusals_before = t->stats.resource_limit_errors;
+  uint64_t refusals_before = t->stats.ep.resource_limit_errors;
   size_t attempts_before = receive_allocation_attempts;
   fail_receive_allocation = true;
   receive_symbol(conn, 8, 0, 0, 2);
   fail_receive_allocation = false;
   REQUIRE(!conn->receive &&
           receive_allocation_attempts == attempts_before + 1U &&
-          t->stats.resource_limit_errors == refusals_before + 1U &&
+          t->stats.ep.resource_limit_errors == refusals_before + 1U &&
           !gap->seen_initialized && !records && !t->assembler_memory_bytes &&
           !t->assembler_pool_bytes);
 
@@ -118,12 +118,12 @@ static int check_lazy_receive_state(void) {
   receive_symbol(conn, 8, 0, 0, 2);
   REQUIRE(conn->receive == receive && assembler->received_count == 1);
   receive_symbol(conn, 8, 0, 1, 2);
-  REQUIRE(records == 1 && t->stats.fec_objects_recovered == 1 &&
+  REQUIRE(records == 1 && t->stats.ep.fec_objects_recovered == 1 &&
           !receive->assembler_count && !t->assembler_memory_bytes);
   uint64_t duplicates_before = t->stats.fec_duplicate_objects_suppressed;
   receive_symbol(conn, 8, 0, 1, 2);
   REQUIRE(conn->receive == receive && records == 1 &&
-          t->stats.fec_objects_recovered == 1 &&
+          t->stats.ep.fec_objects_recovered == 1 &&
           t->stats.fec_duplicate_objects_suppressed == duplicates_before + 1U &&
           receive_allocation_attempts == attempts_before + 2U);
 
@@ -174,19 +174,19 @@ static int check_interleaved_records(void) {
     for (unsigned i = 0; i < 24; i++)
       receive_symbol(conn, 9, i, 0, 1);
     receive_symbol(conn, 8, 0, 1, 2);
-    failed = records != 25 || t->stats.fec_objects_lost != 0 ||
-             t->stats.fec_objects_recovered != 25 ||
-             t->stats.fec_objects_decoded != 0;
+    failed = records != 25 || t->stats.ep.fec_objects_lost != 0 ||
+             t->stats.ep.fec_objects_recovered != 25 ||
+             t->stats.ep.fec_objects_decoded != 0;
     /* Repeated source symbols must not count another completion or decode. */
     receive_symbol(conn, 8, 0, 1, 2);
-    failed |= records != 25 || t->stats.fec_objects_recovered != 25 ||
-              t->stats.fec_objects_decoded != 0;
+    failed |= records != 25 || t->stats.ep.fec_objects_recovered != 25 ||
+              t->stats.ep.fec_objects_decoded != 0;
     /* Exhausting every live slot still enforces the bounded receive policy. */
     for (unsigned i = 1; i <= 9; i++)
       receive_symbol(conn, 8, i, 0, 2);
-    failed |= t->stats.fec_objects_lost != 1 ||
-              t->stats.fec_objects_recovered != 25 ||
-              t->stats.fec_objects_decoded != 0;
+    failed |= t->stats.ep.fec_objects_lost != 1 ||
+              t->stats.ep.fec_objects_recovered != 25 ||
+              t->stats.ep.fec_objects_decoded != 0;
   }
   transport_destroy(t);
   return failed;
@@ -242,7 +242,7 @@ static int check_stalled_object_eviction(void) {
   receive_symbol(conn, 8, 1, 0, 3);
   receive_symbol(conn, 8, 2, 0, 1);
   receive_symbol(conn, 8, 0, 2, 3);
-  int failed = records != 2 || t->stats.fec_objects_lost != 1 ||
+  int failed = records != 2 || t->stats.ep.fec_objects_lost != 1 ||
                conn->receive->assemblers[0].total_symbols != 0 ||
                conn->receive->assemblers[1].total_symbols != 0 ||
                t->assembler_memory_bytes != 0;
@@ -258,7 +258,7 @@ static int check_stalled_object_eviction(void) {
     trickle->last_activity_time_ms = now - 1;
     failed = transport_recovery_deadline(conn) != now ||
              (transport_recovery_tick(t, now),
-              t->stats.fec_objects_lost != 2 ||
+              t->stats.ep.fec_objects_lost != 2 ||
                   transport_find_assembler(conn, 8, 0, 9) != NULL ||
                   t->assembler_memory_bytes != 0);
   }
@@ -327,8 +327,8 @@ static int check_fec_loss_recovery(void) {
     fec_destroy(fec);
 
     for (size_t type = 0; type < sizeof(types) / sizeof(types[0]); type++) {
-      uint64_t completed_before = t->stats.fec_objects_recovered;
-      uint64_t decoded_before = t->stats.fec_objects_decoded;
+      uint64_t completed_before = t->stats.ep.fec_objects_recovered;
+      uint64_t decoded_before = t->stats.ep.fec_objects_decoded;
       record.records = 0;
       record.corrupted = false;
       if (!transport_subscriptions_add(&conn->receive_subscriptions,
@@ -365,8 +365,8 @@ static int check_fec_loss_recovery(void) {
         }
       }
       if (record.records != 1 || record.corrupted ||
-          t->stats.fec_objects_recovered != completed_before + 1 ||
-          t->stats.fec_objects_decoded != decoded_before + 1) {
+          t->stats.ep.fec_objects_recovered != completed_before + 1 ||
+          t->stats.ep.fec_objects_decoded != decoded_before + 1) {
         fprintf(stderr,
                 "FEC receive failed: type=%d rateless=%u records=%u "
                 "corrupted=%d\n",

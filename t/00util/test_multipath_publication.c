@@ -528,7 +528,7 @@ static void check_fixed_recipient_geometry(void) {
     assert(endpoints[i + 1].objects == 1);
     assert(endpoints[i + 1].payload_size == sizeof(payload));
     assert(memcmp(endpoints[i + 1].payload, payload, sizeof(payload)) == 0);
-    assert(receiver->transport->stats.malformed_datagrams == 0);
+    assert(receiver->transport->stats.ep.malformed_datagrams == 0);
   }
   transport_repair_batch_t repair;
   const uint16_t missing[] = {0};

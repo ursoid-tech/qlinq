@@ -48,10 +48,12 @@ static void event(void *data, const transport_event_t *ev) {
   (void)data;
   if (ev->type == TRANSPORT_EVENT_DISCONNECTED) {
     disconnects++;
-    last_error = ev->disconnect.raw_error;
+    last_error = ev->disconnect.info.raw_error;
     assert(ev->disconnect.quic_error == QUICLY_ERROR_IS_QUIC(last_error));
-    assert(!ev->disconnect.remote && !ev->disconnect.application_error);
-    assert(ev->disconnect.reason && strstr(ev->disconnect.reason, "failure"));
+    assert(!ev->disconnect.info.remote &&
+           !ev->disconnect.info.application_error);
+    assert(ev->disconnect.info.reason &&
+           strstr(ev->disconnect.info.reason, "failure"));
   }
 }
 static transport_config_t config(bool server) {
@@ -82,17 +84,19 @@ static void test_send_error(quicly_error_t error) {
     assert(close_calls == 1 && disconnects == 0 && client->client_conn);
     /* first send failed before application received a connection */
     assert(transport_get_client_close(client, &info));
-    assert(!info.quic_error && !info.application_error && !info.remote);
-    assert(info.raw_error == error && info.error_code == (uint64_t)error);
-    assert(strcmp(info.reason, "send failure") == 0);
+    assert(!info.quic_error && !info.info.application_error &&
+           !info.info.remote);
+    assert(info.info.raw_error == error &&
+           info.info.error_code == (uint64_t)error);
+    assert(strcmp(info.info.reason, "send failure") == 0);
   } else {
     assert(close_calls == 0 && disconnects == 1 && !client->client_conn);
-    assert(last_error == error && client->stats.connections_closed == 1);
+    assert(last_error == error && client->stats.ep.connections_closed == 1);
     assert(!transport_get_client_close(client, &info));
     assert(client->reconnect_at_ms > 0);
     client->reconnect_at_ms = transport_get_time_ms();
     transport_tick(client);
-    assert(client->client_conn && client->stats.reconnect_attempts == 1);
+    assert(client->client_conn && client->stats.ep.reconnect_attempts == 1);
   }
   transport_destroy(client);
 }
@@ -110,7 +114,7 @@ static void test_receive_error(quicly_error_t error) {
     assert(!disconnects && close_calls == 1 && server->conn_count == 1);
   } else {
     assert(disconnects == 1 && close_calls == 0 && server->conn_count == 0);
-    assert(last_error == error && server->stats.connections_closed == 1);
+    assert(last_error == error && server->stats.ep.connections_closed == 1);
     for (size_t i = 0; i < QLINQ_CONNECTION_CACHE_SLOTS; i++)
       assert(!server->connection_cache[i]);
   }
@@ -219,12 +223,12 @@ static void test_stream_reset_and_stop_sending(void) {
   TRANSPORT_TICK_PAIR_UNTIL(
       server, client, transport_get_client_close(client, &info), 1000, 1000);
   assert(transport_get_client_close(client, &info));
-  assert(info.quic_error && info.application_error && info.remote);
-  assert(info.error_code ==
+  assert(info.quic_error && info.info.application_error && info.info.remote);
+  assert(info.info.error_code ==
          QUICLY_ERROR_GET_ERROR_CODE(TRANSPORT_APP_ERROR_PROTOCOL));
-  assert(info.raw_error == TRANSPORT_APP_ERROR_PROTOCOL);
-  assert(info.offending_frame_type == UINT64_MAX &&
-         !strcmp(info.reason, "peer reason"));
+  assert(info.info.raw_error == TRANSPORT_APP_ERROR_PROTOCOL);
+  assert(info.info.offending_frame_type == UINT64_MAX &&
+         !strcmp(info.info.reason, "peer reason"));
   fixture_destroy(&f);
 }
 

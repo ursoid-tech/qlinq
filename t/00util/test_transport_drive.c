@@ -349,7 +349,7 @@ static void lifecycle(void) {
   }
   assert(f->client.closed && f->client.base.authenticated);
   assert(f->client.base.conn && f->client.base.conn->id != old);
-  assert(f->client.base.transport->stats.reconnect_attempts > 0);
+  assert(f->client.base.transport->stats.ep.reconnect_attempts > 0);
   transport_shutdown(f->server.base.transport, "drive shutdown");
   transport_shutdown(f->client.base.transport, "drive shutdown");
   for (unsigned i = 0;

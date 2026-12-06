@@ -217,7 +217,7 @@ static bool service_drain(service_fixture_t *fixture, size_t index) {
 
 static size_t service_retained(qlinq_stream_t *stream) {
   return stream && stream->endpoint && stream->endpoint->transport
-             ? stream->endpoint->transport->stats.stream_egress_bytes
+             ? stream->endpoint->transport->stats.ep.stream_egress_bytes
              : 0;
 }
 

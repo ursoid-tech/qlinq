@@ -93,7 +93,7 @@ static bool test_single_remote_fanout(void) {
     transport_test_tick_pair(f.server.transport, f.client.transport, 0);
     if (f.server.authenticated && f.client.authenticated && f.client.conn &&
         transport_get_conn_stats(f.client.transport, f.client.conn, &stats) &&
-        stats.quic_paths_validated >= 2)
+        stats.peer.paths_validated >= 2)
       break;
     usleep(10 * 1000);
   }
@@ -102,15 +102,15 @@ static bool test_single_remote_fanout(void) {
       f.server.authenticated && f.client.authenticated && f.client.conn &&
       transport_get_conn_stats(f.client.transport, f.client.conn, &stats) &&
       stats.multipath_negotiated && stats.quic_paths_created >= 2 &&
-      stats.quic_paths_validated >= 2 &&
-      stats.quic_paths_validation_failed == 0;
+      stats.peer.paths_validated >= 2 &&
+      stats.peer.paths_validation_failed == 0;
   if (!ok)
     fprintf(stderr,
             "single-remote path validation failed: created=%lu "
             "validated=%lu failed=%lu\n",
             (unsigned long)stats.quic_paths_created,
-            (unsigned long)stats.quic_paths_validated,
-            (unsigned long)stats.quic_paths_validation_failed);
+            (unsigned long)stats.peer.paths_validated,
+            (unsigned long)stats.peer.paths_validation_failed);
   fixture_destroy(&f);
   return ok;
 }
@@ -310,20 +310,20 @@ int main(void) {
     tick_qlog(server, client, log_fd, 10 * 1000);
     if (f.client.conn &&
         transport_get_conn_stats(client, f.client.conn, &conn_stats) &&
-        conn_stats.quic_paths_validated >= 3)
+        conn_stats.peer.paths_validated >= 3)
       break;
   }
   if (!f.client.conn ||
       !transport_get_conn_stats(client, f.client.conn, &conn_stats) ||
       conn_stats.quic_paths_created < 3 ||
-      conn_stats.quic_paths_validated < 3 ||
-      conn_stats.quic_paths_validation_failed != 0) {
+      conn_stats.peer.paths_validated < 3 ||
+      conn_stats.peer.paths_validation_failed != 0) {
     fprintf(stderr,
             "secondary path validation failed: created=%lu validated=%lu "
             "failed=%lu\n",
             (unsigned long)conn_stats.quic_paths_created,
-            (unsigned long)conn_stats.quic_paths_validated,
-            (unsigned long)conn_stats.quic_paths_validation_failed);
+            (unsigned long)conn_stats.peer.paths_validated,
+            (unsigned long)conn_stats.peer.paths_validation_failed);
     goto cleanup;
   }
 
@@ -444,8 +444,9 @@ int main(void) {
       goto cleanup;
     }
     printf("path %zu: base_sent=%lu, final_sent=%lu, diff=%ld\n", i,
-           (unsigned long)base_stats[i].sent, (unsigned long)final_stats.sent,
-           (long)final_stats.sent - (long)base_stats[i].sent);
+           (unsigned long)base_stats[i].packets_sent,
+           (unsigned long)final_stats.packets_sent,
+           (long)final_stats.packets_sent - (long)base_stats[i].packets_sent);
   }
   printf("60/5/10/25 split verified successfully!\n");
 

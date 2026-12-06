@@ -1821,7 +1821,8 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
   assert(u_alias2 >= 8);
   transport_stats_t u_stats = {0};
   assert(transport_get_stats(u_rx.tp, &u_stats));
-  assert(u_stats.protocol_errors == 0 && u_stats.repair_requests_sent == 0);
+  assert(u_stats.ep.protocol_errors == 0 &&
+         u_stats.ep.repair_requests_sent == 0);
   assert(transport_unsubscribe(u_rx.tp, utrack));
 
   /* 300 ordinary fixed-rate subscribe/unsubscribe cycles must never exhaust
@@ -1848,7 +1849,7 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
   pump_pair(u_rx.tp, src_state.tp, 10);
   assert(!transport_subscribe(u_rx.tp, idle_rl));
   assert(transport_get_stats(u_rx.tp, &u_stats));
-  assert(u_stats.protocol_errors == 0);
+  assert(u_stats.ep.protocol_errors == 0);
 
   transport_destroy(u_rx.tp);
   transport_destroy(src_state.tp);

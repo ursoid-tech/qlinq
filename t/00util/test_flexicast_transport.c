@@ -95,12 +95,12 @@ static void test_mixed_group_retry(transport_t *server,
   static const uint8_t payload[2000] = {17, 23, 41};
   moq_object_t object = {
       .track_id = *track, .data = payload, .size = sizeof(payload)};
-  uint64_t sent_before = server->stats.flexicast_packets_sent;
+  uint64_t sent_before = server->stats.ep.group_packets_sent;
   flow->dispatch_retry_at_ms = INT64_MAX;
   assert(transport_publish_ex(server, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush(server));
   size_t admitted = flow->data_queue.count;
-  assert(admitted > 0 && server->stats.flexicast_packets_sent == sent_before);
+  assert(admitted > 0 && server->stats.ep.group_packets_sent == sent_before);
   assert(!transport_publish_flush(server));
   assert(flow->data_queue.count == admitted);
   assert(quicly_get_num_datagram_frames_path(blocked->quic, 0) == queue_limit);
@@ -108,16 +108,16 @@ static void test_mixed_group_retry(transport_t *server,
   flow->dispatch_retry_at_ms = 0;
   tf_drain_paced_payloads(server, flow);
   assert(flow->data_queue.count == 0);
-  uint64_t sent = server->stats.flexicast_packets_sent;
+  uint64_t sent = server->stats.ep.group_packets_sent;
   assert(sent - sent_before == admitted);
   assert(!transport_publish_flush(server));
   assert(flow->data_queue.count == 0 &&
-         server->stats.flexicast_packets_sent == sent);
+         server->stats.ep.group_packets_sent == sent);
 
   quicly_discard_datagram_frames(blocked->quic, 0);
   assert(transport_publish_flush(server));
   assert(flow->data_queue.count == 0 &&
-         server->stats.flexicast_packets_sent == sent);
+         server->stats.ep.group_packets_sent == sent);
   for (size_t i = 0; i < 400 && (!shared->received || !unicast->received);
        i++) {
     drive(server, shared->transport, unicast->transport);
@@ -195,23 +195,23 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     (void)transport_get_stats(server, &source_stats);
     (void)transport_get_stats(client_a, &a_stats);
     (void)transport_get_stats(client_b, &b_stats);
-    if (source_stats.flexicast_active_members == 2 &&
+    if (source_stats.ep.active_group_members == 2 &&
         a_stats.flexicast_active_memberships == 1 &&
         b_stats.flexicast_active_memberships == 1)
       break;
     usleep(5000);
   }
-  if (source_stats.flexicast_active_members != 2 ||
+  if (source_stats.ep.active_group_members != 2 ||
       a_stats.flexicast_active_memberships != 1 ||
       b_stats.flexicast_active_memberships != 1) {
     fprintf(stderr, "unsubscribe lifecycle cohort did not become ready\n");
     goto Fail;
   }
 
-  uint64_t rekeys_before_leave = source_stats.flexicast_rekeys;
+  uint64_t rekeys_before_leave = source_stats.ep.group_rekeys;
   if (!transport_unsubscribe(client_a, track) ||
       !transport_get_stats(client_a, &a_stats) ||
-      a_stats.flexicast_active_flows != 0 ||
+      a_stats.ep.active_group_flows != 0 ||
       a_stats.flexicast_active_memberships != 0 ||
       a_stats.flexicast_membership_leaves != 1) {
     fprintf(stderr, "unsubscribe did not immediately release membership\n");
@@ -223,14 +223,14 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     drive(server, client_a, client_b);
     (void)transport_get_stats(server, &source_stats);
     if (server_state.unsubscriptions == 1 &&
-        source_stats.flexicast_active_members == 1 &&
-        source_stats.flexicast_rekeys > rekeys_before_leave)
+        source_stats.ep.active_group_members == 1 &&
+        source_stats.ep.group_rekeys > rekeys_before_leave)
       break;
     usleep(5000);
   }
   if (server_state.unsubscriptions != 1 ||
-      source_stats.flexicast_active_members != 1 ||
-      source_stats.flexicast_rekeys <= rekeys_before_leave) {
+      source_stats.ep.active_group_members != 1 ||
+      source_stats.ep.group_rekeys <= rekeys_before_leave) {
     fprintf(stderr, "remaining cohort was not rekeyed after unsubscribe\n");
     goto Fail;
   }
@@ -258,7 +258,7 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     goto Fail;
   }
 
-  uint64_t rekeys_before_rejoin = source_stats.flexicast_rekeys;
+  uint64_t rekeys_before_rejoin = source_stats.ep.group_rekeys;
   if (!transport_subscribe(client_a, track)) {
     fprintf(stderr, "resubscribe failed\n");
     goto Fail;
@@ -268,14 +268,14 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     drive(server, client_a, client_b);
     (void)transport_get_stats(server, &source_stats);
     (void)transport_get_stats(client_a, &a_stats);
-    if (source_stats.flexicast_active_members == 2 &&
-        source_stats.flexicast_rekeys > rekeys_before_rejoin &&
+    if (source_stats.ep.active_group_members == 2 &&
+        source_stats.ep.group_rekeys > rekeys_before_rejoin &&
         a_stats.flexicast_active_memberships == 1)
       break;
     usleep(5000);
   }
-  if (source_stats.flexicast_active_members != 2 ||
-      source_stats.flexicast_rekeys <= rekeys_before_rejoin ||
+  if (source_stats.ep.active_group_members != 2 ||
+      source_stats.ep.group_rekeys <= rekeys_before_rejoin ||
       a_stats.flexicast_membership_joins != 2 ||
       a_stats.flexicast_active_memberships != 1) {
     fprintf(stderr, "resubscribe did not establish a fresh SSM join\n");
@@ -322,12 +322,12 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     drive(server, client_a, client_b);
     (void)transport_get_stats(server, &source_stats);
     if (server_state.unsubscriptions == 3 &&
-        source_stats.flexicast_active_flows == 0)
+        source_stats.ep.active_group_flows == 0)
       break;
     usleep(5000);
   }
   if (server_state.unsubscriptions != 3 ||
-      source_stats.flexicast_active_flows != 0) {
+      source_stats.ep.active_group_flows != 0) {
     fprintf(stderr, "source retained the final unsubscribed cohort\n");
     goto Fail;
   }
@@ -361,7 +361,7 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
                                           &late_bind) ||
         !transport_get_stats(client_a, &a_stats) ||
         a_stats.flexicast_active_memberships != 0 ||
-        a_stats.flexicast_active_flows != 0) {
+        a_stats.ep.active_group_flows != 0) {
       fprintf(stderr, "late BIND for retired alias leaked SSM membership\n");
       goto Fail;
     }
@@ -428,21 +428,21 @@ static int run_membership_lifecycle(bool ipv6) {
     drive(server, client, NULL);
     (void)transport_get_stats(server, &source_stats);
     (void)transport_get_stats(client, &receiver_stats);
-    if (source_stats.flexicast_active_flows == 2 &&
-        source_stats.flexicast_active_members == 2 &&
+    if (source_stats.ep.active_group_flows == 2 &&
+        source_stats.ep.active_group_members == 2 &&
         receiver_stats.flexicast_active_memberships == 1)
       break;
     usleep(5000);
   }
-  if (source_stats.flexicast_active_flows != 2 ||
-      source_stats.flexicast_active_members != 2 ||
+  if (source_stats.ep.active_group_flows != 2 ||
+      source_stats.ep.active_group_members != 2 ||
       receiver_stats.flexicast_membership_joins != 1 ||
       receiver_stats.flexicast_active_memberships != 1) {
     fprintf(stderr,
             "two flows did not share one kernel membership "
             "(flows=%zu, members=%zu, joins=%" PRIu64 ", active=%zu)\n",
-            source_stats.flexicast_active_flows,
-            source_stats.flexicast_active_members,
+            source_stats.ep.active_group_flows,
+            source_stats.ep.active_group_members,
             receiver_stats.flexicast_membership_joins,
             receiver_stats.flexicast_active_memberships);
     goto Fail;
@@ -469,11 +469,11 @@ static int run_membership_lifecycle(bool ipv6) {
   while (retries-- > 0) {
     drive(server, client, NULL);
     (void)transport_get_stats(server, &source_stats);
-    if (source_stats.flexicast_active_members == 0)
+    if (source_stats.ep.active_group_members == 0)
       break;
     usleep(5000);
   }
-  if (source_stats.flexicast_active_members != 0) {
+  if (source_stats.ep.active_group_members != 0) {
     fprintf(stderr, "source did not fall back after interface loss\n");
     goto Fail;
   }
@@ -485,12 +485,12 @@ static int run_membership_lifecycle(bool ipv6) {
     drive(server, client, NULL);
     (void)transport_get_stats(server, &source_stats);
     (void)transport_get_stats(client, &receiver_stats);
-    if (source_stats.flexicast_active_members == 2 &&
+    if (source_stats.ep.active_group_members == 2 &&
         receiver_stats.flexicast_active_memberships == 1)
       break;
     usleep(5000);
   }
-  if (source_stats.flexicast_active_members != 2 ||
+  if (source_stats.ep.active_group_members != 2 ||
       receiver_stats.flexicast_active_memberships != 1 ||
       receiver_stats.flexicast_membership_joins != 2 ||
       receiver_stats.flexicast_interface_rejoins != 2) {
@@ -520,17 +520,17 @@ static int run_membership_lifecycle(bool ipv6) {
     transport_tick(server); /* deliberately withhold receiver PATH_ACKs */
     (void)transport_get_stats(server, &source_stats);
     if (source_stats.flexicast_feedback_fallbacks >= 2 &&
-        source_stats.flexicast_active_members == 0)
+        source_stats.ep.active_group_members == 0)
       break;
     usleep(5000);
   }
   if (source_stats.flexicast_feedback_fallbacks != 2 ||
-      source_stats.flexicast_active_members != 0) {
+      source_stats.ep.active_group_members != 0) {
     fprintf(stderr,
             "feedback loss did not retire both multicast flows "
             "(fallbacks=%" PRIu64 ", members=%zu)\n",
             source_stats.flexicast_feedback_fallbacks,
-            source_stats.flexicast_active_members);
+            source_stats.ep.active_group_members);
     goto Fail;
   }
 
@@ -806,10 +806,11 @@ int main(int argc, char **argv) {
             "protocol_errors=%" PRIu64 "; b_handshakes=%" PRIu64
             ", b_closed=%" PRIu64 ")\n",
             server_state.connected, client_a_state.connected,
-            client_b_state.connected, connection_stats.active_connections,
+            client_b_state.connected, connection_stats.ep.active_connections,
             connection_stats.protocol_handshakes_completed,
-            server_state.auth_requests, connection_stats.protocol_errors,
-            b_stats.protocol_handshakes_completed, b_stats.connections_closed);
+            server_state.auth_requests, connection_stats.ep.protocol_errors,
+            b_stats.protocol_handshakes_completed,
+            b_stats.ep.connections_closed);
     goto Fail;
   }
 
@@ -830,13 +831,13 @@ int main(int argc, char **argv) {
     drive(server, client_a, client_b);
     (void)transport_get_stats(server, &source_stats);
     if (server_state.subscriptions == 2 &&
-        source_stats.flexicast_active_flows == 1 &&
-        source_stats.flexicast_active_members == expected_members)
+        source_stats.ep.active_group_flows == 1 &&
+        source_stats.ep.active_group_members == expected_members)
       break;
     usleep(5000);
   }
-  if (source_stats.flexicast_active_flows != 1 ||
-      source_stats.flexicast_active_members != expected_members) {
+  if (source_stats.ep.active_group_flows != 1 ||
+      source_stats.ep.active_group_members != expected_members) {
     fprintf(stderr, "subscribers did not join one shared flow\n");
     goto Fail;
   }
@@ -878,19 +879,19 @@ int main(int argc, char **argv) {
       client_b_state.payload_size != sizeof(payload) ||
       memcmp(client_a_state.payload, payload, sizeof(payload)) != 0 ||
       memcmp(client_b_state.payload, payload, sizeof(payload)) != 0 ||
-      (!join_fallback && source_stats.flexicast_packets_sent == 0) ||
+      (!join_fallback && source_stats.ep.group_packets_sent == 0) ||
       (native_multicast && !join_fallback && !native6_fallback &&
-       source_stats.flexicast_native_packets_sent == 0) ||
-      (native6 && source_stats.flexicast_native_packets_sent !=
-                      source_stats.flexicast_packets_sent) ||
-      (ipv6 && (client_a_stats.flexicast_packets_received == 0 ||
-                client_b_stats.flexicast_packets_received == 0)) ||
+       source_stats.ep.group_native_packets_sent == 0) ||
+      (native6 && source_stats.ep.group_native_packets_sent !=
+                      source_stats.ep.group_packets_sent) ||
+      (ipv6 && (client_a_stats.ep.group_packets_received == 0 ||
+                client_b_stats.ep.group_packets_received == 0)) ||
       (native6_fallback && (ipv6_multicast_send_failures == 0 ||
-                            source_stats.flexicast_fallbacks == 0 ||
-                            source_stats.flexicast_native_packets_sent != 0)) ||
-      (!join_fallback && source_stats.flexicast_rekeys == 0) ||
-      (join_fallback && (client_a_stats.flexicast_fallbacks == 0 ||
-                         client_b_stats.flexicast_fallbacks == 0)) ||
+                            source_stats.ep.group_fallbacks == 0 ||
+                            source_stats.ep.group_native_packets_sent != 0)) ||
+      (!join_fallback && source_stats.ep.group_rekeys == 0) ||
+      (join_fallback && (client_a_stats.ep.group_fallbacks == 0 ||
+                         client_b_stats.ep.group_fallbacks == 0)) ||
       (!join_fallback && !ack_fallback &&
        source_stats.flexicast_acks_received < 2) ||
       (ack_fallback && source_stats.flexicast_acks_received < 1)) {
@@ -899,10 +900,10 @@ int main(int argc, char **argv) {
             ", native=%" PRIu64 ", a_rx=%" PRIu64 ", b_rx=%" PRIu64
             ", acks=%" PRIu64 ")\n",
             client_a_state.received, client_b_state.received,
-            source_stats.flexicast_packets_sent,
-            source_stats.flexicast_native_packets_sent,
-            client_a_stats.flexicast_packets_received,
-            client_b_stats.flexicast_packets_received,
+            source_stats.ep.group_packets_sent,
+            source_stats.ep.group_native_packets_sent,
+            client_a_stats.ep.group_packets_received,
+            client_b_stats.ep.group_packets_received,
             source_stats.flexicast_acks_received);
     goto Fail;
   }
@@ -991,17 +992,17 @@ int main(int argc, char **argv) {
       drive(server, client_a, client_b);
       (void)transport_get_stats(server, &source_stats);
       if (source_stats.flexicast_feedback_fallbacks >= 1 &&
-          source_stats.flexicast_active_members == 1)
+          source_stats.ep.active_group_members == 1)
         break;
       usleep(5000);
     }
     if (source_stats.flexicast_feedback_fallbacks != 1 ||
-        source_stats.flexicast_active_members != 1) {
+        source_stats.ep.active_group_members != 1) {
       fprintf(stderr,
               "missing PATH_ACK did not demote one member (fallbacks=%" PRIu64
               ", members=%zu)\n",
               source_stats.flexicast_feedback_fallbacks,
-              source_stats.flexicast_active_members);
+              source_stats.ep.active_group_members);
       goto Fail;
     }
 
@@ -1044,12 +1045,13 @@ int main(int argc, char **argv) {
           ", source_packets=%" PRIu64 " udp=%" PRIu64
           " egress=%zu conns=%zu queued=%zu drops=%" PRIu64 ")\n",
           client_a_state.received, client_a_state.payload_size,
-          a_diagnostic.datagrams_received, a_diagnostic.protocol_errors,
+          a_diagnostic.ep.datagrams_received, a_diagnostic.ep.protocol_errors,
           client_b_state.received, client_b_state.payload_size,
-          b_diagnostic.datagrams_received, b_diagnostic.protocol_errors,
-          b_diagnostic.active_connections, b_diagnostic.connections_closed,
-          source_stats.flexicast_packets_sent, source_stats.udp_packets_sent,
-          source_stats.egress_current_packets, source_stats.active_connections,
+          b_diagnostic.ep.datagrams_received, b_diagnostic.ep.protocol_errors,
+          b_diagnostic.ep.active_connections,
+          b_diagnostic.ep.connections_closed,
+          source_stats.ep.group_packets_sent, source_stats.udp_packets_sent,
+          source_stats.ep.queued_packets, source_stats.ep.active_connections,
           source_stats.flexicast_queued_packets,
           source_stats.flexicast_pacing_dropped);
       goto Fail;

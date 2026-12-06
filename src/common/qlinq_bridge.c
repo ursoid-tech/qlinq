@@ -1098,14 +1098,15 @@ bool qlinq_bridge_get_stats(qlinq_bridge_t *bridge,
   stats->queued_bytes = bridge->queued_bytes;
   stats->peak_queued_records = bridge->peak_queued_records;
   stats->peak_queued_bytes = bridge->peak_queued_bytes;
-  stats->upstream_connections = up_ts.active_connections;
-  stats->downstream_connections = down_ts.active_connections;
+  stats->upstream_connections = up_ts.ep.active_connections;
+  stats->downstream_connections = down_ts.ep.active_connections;
   stats->downstream_subscribers = downstream_subscriber_count(bridge);
   stats->upstream_subscribed = bridge->upstream_subscribed;
   stats->completed = bridge->completed;
 
-  qlinq_map_endpoint_stats(&up_ts, bridge->records_received, &stats->upstream);
-  qlinq_map_endpoint_stats(&down_ts, 0, &stats->downstream);
+  stats->upstream = up_ts.ep;
+  stats->upstream.records_received = bridge->records_received;
+  stats->downstream = down_ts.ep;
   return true;
 }
 

@@ -388,9 +388,9 @@ static void test_peer_alert_close_diagnostics(void) {
                             transport_get_client_close(cli.transport, &close),
                             500, 2000);
   CHECK(transport_get_client_close(cli.transport, &close));
-  CHECK(close.remote && close.quic_error && !close.application_error);
-  CHECK(close.error_code == 0x100U + PTLS_ALERT_CERTIFICATE_UNKNOWN);
-  CHECK(close.raw_error ==
+  CHECK(close.info.remote && close.quic_error && !close.info.application_error);
+  CHECK(close.info.error_code == 0x100U + PTLS_ALERT_CERTIFICATE_UNKNOWN);
+  CHECK(close.info.raw_error ==
         PTLS_ALERT_TO_PEER_ERROR(PTLS_ALERT_CERTIFICATE_UNKNOWN));
   transport_destroy(cli.transport);
   transport_destroy(srv.transport);
@@ -420,9 +420,10 @@ static void test_peer_alert_close_diagnostics(void) {
       transport_get_client_close(cn_cli.transport, &close), 500, 2000);
   CHECK(transport_get_client_close(cn_cli.transport, &close) &&
         !cn_cli.connected);
-  CHECK(!close.remote && close.quic_error && !close.application_error);
-  CHECK(close.error_code == 0x100U + PTLS_ALERT_BAD_CERTIFICATE);
-  CHECK(close.raw_error ==
+  CHECK(!close.info.remote && close.quic_error &&
+        !close.info.application_error);
+  CHECK(close.info.error_code == 0x100U + PTLS_ALERT_BAD_CERTIFICATE);
+  CHECK(close.info.raw_error ==
         PTLS_ALERT_TO_SELF_ERROR(PTLS_ALERT_BAD_CERTIFICATE));
   transport_destroy(cn_cli.transport);
   transport_destroy(cn_srv.transport);

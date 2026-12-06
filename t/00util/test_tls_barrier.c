@@ -103,11 +103,11 @@ static void event(void *data, const transport_event_t *ev) {
   state_t *s = data;
   transport_conn_stats_t stats;
   assert(transport_get_conn_stats(s->t, ev->conn, &stats));
-  s->last = stats.tls;
+  s->last = stats.peer.tls;
   if (ev->type != TRANSPORT_EVENT_DISCONNECTED &&
       s->t->tls_group_policy != QLINQ_TLS_GROUP_CLASSICAL) {
-    assert(stats.tls.complete && stats.tls.policy_accepted);
-    assert(stats.tls.handshake == QLINQ_TLS_HANDSHAKE_FULL);
+    assert(stats.peer.tls.complete && stats.peer.tls.policy_accepted);
+    assert(stats.peer.tls.handshake == QLINQ_TLS_HANDSHAKE_FULL);
   }
   switch (ev->type) {
   case TRANSPORT_EVENT_CONNECTED:
@@ -198,9 +198,9 @@ static void real_pair(unsigned cp, unsigned sp, const char *bad_server,
   assert(__real_ptls_get_negotiated_group(quicly_get_tls(initial->quic)) == 0);
   transport_conn_stats_t pending;
   assert(transport_get_conn_stats(client.t, initial, &pending));
-  assert(!pending.tls.complete && !pending.tls.policy_accepted &&
-         !pending.tls.selected_group);
-  assert(pending.tls.exchange == QLINQ_TLS_EXCHANGE_PENDING);
+  assert(!pending.peer.tls.complete && !pending.peer.tls.policy_accepted &&
+         !pending.peer.tls.selected_group);
+  assert(pending.peer.tls.exchange == QLINQ_TLS_EXCHANGE_PENDING);
   bool success = !bad_server && !bad_client && !reject_auth &&
                  !((cp == 0 && sp == 2) || (cp == 2 && sp == 0));
   unsigned before = auth_writes;
@@ -438,7 +438,7 @@ static void pending_bounds(bool connection_bound) {
     conn->stream->callbacks->on_receive(conn->stream, 65536, bytes, 1);
   }
   assert(quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING);
-  assert(s.t->stats.resource_limit_errors == 1);
+  assert(s.t->stats.ep.resource_limit_errors == 1);
   assert(!s.auth && !s.ready && !s.objects);
   printf("pending-bound=%s rejected-before-application\n",
          connection_bound ? "connection" : "stream");
