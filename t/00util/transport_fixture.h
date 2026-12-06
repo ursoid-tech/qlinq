@@ -3,6 +3,7 @@
 
 #include "transport_internal.h"
 #include <assert.h>
+#include <poll.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -84,6 +85,27 @@ static inline void transport_test_tick_pair(transport_t *a, transport_t *b,
   transport_tick(b);
   if (sleep_us)
     usleep(sleep_us);
+}
+
+static inline void transport_test_poll_pair(transport_t *a, transport_t *b,
+                                            int max_timeout_ms) {
+  transport_tick(a);
+  transport_tick(b);
+  struct pollfd fds[2 * TRANSPORT_MAX_POLL_FDS];
+  size_t nfds = transport_get_poll_fds(a, fds, TRANSPORT_MAX_POLL_FDS);
+  nfds += transport_get_poll_fds(b, fds + nfds, TRANSPORT_MAX_POLL_FDS);
+  int64_t now_ms = transport_get_time_ms();
+  int64_t to_a = transport_get_first_timeout(a);
+  int64_t to_b = transport_get_first_timeout(b);
+  int64_t earliest = to_a < to_b ? to_a : to_b;
+  int timeout_ms = 1;
+  if (earliest != INT64_MAX) {
+    int delta = (int)(earliest - now_ms);
+    timeout_ms =
+        delta < 0 ? 0 : (delta < max_timeout_ms ? delta : max_timeout_ms);
+  }
+  if (nfds > 0)
+    poll(fds, nfds, timeout_ms);
 }
 
 #define TRANSPORT_TICK_PAIR_UNTIL(a, b, cond, max_iters, sleep_us)             \

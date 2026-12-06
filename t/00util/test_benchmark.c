@@ -1,67 +1,25 @@
 /* test_benchmark.c */
 
-#include "transport.h"
-#include <poll.h>
-#include <stdbool.h>
+#include "transport_fixture.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 #define OBJECTS_PER_RUN 50
 #define PAYLOAD_SIZE 10000
 
 typedef struct {
-  bool connected;
-  bool subscribed;
-  size_t received_count;
-  size_t total_bytes_received;
+  fixture_endpoint_t base;
   struct timespec receive_times[OBJECTS_PER_RUN];
-  transport_t *transport;
-} test_state_t;
+} bench_endpoint_t;
 
-static void on_server_event(void *user_data, const transport_event_t *event) {
-  test_state_t *state = user_data;
-  switch (event->type) {
-  case TRANSPORT_EVENT_CONNECTED:
-    state->connected = true;
-    break;
-  case TRANSPORT_EVENT_SUBSCRIBE:
-    state->subscribed = true;
-    break;
-  case TRANSPORT_EVENT_AUTH:
-    transport_respond_auth(state->transport, event->conn, true);
-    break;
-  default:
-    break;
-  }
-}
-
-static void on_client_event(void *user_data, const transport_event_t *event) {
-  test_state_t *state = user_data;
-  switch (event->type) {
-  case TRANSPORT_EVENT_CONNECTED:
-    transport_send_auth(state->transport, event->conn,
-                        (const uint8_t *)"secret_token_123",
-                        strlen("secret_token_123"));
-    break;
-  case TRANSPORT_EVENT_AUTH_COMPLETE:
-    if (event->auth.success) {
-      state->connected = true;
-    }
-    break;
-  case TRANSPORT_EVENT_OBJECT:
-    if (event->object.object_id < OBJECTS_PER_RUN) {
-      clock_gettime(CLOCK_MONOTONIC,
-                    &state->receive_times[event->object.object_id]);
-    }
-    state->received_count++;
-    state->total_bytes_received += event->object.size;
-    break;
-  default:
-    break;
-  }
+static void record_rx_time(fixture_endpoint_t *ep,
+                           const transport_event_t *event) {
+  bench_endpoint_t *bench = (bench_endpoint_t *)ep;
+  if (event->type == TRANSPORT_EVENT_OBJECT &&
+      event->object.object_id < OBJECTS_PER_RUN)
+    clock_gettime(CLOCK_MONOTONIC,
+                  &bench->receive_times[event->object.object_id]);
 }
 
 static double get_delta_ms(struct timespec start, struct timespec end) {
@@ -71,85 +29,36 @@ static double get_delta_ms(struct timespec start, struct timespec end) {
 
 static void run_benchmark(uint8_t loss_rate, moq_track_type_t track_type,
                           uint8_t flags, const char *track_name) {
-  test_state_t server_state = {0};
-  test_state_t client_state = {0};
+  bench_endpoint_t server = {.base = {.server = true}};
+  bench_endpoint_t client = {.base = {.auth_token = "secret_token_123",
+                                      .skip_payload_copy = true,
+                                      .on_event = record_rx_time}};
+  uint16_t port = (uint16_t)(9900 + loss_rate + track_type);
+  transport_config_t scfg =
+      transport_test_loopback_config(true, port, fixture_event, &server.base);
+  transport_config_t ccfg =
+      transport_test_loopback_config(false, port, fixture_event, &client.base);
+  scfg.simulated_loss_rate = ccfg.simulated_loss_rate = loss_rate;
+  server.base.transport = transport_create(&scfg);
+  client.base.transport = transport_create(&ccfg);
+  assert(server.base.transport && client.base.transport);
 
-  transport_config_t server_cfg = {0};
-  server_cfg.bind_hosts[0] = "127.0.0.1";
-  server_cfg.num_bind_hosts = 1;
-  server_cfg.port = 9900 + loss_rate + track_type;
-  server_cfg.cert_file = "t/assets/server.crt";
-  server_cfg.key_file = "t/assets/server.key";
-  server_cfg.callback = on_server_event;
-  server_cfg.allow_insecure_peer = true;
-  server_cfg.user_data = &server_state;
-  server_cfg.simulated_loss_rate = loss_rate;
+  TRANSPORT_TICK_PAIR_UNTIL(
+      server.base.transport, client.base.transport,
+      server.base.authenticated && client.base.authenticated, 200, 5000);
+  assert(server.base.authenticated && client.base.authenticated);
 
-  transport_config_t client_cfg = {0};
-  client_cfg.bind_hosts[0] = "127.0.0.1";
-  client_cfg.num_bind_hosts = 1;
-  client_cfg.remote_hosts[0] = "127.0.0.1";
-  client_cfg.num_remote_hosts = 1;
-  client_cfg.port = 9900 + loss_rate + track_type;
-  client_cfg.cert_file = NULL;
-  client_cfg.key_file = NULL;
-  client_cfg.callback = on_client_event;
-  client_cfg.allow_insecure_peer = true;
-  client_cfg.user_data = &client_state;
-  client_cfg.simulated_loss_rate = loss_rate;
+  moq_track_id_t track = transport_test_track(track_type, flags, track_name);
+  transport_subscribe(client.base.transport, track);
+  TRANSPORT_TICK_PAIR_UNTIL(server.base.transport, client.base.transport,
+                            server.base.subscriptions > 0, 200, 5000);
 
-  server_state.transport = transport_create(&server_cfg);
-  client_state.transport = transport_create(&client_cfg);
-
-  if (!server_state.transport || !client_state.transport) {
-    fprintf(stderr, "Failed to create transports\n");
-    exit(1);
-  }
-
-  /* wait for connection */
-  int retries = 200;
-  while (retries-- > 0 &&
-         (!server_state.connected || !client_state.connected)) {
-    transport_tick(server_state.transport);
-    transport_tick(client_state.transport);
-    usleep(5 * 1000);
-  }
-
-  if (!server_state.connected || !client_state.connected) {
-    fprintf(stderr, "Connection failed\n");
-    exit(1);
-  }
-
-  /* client subscribes to track */
-  moq_track_id_t track = {.type = track_type, .flags = flags};
-  strcpy(track.name, track_name);
-  transport_subscribe(client_state.transport, track);
-
-  retries = 200;
-  while (retries-- > 0 && !server_state.subscribed) {
-    transport_tick(server_state.transport);
-    transport_tick(client_state.transport);
-    usleep(5 * 1000);
-  }
-
-  /* allocate test payload */
   uint8_t *payload = malloc(PAYLOAD_SIZE);
-  if (!payload) {
-    fprintf(stderr, "Failed to allocate benchmark payload\n");
-    transport_destroy(client_state.transport);
-    transport_destroy(server_state.transport);
-    return;
-  }
+  assert(payload != NULL);
   memset(payload, 0xA5, PAYLOAD_SIZE);
 
-  struct timespec send_times[OBJECTS_PER_RUN];
-  double total_latency = 0;
-  size_t matched_latency_count = 0;
-
-  /* publish objects and let quicly pacer manage transmission */
-  struct timespec start_time, end_time;
+  struct timespec send_times[OBJECTS_PER_RUN], start_time, end_time, start_mono;
   clock_gettime(CLOCK_MONOTONIC, &start_time);
-
   for (size_t i = 0; i < OBJECTS_PER_RUN; i++) {
     moq_object_t obj = {.track_id = track,
                         .group_id = 0,
@@ -159,82 +68,37 @@ static void run_benchmark(uint8_t loss_rate, moq_track_type_t track_type,
                         .is_keyframe = (i % 10 == 0),
                         .priority = 1};
     clock_gettime(CLOCK_MONOTONIC, &send_times[i]);
-    transport_publish(server_state.transport, &obj);
-    if (i % 2 == 0) {
-      transport_tick(server_state.transport);
-      transport_tick(client_state.transport);
-    }
+    transport_publish(server.base.transport, &obj);
+    if (i % 2 == 0)
+      transport_test_tick_pair(server.base.transport, client.base.transport, 0);
   }
 
-  /* drive network loop using kernel poll() until all payload bytes land or 5s
-   * timeout */
-  struct timespec start_mono;
   clock_gettime(CLOCK_MONOTONIC, &start_mono);
-
-  double max_test_time_ms = 5000.0; /* 5 second physical wall-clock timeout */
   size_t expected_bytes = OBJECTS_PER_RUN * PAYLOAD_SIZE;
-
-  while (client_state.total_bytes_received < expected_bytes) {
+  while (client.base.total_bytes < expected_bytes) {
     struct timespec now_mono;
     clock_gettime(CLOCK_MONOTONIC, &now_mono);
-    if (get_delta_ms(start_mono, now_mono) > max_test_time_ms) {
-      break; /* physical timeout reached */
-    }
-
-    transport_tick(server_state.transport);
-    transport_tick(client_state.transport);
-
-    struct pollfd fds[2 * TRANSPORT_MAX_POLL_FDS];
-    size_t nfds = 0;
-    nfds += transport_get_poll_fds(server_state.transport, fds + nfds,
-                                   TRANSPORT_MAX_POLL_FDS);
-    nfds += transport_get_poll_fds(client_state.transport, fds + nfds,
-                                   TRANSPORT_MAX_POLL_FDS);
-
-    int64_t now_ms = transport_get_time_ms();
-    int64_t to_s = transport_get_first_timeout(server_state.transport);
-    int64_t to_c = transport_get_first_timeout(client_state.transport);
-    int64_t earliest = to_s < to_c ? to_s : to_c;
-
-    int timeout_ms = 1;
-    if (earliest != INT64_MAX) {
-      int delta = (int)(earliest - now_ms);
-      if (delta < 0) {
-        timeout_ms = 0;
-      } else if (delta < 5) {
-        timeout_ms = delta;
-      } else {
-        timeout_ms = 5;
-      }
-    }
-
-    if (nfds > 0) {
-      poll(fds, nfds, timeout_ms);
-    }
+    if (get_delta_ms(start_mono, now_mono) > 5000.0)
+      break;
+    transport_test_poll_pair(server.base.transport, client.base.transport, 5);
   }
   clock_gettime(CLOCK_MONOTONIC, &end_time);
 
-  /* calculate latency for successfully received objects */
+  double total_latency = 0;
+  size_t matched = 0;
   for (size_t i = 0; i < OBJECTS_PER_RUN; i++) {
-    if (client_state.receive_times[i].tv_sec != 0) {
-      double lat = get_delta_ms(send_times[i], client_state.receive_times[i]);
-      total_latency += lat;
-      matched_latency_count++;
+    if (client.receive_times[i].tv_sec != 0) {
+      total_latency += get_delta_ms(send_times[i], client.receive_times[i]);
+      matched++;
     }
   }
-
   double duration_ms = get_delta_ms(start_time, end_time);
-  double total_mbits =
-      (double)(client_state.total_bytes_received * 8) / 1000000.0;
+  double total_mbits = (double)(client.base.total_bytes * 8) / 1000000.0;
   double throughput_mbps =
       duration_ms > 0 ? (total_mbits / (duration_ms / 1000.0)) : 0.0;
-
-  double avg_latency =
-      matched_latency_count > 0 ? (total_latency / matched_latency_count) : 0.0;
-  double delivery_rate = expected_bytes > 0
-                             ? ((double)client_state.total_bytes_received /
-                                (double)expected_bytes * 100.0)
-                             : 0.0;
+  double avg_latency = matched > 0 ? (total_latency / matched) : 0.0;
+  double delivery_rate =
+      (double)client.base.total_bytes / (double)expected_bytes * 100.0;
   if (delivery_rate > 100.0)
     delivery_rate = 100.0;
 
@@ -244,13 +108,12 @@ static void run_benchmark(uint8_t loss_rate, moq_track_type_t track_type,
       OBJECTS_PER_RUN, delivery_rate, avg_latency, throughput_mbps);
 
   free(payload);
-  transport_destroy(client_state.transport);
-  transport_destroy(server_state.transport);
+  transport_destroy(client.base.transport);
+  transport_destroy(server.base.transport);
 }
 
 int main(void) {
   srand(time(NULL));
-
   printf("\n======================================= QLINQ BENCHMARK REPORT "
          "=======================================\n");
   printf("| Type | Track            | Loss%% | Objects Sent | Delivery Rate | "
@@ -258,29 +121,16 @@ int main(void) {
   printf("|------|------------------|-------|--------------|---------------|---"
          "------------------|-------------|\n");
 
-  /* Test Group 1: Pristine network (0% loss) */
-  run_benchmark(0, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                "Video (FEC-RS)");
-  run_benchmark(0, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS,
-                "Data (FEC-RQ)");
-  run_benchmark(0, MOQ_TRACK_AUDIO, 0, "Audio (No FEC)");
-  run_benchmark(0, MOQ_TRACK_TEXT, MOQ_TRACK_FLAG_RELIABLE, "Text (Reliable)");
-
-  /* Test Group 2: Moderate network degradation (5% loss) */
-  run_benchmark(5, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                "Video (FEC-RS)");
-  run_benchmark(5, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS,
-                "Data (FEC-RQ)");
-  run_benchmark(5, MOQ_TRACK_AUDIO, 0, "Audio (No FEC)");
-  run_benchmark(5, MOQ_TRACK_TEXT, MOQ_TRACK_FLAG_RELIABLE, "Text (Reliable)");
-
-  /* Test Group 3: High network degradation (20% loss) */
-  run_benchmark(20, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                "Video (FEC-RS)");
-  run_benchmark(20, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS,
-                "Data (FEC-RQ)");
-  run_benchmark(20, MOQ_TRACK_AUDIO, 0, "Audio (No FEC)");
-  run_benchmark(20, MOQ_TRACK_TEXT, MOQ_TRACK_FLAG_RELIABLE, "Text (Reliable)");
+  const uint8_t losses[] = {0, 5, 20};
+  for (size_t i = 0; i < sizeof(losses) / sizeof(losses[0]); i++) {
+    run_benchmark(losses[i], MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                  "Video (FEC-RS)");
+    run_benchmark(losses[i], MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS,
+                  "Data (FEC-RQ)");
+    run_benchmark(losses[i], MOQ_TRACK_AUDIO, 0, "Audio (No FEC)");
+    run_benchmark(losses[i], MOQ_TRACK_TEXT, MOQ_TRACK_FLAG_RELIABLE,
+                  "Text (Reliable)");
+  }
 
   printf("====================================================================="
          "==================================\n\n");

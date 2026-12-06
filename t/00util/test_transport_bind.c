@@ -1,15 +1,9 @@
 #include "portable_sockets.h"
-#include "transport.h"
+#include "transport_fixture.h"
 
 #include <stdio.h>
-#include <string.h>
-#include <unistd.h>
 
 #define CLIENTS 64
-static void ignore_event(void *data, const transport_event_t *event) {
-  (void)data;
-  (void)event;
-}
 
 static void ignore_log(void *data, const qlinq_log_event_t *event) {
   (void)data;
@@ -41,15 +35,10 @@ static unsigned exclusive_port(transport_t *transport, int family) {
 }
 
 static int run_family(const char *host, int family) {
-  transport_config_t config = {.bind_hosts = {host},
-                               .num_bind_hosts = 1,
-                               .port = 19865,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = ignore_event,
-                               .log_callback = ignore_log,
-                               .limits = {.max_connections = CLIENTS}};
+  transport_config_t config = transport_test_multipath_config(
+      true, 19865, host, NULL, NULL, NULL, transport_test_ignore_event, NULL);
+  config.log_callback = ignore_log;
+  config.limits.max_connections = CLIENTS;
   transport_t *listener = NULL, *duplicate = NULL, *clients[CLIENTS] = {0};
   unsigned ports[CLIENTS] = {0};
   int result = 1;
@@ -139,16 +128,10 @@ static void recovery_event(void *data, const transport_event_t *event) {
 
 static int run_last_interface_recovery(void) {
   recovery_state_t server = {0}, client = {.is_client = true};
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .port = 19869,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = recovery_event,
-                               .user_data = &server,
-                               .log_callback = ignore_log,
-                               .limits = {.max_connections = 4}};
+  transport_config_t config =
+      transport_test_loopback_config(true, 19869, recovery_event, &server);
+  config.log_callback = ignore_log;
+  config.limits.max_connections = 4;
   int result = 1;
   server.transport = transport_create(&config);
   config.remote_hosts[0] = "127.0.0.1";
@@ -203,14 +186,10 @@ Exit:
 static int run_dual_wildcard(void) {
   const char *hosts[] = {"0.0.0.0", "::"};
   for (size_t order = 0; order < 2; order++) {
-    transport_config_t config = {.bind_hosts = {hosts[order], hosts[1 - order]},
-                                 .num_bind_hosts = 2,
-                                 .port = 19866,
-                                 .cert_file = "t/assets/server.crt",
-                                 .key_file = "t/assets/server.key",
-                                 .allow_insecure_peer = true,
-                                 .callback = ignore_event,
-                                 .log_callback = ignore_log};
+    transport_config_t config = transport_test_multipath_config(
+        true, 19866, hosts[order], hosts[1 - order], NULL, NULL,
+        transport_test_ignore_event, NULL);
+    config.log_callback = ignore_log;
     transport_t *listener = transport_create(&config);
     if (!listener)
       return 1;
@@ -226,14 +205,10 @@ static int run_dual_wildcard(void) {
 static int run_partial_bind_failure(const char *host, int family) {
   const char *second_hosts[] = {"invalid-address", host};
   for (size_t i = 0; i < sizeof(second_hosts) / sizeof(*second_hosts); i++) {
-    transport_config_t config = {.bind_hosts = {host, second_hosts[i]},
-                                 .num_bind_hosts = 2,
-                                 .port = 19867,
-                                 .cert_file = "t/assets/server.crt",
-                                 .key_file = "t/assets/server.key",
-                                 .allow_insecure_peer = true,
-                                 .callback = ignore_event,
-                                 .log_callback = ignore_log};
+    transport_config_t config = transport_test_multipath_config(
+        true, 19867, host, second_hosts[i], NULL, NULL,
+        transport_test_ignore_event, NULL);
+    config.log_callback = ignore_log;
     transport_t *transport = transport_create(&config);
     if (transport) {
       transport_destroy(transport);
@@ -251,14 +226,10 @@ static int run_partial_bind_failure(const char *host, int family) {
 }
 
 static int run_wildcard_stripes(const char *wildcard, const char *peer) {
-  transport_config_t config = {.bind_hosts = {wildcard},
-                               .num_bind_hosts = 1,
-                               .port = 19868,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = ignore_event,
-                               .log_callback = ignore_log};
+  transport_config_t config =
+      transport_test_multipath_config(true, 19868, wildcard, NULL, NULL, NULL,
+                                      transport_test_ignore_event, NULL);
+  config.log_callback = ignore_log;
   transport_t *listener = transport_create(&config);
   config.cert_file = config.key_file = NULL;
   config.remote_hosts[0] = peer;
