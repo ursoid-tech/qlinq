@@ -1,0 +1,295 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use Cwd qw(getcwd);
+use Digest::SHA qw(sha256_hex);
+use File::Temp qw(tempdir);
+use IO::Socket::IP;
+use IPC::Open3 qw(open3);
+use JSON::PP qw(decode_json);
+use POSIX qw(:sys_wait_h);
+use Symbol qw(gensym);
+use Test::More;
+use Time::HiRes qw(sleep time);
+
+if ($> != 0) {
+    if ($ENV{QLINQ_REQUIRE_REAL_TUN}) {
+        die "run as root; this test creates isolated network namespaces\n";
+    }
+    plan skip_all => 'real TUN namespace acceptance requires root';
+}
+
+if (!grep { $_ eq '--isolated' } @ARGV) {
+    exec 'unshare', '--net', $^X, '-I.', $0, '--isolated', @ARGV
+        or die "exec unshare: $!";
+}
+
+my $ROOT        = getcwd();
+my $CLI         = "$ROOT/qlinq-tun";
+my $LEGACY_PEER = $ENV{QLINQ_TUN_LEGACY_PEER} // $CLI;
+my %FLAGS       = map { $_ => 1 } @ARGV;
+
+sub run_checked {
+    my (@cmd) = @_;
+    my $err = gensym;
+    open my $null_in, '<', '/dev/null' or die "open /dev/null: $!";
+    my $pid = open3('<&' . fileno($null_in), my $out, $err, @cmd);
+    close $null_in;
+    binmode $out;
+    binmode $err;
+    my $stdout = do { local $/; <$out> // '' };
+    my $stderr = do { local $/; <$err> // '' };
+    waitpid($pid, 0);
+    if ($? != 0) {
+        die "command failed (@cmd): $stdout\n$stderr\n";
+    }
+    return $stdout;
+}
+
+sub spawn_tcp_sender {
+    my ($host, $port, $payload) = @_;
+    my $srv = IO::Socket::IP->new(
+        LocalHost => $host,
+        LocalPort => $port,
+        Proto     => 'tcp',
+        Listen    => 4,
+        ReuseAddr => 1,
+    ) or die "listen TCP [$host]:$port: $!";
+    my $pid = fork();
+    die "fork failed: $!" unless defined $pid;
+    if ($pid == 0) {
+        while (my $conn = $srv->accept()) {
+            binmode $conn;
+            my $off = 0;
+            while ($off < length($payload)) {
+                my $w = syswrite($conn, $payload, length($payload) - $off, $off);
+                last unless defined $w && $w > 0;
+                $off += $w;
+            }
+            close $conn;
+        }
+        POSIX::_exit(0);
+    }
+    close $srv;
+    return $pid;
+}
+
+sub spawn_udp_echo {
+    my ($host, $port) = @_;
+    my $sock = IO::Socket::IP->new(
+        LocalHost => $host,
+        LocalPort => $port,
+        Proto     => 'udp',
+    ) or die "bind UDP [$host]:$port: $!";
+    my $pid = fork();
+    die "fork failed: $!" unless defined $pid;
+    if ($pid == 0) {
+        while (1) {
+            my $sender = recv($sock, my $buf, 2048, 0);
+            next unless defined $sender;
+            send($sock, $buf, 0, $sender);
+        }
+        POSIX::_exit(0);
+    }
+    close $sock;
+    return $pid;
+}
+
+run_checked('ip', 'link', 'set', 'lo', 'up');
+my $peer_pid = fork();
+die "fork failed: $!" unless defined $peer_pid;
+if ($peer_pid == 0) {
+    exec 'unshare', '--net', 'sleep', '300' or die "exec unshare sleep: $!";
+}
+
+my @daemons;
+my $ok = eval {
+    for (1 .. 100) {
+        my $peer_ns = readlink("/proc/$peer_pid/ns/net") // '';
+        my $self_ns = readlink('/proc/self/ns/net') // '';
+        last if $peer_ns ne '' && $peer_ns ne $self_ns;
+        sleep(0.02);
+    }
+    my @ns = ('nsenter', '-t', $peer_pid, '-n');
+
+    run_checked('ip', 'link', 'add', 'veth_a', 'type', 'veth', 'peer', 'name', 'veth_b');
+    run_checked('ip', 'link', 'set', 'veth_b', 'netns', $peer_pid);
+    run_checked('ip', 'addr', 'add', '172.30.77.1/24', 'dev', 'veth_a');
+    run_checked('ip', 'link', 'set', 'veth_a', 'up');
+    run_checked(@ns, 'ip', 'link', 'set', 'lo', 'up');
+    run_checked(@ns, 'ip', 'addr', 'add', '172.30.77.2/24', 'dev', 'veth_b');
+    run_checked(@ns, 'ip', 'link', 'set', 'veth_b', 'up');
+
+    my $dir = tempdir('qr-XXXXXX', TMPDIR => 1, CLEANUP => 1);
+    my $cli = sub {
+        my ($is_client, @args) = @_;
+        if ($args[0] eq 'up') {
+            push @args, '--tx-gso'
+                if $FLAGS{'--tx-gso-both'} || ($FLAGS{'--tx-gso'} && !$is_client);
+            push @args, '--rx-gro'
+                if $FLAGS{'--rx-gro-both'} || ($FLAGS{'--rx-gro'} && !$is_client);
+        }
+        my @prefix = $is_client ? @ns : ();
+        my $bin    = $is_client ? $LEGACY_PEER : $CLI;
+        return run_checked(@prefix, $bin, '--config-dir', $dir, @args);
+    };
+
+    my $wait_connected = sub {
+        my ($name, $is_client) = @_;
+        for (1 .. 100) {
+            my $st = decode_json($cli->($is_client, 'status', $name, '--json'));
+            return $st if ($st->{state} // '') eq 'connected';
+            sleep(0.1);
+        }
+        die "$name: no authenticated connection\n";
+    };
+
+    my $wait_traffic = sub {
+        my ($label) = @_;
+        for (1 .. 20) {
+            my $rc = system(@ns, 'ping', '-c', '1', '-W', '1', '10.88.0.1');
+            if ($rc == 0) {
+                pass("$label recovered traffic");
+                return;
+            }
+            sleep(0.2);
+        }
+        die "traffic did not recover after $label\n";
+    };
+
+    $cli->(0, 'init', 'server', '--listen', '172.30.77.1:19888', '--uplink', 'veth_a',
+           '--interface', 'qt_a', '--run-as', 'nobody');
+    $cli->(1, 'init', 'client', '--invite', "$dir/server/invite.json",
+           '--uplink', 'veth_b', '--uplink', 'veth_c',
+           '--interface', 'qt_b', '--run-as', 'nobody',
+           '--route', '10.99.0.0/24');
+    $cli->(0, 'pair', 'server', "$dir/client/peer.json");
+
+    my $inner_ok = eval {
+        $cli->(0, 'up', 'server');
+        $cli->(1, 'up', 'client');
+        my $server_st = $wait_connected->('server', 0);
+        my $client_st = $wait_connected->('client', 1);
+        pass('mTLS server and client connected');
+
+        if ($FLAGS{'--tx-gso'} || $FLAGS{'--tx-gso-both'}) {
+            ok($server_st->{tx_gso_active}, 'server enabled tx_gso');
+            is(!!$client_st->{tx_gso_active}, !!$FLAGS{'--tx-gso-both'}, 'client tx_gso matches mode');
+        }
+        if ($FLAGS{'--rx-gro'} || $FLAGS{'--rx-gro-both'}) {
+            ok($server_st->{rx_gro_active}, 'server enabled rx_gro');
+            is(!!$client_st->{rx_gro_active}, !!$FLAGS{'--rx-gro-both'}, 'client rx_gro matches mode');
+        }
+
+        run_checked('ip', '-6', 'addr', 'add', 'fd88::1/64', 'dev', 'qt_a', 'nodad');
+        run_checked(@ns, 'ip', '-6', 'addr', 'add', 'fd88::2/64', 'dev', 'qt_b', 'nodad');
+        run_checked(@ns, 'ping', '-6', '-c', '2', '-W', '2', '-M', 'do', '-s', '1352', 'fd88::1');
+        run_checked(@ns, 'ping', '-c', '3', '-W', '2', '10.88.0.1');
+        run_checked(@ns, 'ping', '-c', '2', '-W', '2', '-M', 'do', '-s', '1372', '10.88.0.1');
+        run_checked('ip', 'addr', 'add', '10.99.0.1/32', 'dev', 'lo');
+        run_checked(@ns, 'ping', '-c', '2', '-W', '2', '10.99.0.1');
+        pass('IPv4/IPv6 ping, full-MTU DF probes, and subnet route succeeded');
+
+        my $payload = join('', map { chr(int(rand(256))) } 1 .. (256 * 1024));
+        my $expect_sha = sha256_hex($payload);
+
+        push @daemons, spawn_tcp_sender('10.88.0.1', 18088, $payload);
+        push @daemons, spawn_tcp_sender('fd88::1', 18090, $payload);
+        push @daemons, spawn_udp_echo('fd88::1', 18091);
+        push @daemons, spawn_udp_echo('10.88.0.1', 18089);
+        sleep(0.15);
+
+        my $tcp_fetch = 'use IO::Socket::IP; use Digest::SHA qw(sha256_hex); '
+                      . 'my $s = IO::Socket::IP->new(PeerHost => $ARGV[0], PeerPort => $ARGV[1], Proto => "tcp", Timeout => 15) or die $!; '
+                      . 'binmode $s; local $/; my $d = <$s>; print sha256_hex($d);';
+        my $got4 = run_checked(@ns, $^X, '-e', $tcp_fetch, '10.88.0.1', '18088');
+        is($got4, $expect_sha, 'IPv4 TCP 256 KiB transfer SHA-256 matches');
+        my $got6 = run_checked(@ns, $^X, '-e', $tcp_fetch, 'fd88::1', '18090');
+        is($got6, $expect_sha, 'IPv6 TCP 256 KiB transfer SHA-256 matches');
+
+        my $udp6_probe = 'use IO::Socket::IP; '
+                       . 'my $s = IO::Socket::IP->new(PeerHost => "fd88::1", PeerPort => 18091, Proto => "udp") or die $!; '
+                       . 'for my $i (0..19) { my $d = chr($i) x ($i % 2 ? 511 : 1352); $s->send($d) or die $!; '
+                       . 'vec(my $r = "", fileno($s), 1) = 1; select($r, undef, undef, 3) or die "timeout"; '
+                       . '$s->recv(my $in, 2048); die "mismatch" if $in ne $d; }';
+        run_checked(@ns, $^X, '-e', $udp6_probe);
+        pass('IPv6 UDP datagram boundaries preserved');
+
+        my $udp4_probe = 'use IO::Socket::IP; '
+                       . 'my $s = IO::Socket::IP->new(PeerHost => "10.88.0.1", PeerPort => 18089, Proto => "udp") or die $!; '
+                       . 'for my $i (0..29) { my $d = chr($i) x 512; $s->send($d) or die $!; '
+                       . 'vec(my $r = "", fileno($s), 1) = 1; select($r, undef, undef, 3) or die "timeout"; '
+                       . '$s->recv(my $in, 2048); die "mismatch" if $in ne $d; }';
+        run_checked(@ns, $^X, '-e', $udp4_probe);
+        pass('IPv4 UDP datagram boundaries preserved');
+
+        $cli->(0, 'down', 'server');
+        $cli->(0, 'up', 'server');
+        $wait_connected->('server', 0);
+        $wait_connected->('client', 1);
+        run_checked(@ns, 'ping', '-c', '2', '-W', '2', '10.88.0.1');
+        pass('server restart and reconnect succeeded');
+
+        run_checked('ip', 'link', 'add', 'veth_d', 'type', 'veth', 'peer', 'name', 'veth_c');
+        run_checked('ip', 'link', 'set', 'veth_c', 'netns', $peer_pid);
+        run_checked('ip', 'addr', 'add', '172.31.77.1/24', 'dev', 'veth_d');
+        run_checked('ip', 'link', 'set', 'veth_d', 'up');
+        run_checked(@ns, 'ip', 'addr', 'add', '172.31.77.2/24', 'dev', 'veth_c');
+        run_checked(@ns, 'ip', 'link', 'set', 'veth_c', 'up');
+        run_checked(@ns, 'ip', 'rule', 'add', 'from', '172.31.77.2', 'table', '200');
+        run_checked(@ns, 'ip', 'route', 'add', '172.31.77.0/24', 'dev', 'veth_c', 'table', '200');
+        run_checked(@ns, 'ip', 'route', 'add', '172.30.77.1/32', 'via', '172.31.77.1', 'dev', 'veth_c', 'table', '200');
+        run_checked(@ns, 'sysctl', '-qw', 'net.ipv4.conf.all.rp_filter=0');
+        run_checked(@ns, 'sysctl', '-qw', 'net.ipv4.conf.veth_c.rp_filter=0');
+
+        my $active_paths = 0;
+        for (1 .. 100) {
+            my $paths = decode_json($cli->(1, 'status', 'client', '--json'))->{paths} // [];
+            $active_paths = scalar grep { $_->{active} } @$paths;
+            last if $active_paths >= 2;
+            sleep(0.1);
+        }
+        is($active_paths, 2, 'hot-added secondary uplink validated');
+
+        run_checked(@ns, 'tc', 'qdisc', 'add', 'dev', 'veth_b', 'root', 'netem', 'loss', '100%');
+        my $failover_ok = eval {
+            run_checked(@ns, 'ping', '-c', '8', '-W', '2', '10.88.0.1');
+            my $paths = decode_json($cli->(1, 'status', 'client', '--json'))->{paths} // [];
+            ok((grep { ($_->{interface} // '') eq 'veth_c' && ($_->{tx_bytes} // 0) > 0 && ($_->{rx_bytes} // 0) > 0 } @$paths),
+               'traffic failed over onto secondary uplink veth_c');
+            1;
+        };
+        my $failover_err = $@;
+        eval { run_checked(@ns, 'tc', 'qdisc', 'del', 'dev', 'veth_b', 'root'); };
+        die $failover_err unless $failover_ok;
+
+        run_checked('ip', 'link', 'del', 'veth_d');
+        $wait_traffic->('Secondary uplink removal');
+
+        run_checked(@ns, 'ip', 'link', 'set', 'veth_b', 'down');
+        sleep(1.0);
+        run_checked(@ns, 'ip', 'link', 'set', 'veth_b', 'up');
+        $wait_traffic->('Total uplink outage');
+        1;
+    };
+    my $inner_err = $@;
+    eval { $cli->(0, 'down', 'server'); };
+    eval { $cli->(1, 'down', 'client'); };
+    die $inner_err unless $inner_ok;
+
+    my $links_a = decode_json(run_checked('ip', '-j', 'link'));
+    my $links_b = decode_json(run_checked(@ns, 'ip', '-j', 'link'));
+    my $routes  = decode_json(run_checked(@ns, 'ip', '-j', 'route'));
+    ok(!(grep { ($_->{ifname} // '') eq 'qt_a' } @$links_a), 'qt_a interface removed');
+    ok(!(grep { ($_->{ifname} // '') eq 'qt_b' } @$links_b), 'qt_b interface removed');
+    ok(!(grep { ($_->{dst} // '') eq '10.99.0.0/24' } @$routes), '10.99.0.0/24 route removed');
+    1;
+};
+my $err = $@;
+for my $pid (@daemons, $peer_pid) {
+    kill 'TERM', $pid;
+    waitpid($pid, 0);
+}
+die $err unless $ok;
+
+done_testing();

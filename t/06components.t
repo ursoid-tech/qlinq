@@ -5,20 +5,63 @@ use warnings;
 use Test::More;
 use t::Util;
 
+sub assert_engine_link_boundary {
+    my ($binary) = @_;
+    open my $map_fh, '<', "$binary.map" or die "open $binary.map: $!";
+    my $link_map = do { local $/; <$map_fh> };
+    close $map_fh;
+
+    for my $name (qw(
+        transport_poll_host.o
+        transport_flexicast_host.o
+        transport_udp.o
+        ifmon.o
+        qlinq.o
+    )) {
+        unlike($link_map, qr/^LOAD .*\/\Q$name\E$/m,
+               "$binary excludes host object $name");
+    }
+
+    my (undef, $symbols) = run_prog("nm $binary");
+    for my $name (qw(
+        transport_create
+        transport_tick
+        transport_tick_ready
+        transport_get_poll_fds
+        transport_rx_cadence_mask
+        transport_enable_qlog
+        transport_get_time_ns
+        transport_select_datagram_path
+    )) {
+        unlike($symbols, qr/\b\Q$name\E$/m,
+               "$binary excludes host symbol $name");
+    }
+    unlike($symbols, qr/\b(?:ifmon_|__wrap_socket|__wrap_pipe)\w*$/m,
+           "$binary excludes interface monitor and socket/pipe wrappers");
+
+    my (undef, $undefined) = run_prog("nm -u $binary");
+    for my $name (qw(
+        socket bind connect getsockname getsockopt setsockopt
+        sendto sendmsg sendmmsg recvfrom recvmsg recvmmsg
+        poll ppoll pipe pipe2 getifaddrs if_indextoname
+    )) {
+        unlike($undefined, qr/\b\Q$name\E(?:\@\S*)?$/m,
+               "$binary has no undefined syscall $name");
+    }
+}
+
 subtest 'virtual-time recovery latency' => sub {
     plan skip_all => 'ELF clock interception and link audit' if $^O ne 'linux';
     my ($stderr, $stdout) = run_prog('./t/00util/test_recovery_latency');
     like($stdout, qr/===RECOVERY LATENCY OK===/, 'delivery, loss, pressure and reconnect meet virtual-time budgets') or diag($stderr);
-    ($stderr, $stdout) = run_prog('python3 t/check_transport_engine_link.py t/00util/test_recovery_latency');
-    like($stdout, qr/===TRANSPORT ENGINE LINK OK===/, 'recovery timing executes without native I/O') or diag($stderr);
+    assert_engine_link_boundary('t/00util/test_recovery_latency');
 };
 
 subtest 'engine without native I/O implementation' => sub {
     plan skip_all => 'ELF link audit' if $^O ne 'linux';
     my ($stderr, $stdout) = run_prog('./t/00util/test_transport_engine');
     like($stdout, qr/===TRANSPORT DRIVE OK===/, 'standalone engine drives real protocol and recovery') or diag($stderr);
-    ($stderr, $stdout) = run_prog('python3 t/check_transport_engine_link.py');
-    like($stdout, qr/===TRANSPORT ENGINE LINK OK===/, 'native socket, poll and interface implementations are absent') or diag($stderr);
+    assert_engine_link_boundary('t/00util/test_transport_engine');
 };
 
 subtest 'externally driven transport host' => sub {
