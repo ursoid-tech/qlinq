@@ -1,4 +1,4 @@
-#include "qlinq.h"
+#include "qlinq_fixture.h"
 
 #include "transport.h"
 #include <stdio.h>
@@ -50,27 +50,13 @@ static int run_delivery_mode(qlinq_delivery_t delivery,
   if (!context)
     return 1;
   int failed = 1;
-  qlinq_endpoint_config_t source = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .port = 19762,
-      .congestion_control = congestion_control,
-      .security = {.shared_secret = "delivery",
-                   .shared_secret_size = 8,
-                   .certificate_file = "t/assets/server.crt",
-                   .private_key_file = "t/assets/server.key",
-                   .allow_insecure_peer = true}};
-  qlinq_endpoint_config_t receiver = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .remote_addresses = {"127.0.0.1"},
-      .remote_address_count = 1,
-      .port = 19762,
-      .congestion_control = congestion_control,
-      .security = {.shared_secret = "delivery",
-                   .shared_secret_size = 8,
-                   .allow_insecure_peer = true}};
+  qlinq_endpoint_config_t source =
+      qlinq_test_endpoint_config(true, 19762, "delivery");
+  source.congestion_control = congestion_control;
   source.group_delivery.enabled = group_delivery;
+  qlinq_endpoint_config_t receiver =
+      qlinq_test_endpoint_config(false, 19762, "delivery");
+  receiver.congestion_control = congestion_control;
   receiver.group_delivery.enabled = group_delivery;
   qlinq_endpoint_t *listener = qlinq_listen(context, &source);
   qlinq_endpoint_t *client = qlinq_connect(context, &receiver);
@@ -87,8 +73,8 @@ static int run_delivery_mode(qlinq_delivery_t delivery,
       initial.recovery_oldest_checkpoint_age_ms != 0 ||
       initial.assembler_memory_bytes != 0)
     goto Exit;
-  qlinq_stream_config_t config = {
-      .content_type = content, .delivery = delivery, .name = "delivery"};
+  qlinq_stream_config_t config =
+      qlinq_test_stream_config(content, delivery, "delivery");
   qlinq_stream_t *publisher = qlinq_publish(listener, &config);
   qlinq_stream_t *subscriber = qlinq_subscribe(client, &config);
   if (!publisher || !subscriber)
@@ -128,9 +114,8 @@ static int run_delivery_mode(qlinq_delivery_t delivery,
                            .group_id = 17,
                            .sequence = 23,
                            .priority = 1};
-  qlinq_stream_config_t unmatched_config = {.content_type = QLINQ_CONTENT_DATA,
-                                            .delivery = QLINQ_DELIVERY_DATAGRAM,
-                                            .name = "no-subscribers"};
+  qlinq_stream_config_t unmatched_config = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_DATAGRAM, "no-subscribers");
   qlinq_stream_t *unmatched = qlinq_publish(listener, &unmatched_config);
   if (!unmatched ||
       qlinq_stream_send(unmatched, &record) != QLINQ_SEND_NO_SUBSCRIBERS)
@@ -139,7 +124,7 @@ static int run_delivery_mode(qlinq_delivery_t delivery,
   if (!qlinq_endpoint_get_stats(client, &before_receive))
     goto Exit;
   qlinq_send_result_t sent = qlinq_stream_send(publisher, &record);
-  if (sent != QLINQ_SEND_SENT && sent != QLINQ_SEND_BUFFERED)
+  if (!qlinq_test_send_ok(sent))
     goto Exit;
   qlinq_endpoint_stats_t published;
   if (!qlinq_endpoint_get_stats(listener, &published) ||
@@ -244,20 +229,14 @@ static int run_reliable_boundaries(void) {
   qlinq_context_t *context = qlinq_context_create(NULL);
   if (!context)
     return 1;
-  qlinq_endpoint_config_t config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .port = 19763,
-      .security = {.certificate_file = "t/assets/server.crt",
-                   .private_key_file = "t/assets/server.key",
-                   .allow_insecure_peer = true}};
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(true, 19763, NULL);
   qlinq_endpoint_t *server = qlinq_listen(context, &config);
   config.remote_addresses[0] = "127.0.0.1";
   config.remote_address_count = 1;
   qlinq_endpoint_t *client = qlinq_connect(context, &config);
-  qlinq_stream_config_t track = {.name = "maximum",
-                                 .content_type = QLINQ_CONTENT_DATA,
-                                 .delivery = QLINQ_DELIVERY_RELIABLE};
+  qlinq_stream_config_t track = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "maximum");
   qlinq_stream_t *publishers[2] = {qlinq_publish(server, &track),
                                    qlinq_publish(client, &track)};
   qlinq_stream_t *subscribers[2] = {qlinq_subscribe(client, &track),
@@ -356,11 +335,13 @@ int main(void) {
       run_delivery(QLINQ_DELIVERY_DATAGRAM, QLINQ_CONTENT_DATA, false,
                    QLINQ_CC_BBR))
     return 1;
+#if QUICLY_HAVE_FLEXICAST
   for (size_t m = 0; m < 3; m++)
     for (size_t callback = 0; callback < 2; callback++)
       if (run_delivery_mode(modes[m], QLINQ_CONTENT_DATA, callback != 0,
                             QLINQ_CC_DEFAULT, true))
         return 1;
+#endif
   puts("===QLINQ DELIVERY MATRIX OK===");
   return 0;
 }

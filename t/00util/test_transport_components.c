@@ -1,4 +1,3 @@
-#include "transport_config.h"
 #include "transport_egress.h"
 #include "transport_fec_state.h"
 #include "transport_internal.h"
@@ -359,7 +358,7 @@ static int test_assembler_growth_budget(void) {
   size_t small = transport_assembler_required_bytes(8, symbol_size);
   size_t large = transport_assembler_required_bytes(16, symbol_size);
   CHECK(transport, "assembler budget fixture");
-  transport->limits.max_assembler_memory_bytes = small + large;
+  transport->limits.max_receive_memory_bytes = small + large;
   CHECK(transport_grow_assembler(transport, &assembler, 8, symbol_size) &&
             transport_grow_assembler(transport, &other, 8, symbol_size),
         "two assemblers share one allocation budget");
@@ -376,7 +375,7 @@ static int test_assembler_growth_budget(void) {
   CHECK(
       !transport_grow_assembler(transport, &assembler, 16, symbol_size),
       "assembler growth reserves new allocation before crediting old storage");
-  CHECK(transport->stats.resource_limit_errors == 1 &&
+  CHECK(transport->stats.ep.resource_limit_errors == 1 &&
             transport->assembler_memory_bytes == 2 * small &&
             assembler.buffer_storage == old_storage &&
             assembler.buffers == old_pointers &&
@@ -386,7 +385,7 @@ static int test_assembler_growth_budget(void) {
             assembler.buffers[7][symbol_size - 1] == 29,
         "rejected growth preserves incomplete data, allocation and charge");
   CHECK(transport_grow_assembler(transport, &assembler, 8, symbol_size) &&
-            transport->stats.resource_limit_errors == 1,
+            transport->stats.ep.resource_limit_errors == 1,
         "capacity reuse needs no duplicate allocation allowance");
   transport_release_assembler(transport, &other);
   CHECK(transport->assembler_memory_bytes == small &&
@@ -485,19 +484,19 @@ static int test_subscription_state_lifetime(void) {
 }
 
 static int test_path_pacing_inputs(void) {
-  transport_limits_t configured = {0}, resolved;
+  qlinq_limits_t configured = {0}, resolved;
   char error[128];
   CHECK(
       transport_limits_resolve(&configured, &resolved, error, sizeof(error)) &&
-          resolved.max_assemblers_per_connection == 1024,
+          resolved.max_active_receive_objects_per_peer == 1024,
       "default FEC receive-object cap supports high-BDP paths");
-  configured.max_assemblers_per_connection = 1025;
+  configured.max_active_receive_objects_per_peer = 1025;
   CHECK(!transport_limits_resolve(&configured, &resolved, error, sizeof(error)),
         "FEC receive-object cap remains bounded");
-  configured.max_assemblers_per_connection = 64;
+  configured.max_active_receive_objects_per_peer = 64;
   CHECK(
       transport_limits_resolve(&configured, &resolved, error, sizeof(error)) &&
-          resolved.max_assemblers_per_connection == 64,
+          resolved.max_active_receive_objects_per_peer == 64,
       "application can set a lower receive-object cap");
   transport_t receiver = {.limits = resolved};
   transport_receive_state_t receive = {.assembler_rx_rate = 100000000};
@@ -505,7 +504,7 @@ static int test_path_pacing_inputs(void) {
                                     .receive = &receive};
   CHECK(transport_assembler_window(&receiver_conn, 8, 1000) == 64,
         "derived BDP receive window is clamped by configured cap");
-  receiver.limits.max_assemblers_per_connection = 1024;
+  receiver.limits.max_active_receive_objects_per_peer = 1024;
   receive.assembler_limit = 0;
   CHECK(transport_assembler_window(&receiver_conn, 8, 1000) == 633,
         "derived receive window keeps two BDPs plus reorder floor");
@@ -1009,18 +1008,18 @@ int main(void) {
   CHECK(test_recovery_cache_lookup() == 0, "sparse wrapped cache lookup");
   CHECK(test_recovery_cache_nonmonotonic_ids() == 0,
         "nonmonotonic recovery cache identities");
-  transport_limits_t configured = {0};
-  transport_limits_t resolved_limits;
+  qlinq_limits_t configured = {0};
+  qlinq_limits_t resolved_limits;
   char limit_error[128];
   CHECK(transport_limits_resolve(&configured, &resolved_limits, limit_error,
                                  sizeof(limit_error)),
         "default limit resolution");
   CHECK(resolved_limits.max_connections == TRANSPORT_DEFAULT_MAX_CONNECTIONS &&
-            resolved_limits.max_subscriptions_per_connection ==
+            resolved_limits.max_subscriptions_per_peer ==
                 TRANSPORT_DEFAULT_MAX_SUBSCRIPTIONS &&
             resolved_limits.max_aggregate_repair_requests_per_second ==
                 TRANSPORT_DEFAULT_MAX_AGGREGATE_REPAIR_REQUESTS_PER_SECOND &&
-            resolved_limits.max_udp_payload_size == 1280,
+            resolved_limits.max_udp_payload_bytes == 1280,
         "default limits");
   transport_sent_cache_t derived_cache = {0};
   CHECK(transport_sent_cache_init(&derived_cache, 128U * 1024U * 1024U,
@@ -1276,21 +1275,21 @@ int main(void) {
   transport_conn_t negotiation_conn = {.transport = &negotiation_transport};
   negotiation_transport.owner_thread = pthread_self();
   negotiation_transport.client_conn = &negotiation_conn;
-  negotiation_transport.repair_mode = TRANSPORT_REPAIR_MODE_AUTO;
+  negotiation_transport.repair_mode = QLINQ_REPAIR_AUTO;
   negotiation_conn.peer_capabilities = QLINQ_WIRE_CAP_FEC_RATELESS;
   CHECK(transport_get_effective_repair_mode(
             &negotiation_transport, &negotiation_conn, &rateless_track) ==
-            TRANSPORT_REPAIR_MODE_INDEXED,
+            QLINQ_REPAIR_INDEXED,
         "legacy rateless peer falls back to indexed repair");
   negotiation_conn.peer_capabilities |= QLINQ_WIRE_CAP_RATELESS_REPAIR;
   CHECK(transport_get_effective_repair_mode(
             &negotiation_transport, &negotiation_conn, &rateless_track) ==
-            TRANSPORT_REPAIR_MODE_RATELESS,
+            QLINQ_REPAIR_RATELESS,
         "rateless capability enables degree-of-freedom repair");
-  negotiation_transport.repair_mode = TRANSPORT_REPAIR_MODE_INDEXED;
+  negotiation_transport.repair_mode = QLINQ_REPAIR_INDEXED;
   CHECK(transport_get_effective_repair_mode(
             &negotiation_transport, &negotiation_conn, &rateless_track) ==
-            TRANSPORT_REPAIR_MODE_INDEXED,
+            QLINQ_REPAIR_INDEXED,
         "indexed preference overrides rateless capability");
 
   transport_repair_limiter_t limiter = {0};
@@ -1478,8 +1477,8 @@ int main(void) {
         "custom byte cap enforced");
   transport_sent_cache_destroy(&bounded_cache);
 
-  configured = (transport_limits_t){.max_fec_object_size = 32,
-                                    .max_recovery_cache_bytes = 32};
+  configured = (qlinq_limits_t){.max_fec_record_bytes = 32,
+                                .max_recovery_cache_bytes = 32};
   CHECK(!transport_limits_resolve(&configured, &resolved_limits, limit_error,
                                   sizeof(limit_error)),
         "cache limit cannot prevent reaching one rolling checkpoint");
@@ -1552,7 +1551,7 @@ int main(void) {
 
   /* verify pooled assembler reset retains buffer storage across objects */
   transport_t pool_transport = {0};
-  pool_transport.limits.max_assembler_memory_bytes = 1024U * 1024U;
+  pool_transport.limits.max_receive_memory_bytes = 1024U * 1024U;
   frame_assembler_t pooled_asm = {0};
   CHECK(transport_grow_assembler(&pool_transport, &pooled_asm, 4, 128),
         "initial assembler allocation");

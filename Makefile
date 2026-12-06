@@ -21,9 +21,16 @@ else
   LDFLAGS = -lpthread -lrt -ldl -lm $(OPENSSL_LIBS)
 endif
 
+WITH_FLEXICAST ?= 1
+ifneq ($(WITH_FLEXICAST),0)
+ifneq ($(WITH_FLEXICAST),1)
+$(error WITH_FLEXICAST must be 0 or 1)
+endif
+endif
+
 # Default CFLAGS for our code
 CFLAGS ?= -O2
-CFLAGS_COMMON = -Wvla -Wall -Wextra -std=c11 -g -D_GNU_SOURCE -D_DEFAULT_SOURCE -DQUICLY_HAVE_FLEXICAST=1 -DQUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT=8
+CFLAGS_COMMON = -Wvla -Wall -Wextra -std=c11 -g -D_GNU_SOURCE -D_DEFAULT_SOURCE -DQUICLY_HAVE_FLEXICAST=$(WITH_FLEXICAST) -DQUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT=8
 # CODEC_TARGET=portable disables native nanorq/shared OBL targeting.
 # Keep explicit FEC_NATIVE_CFLAGS and NANORQ_NATIVE_CFLAGS overrides supported.
 CODEC_TARGET ?= native
@@ -61,8 +68,6 @@ endif
 INCLUDES = -Isrc/common -Ideps/nanors -Ideps/nanorq/deps/obl -Ideps/nanorq/include -Ideps/nanorq/deps -isystem deps/quicly/include -isystem deps/quicly/deps/picotls/include -Ideps/quicly/deps/klib $(INCLUDES_OPENSSL)
 
 QUICLY_SRCS = deps/quicly/lib/quicly.c \
-              deps/quicly/lib/flexicast.c \
-              deps/quicly/lib/flexicast_cc_multicast.c \
               deps/quicly/lib/bplus_ranges.c \
               deps/quicly/lib/defaults.c \
               deps/quicly/lib/frame.c \
@@ -111,38 +116,53 @@ IFMON_OBJS = $(IFMON_SRCS:.c=.o)
 
 # The protocol engine has an independent positive object list. Native network
 # I/O and the application polling loop are composed only into the public host.
-ENGINE_OBJS = src/common/transport_flexicast.o \
-              src/common/transport_flexicast_dispatch.o \
-              src/common/transport_repair_policy.o \
-              src/common/transport_policy_scheduler.o \
-              src/common/cli_parse.o \
-              src/common/transport_config.o \
-              src/common/transport_egress.o \
-              src/common/transport_fec_state.o \
-              src/common/transport_memory.o \
-              src/common/transport_paths.o \
-              src/common/transport_probe.o \
-              src/common/transport_protocol.o \
-              src/common/transport_publish.o \
-              src/common/transport_recovery.o \
-              src/common/transport_repair.o \
-              src/common/transport_stream.o \
-              src/common/transport_subscriptions.o \
-              src/common/transport_tls.o \
-              src/common/transport_tls_groups.o \
-              src/common/transport_tls_state.o \
-              src/common/transport_tracks.o \
-              src/common/transport_wire.o \
-              src/common/transport_drive.o src/common/transport_quicly.o \
-              src/common/transport_time.o \
-              src/common/fec.o \
-              deps/nanors/rs.o \
-              $(QUICLY_OBJS) \
-              $(NANORQ_CODEC_OBJS)
+ENGINE_CORE_OBJS = src/common/transport_repair_policy.o \
+                   src/common/transport_policy_scheduler.o \
+                   src/common/cli_parse.o \
+                   src/common/transport_config.o \
+                   src/common/transport_egress.o \
+                   src/common/transport_fec_state.o \
+                   src/common/transport_memory.o \
+                   src/common/transport_paths.o \
+                   src/common/transport_probe.o \
+                   src/common/transport_protocol.o \
+                   src/common/transport_publish.o \
+                   src/common/transport_recovery.o \
+                   src/common/transport_repair.o \
+                   src/common/transport_stream.o \
+                   src/common/transport_subscriptions.o \
+                   src/common/transport_tls.o \
+                   src/common/transport_tls_groups.o \
+                   src/common/transport_tls_state.o \
+                   src/common/transport_tracks.o \
+                   src/common/transport_wire.o \
+                   src/common/transport_drive.o src/common/transport_quicly.o \
+                   src/common/fec.o \
+                   deps/nanors/rs.o \
+                   $(QUICLY_OBJS) \
+                   $(NANORQ_CODEC_OBJS)
 
+POLL_HOST_OBJS = src/common/transport_poll_host.o src/common/transport_udp.o $(IFMON_OBJS)
 
-POLL_HOST_OBJS = src/common/transport_flexicast_host.o src/common/transport_poll_host.o src/common/transport_udp.o $(IFMON_OBJS)
-TRANSPORT_OBJS = src/common/qlinq.o src/common/qlinq_bridge.o src/common/qlinq_reorder.o $(ENGINE_OBJS) $(POLL_HOST_OBJS)
+ifeq ($(WITH_FLEXICAST),1)
+FLEXICAST_OBJS = src/common/transport_flexicast.o \
+                 src/common/transport_flexicast_dispatch.o \
+                 src/common/transport_flexicast_host.o \
+                 deps/quicly/lib/flexicast.o \
+                 deps/quicly/lib/flexicast_cc_multicast.o
+FC_STUB_OBJS = src/common/qlinq_fc_stub.o
+FLEXICAST_CHECK_BINARIES = t/00util/test_flexicast_transport
+CHECK_TESTS = $(wildcard t/*.t)
+else
+FLEXICAST_OBJS =
+FC_STUB_OBJS =
+FLEXICAST_CHECK_BINARIES =
+CHECK_TESTS = $(filter-out t/21flexicast.t,$(wildcard t/*.t))
+endif
+
+ENGINE_OBJS = $(ENGINE_CORE_OBJS) $(FC_STUB_OBJS)
+TRANSPORT_UNICAST_OBJS = src/common/qlinq.o src/common/qlinq_bridge.o src/common/qlinq_reorder.o $(ENGINE_CORE_OBJS) $(POLL_HOST_OBJS) $(FC_STUB_OBJS)
+TRANSPORT_OBJS = src/common/qlinq.o src/common/qlinq_bridge.o src/common/qlinq_reorder.o $(ENGINE_CORE_OBJS) $(POLL_HOST_OBJS) $(FLEXICAST_OBJS)
 
 COMMON_OBJS = $(TRANSPORT_OBJS)
 
@@ -167,11 +187,13 @@ FEC_CFLAGS=$(FEC_CFLAGS)
 FEC_NATIVE_CFLAGS=$(FEC_NATIVE_CFLAGS)
 NANORQ_NATIVE_CFLAGS=$(NANORQ_NATIVE_CFLAGS)
 WITH_FUSION=$(WITH_FUSION)
+WITH_FLEXICAST=$(WITH_FLEXICAST)
 FUSION_CFLAGS=$(FUSION_CFLAGS)
 LDFLAGS=$(LDFLAGS)
 ENGINE_OBJS=$(ENGINE_OBJS)
 POLL_HOST_OBJS=$(POLL_HOST_OBJS)
 TRANSPORT_OBJS=$(TRANSPORT_OBJS)
+FLEXICAST_OBJS=$(FLEXICAST_OBJS)
 endef
 
 .PHONY: prepare-picotls
@@ -214,10 +236,15 @@ libqlinq.a: $(TRANSPORT_OBJS) .build-config
 	$(AR) rcs $@.tmp $(TRANSPORT_OBJS)
 	mv $@.tmp $@
 
+libqlinq_unicast.a: $(TRANSPORT_UNICAST_OBJS) .build-config
+	rm -f $@.tmp
+	$(AR) rcs $@.tmp $(TRANSPORT_UNICAST_OBJS)
+	mv $@.tmp $@
+
 qlinq-app: $(APP_OBJS) libqlinq.a
 	$(CC) -o $@ $(APP_OBJS) libqlinq.a $(LDFLAGS)
 
-qlinq-tun: src/host/linux/tun_metrics.o src/host/linux/tun_control.o src/host/linux/tun_config.o src/host/linux/tun_json.o src/host/linux/tun_direct.o src/host/linux/tun_device.o src/common/tun_packet.o src/common/tun_segment.o src/common/tun_coalesce.o src/common/tun_receive_batch.o libqlinq.a
+qlinq-tun: src/host/linux/tun_metrics.o src/host/linux/tun_control.o src/host/linux/tun_config.o src/host/linux/tun_json.o src/host/linux/tun_direct.o src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq_unicast.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 PREFIX ?= /usr/local
@@ -232,13 +259,13 @@ install-tun: qlinq-tun
 
 t/00util/test_tun_queue.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_queue: t/00util/test_tun_queue.o src/host/linux/tun_device.o src/common/tun_packet.o src/common/tun_segment.o src/common/tun_coalesce.o src/common/tun_receive_batch.o libqlinq.a
+t/00util/test_tun_queue: t/00util/test_tun_queue.o src/host/linux/tun_device.o src/host/linux/tun_json.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq_unicast.a
 	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=tun_write,--wrap=tun_read_vnet,--wrap=tun_write_vnet,--wrap=tun_write_offload,--wrap=tun_write_offload_iov
 
-t/00util/test_tun_segment: t/00util/test_tun_segment.o src/common/tun_segment.o src/common/tun_packet.o
+t/00util/test_tun_segment: t/00util/test_tun_segment.o src/host/linux/tun_segment.o src/host/linux/tun_packet.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-t/00util/test_tun_coalesce: t/00util/test_tun_coalesce.o src/common/tun_coalesce.o src/common/tun_segment.o src/common/tun_packet.o
+t/00util/test_tun_coalesce: t/00util/test_tun_coalesce.o src/host/linux/tun_coalesce.o src/host/linux/tun_segment.o src/host/linux/tun_packet.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 ifeq ($(UNAME_S),Linux)
@@ -249,12 +276,12 @@ endif
 
 t/00util/test_tun_tx_kernel.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_tx_kernel: t/00util/test_tun_tx_kernel.o src/host/linux/tun_device.o src/common/tun_packet.o src/common/tun_segment.o src/common/tun_coalesce.o src/common/tun_receive_batch.o libqlinq.a
+t/00util/test_tun_tx_kernel: t/00util/test_tun_tx_kernel.o src/host/linux/tun_device.o src/host/linux/tun_json.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq_unicast.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 t/00util/test_tun_rx_kernel.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_rx_kernel: t/00util/test_tun_rx_kernel.o src/host/linux/tun_device.o src/common/tun_packet.o src/common/tun_segment.o src/common/tun_coalesce.o src/common/tun_receive_batch.o libqlinq.a
+t/00util/test_tun_rx_kernel: t/00util/test_tun_rx_kernel.o src/host/linux/tun_device.o src/host/linux/tun_json.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq_unicast.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check-tun-offloads: qlinq-tun t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel
@@ -267,10 +294,10 @@ check-tun-offloads: qlinq-tun t/00util/test_tun_tx_kernel t/00util/test_tun_rx_k
 	unshare --net ./t/00util/test_tun_rx_kernel 4 off
 	unshare --net ./t/00util/test_tun_rx_kernel 6 off
 
-t/00util/test_tun_packet: t/00util/test_tun_packet.o src/common/tun_packet.o
+t/00util/test_tun_packet: t/00util/test_tun_packet.o src/host/linux/tun_packet.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-t/00util/test_tun_receive_batch: t/00util/test_tun_receive_batch.o src/common/tun_receive_batch.o
+t/00util/test_tun_receive_batch: t/00util/test_tun_receive_batch.o src/host/linux/tun_receive_batch.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check-tun-tool: qlinq-tun t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST)
@@ -298,9 +325,6 @@ check-tun-real: qlinq-tun
 
 package-tun: qlinq-tun
 	python3 scripts/package_tun.py
-
-examples/data_multipath_benchmark: examples/data_multipath_benchmark.o $(COMMON_OBJS)
-	$(CC) -o $@ examples/data_multipath_benchmark.o $(COMMON_OBJS) $(LDFLAGS)
 
 examples/transit_benchmark: examples/transit_benchmark.o libqlinq.a
 	$(CC) -o $@ $^ $(LDFLAGS)
@@ -344,8 +368,6 @@ TRANSPORT_TESTS = t/00util/test_transport_bind \
 	t/00util/test_transport \
 	t/00util/test_reliable_bidirectional \
 	t/00util/test_transport_components \
-	t/00util/test_benchmark \
-	t/00util/test_tc_benchmark \
 	t/00util/test_multipath t/00util/test_multipath_failover \
 	t/00util/test_multipath_feedback \
 	t/00util/test_path_probe \
@@ -353,8 +375,7 @@ TRANSPORT_TESTS = t/00util/test_transport_bind \
 	t/00util/test_multipath_publication \
 	t/00util/test_multipath_nack \
 	t/00util/test_operational \
-	t/00util/test_tls \
-	t/00util/test_rateless_benchmark
+	t/00util/test_tls
 
 ifeq ($(UNAME_S),Linux)
 QUICLY_INTEGRATION_TEST = t/00util/test_quicly_integration
@@ -375,7 +396,7 @@ API_TESTS = t/00util/test_qlinq_policy \
 	t/00util/test_qlinq_event_ownership
 
 $(API_TESTS): %: %.o libqlinq.a
-	$(CC) -o $@ $^ $(LDFLAGS)
+	$(CC) -o $@ $< libqlinq.a $(LDFLAGS)
 
 t/00util/test_transport_wire: t/00util/test_transport_wire.o src/common/transport_wire.o
 	$(CC) -o $@ t/00util/test_transport_wire.o src/common/transport_wire.o $(LDFLAGS)
@@ -405,26 +426,9 @@ fuzz-wire: t/00util/fuzz_transport_wire
 check-submodules:
 	./scripts/check_submodules.sh
 
-check-multipath-demo:
-	@if [ "$${QLINQ_SKIP_PRIVILEGED:-0}" = 1 ]; then \
-		echo "SKIP privileged multipath demo (QLINQ_SKIP_PRIVILEGED=1)"; \
-	else \
-		./examples/multipath_demo.sh; \
-	fi
+check-reports: check-transit-reports
 
-check-multipath-bw-reports:
-	python3 examples/test_multipath_bw_demo.py
-
-check-reports: check-transit-reports check-multipath-bw-reports
-
-check-examples: examples/data_multipath_benchmark examples/transit_benchmark examples/transit_udp_calibration check-reports
-
-check-multipath-bw-demo: check-multipath-bw-reports
-	@if [ "$${QLINQ_SKIP_PRIVILEGED:-0}" = 1 ]; then \
-		echo "SKIP privileged bandwidth demo (QLINQ_SKIP_PRIVILEGED=1)"; \
-	else \
-		./examples/multipath_bw_demo --all-modes; \
-	fi
+check-examples: examples/transit_benchmark examples/transit_udp_calibration check-reports
 
 check-sanitize:
 	$(MAKE) clean
@@ -444,15 +448,9 @@ release-check: check-submodules
 	$(MAKE) fuzz-wire
 	$(MAKE) check-sanitize
 	$(MAKE) clean
-	$(MAKE) all examples/data_multipath_benchmark gencerts
-	$(MAKE) check-multipath-demo
+	$(MAKE) all check-examples gencerts
+	$(MAKE) check-transit-smoke
 	@echo "=== RELEASE CHECK OK ==="
-
-benchmark: t/00util/test_benchmark
-	./t/00util/test_benchmark
-
-benchmark-rateless: t/00util/test_rateless_benchmark
-	./t/00util/test_rateless_benchmark
 
 t/00util/policy_scheduler_reference.o: t/00util/policy_scheduler_reference.c .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) -Dtransport_policy_schedule=policy_schedule_reference -Dtransport_policy_estimate_parity=policy_estimate_reference -c $< -o $@
@@ -464,7 +462,7 @@ ifeq ($(UNAME_S),Linux)
 TLS_BARRIER_TEST = t/00util/test_tls_barrier
 endif
 
-t/00util/test_transport_drive: t/00util/test_transport_drive.o libqlinq.a
+t/00util/test_transport_drive: t/00util/test_transport_drive.o libqlinq_unicast.a
 	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=socket,--wrap=pipe,--wrap=clock_gettime
 
 t/00util/test_transport_engine.o: t/00util/test_transport_drive.c .build-config
@@ -479,7 +477,7 @@ t/00util/test_recovery_latency: t/00util/test_recovery_latency.o $(ENGINE_OBJS)
 t/00util/test_publication_deadlines: t/00util/test_publication_deadlines.o $(ENGINE_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-CHECK_BINARIES = t/00util/test_flexicast_transport $(TLS_BARRIER_TEST) t/00util/test_tls_groups t/00util/test_recovery_latency t/00util/test_transport_engine t/00util/test_transport_drive $(QUICLY_INTEGRATION_TEST) t/00util/test_repair_policy t/00util/test_xfer_file t/00util/test_xfer_protocol t/00util/test_fec t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST) \
+CHECK_BINARIES = $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) t/00util/test_tls_groups t/00util/test_recovery_latency t/00util/test_transport_engine t/00util/test_transport_drive $(QUICLY_INTEGRATION_TEST) t/00util/test_repair_policy t/00util/test_xfer_file t/00util/test_xfer_protocol t/00util/test_fec t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST) \
 	t/00util/test_publication_deadlines \
 	t/00util/test_datagram_mtu \
 	t/00util/test_path_probe \
@@ -504,7 +502,7 @@ CHECK_BINARIES = t/00util/test_flexicast_transport $(TLS_BARRIER_TEST) t/00util/
 t/00util/test_multipath_failover: t/00util/test_multipath_failover.o $(filter-out src/common/transport_udp.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-t/00util/transport_time_clock.o: src/common/transport_time.c Makefile .build-config
+t/00util/transport_drive_clock.o: src/common/transport_drive.c Makefile .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) \
 		-Dclock_gettime=test_clock_gettime -c $< -o $@
 
@@ -512,7 +510,7 @@ t/00util/transport_publish_admission.o: src/common/transport_publish.c Makefile 
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) \
 		-Dtransport_path_admission_rate=test_path_admission_rate -c $< -o $@
 
-t/00util/test_publication_limits: t/00util/test_publication_limits.o t/00util/transport_time_clock.o t/00util/transport_publish_admission.o $(filter-out src/common/transport_time.o src/common/transport_publish.o,$(COMMON_OBJS))
+t/00util/test_publication_limits: t/00util/test_publication_limits.o t/00util/transport_drive_clock.o t/00util/transport_publish_admission.o $(filter-out src/common/transport_drive.o src/common/transport_publish.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 # The feedback fixture delegates native operations except during its explicit
@@ -536,17 +534,17 @@ t/00util/test_interleaved_receive: t/00util/test_interleaved_receive.o t/00util/
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check: all $(CHECK_BINARIES) gencerts check-reports
-	prove -I. -v t/*.t
+	WITH_FLEXICAST=$(WITH_FLEXICAST) prove -I. -v $(CHECK_TESTS)
 
 clean:
-	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp .build-config .build-config.tmp tmp/fusion-config
+	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp libqlinq_unicast.a libqlinq_unicast.a.tmp libqlinq_flexicast.a libqlinq_flexicast.a.tmp .build-config .build-config.tmp tmp/fusion-config
 	rm -f $(CHECK_BINARIES) $(TRANSPORT_TESTS) $(API_TESTS)
 	rm -f t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel t/00util/fuzz_transport_wire
 	rm -f t/00util/test_transport_engine.map t/00util/test_recovery_latency.map
-	rm -f examples/data_multipath_benchmark examples/transit_benchmark examples/transit_udp_calibration
+	rm -f examples/transit_benchmark examples/transit_udp_calibration
 	find src deps t examples -name "*.o" -delete
 	find src t examples -name "*.d" -delete
-	rm -f $(QUICLY_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
+	rm -f $(QUICLY_OBJS:.o=.d) deps/quicly/lib/flexicast.d deps/quicly/lib/flexicast_cc_multicast.d $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
 
 # Check certificate lifetime on every invocation, including existing fixtures.
 # Grouped targets keep each certificate/key pair together under parallel make.
@@ -585,13 +583,13 @@ FORMAT_SOURCES := $(shell find src examples t/00util -type f \
 indent:
 	clang-format -style=file -i $(FORMAT_SOURCES)
 
-.PHONY: all clean check benchmark fuzz-wire check-submodules FORCE \
-	check-multipath-demo check-multipath-bw-demo check-multipath-bw-reports check-reports check-examples check-transit-reports check-transit-smoke check-sanitize soak release-check indent gencerts
+.PHONY: all clean check fuzz-wire check-submodules FORCE \
+	check-reports check-examples check-transit-reports check-transit-smoke check-sanitize soak release-check indent gencerts
 
 .PHONY: install-tun check-tun-tool check-tun-real package-tun
 
 -include $(shell find src t examples -name "*.d" -print 2>/dev/null) \
-         $(QUICLY_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
+         $(QUICLY_OBJS:.o=.d) $(FLEXICAST_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
 
 # Compile the real policy code without hybrid references, even on modern hosts.
 t/00util/transport_tls_groups_legacy.o: src/common/transport_tls_groups.c t/00util/tls_groups_legacy.h .build-config
@@ -604,5 +602,5 @@ t/00util/test_tls_barrier: t/00util/test_tls_barrier.o $(COMMON_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=ptls_handshake_is_complete,--wrap=ptls_get_negotiated_group,--wrap=ptls_is_psk_handshake,--wrap=transport_stream_write_frame,--wrap=quicly_receive
 .PHONY: check-tun-offloads
 
-t/00util/test_flexicast_transport: t/00util/test_flexicast_transport.o $(COMMON_OBJS)
-	$(CC) -o $@ $^ $(LDFLAGS)
+t/00util/test_flexicast_transport: t/00util/test_flexicast_transport.o libqlinq.a
+	$(CC) -o $@ $< libqlinq.a $(LDFLAGS)

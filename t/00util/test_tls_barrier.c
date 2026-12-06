@@ -1,16 +1,12 @@
 /* Verified real handshakes plus explicit synthetic callback/barrier faults.
  * Link wrappers affect only this test, never production provider/TLS policy. */
-#include "transport_internal.h"
+#include "transport_fixture.h"
 #include "transport_tls.h"
-#include "transport_protocol.h"
 #include "transport_stream.h"
 #include "transport_wire.h"
 #include "quicly/defaults.h"
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 
 static ptls_t *fake_tls;
 static int fake_complete, fake_psk;
@@ -92,7 +88,7 @@ typedef struct {
   unsigned connected, auth, ready, objects, subscribed, disconnected;
   qlinq_tls_info_t last;
 } state_t;
-static void log_event(void *data, const transport_log_event_t *ev) {
+static void log_event(void *data, const qlinq_log_event_t *ev) {
   (void)data;
   if (!strcmp(ev->component, "crypto") &&
       strstr(ev->message, "backend=fusion requested=fusion fallback=none"))
@@ -107,11 +103,11 @@ static void event(void *data, const transport_event_t *ev) {
   state_t *s = data;
   transport_conn_stats_t stats;
   assert(transport_get_conn_stats(s->t, ev->conn, &stats));
-  s->last = stats.tls;
+  s->last = stats.peer.tls;
   if (ev->type != TRANSPORT_EVENT_DISCONNECTED &&
       s->t->tls_group_policy != QLINQ_TLS_GROUP_CLASSICAL) {
-    assert(stats.tls.complete && stats.tls.policy_accepted);
-    assert(stats.tls.handshake == QLINQ_TLS_HANDSHAKE_FULL);
+    assert(stats.peer.tls.complete && stats.peer.tls.policy_accepted);
+    assert(stats.peer.tls.handshake == QLINQ_TLS_HANDSHAKE_FULL);
   }
   switch (ev->type) {
   case TRANSPORT_EVENT_CONNECTED:
@@ -152,27 +148,21 @@ static void event(void *data, const transport_event_t *ev) {
 }
 static transport_t *create(state_t *s, unsigned policy, uint16_t port,
                            const char *identity, bool reconnect) {
-  transport_config_t c = {.bind_hosts = {"127.0.0.1"},
-                          .num_bind_hosts = 1,
-                          .port = port,
-                          .limits.max_udp_payload_size = 1200,
-                          .tls_group_policy = policy,
-                          .cert_file = identity ? "t/assets/untrusted.crt"
-                                                : "t/assets/verified.crt",
-                          .key_file = identity ? "t/assets/untrusted.key"
-                                               : "t/assets/verified.key",
-                          .ca_file = "t/assets/verified.crt",
-                          .verify_peer = true,
-                          .callback = event,
-                          .user_data = s,
-                          .log_callback = log_event,
-                          .reconnect_enabled = reconnect,
-                          .reconnect_initial_delay_ms = 10,
-                          .reconnect_max_delay_ms = 20};
-  if (!s->server) {
-    c.remote_hosts[0] = "127.0.0.1";
-    c.num_remote_hosts = 1;
-  }
+  transport_config_t c =
+      transport_test_loopback_config(s->server, port, event, s);
+  c.ep.limits.max_udp_payload_bytes = 1200;
+  c.ep.security.tls_group_policy = policy;
+  c.ep.security.certificate_file =
+      identity ? TRANSPORT_TEST_UNTRUSTED_CERT : TRANSPORT_TEST_VERIFIED_CERT;
+  c.ep.security.private_key_file =
+      identity ? TRANSPORT_TEST_UNTRUSTED_KEY : TRANSPORT_TEST_VERIFIED_KEY;
+  c.ep.security.trust_store_file = TRANSPORT_TEST_VERIFIED_CERT;
+  c.ep.security.verify_peer = true;
+  c.ep.security.allow_insecure_peer = false;
+  c.log_callback = log_event;
+  c.ep.reconnect_enabled = reconnect;
+  c.ep.reconnect_initial_delay_ms = 10;
+  c.ep.reconnect_max_delay_ms = 20;
   s->t = transport_create(&c);
   if (s->t) {
     assert(s->t->quic_ctx.pre_validation_amplification_limit ==
@@ -190,11 +180,8 @@ static transport_t *create(state_t *s, unsigned policy, uint16_t port,
   return s->t;
 }
 static void tick_pair(state_t *server, state_t *client, unsigned count) {
-  while (count--) {
-    transport_tick(client->t);
-    transport_tick(server->t);
-    usleep(1000);
-  }
+  while (count--)
+    transport_test_tick_pair(client->t, server->t, 1000);
 }
 static void real_pair(unsigned cp, unsigned sp, const char *bad_server,
                       const char *bad_client, bool reject_auth,
@@ -211,9 +198,9 @@ static void real_pair(unsigned cp, unsigned sp, const char *bad_server,
   assert(__real_ptls_get_negotiated_group(quicly_get_tls(initial->quic)) == 0);
   transport_conn_stats_t pending;
   assert(transport_get_conn_stats(client.t, initial, &pending));
-  assert(!pending.tls.complete && !pending.tls.policy_accepted &&
-         !pending.tls.selected_group);
-  assert(pending.tls.exchange == QLINQ_TLS_EXCHANGE_PENDING);
+  assert(!pending.peer.tls.complete && !pending.peer.tls.policy_accepted &&
+         !pending.peer.tls.selected_group);
+  assert(pending.peer.tls.exchange == QLINQ_TLS_EXCHANGE_PENDING);
   bool success = !bad_server && !bad_client && !reject_auth &&
                  !((cp == 0 && sp == 2) || (cp == 2 && sp == 0));
   unsigned before = auth_writes;
@@ -451,7 +438,7 @@ static void pending_bounds(bool connection_bound) {
     conn->stream->callbacks->on_receive(conn->stream, 65536, bytes, 1);
   }
   assert(quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING);
-  assert(s.t->stats.resource_limit_errors == 1);
+  assert(s.t->stats.ep.resource_limit_errors == 1);
   assert(!s.auth && !s.ready && !s.objects);
   printf("pending-bound=%s rejected-before-application\n",
          connection_bound ? "connection" : "stream");

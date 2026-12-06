@@ -15,8 +15,7 @@ static void log_result(transport_conn_t *conn) {
                        : s->exchange == QLINQ_TLS_EXCHANGE_CLASSICAL
                            ? "classical-negotiated"
                            : "rejected";
-  transport_log(t,
-                s->policy_accepted ? TRANSPORT_LOG_INFO : TRANSPORT_LOG_WARNING,
+  transport_log(t, s->policy_accepted ? QLINQ_LOG_INFO : QLINQ_LOG_WARNING,
                 "tls", conn->id, SIZE_MAX,
                 "policy=%s group=%u result=%s handshake=%s verify_peer=%d "
                 "tls_complete=%d accepted=%d reason=%s",

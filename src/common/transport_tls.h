@@ -26,7 +26,7 @@ quicly_cid_encryptor_t *
 transport_tls_new_cid_encryptor(const transport_t *transport, ptls_iovec_t key);
 void transport_tls_free_cid_encryptor(quicly_cid_encryptor_t *encryptor);
 
-bool transport_tls_credentials_valid(const transport_config_t *config);
+bool transport_tls_credentials_valid(const qlinq_endpoint_config_t *ep);
 int transport_tls_load_pem_identity(ptls_context_t *tls,
                                     ptls_openssl_sign_certificate_t *signer,
                                     qlinq_bytes_t cert, qlinq_bytes_t key);

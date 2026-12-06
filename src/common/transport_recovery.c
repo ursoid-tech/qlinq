@@ -202,7 +202,7 @@ static bool send_checkpoint_ack(transport_conn_t *conn, uint8_t alias,
   if (!transport_stream_write_track_checkpoint_ack_frame(
           conn->stream, alias, group_id, final_object_id))
     return false;
-  conn->transport->stats.recovery_checkpoint_acks_sent++;
+  conn->transport->stats.ep.recovery_checkpoint_acks_sent++;
   record_acked_watermark(transport_object_gap(conn, alias), group_id,
                          final_object_id);
   return true;
@@ -269,7 +269,7 @@ static void retire_recovery_through(transport_conn_t *conn, uint8_t alias,
     gap->pending_mask &= ~covered;
   }
   for (size_t i = transport_next_assembler(conn, 0);
-       i < t->limits.max_assemblers_per_connection;
+       i < t->limits.max_active_receive_objects_per_peer;
        i = transport_next_assembler(conn, i + 1)) {
     frame_assembler_t *assembler = &conn->receive->assemblers[i];
     if (assembler->total_symbols > 0 && assembler->track_id == alias &&
@@ -375,7 +375,7 @@ bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
                              .object = {.track_id = track,
                                         .group_id = group_id,
                                         .object_id = object_id}};
-  conn->transport->stats.fec_objects_lost++;
+  conn->transport->stats.ep.fec_objects_lost++;
   transport_emit_event(conn->transport, &event);
   return true;
 }
@@ -609,7 +609,7 @@ bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
     return false;
   bool rateless =
       transport_get_effective_repair_mode(conn->transport, conn, &track_id) ==
-      TRANSPORT_REPAIR_MODE_RATELESS;
+      QLINQ_REPAIR_RATELESS;
   if (rateless ? (!whole_object && (count == 0 || missing != NULL))
                : (!whole_object && (count == 0 || missing == NULL)))
     return false;
@@ -627,14 +627,14 @@ bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
                                             written)) {
       /* QUIC owns retransmission until this exact request is released. A
        * later application retry can recover a lost repair response. */
-      conn->transport->stats.repair_requests_coalesced++;
+      conn->transport->stats.ep.repair_requests_coalesced++;
       sent = true;
     } else if (!transport_stream_can_accept(
                    conn->stream, QLINQ_WIRE_FRAME_HEADER_SIZE + written,
                    true)) {
       /* Recovery timers retain the missing objects and retry after pressure
        * clears. Preserve essential control capacity without spending tokens. */
-      conn->transport->stats.repair_requests_deferred++;
+      conn->transport->stats.ep.repair_requests_deferred++;
     } else if (transport_repair_limiter_wait_ms(
                    &conn->nack_request_limiter,
                    conn->transport->limits.max_repair_requests_per_second,
@@ -644,7 +644,7 @@ bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
                    conn->transport->limits
                        .max_aggregate_nack_requests_per_second,
                    transport_now_ms(conn->transport)) != 0) {
-      conn->transport->stats.repair_requests_deferred++;
+      conn->transport->stats.ep.repair_requests_deferred++;
     } else if (transport_stream_write_frame(conn->stream, QLINQ_WIRE_NACK, buf,
                                             written)) {
       int64_t admitted_at_ms = transport_now_ms(conn->transport);
@@ -656,13 +656,13 @@ bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
           &conn->transport->aggregate_nack_limiter,
           conn->transport->limits.max_aggregate_nack_requests_per_second,
           admitted_at_ms);
-      conn->transport->stats.repair_requests_sent++;
+      conn->transport->stats.ep.repair_requests_sent++;
       if (rateless)
-        conn->transport->stats.repair_rateless_requests_sent++;
+        conn->transport->stats.ep.repair_rateless_requests_sent++;
       else
-        conn->transport->stats.repair_indexed_requests_sent++;
+        conn->transport->stats.ep.repair_indexed_requests_sent++;
       if (whole_object)
-        conn->transport->stats.repair_whole_object_requests_sent++;
+        conn->transport->stats.ep.repair_whole_object_requests_sent++;
       sent = true;
     }
   }
@@ -776,7 +776,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
     transport_recovery_flush_acks(conn);
     retire_due_objects(conn, now_nack_ms, &retirement_budget);
     for (size_t i = transport_next_assembler(conn, 0);
-         i < t->limits.max_assemblers_per_connection;
+         i < t->limits.max_active_receive_objects_per_peer;
          i = transport_next_assembler(conn, i + 1U)) {
       frame_assembler_t *asm_slot = &conn->receive->assemblers[i];
       if (asm_slot->total_symbols == 0)
@@ -809,7 +809,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
                                   .object = {.track_id = resolved_track,
                                              .group_id = asm_slot->group_id,
                                              .object_id = asm_slot->object_id}};
-          t->stats.fec_objects_lost++;
+          t->stats.ep.fec_objects_lost++;
           transport_emit_event(t, &ev);
         }
         transport_release_assembler(t, asm_slot);
@@ -979,7 +979,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
     }
 
     for (size_t i = transport_next_assembler(conn, 0);
-         i < t->limits.max_assemblers_per_connection;
+         i < t->limits.max_active_receive_objects_per_peer;
          i = transport_next_assembler(conn, i + 1U)) {
       frame_assembler_t *asm_slot = &conn->receive->assemblers[i];
       if (asm_slot->total_symbols == 0)
@@ -1003,11 +1003,11 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
                                             asm_slot->object_id);
           continue; /* reactive repair disabled for this track */
         }
-        transport_repair_mode_t repair_mode =
+        qlinq_repair_mode_t repair_mode =
             transport_get_effective_repair_mode(t, conn, &resolved_track);
         uint16_t missing_count = 0;
         const uint16_t *missing = NULL;
-        if (repair_mode == TRANSPORT_REPAIR_MODE_RATELESS) {
+        if (repair_mode == QLINQ_REPAIR_RATELESS) {
           missing_count = asm_slot->received_count < asm_slot->data_symbols
                               ? (uint16_t)(asm_slot->data_symbols -
                                            asm_slot->received_count)
@@ -1091,7 +1091,7 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
   bool nack_stream_ready = transport_stream_can_accept(
       conn->stream, QLINQ_WIRE_FRAME_HEADER_SIZE + 20U, true);
   for (size_t i = transport_next_assembler(conn, 0);
-       i < t->limits.max_assemblers_per_connection;
+       i < t->limits.max_active_receive_objects_per_peer;
        i = transport_next_assembler(conn, i + 1U)) {
     const frame_assembler_t *assembler = &conn->receive->assemblers[i];
     if (assembler->total_symbols == 0)

@@ -1,6 +1,6 @@
 /* test_transport.c */
 
-#include "transport.h"
+#include "transport_fixture.h"
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -39,16 +39,16 @@ typedef struct {
 static void record_disconnect(test_state_t *state,
                               const transport_event_t *event) {
   state->disconnected = true;
-  state->disconnect_remote = event->disconnect.remote;
-  state->disconnect_error = event->disconnect.error_code;
+  state->disconnect_remote = event->disconnect.info.remote;
+  state->disconnect_error = event->disconnect.info.error_code;
   snprintf(state->disconnect_reason, sizeof(state->disconnect_reason), "%s",
-           event->disconnect.reason ? event->disconnect.reason : "");
+           event->disconnect.info.reason ? event->disconnect.info.reason : "");
 }
 
-static void on_log(void *user_data, const transport_log_event_t *event) {
+static void on_log(void *user_data, const qlinq_log_event_t *event) {
   test_state_t *state = user_data;
   state->log_records++;
-  if (event->level == TRANSPORT_LOG_WARNING &&
+  if (event->level == QLINQ_LOG_WARNING &&
       strcmp(event->component, "tls") == 0 &&
       strstr(event->message, "verification is disabled"))
     state->insecure_warnings++;
@@ -57,7 +57,7 @@ static void on_log(void *user_data, const transport_log_event_t *event) {
 static void record_connection(test_state_t *state, transport_conn_t *conn) {
   transport_conn_stats_t stats;
   if (transport_get_conn_stats(state->transport, conn, &stats)) {
-    state->protocol_ready_observed = stats.protocol_ready;
+    state->protocol_ready_observed = stats.peer.protocol_ready;
     state->connection_id = transport_get_conn_id(state->transport, conn);
   }
 }
@@ -219,246 +219,143 @@ int main(void) {
   test_state_t client_state = {0};
 
   transport_config_t rejected_cfg = {0};
-  rejected_cfg.bind_hosts[0] = "127.0.0.1";
-  rejected_cfg.num_bind_hosts = 1;
-  rejected_cfg.port = 9998;
-  rejected_cfg.cert_file = "t/assets/server.crt";
-  rejected_cfg.key_file = "t/assets/server.key";
+  rejected_cfg.ep.bind_addresses[0] = "127.0.0.1";
+  rejected_cfg.ep.bind_address_count = 1;
+  rejected_cfg.ep.port = 9998;
+  rejected_cfg.ep.security.certificate_file = "t/assets/server.crt";
+  rejected_cfg.ep.security.private_key_file = "t/assets/server.key";
   rejected_cfg.callback = on_server_event;
   if (transport_create(&rejected_cfg) != NULL) {
     fprintf(stderr,
             "insecure transport was accepted without explicit opt-in\n");
     return 1;
   }
-  rejected_cfg.allow_insecure_peer = true;
-  rejected_cfg.remote_hosts[0] = "127.0.0.1";
-  rejected_cfg.num_remote_hosts = 1;
-  rejected_cfg.reconnect_enabled = true;
-  rejected_cfg.reconnect_initial_delay_ms =
+  rejected_cfg.ep.security.allow_insecure_peer = true;
+  rejected_cfg.ep.remote_addresses[0] = "127.0.0.1";
+  rejected_cfg.ep.remote_address_count = 1;
+  rejected_cfg.ep.reconnect_enabled = true;
+  rejected_cfg.ep.reconnect_initial_delay_ms =
       TRANSPORT_DEFAULT_RECONNECT_MAX_DELAY_MS + 1U;
   if (transport_create(&rejected_cfg) != NULL) {
     fprintf(stderr, "invalid reconnect backoff configuration was accepted\n");
     return 1;
   }
-  rejected_cfg.num_remote_hosts = 0;
-  rejected_cfg.reconnect_enabled = false;
-  rejected_cfg.reconnect_initial_delay_ms = 0;
-  rejected_cfg.num_bind_hosts = TRANSPORT_MAX_PATHS + 1;
+  rejected_cfg.ep.remote_address_count = 0;
+  rejected_cfg.ep.reconnect_enabled = false;
+  rejected_cfg.ep.reconnect_initial_delay_ms = 0;
+  rejected_cfg.ep.bind_address_count = TRANSPORT_MAX_PATHS + 1;
   if (transport_create(&rejected_cfg) != NULL) {
     fprintf(stderr, "oversized path configuration was accepted\n");
     return 1;
   }
 
-  /* create server transport config */
-  transport_config_t server_cfg = {0};
-  server_cfg.bind_hosts[0] = "127.0.0.1";
-  server_cfg.num_bind_hosts = 1;
-  server_cfg.port = 9999;
-  server_cfg.cert_file = "t/assets/server.crt";
-  server_cfg.key_file = "t/assets/server.key";
-  server_cfg.callback = on_server_event;
-  server_cfg.allow_insecure_peer = true;
-  server_cfg.user_data = &server_state;
+  /* create server and client transport configs */
+  transport_config_t server_cfg = transport_test_loopback_config(
+      true, 9999, on_server_event, &server_state);
   server_cfg.log_callback = on_log;
   server_cfg.log_user_data = &server_state;
 
-  /* create client transport config */
-  transport_config_t client_cfg = {0};
-  client_cfg.bind_hosts[0] = "127.0.0.1";
-  client_cfg.num_bind_hosts = 1;
-  client_cfg.remote_hosts[0] = "127.0.0.1";
-  client_cfg.num_remote_hosts = 1;
-  client_cfg.port = 9999;
-  client_cfg.cert_file = NULL;
-  client_cfg.key_file = NULL;
-  client_cfg.callback = on_client_event;
-  client_cfg.allow_insecure_peer = true;
-  client_cfg.user_data = &client_state;
+  transport_config_t client_cfg = transport_test_loopback_config(
+      false, 9999, on_client_event, &client_state);
   client_cfg.log_callback = on_log;
   client_cfg.log_user_data = &client_state;
 
   printf("creating server and client transports...\n");
   transport_t *server = transport_create(&server_cfg);
-  if (!server) {
-    fprintf(stderr, "failed to create server transport\n");
-    return 1;
-  }
+  transport_t *client = NULL;
+  int rc = 1;
+#define FAIL_IF(cond, msg)                                                     \
+  do {                                                                         \
+    if (cond) {                                                                \
+      fprintf(stderr, "%s\n", (msg));                                          \
+      goto cleanup;                                                            \
+    }                                                                          \
+  } while (0)
+  FAIL_IF(!server, "failed to create server transport");
   server_state.transport = server;
 
   const uint8_t no_peer_data[] = {0};
-  moq_object_t no_peer_object = {.track_id = {.type = MOQ_TRACK_TEXT,
-                                              .flags = MOQ_TRACK_FLAG_RELIABLE,
-                                              .name = "no-peer"},
-                                 .data = no_peer_data,
-                                 .size = sizeof(no_peer_data)};
-  if (transport_publish_ex(server, &no_peer_object) !=
-      TRANSPORT_PUBLISH_NO_RECIPIENTS) {
-    fprintf(stderr, "no-recipient publication result was not explicit\n");
-    transport_destroy(server);
-    return 1;
-  }
+  moq_object_t no_peer_object = {
+      .track_id = transport_test_track(MOQ_TRACK_TEXT, MOQ_TRACK_FLAG_RELIABLE,
+                                       "no-peer"),
+      .data = no_peer_data,
+      .size = sizeof(no_peer_data)};
+  FAIL_IF(transport_publish_ex(server, &no_peer_object) !=
+              QLINQ_SEND_NO_SUBSCRIBERS,
+          "no-recipient publication result was not explicit");
 
-  transport_t *client = transport_create(&client_cfg);
-  if (!client) {
-    fprintf(stderr, "failed to create client transport\n");
-    transport_destroy(server);
-    return 1;
-  }
+  client = transport_create(&client_cfg);
+  FAIL_IF(!client, "failed to create client transport");
   client_state.transport = client;
 
   /* wait for connection */
   printf("connecting...\n");
-  int retries = 100;
-  while (retries-- > 0 &&
-         (!server_state.connected || !client_state.connected)) {
-    transport_tick(server);
-    transport_tick(client);
-    usleep(10 * 1000);
-  }
-
-  if (!server_state.connected || !client_state.connected) {
-    fprintf(stderr, "failed to establish connection\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-  if (!client_state.protocol_ready_observed ||
-      !server_state.protocol_ready_observed ||
-      client_state.connection_id == 0 || server_state.connection_id == 0) {
-    fprintf(stderr, "protocol handshake was not observable at connect time\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  TRANSPORT_TICK_PAIR_UNTIL(server, client,
+                            server_state.connected && client_state.connected,
+                            100, 10 * 1000);
+  FAIL_IF(!server_state.connected || !client_state.connected,
+          "failed to establish connection");
+  FAIL_IF(!client_state.protocol_ready_observed ||
+              !server_state.protocol_ready_observed ||
+              client_state.connection_id == 0 ||
+              server_state.connection_id == 0,
+          "protocol handshake was not observable at connect time");
   transport_path_stats_t connected_path = {0};
-  if (!transport_get_path_stats(client, 0, &connected_path) ||
-      connected_path.lifecycle != TRANSPORT_PATH_ACTIVE) {
-    fprintf(stderr, "connected primary path was not reported active\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  FAIL_IF(!transport_get_path_stats(client, 0, &connected_path) ||
+              connected_path.state != QLINQ_PATH_ACTIVE,
+          "connected primary path was not reported active");
 
   /* client subscribes to the catalog track */
   printf("subscribing to catalog track...\n");
-  moq_track_id_t t_catalog = {.type = MOQ_TRACK_TEXT,
-                              .flags = MOQ_TRACK_FLAG_RELIABLE,
-                              .name = "catalog"};
-  if (!transport_subscribe(client, t_catalog)) {
-    fprintf(stderr, "failed to subscribe to catalog\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  moq_track_id_t t_catalog =
+      transport_test_track(MOQ_TRACK_TEXT, MOQ_TRACK_FLAG_RELIABLE, "catalog");
+  FAIL_IF(!transport_subscribe(client, t_catalog),
+          "failed to subscribe to catalog");
 
-  /* wait for client to receive catalog, parse it, and subscribe to video track
-   */
-  retries = 200;
-  while (retries-- > 0 && !server_state.subscribed) {
-    transport_tick(server);
-    transport_tick(client);
-    usleep(10 * 1000);
-  }
-
-  if (!server_state.subscribed) {
-    fprintf(stderr,
-            "server did not receive dynamic video_track subscribe event\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-  if (client_state.catalog_group_id != UINT64_C(0x12345678abcdef01) ||
-      client_state.catalog_object_id != UINT64_C(0xfedcba9876543210) ||
-      client_state.catalog_priority != 2) {
-    fprintf(stderr, "reliable object metadata was not preserved\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  /* wait for client to receive catalog, parse it, and subscribe to video */
+  TRANSPORT_TICK_PAIR_UNTIL(server, client, server_state.subscribed, 200,
+                            10 * 1000);
+  FAIL_IF(!server_state.subscribed,
+          "server did not receive dynamic video_track subscribe event");
+  FAIL_IF(client_state.catalog_group_id != UINT64_C(0x12345678abcdef01) ||
+              client_state.catalog_object_id != UINT64_C(0xfedcba9876543210) ||
+              client_state.catalog_priority != 2,
+          "reliable object metadata was not preserved");
 
   /* server publishes test media frame on the dynamically discovered track */
   printf("publishing video frame on dynamically discovered track...\n");
   const char *payload = "hello sleepy bishop!";
-  moq_object_t obj = {.track_id = {.type = MOQ_TRACK_VIDEO,
-                                   .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
-                                   .name = "video_track"},
-                      .group_id = UINT64_C(0x10000002a),
-                      .object_id = UINT64_C(0x100000001),
-                      .data = (const uint8_t *)payload,
-                      .size = strlen(payload),
-                      .is_keyframe = true};
+  moq_object_t obj = {
+      .track_id = transport_test_track(
+          MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "video_track"),
+      .group_id = UINT64_C(0x10000002a),
+      .object_id = UINT64_C(0x100000001),
+      .data = (const uint8_t *)payload,
+      .size = strlen(payload),
+      .is_keyframe = true};
+  FAIL_IF(!transport_publish(server, &obj), "failed to publish object");
+  TRANSPORT_TICK_PAIR_UNTIL(server, client, client_state.object_received, 100,
+                            10 * 1000);
+  FAIL_IF(!client_state.object_received,
+          "client did not receive published object on dynamic track");
+  FAIL_IF(strcmp((char *)client_state.received_data, payload) != 0,
+          "payload verification failed");
+  FAIL_IF(client_state.video_group_id != UINT64_C(0x10000002a) ||
+              client_state.video_object_id != UINT64_C(0x100000001),
+          "datagram object IDs were truncated");
 
-  if (!transport_publish(server, &obj)) {
-    fprintf(stderr, "failed to publish object\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-
-  retries = 100;
-  while (retries-- > 0 && !client_state.object_received) {
-    transport_tick(server);
-    transport_tick(client);
-    usleep(10 * 1000);
-  }
-
-  if (!client_state.object_received) {
-    transport_stats_t client_diagnostic = {0};
-    transport_stats_t server_diagnostic = {0};
-    (void)transport_get_stats(client, &client_diagnostic);
-    (void)transport_get_stats(server, &server_diagnostic);
-    fprintf(stderr,
-            "client did not receive published object on dynamic track "
-            "(rx=%" PRIu64 ", malformed=%" PRIu64 ", sent=%" PRIu64
-            ", queued=%zu, dropped=%" PRIu64 ", errors=%" PRIu64 ")\n",
-            client_diagnostic.datagrams_received,
-            client_diagnostic.malformed_datagrams,
-            server_diagnostic.udp_packets_sent,
-            server_diagnostic.egress_current_packets,
-            server_diagnostic.egress_packets_dropped,
-            server_diagnostic.udp_send_errors);
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-
-  /* verify packet payloads */
-  if (strcmp((char *)client_state.received_data, payload) != 0) {
-    fprintf(stderr, "payload verification failed\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-  if (client_state.video_group_id != UINT64_C(0x10000002a) ||
-      client_state.video_object_id != UINT64_C(0x100000001)) {
-    fprintf(stderr, "datagram object IDs were truncated\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-
-  moq_track_id_t data_a = {.type = MOQ_TRACK_DATA,
-                           .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
-                           .name = "data-a"};
-  moq_track_id_t data_b = {.type = MOQ_TRACK_DATA,
-                           .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
-                           .name = "data-b"};
-  moq_track_id_t queue_track = {
-      .type = MOQ_TRACK_AUDIO, .flags = 0, .name = "queue-limit"};
-  if (!transport_subscribe(client, data_a) ||
-      !transport_subscribe(client, data_b) ||
-      !transport_subscribe(client, queue_track)) {
-    fprintf(stderr, "edge-case subscriptions failed\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-  retries = 100;
-  while (retries-- > 0 && server_state.data_subscriptions < 3) {
-    transport_tick(server);
-    transport_tick(client);
-    usleep(10 * 1000);
-  }
+  moq_track_id_t data_a = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "data-a");
+  moq_track_id_t data_b = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "data-b");
+  moq_track_id_t queue_track =
+      transport_test_track(MOQ_TRACK_AUDIO, 0, "queue-limit");
+  FAIL_IF(!transport_subscribe(client, data_a) ||
+              !transport_subscribe(client, data_b) ||
+              !transport_subscribe(client, queue_track),
+          "edge-case subscriptions failed");
+  TRANSPORT_TICK_PAIR_UNTIL(
+      server, client, server_state.data_subscriptions >= 3, 100, 10 * 1000);
 
   const uint8_t packet_a[] = "A";
   const uint8_t packet_b[] = "B";
@@ -470,89 +367,48 @@ int main(void) {
                         .object_id = 11,
                         .data = packet_b,
                         .size = sizeof(packet_b)};
-  if (!transport_publish(server, &obj_a) ||
-      !transport_publish(server, &obj_b)) {
-    fprintf(stderr, "mixed-track publication failed\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-  retries = 100;
-  while (retries-- > 0 &&
-         (!client_state.data_a_received || !client_state.data_b_received)) {
-    transport_tick(server);
-    transport_tick(client);
-    usleep(10 * 1000);
-  }
-  if (!client_state.data_a_received || !client_state.data_b_received) {
-    fprintf(stderr, "mixed FEC tracks were not delivered independently\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  FAIL_IF(!transport_publish(server, &obj_a) ||
+              !transport_publish(server, &obj_b),
+          "mixed-track publication failed");
+  TRANSPORT_TICK_PAIR_UNTIL(server, client,
+                            client_state.data_a_received &&
+                                client_state.data_b_received,
+                            100, 10 * 1000);
+  FAIL_IF(!client_state.data_a_received || !client_state.data_b_received,
+          "mixed FEC tracks were not delivered independently");
 
-  /* Indexed FEC uses the grouped-object path, but rolling recovery
-   * checkpoints are rateless-only. Cross the 32-object checkpoint boundary
-   * and verify that the indexed session remains open. */
+  /* indexed FEC uses grouped objects but rolling checkpoints are rateless-only
+   */
   for (uint64_t i = 0; i < 132; i++) {
     moq_object_t indexed_record = {.track_id = data_a,
                                    .object_id = 100 + i,
                                    .data = packet_a,
                                    .size = sizeof(packet_a),
                                    .priority = 1};
-    if (!transport_publish(server, &indexed_record)) {
-      fprintf(stderr,
-              "indexed FEC checkpoint-boundary publication failed at record "
-              "%" PRIu64 "\n",
-              i);
-      transport_destroy(client);
-      transport_destroy(server);
-      return 1;
-    }
+    FAIL_IF(!transport_publish(server, &indexed_record),
+            "indexed FEC checkpoint-boundary publication failed");
   }
-  retries = 100;
-  while (retries-- > 0) {
-    transport_tick(server);
-    transport_tick(client);
-    usleep(5 * 1000);
-  }
-  transport_stats_t indexed_source_stats = {0};
-  transport_stats_t indexed_receiver_stats = {0};
-  if (!transport_get_stats(server, &indexed_source_stats) ||
-      !transport_get_stats(client, &indexed_receiver_stats) ||
-      indexed_source_stats.active_connections != 1 ||
-      indexed_receiver_stats.active_connections != 1 ||
-      indexed_source_stats.recovery_checkpoints_sent != 0 ||
-      indexed_receiver_stats.recovery_checkpoints_received != 0 ||
-      indexed_source_stats.protocol_errors != 0 ||
-      indexed_receiver_stats.protocol_errors != 0) {
-    fprintf(stderr, "indexed FEC incorrectly entered checkpoint recovery\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  for (int i = 0; i < 100; i++)
+    transport_test_tick_pair(server, client, 5 * 1000);
+  transport_stats_t indexed_source_stats = {0}, indexed_receiver_stats = {0};
+  FAIL_IF(!transport_get_stats(server, &indexed_source_stats) ||
+              !transport_get_stats(client, &indexed_receiver_stats) ||
+              indexed_source_stats.ep.active_connections != 1 ||
+              indexed_receiver_stats.ep.active_connections != 1 ||
+              indexed_source_stats.ep.recovery_checkpoints_sent != 0 ||
+              indexed_receiver_stats.ep.recovery_checkpoints_received != 0 ||
+              indexed_source_stats.ep.protocol_errors != 0 ||
+              indexed_receiver_stats.ep.protocol_errors != 0,
+          "indexed FEC incorrectly entered checkpoint recovery");
 
-  moq_track_id_t checkpoint_track = {.type = MOQ_TRACK_DATA,
-                                     .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                                     .name = "checkpoint-data"};
-  if (!transport_subscribe(client, checkpoint_track)) {
-    fprintf(stderr, "checkpoint subscription failed\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-  retries = 200;
-  while (retries-- > 0 && !server_state.checkpoint_subscribed) {
-    transport_tick(server);
-    transport_tick(client);
-    usleep(10 * 1000);
-  }
-  if (!server_state.checkpoint_subscribed) {
-    fprintf(stderr, "checkpoint subscription was not observed\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  moq_track_id_t checkpoint_track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "checkpoint-data");
+  FAIL_IF(!transport_subscribe(client, checkpoint_track),
+          "checkpoint subscription failed");
+  TRANSPORT_TICK_PAIR_UNTIL(server, client, server_state.checkpoint_subscribed,
+                            200, 10 * 1000);
+  FAIL_IF(!server_state.checkpoint_subscribed,
+          "checkpoint subscription was not observed");
 
   const uint8_t checkpoint_record[] = "checkpoint-record";
   for (uint64_t i = 0; i < 260; i++) {
@@ -561,179 +417,108 @@ int main(void) {
                            .data = checkpoint_record,
                            .size = sizeof(checkpoint_record),
                            .priority = 1};
-    transport_publish_result_t result = TRANSPORT_PUBLISH_BACKPRESSURE;
+    qlinq_send_result_t result = QLINQ_SEND_WOULD_BLOCK;
     for (unsigned retry = 0; retry < 500; retry++) {
       result = transport_publish_ex(server, &record);
-      if (result != TRANSPORT_PUBLISH_BACKPRESSURE)
+      if (result != QLINQ_SEND_WOULD_BLOCK)
         break;
-      transport_tick(server);
-      transport_tick(client);
-      usleep(1000);
+      transport_test_tick_pair(server, client, 1000);
     }
-    if (result != TRANSPORT_PUBLISH_DELIVERED &&
-        result != TRANSPORT_PUBLISH_BUFFERED) {
-      fprintf(stderr,
-              "rolling checkpoint publication failed at record %" PRIu64 "\n",
-              i);
-      transport_destroy(client);
-      transport_destroy(server);
-      return 1;
+    FAIL_IF(result != QLINQ_SEND_SENT && result != QLINQ_SEND_BUFFERED,
+            "rolling checkpoint publication failed");
+  }
+  bool finished = false;
+  for (int retries = 500; retries > 0; retries--) {
+    if (transport_finish_track(server, checkpoint_track)) {
+      finished = true;
+      break;
     }
+    transport_test_tick_pair(server, client, 1000);
   }
-  retries = 500;
-  while (!transport_finish_track(server, checkpoint_track) && retries-- > 0) {
-    transport_tick(server);
-    transport_tick(client);
-    usleep(1000);
-  }
-  if (retries <= 0) {
-    fprintf(stderr, "checkpoint track completion failed\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-  transport_stats_t checkpoint_source_stats = {0};
-  transport_stats_t checkpoint_receiver_stats = {0};
-  retries = 500;
-  while (retries-- > 0) {
-    transport_tick(server);
-    transport_tick(client);
-    (void)transport_get_stats(server, &checkpoint_source_stats);
-    (void)transport_get_stats(client, &checkpoint_receiver_stats);
+  FAIL_IF(!finished, "checkpoint track completion failed");
+  transport_stats_t cp_src = {0}, cp_rx = {0};
+  for (int retries = 500; retries > 0; retries--) {
+    transport_test_tick_pair(server, client, 0);
+    (void)transport_get_stats(server, &cp_src);
+    (void)transport_get_stats(client, &cp_rx);
     if (client_state.checkpoint_objects_received == 65 &&
-        checkpoint_source_stats.recovery_checkpoint_acks_received >= 3 &&
-        checkpoint_source_stats.recovery_cache_releases >= 65)
+        cp_src.ep.recovery_checkpoint_acks_received >= 3 &&
+        cp_src.ep.recovery_cache_releases >= 65)
       break;
     usleep(10 * 1000);
   }
-  if (client_state.checkpoint_objects_received != 65 ||
-      checkpoint_source_stats.recovery_checkpoints_sent != 2 ||
-      checkpoint_receiver_stats.recovery_checkpoints_received != 2 ||
-      checkpoint_source_stats.recovery_checkpoint_acks_received < 3 ||
-      checkpoint_receiver_stats.recovery_checkpoint_acks_sent < 3 ||
-      checkpoint_source_stats.recovery_cache_releases < 65 ||
-      checkpoint_source_stats.track_ends_sent != 1 ||
-      checkpoint_receiver_stats.track_ends_received != 1) {
-    fprintf(stderr,
-            "rolling checkpoint lifecycle failed (objects=%zu, cp_tx=%" PRIu64
-            ", cp_rx=%" PRIu64 ", ack_tx=%" PRIu64 ", ack_rx=%" PRIu64
-            ", released=%" PRIu64 ", end_tx=%" PRIu64 ", end_rx=%" PRIu64 ")\n",
-            client_state.checkpoint_objects_received,
-            checkpoint_source_stats.recovery_checkpoints_sent,
-            checkpoint_receiver_stats.recovery_checkpoints_received,
-            checkpoint_receiver_stats.recovery_checkpoint_acks_sent,
-            checkpoint_source_stats.recovery_checkpoint_acks_received,
-            checkpoint_source_stats.recovery_cache_releases,
-            checkpoint_source_stats.track_ends_sent,
-            checkpoint_receiver_stats.track_ends_received);
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-  if (!transport_unsubscribe(client, checkpoint_track)) {
-    fprintf(stderr, "checkpoint unsubscribe failed\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
-  retries = 100;
-  while (retries-- > 0 && !server_state.checkpoint_unsubscribed) {
-    transport_tick(server);
-    transport_tick(client);
-    usleep(10 * 1000);
-  }
-  if (!server_state.checkpoint_unsubscribed) {
-    fprintf(stderr, "targeted unsubscribe was not observed\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  FAIL_IF(client_state.checkpoint_objects_received != 65 ||
+              cp_src.ep.recovery_checkpoints_sent != 2 ||
+              cp_rx.ep.recovery_checkpoints_received != 2 ||
+              cp_src.ep.recovery_checkpoint_acks_received < 3 ||
+              cp_rx.ep.recovery_checkpoint_acks_sent < 3 ||
+              cp_src.ep.recovery_cache_releases < 65 ||
+              cp_src.ep.track_ends_sent != 1 ||
+              cp_rx.ep.track_ends_received != 1,
+          "rolling checkpoint lifecycle failed");
+  FAIL_IF(!transport_unsubscribe(client, checkpoint_track),
+          "checkpoint unsubscribe failed");
+  TRANSPORT_TICK_PAIR_UNTIL(
+      server, client, server_state.checkpoint_unsubscribed, 100, 10 * 1000);
+  FAIL_IF(!server_state.checkpoint_unsubscribed,
+          "targeted unsubscribe was not observed");
 
   size_t too_large_size = TRANSPORT_MAX_RELIABLE_OBJECT_SIZE + 1U;
   uint8_t *too_large = malloc(too_large_size);
-  moq_object_t large_reliable = {.track_id = {.type = MOQ_TRACK_TEXT,
-                                              .flags = MOQ_TRACK_FLAG_RELIABLE,
-                                              .name = "catalog"},
-                                 .data = too_large,
-                                 .size = too_large_size};
-  if (!too_large || transport_publish(server, &large_reliable)) {
-    fprintf(stderr, "oversized reliable object was accepted\n");
-    free(too_large);
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  moq_object_t large_reliable = {
+      .track_id = t_catalog, .data = too_large, .size = too_large_size};
+  bool bad_large = !too_large || transport_publish(server, &large_reliable);
   free(too_large);
+  FAIL_IF(bad_large, "oversized reliable object was accepted");
 
   size_t queue_size = 500000;
   uint8_t *queue_payload = malloc(queue_size);
   moq_object_t queue_obj = {
       .track_id = queue_track, .data = queue_payload, .size = queue_size};
-  if (!queue_payload || transport_publish(server, &queue_obj)) {
-    fprintf(stderr, "object exceeding datagram queue capacity was accepted\n");
-    free(queue_payload);
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  bool bad_queue = !queue_payload || transport_publish(server, &queue_obj);
   free(queue_payload);
+  FAIL_IF(bad_queue, "object exceeding datagram queue capacity was accepted");
 
-  transport_stats_t client_stats;
-  transport_stats_t server_stats;
-  if (!transport_get_stats(client, &client_stats) ||
-      !transport_get_stats(server, &server_stats) ||
-      client_stats.protocol_handshakes_completed != 1 ||
-      server_stats.protocol_handshakes_completed != 1 ||
-      client_stats.stream_frames_received == 0 ||
-      server_stats.stream_frames_received == 0 ||
-      client_stats.active_connections != 1 ||
-      server_stats.active_connections != 1 ||
-      server_stats.publish_no_recipients == 0 ||
-      server_stats.publish_delivered == 0 ||
-      server_stats.publish_invalid == 0 ||
-      server_stats.publish_backpressure == 0 ||
-      client_state.insecure_warnings != 1 ||
-      server_state.insecure_warnings != 1) {
-    fprintf(stderr, "transport observability snapshot was incomplete\n");
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  transport_stats_t client_stats, server_stats;
+  FAIL_IF(!transport_get_stats(client, &client_stats) ||
+              !transport_get_stats(server, &server_stats) ||
+              client_stats.protocol_handshakes_completed != 1 ||
+              server_stats.protocol_handshakes_completed != 1 ||
+              client_stats.ep.stream_frames_received == 0 ||
+              server_stats.ep.stream_frames_received == 0 ||
+              client_stats.ep.active_connections != 1 ||
+              server_stats.ep.active_connections != 1 ||
+              server_stats.ep.publish_no_recipients == 0 ||
+              server_stats.ep.publish_delivered == 0 ||
+              server_stats.ep.publish_invalid == 0 ||
+              server_stats.ep.publish_backpressure == 0 ||
+              client_state.insecure_warnings != 1 ||
+              server_state.insecure_warnings != 1,
+          "transport observability snapshot was incomplete");
 
   transport_shutdown(client, "test shutdown");
-  retries = 500;
-  while (retries-- > 0 &&
-         (!transport_is_drained(client) || !transport_is_drained(server))) {
-    transport_tick(client);
-    transport_tick(server);
-    usleep(10 * 1000);
-  }
-  if (!transport_is_drained(client) || !transport_is_drained(server) ||
-      !client_state.disconnected || !server_state.disconnected ||
-      client_state.disconnect_remote || !server_state.disconnect_remote ||
-      client_state.disconnect_error != 0 ||
-      server_state.disconnect_error != 0 ||
-      strcmp(client_state.disconnect_reason, "test shutdown") != 0 ||
-      strcmp(server_state.disconnect_reason, "test shutdown") != 0) {
-    fprintf(stderr,
-            "graceful shutdown or disconnect diagnostics were incomplete "
-            "(client_drained=%d server_drained=%d client_seen=%d "
-            "server_seen=%d client_remote=%d server_remote=%d "
-            "client_error=%" PRIu64 " server_error=%" PRIu64
-            " client_reason=%s server_reason=%s)\n",
-            transport_is_drained(client), transport_is_drained(server),
-            client_state.disconnected, server_state.disconnected,
-            client_state.disconnect_remote, server_state.disconnect_remote,
-            client_state.disconnect_error, server_state.disconnect_error,
-            client_state.disconnect_reason, server_state.disconnect_reason);
-    transport_destroy(client);
-    transport_destroy(server);
-    return 1;
-  }
+  TRANSPORT_TICK_PAIR_UNTIL(client, server,
+                            transport_is_drained(client) &&
+                                transport_is_drained(server),
+                            500, 10 * 1000);
+  FAIL_IF(!transport_is_drained(client) || !transport_is_drained(server) ||
+              !client_state.disconnected || !server_state.disconnected ||
+              client_state.disconnect_remote ||
+              !server_state.disconnect_remote ||
+              client_state.disconnect_error != 0 ||
+              server_state.disconnect_error != 0 ||
+              strcmp(client_state.disconnect_reason, "test shutdown") != 0 ||
+              strcmp(server_state.disconnect_reason, "test shutdown") != 0,
+          "graceful shutdown or disconnect diagnostics were incomplete");
 
   printf("===TRANSPORT OK===\n");
+  rc = 0;
 
-  transport_destroy(client);
-  transport_destroy(server);
-  return 0;
+cleanup:
+#undef FAIL_IF
+  if (client)
+    transport_destroy(client);
+  if (server)
+    transport_destroy(server);
+  return rc;
 }

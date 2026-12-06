@@ -1,7 +1,7 @@
 #include "transport_fixture.h"
 #include "transport_paths.h"
 #include "transport_publish.h"
-#include "transport_protocol.h"
+#include "transport_internal.h"
 #include "transport_repair.h"
 #include "transport_sim_host.h"
 #include "transport_stream.h"
@@ -33,25 +33,8 @@ static void inject_nack(quicly_stream_t *stream, uint8_t alias,
 
 static void check_constrained_multipath(void) {
   transport_fixture_t f = {0};
-  f.server.server = true;
-  transport_config_t config = {.bind_hosts = {"127.84.3.1", "127.84.4.1"},
-                               .num_bind_hosts = 2,
-                               .port = 19877,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = fixture_event,
-                               .user_data = &f.server};
-  f.server.transport = transport_create(&config);
-  assert(f.server.transport);
-  config.bind_hosts[0] = "127.84.3.2";
-  config.bind_hosts[1] = "127.84.4.2";
-  config.remote_hosts[0] = "127.84.3.1";
-  config.remote_hosts[1] = "127.84.4.1";
-  config.num_remote_hosts = 2;
-  config.user_data = &f.client;
-  f.client.transport = transport_create(&config);
-  assert(f.client.transport);
+  fixture_create_multipath(&f, 19877, "127.84.3.1", "127.84.4.1", "127.84.3.2",
+                           "127.84.4.2");
 
   transport_publication_path_t paths[TRANSPORT_POLICY_PATHS];
   size_t path_count = 0;
@@ -98,7 +81,7 @@ static void check_constrained_multipath(void) {
                          .object_id = 0,
                          .data = payload,
                          .size = sizeof(payload)};
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_SENT);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) ==
@@ -142,14 +125,13 @@ static void check_constrained_multipath(void) {
                                .object_id = 0,
                                .data = payload,
                                .size = sizeof(payload)};
-  assert(transport_publish_ex(t, &deadline_obj) ==
-         TRANSPORT_PUBLISH_BACKPRESSURE);
+  assert(transport_publish_ex(t, &deadline_obj) == QLINQ_SEND_WOULD_BLOCK);
 
   assert(transport_mock_path_state(t, 0, 100000, 100, 0.0f));
   assert(transport_mock_path_state(t, 1, 100000, 5, 0.0f));
   p0_before = quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic);
   p1_before = quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic);
-  assert(transport_publish_ex(t, &deadline_obj) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(t, &deadline_obj) == QLINQ_SEND_SENT);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic) ==
          p0_before);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) >
@@ -194,25 +176,12 @@ static void check_constrained_multipath(void) {
 
 static void create_shared_socket(transport_fixture_t *f, size_t paths[2]) {
   memset(f, 0, sizeof(*f));
-  f->server.server = true;
-  transport_config_t config = {.bind_hosts = {"127.84.1.1"},
-                               .num_bind_hosts = 1,
-                               .port = 19876,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = fixture_event,
-                               .user_data = &f->server};
-  f->server.transport = transport_create(&config);
-  assert(f->server.transport);
-  config.bind_hosts[0] = "127.84.1.2";
-  config.bind_hosts[1] = "127.84.2.2";
-  config.num_bind_hosts = 2;
-  config.remote_hosts[0] = "127.84.1.1";
-  config.num_remote_hosts = 1;
-  config.user_data = &f->client;
-  f->client.transport = transport_create(&config);
-  assert(f->client.transport);
+  transport_config_t scfg = transport_test_multipath_config(
+      true, 19876, "127.84.1.1", NULL, NULL, NULL, fixture_event, &f->server);
+  transport_config_t ccfg = transport_test_multipath_config(
+      false, 19876, "127.84.1.2", "127.84.2.2", "127.84.1.1", NULL,
+      fixture_event, &f->client);
+  fixture_create_configs(f, &scfg, &ccfg);
 
   size_t count = 0;
   for (size_t attempt = 0; attempt < 2000; attempt++) {
@@ -382,7 +351,7 @@ static void check_feedback(transport_fixture_t *f,
                          ptls_iovec_init(packet, sizeof(packet)));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
   /* Clear the incomplete synthetic object without affecting delivery counts. */
-  for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+  for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
     if (conn->receive->assemblers[i].total_symbols)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
 }
@@ -390,26 +359,13 @@ static void check_feedback(transport_fixture_t *f,
 static void check_striped_local_sockets(const char *client_bind,
                                         uint16_t port) {
   transport_fixture_t f = {0};
-  f.server.server = true;
-  transport_config_t config = {.bind_hosts = {"127.84.6.1"},
-                               .num_bind_hosts = 1,
-                               .port = port,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = fixture_event,
-                               .user_data = &f.server};
-  f.server.transport = transport_create(&config);
-  assert(f.server.transport);
-  config.cert_file = config.key_file = NULL;
-  config.bind_hosts[0] = config.bind_hosts[1] = config.bind_hosts[2] =
-      client_bind;
-  config.num_bind_hosts = 3;
-  config.remote_hosts[0] = "127.84.6.1";
-  config.num_remote_hosts = 1;
-  config.user_data = &f.client;
-  f.client.transport = transport_create(&config);
-  assert(f.client.transport);
+  transport_config_t scfg = transport_test_multipath_config(
+      true, port, "127.84.6.1", NULL, NULL, NULL, fixture_event, &f.server);
+  transport_config_t ccfg = transport_test_multipath_config(
+      false, port, client_bind, client_bind, "127.84.6.1", NULL, fixture_event,
+      &f.client);
+  ccfg.ep.bind_addresses[ccfg.ep.bind_address_count++] = client_bind;
+  fixture_create_configs(&f, &scfg, &ccfg);
 
   transport_publication_path_t collected[TRANSPORT_POLICY_PATHS];
   size_t count = 0;
@@ -453,8 +409,7 @@ static void check_striped_local_sockets(const char *client_bind,
                       .object_id = 0,
                       .data = payload,
                       .size = sizeof(payload)};
-  assert(transport_publish_ex(f.client.transport, &obj) ==
-         TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(f.client.transport, &obj) == QLINQ_SEND_SENT);
   for (size_t i = 0; i < 3; i++)
     assert(quicly_get_num_datagram_frames_path(f.client.conn->quic,
                                                collected[i].quic) > before[i]);
@@ -498,33 +453,21 @@ static void check_fixed_recipient_geometry(void) {
     hosts[i] = sim_host(&nodes[i], &net);
   for (size_t i = 0; i < 3; i++) {
     endpoints[i].server = i == 0;
-    transport_config_t config = {.bind_hosts = {addresses[i]},
-                                 .num_bind_hosts = 1,
-                                 .port = 19928,
-                                 .callback = fixture_event,
-                                 .user_data = &endpoints[i],
-                                 .allow_insecure_peer = true,
-                                 .cert_file = "t/assets/server.crt",
-                                 .key_file = "t/assets/server.key",
-                                 .drive_host = &hosts[i]};
-    if (i) {
-      config.remote_hosts[0] = addresses[0];
-      config.num_remote_hosts = 1;
-    }
+    transport_config_t config = transport_test_multipath_config(
+        i == 0, 19928, addresses[i], NULL, i ? addresses[0] : NULL, NULL,
+        fixture_event, &endpoints[i]);
+    config.drive_host = &hosts[i];
     nodes[i].transport = endpoints[i].transport =
         transport_drive_create(&config);
     assert(nodes[i].transport);
   }
-  for (size_t i = 0; i < 1000; i++)
-    sim_advance(&net, 1000000);
+  sim_advance_ms(&net, 1000);
   assert(endpoints[1].authenticated && endpoints[2].authenticated);
-  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
-                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
-                          .name = "fixed-geometry"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "fixed-geometry");
   assert(transport_subscribe(endpoints[1].transport, track));
   assert(transport_subscribe(endpoints[2].transport, track));
-  for (size_t i = 0; i < 100; i++)
-    sim_advance(&net, 1000000);
+  sim_advance_ms(&net, 100);
   assert(endpoints[0].subscriptions == 2);
   transport_t *sender = endpoints[0].transport;
   qlinq_repair_policy_t policy = {.present = QLINQ_REPAIR_REACTIVE,
@@ -546,7 +489,7 @@ static void check_fixed_recipient_geometry(void) {
                          .object_id = 1,
                          .data = payload,
                          .size = sizeof(payload)};
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_SENT);
   sent_object_cache_t *cached = transport_sent_cache_find(
       &sender->sent_cache, &track, object.group_id, object.object_id);
   assert(cached && cached->data_symbols == 3 && cached->recipient_count == 2);
@@ -558,7 +501,7 @@ static void check_fixed_recipient_geometry(void) {
     conn->paths[0].state.p_ewma = i ? 0 : FP_FROM_FLOAT(.5f);
   }
   assert(totals[0] < totals[1] && cached->total_symbols == totals[1]);
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_SENT);
   for (size_t i = 0; i < 2; i++) {
     transport_conn_t *conn = transport_connection_at(sender, i);
     assert(quicly_get_num_datagram_frames_path(conn->quic, 0) ==
@@ -585,7 +528,7 @@ static void check_fixed_recipient_geometry(void) {
     assert(endpoints[i + 1].objects == 1);
     assert(endpoints[i + 1].payload_size == sizeof(payload));
     assert(memcmp(endpoints[i + 1].payload, payload, sizeof(payload)) == 0);
-    assert(receiver->transport->stats.malformed_datagrams == 0);
+    assert(receiver->transport->stats.ep.malformed_datagrams == 0);
   }
   transport_repair_batch_t repair;
   const uint16_t missing[] = {0};
@@ -630,7 +573,7 @@ int main(void) {
                              .data = shared_payload,
                              .size = sizeof(shared_payload)};
   assert(transport_publish_ex(f.server.transport, &shared_obj) ==
-         TRANSPORT_PUBLISH_DELIVERED);
+         QLINQ_SEND_SENT);
   assert(quicly_get_num_datagram_frames_path(f.server.conn->quic, paths[1]) >
          0);
   fixture_receive(&f, &f.client, 1);
@@ -712,11 +655,9 @@ int main(void) {
   update_measurements(&f);
   assert(physical->state.p_ewma == FP_ONE &&
          physical->measurement.quic_path == paths[0]);
-  assert(transport_publish_ex(f.server.transport, &object) !=
-         TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(f.server.transport, &object) != QLINQ_SEND_SENT);
   physical->state_overridden = false;
-  assert(transport_publish_ex(f.server.transport, &object) ==
-         TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(f.server.transport, &object) == QLINQ_SEND_SENT);
   assert(quicly_get_num_datagram_frames_path(f.server.conn->quic, paths[1]) >
          0);
   assert(physical->budget.rate > FP_ONE);
@@ -757,8 +698,8 @@ int main(void) {
      * candidates in the rest of Quicly's flat address table. */
     size_t last_active = TRANSPORT_MAX_SEND_PATHS - 1U;
     transport_conn_path_t saved_last = sconn->native_paths[last_active];
-    assert(transport_mock_native_path_state(st, sconn, last_active, 50000,
-                                            10.0, 0.0));
+    assert(transport_mock_native_path_state(st, sconn, last_active, 50000, 10.0,
+                                            0.0));
     assert(sconn->native_paths[last_active].state_overridden);
     assert(!transport_mock_native_path_state(
         st, sconn, TRANSPORT_MAX_SEND_PATHS, 50000, 10.0, 0.0));
@@ -766,8 +707,8 @@ int main(void) {
         st, sconn, TRANSPORT_MAX_QUIC_PATHS, 50000, 10.0, 0.0));
     assert(!transport_mock_native_path_state(st, sconn, SIZE_MAX, 50000, 10.0,
                                              0.0));
-    assert(transport_conn_slot_for_native(sconn, 0,
-                                          TRANSPORT_MAX_SEND_PATHS) == NULL);
+    assert(transport_conn_slot_for_native(sconn, 0, TRANSPORT_MAX_SEND_PATHS) ==
+           NULL);
     sconn->native_paths[last_active] = saved_last;
     assert(transport_mock_native_path_state(st, sconn, spaths[0], 50000, 10.0,
                                             0.0));
@@ -784,7 +725,7 @@ int main(void) {
                          .object_id = 0,
                          .data = spayload,
                          .size = sizeof(spayload)};
-    assert(transport_publish_ex(st, &sobj) == TRANSPORT_PUBLISH_DELIVERED);
+    assert(transport_publish_ex(st, &sobj) == QLINQ_SEND_SENT);
     assert(quicly_get_num_datagram_frames_path(sconn->quic, spaths[0]) >
            q0_before);
     assert(quicly_get_num_datagram_frames_path(sconn->quic, spaths[1]) >

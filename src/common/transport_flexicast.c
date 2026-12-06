@@ -1103,7 +1103,7 @@ static bool rekey_source_flow(transport_t *t,
         3 * (int64_t)flow->cc_config.feedback_timeout_msec;
     member->key_pending = !send_current_key(flow, member);
   }
-  t->stats.flexicast_rekeys++;
+  t->stats.ep.group_rekeys++;
   return true;
 }
 
@@ -1119,7 +1119,7 @@ static void fallback_source_flow(transport_t *t,
     (void)send_state(member->conn, flow->flow_id, flow->key_epoch,
                      QUICLY_FLEXICAST_STATE_LEAVE);
     demote_source_member(flow, member, transport_now_ms(t));
-    t->stats.flexicast_fallbacks++;
+    t->stats.ep.group_fallbacks++;
   }
 }
 
@@ -1297,7 +1297,7 @@ bool transport_flexicast_offer(transport_t *t, transport_conn_t *conn,
         t->flexicast_cc_maximum_rate != 0 ? t->flexicast_cc_maximum_rate
                                           : 1024U * 1024U * 1024U;
     flow->cc_config.maximum_datagram_size =
-        (uint32_t)t->limits.max_udp_payload_size;
+        (uint32_t)t->limits.max_udp_payload_bytes;
     flow->cc_config.feedback_timeout_msec =
         t->flexicast_cc_feedback_timeout_ms != 0
             ? t->flexicast_cc_feedback_timeout_ms
@@ -1556,7 +1556,7 @@ receive_quic_announce(transport_t *t, transport_conn_t *conn,
     restart_receiver_offer(t, flow);
   if (!join_announced_group(t, flow, announce)) {
     flow->multicast_unavailable = true;
-    t->stats.flexicast_fallbacks++;
+    t->stats.ep.group_fallbacks++;
   }
   flow->key_epoch = (uint32_t)announce->sequence;
   flow->ack_delay_msec = announce->ack_delay_msec > UINT32_MAX
@@ -1855,7 +1855,7 @@ bool transport_flexicast_receive_packet_ecn(transport_t *t, uint8_t *packet,
         type == QLINQ_WIRE_DATAGRAM_FEC) {
       payload->base[4] = flow->alias;
     }
-    t->stats.flexicast_packets_received++;
+    t->stats.ep.group_packets_received++;
     if (quicly_flexicast_ack_is_due(flow->crypto, now) &&
         !transport_simulated_loss(t, t->simulated_flexicast_feedback_loss_rate))
       (void)quicly_flexicast_send_pending_ack(
@@ -1944,7 +1944,7 @@ void transport_flexicast_tick(transport_t *t) {
       (void)send_state(member->conn, flow->flow_id, flow->key_epoch,
                        QUICLY_FLEXICAST_STATE_LEAVE);
       demote_source_member(flow, member, now);
-      t->stats.flexicast_fallbacks++;
+      t->stats.ep.group_fallbacks++;
       t->stats.flexicast_feedback_fallbacks++;
       removed = true;
     }
@@ -1952,4 +1952,75 @@ void transport_flexicast_tick(transport_t *t) {
       schedule_source_rekey(t, flow, now);
     tf_drain_paced_payloads(t, flow);
   }
+}
+
+static size_t fc_datagram_size(const transport_flexicast_flow_t *flow,
+                               size_t payload_size) {
+  return quicly_flexicast_datagram_size(flow->crypto, payload_size);
+}
+
+static int32_t fc_member_loss_fp(const transport_flexicast_flow_t *flow,
+                                 uint32_t member_id) {
+  quicly_flexicast_member_stats_t shared;
+  if (quicly_flexicast_get_member_stats(flow->crypto, member_id, &shared) ==
+          QUICLY_FLEXICAST_OK &&
+      (shared.delivered_packets || shared.lost_packets)) {
+    fp_wide_t total = (fp_wide_t)shared.delivered_packets + shared.lost_packets;
+    return (fp_t)((fp_wide_t)shared.lost_packets * FP_ONE / total);
+  }
+  return 0;
+}
+
+static void fc_collect_stats(transport_t *t, transport_stats_t *stats) {
+  for (size_t f = 0; f < t->flexicast.capacity; f++) {
+    const transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
+    if (!flow->active)
+      continue;
+    stats->ep.active_group_flows++;
+    if (flow->source)
+      stats->ep.active_group_members +=
+          transport_flexicast_listening_members(flow);
+    stats->flexicast_queued_packets += flow->data_queue.count;
+    if (flow->pacing_rate_bytes_per_second != 0 &&
+        (stats->flexicast_pacing_rate_bytes_per_second == 0 ||
+         flow->pacing_rate_bytes_per_second <
+             stats->flexicast_pacing_rate_bytes_per_second))
+      stats->flexicast_pacing_rate_bytes_per_second =
+          flow->pacing_rate_bytes_per_second;
+  }
+  for (size_t m = 0; m < t->flexicast.capacity; m++)
+    stats->flexicast_active_memberships += t->flexicast.memberships[m].active;
+}
+
+static const qlinq_fc_ops_t fc_ops = {
+    .registry_init = transport_flexicast_registry_init,
+    .dispose = transport_flexicast_dispose,
+    .configure = transport_flexicast_configure,
+    .offer = transport_flexicast_offer,
+    .remove_member = transport_flexicast_remove_member,
+    .unsubscribe = transport_flexicast_unsubscribe,
+    .remove_connection = transport_flexicast_remove_connection,
+    .interface_added = transport_flexicast_interface_added,
+    .interface_removed = transport_flexicast_interface_removed,
+    .receive_bind = transport_flexicast_receive_bind,
+    .receive_quic_frame = transport_flexicast_receive_quic_frame,
+    .receive_path_ack = transport_flexicast_receive_path_ack,
+    .receive_native = transport_flexicast_receive_native,
+    .receive_unicast_ecn = transport_flexicast_receive_unicast_ecn,
+    .listening_members = transport_flexicast_listening_members,
+    .member_is_listening = transport_flexicast_member_is_listening,
+    .can_queue = transport_flexicast_can_queue,
+    .datagram_size = fc_datagram_size,
+    .member_loss_fp = fc_member_loss_fp,
+    .reserve_queue_slots = tf_reserve_queue_slots,
+    .enqueue_payload = tf_enqueue_payload,
+    .drain_paced_payloads = tf_drain_paced_payloads,
+    .tick = transport_flexicast_tick,
+    .get_first_timeout = transport_flexicast_get_first_timeout,
+    .track_ready = transport_flexicast_track_ready,
+    .close_socket = transport_flexicast_close_socket,
+    .collect_stats = fc_collect_stats};
+
+const qlinq_fc_ops_t *qlinq_fc_get_ops(void) {
+  return &fc_ops;
 }

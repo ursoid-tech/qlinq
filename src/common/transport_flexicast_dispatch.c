@@ -193,17 +193,17 @@ static void refill_tokens(uint64_t *tokens, uint64_t *remainder,
 
 static uint64_t pacing_burst(const transport_t *t, uint64_t rate,
                              uint64_t suggested) {
-  uint64_t minimum = t->limits.max_udp_payload_size * 4U;
+  uint64_t minimum = t->limits.max_udp_payload_bytes * 4U;
   uint64_t burst = suggested < minimum ? minimum : suggested;
-  uint64_t traditional_maximum = t->limits.max_udp_payload_size * 10U;
+  uint64_t traditional_maximum = t->limits.max_udp_payload_bytes * 10U;
   if (burst > traditional_maximum)
     burst = traditional_maximum;
   uint64_t millisecond = rate / 1000U + (rate % 1000U != 0);
   if (burst < millisecond)
     burst = millisecond;
   uint64_t maximum = t->limits.max_egress_bytes_per_socket;
-  if (maximum < t->limits.max_udp_payload_size)
-    maximum = t->limits.max_udp_payload_size;
+  if (maximum < t->limits.max_udp_payload_bytes)
+    maximum = t->limits.max_udp_payload_bytes;
   return burst > maximum ? maximum : burst;
 }
 
@@ -230,7 +230,7 @@ static void refresh_pacer_at(transport_t *t, transport_flexicast_flow_t *flow,
       if (!member->conn || !member->listening)
         continue;
       uint64_t member_rate =
-          member_delivery_rate(member, t->limits.max_udp_payload_size);
+          member_delivery_rate(member, t->limits.max_udp_payload_bytes);
       if (member_rate != 0 && member_rate < slowest)
         slowest = member_rate;
     }
@@ -400,7 +400,7 @@ account_protected_packet(transport_t *t, transport_flexicast_flow_t *flow,
                                         queued->packet_number, now, &ctx);
   tf_record_delivery_submission(t, flow, recipient, !queued->counted);
   if (!queued->counted) {
-    t->stats.flexicast_packets_sent++;
+    t->stats.ep.group_packets_sent++;
     t->stats.flexicast_paced_packets++;
     flow->pacing_tokens = queued->packet_size <= flow->pacing_tokens
                               ? flow->pacing_tokens - queued->packet_size
@@ -413,7 +413,7 @@ account_protected_packet(transport_t *t, transport_flexicast_flow_t *flow,
     queued->counted = true;
   }
   if (!recipient)
-    t->stats.flexicast_native_packets_sent++;
+    t->stats.ep.group_native_packets_sent++;
   flow->last_payload_sent_ms = now;
 }
 
@@ -436,7 +436,7 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
   }
   if (!queued->packet_ready) {
     size_t size = pacing_cost(flow, queued->size);
-    if (size == 0 || size > t->limits.max_udp_payload_size ||
+    if (size == 0 || size > t->limits.max_udp_payload_bytes ||
         size > queued->packet_capacity)
       return FLEXICAST_DISPATCH_FAILED;
     if (size > pacing_available(t, flow))
@@ -502,7 +502,7 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
       flow->dispatch_retry_at_ms = now + 10;
       return FLEXICAST_DISPATCH_BLOCKED;
     }
-    t->stats.flexicast_fallbacks++;
+    t->stats.ep.group_fallbacks++;
   }
   queued->replicated = true;
   uint32_t fanout = 0;
@@ -541,7 +541,7 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
       int complete;
       (void)quicly_flexicast_abandon_datagram(flow->crypto, member->conn->id,
                                               queued->packet_number, &complete);
-      t->stats.flexicast_fallbacks++;
+      t->stats.ep.group_fallbacks++;
       t->stats.flexicast_pacing_dropped++;
     }
     member->payload_delivery_id = queued->delivery_id;
@@ -592,7 +592,7 @@ bool tf_enqueue_payload(transport_t *t, transport_flexicast_flow_t *flow,
       flow->listening_count == 0)
     return false;
   size_t cost = pacing_cost(flow, payload.len);
-  if (cost == 0 || cost > t->limits.max_udp_payload_size)
+  if (cost == 0 || cost > t->limits.max_udp_payload_bytes)
     return false;
   if (flow->data_queue.count == 0 && cost <= sizeof(t->send_buffer) &&
       payload.len <= SIZE_MAX - cost &&
@@ -667,7 +667,7 @@ bool transport_flexicast_track_ready(transport_t *t,
         flow->data_queue.bytes >=
             t->limits.max_egress_bytes_per_socket * 3U / 4U ||
         (flow->data_queue.count != 0 &&
-         pacing_available(t, flow) < t->limits.max_udp_payload_size))
+         pacing_available(t, flow) < t->limits.max_udp_payload_bytes))
       return false;
   }
   return true;

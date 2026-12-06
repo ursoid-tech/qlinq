@@ -1,12 +1,9 @@
+#include "transport_fixture.h"
 #include "transport_poll_host.h"
-#include "transport_internal.h"
 #include "transport_paths.h"
 #include "transport_udp.h"
-#include <assert.h>
 #include <errno.h>
 #include <stdio.h>
-#include <string.h>
-#include <unistd.h>
 
 #define transport_udp_send_batch real_udp_send_batch
 #define transport_udp_send_batch_ecn real_udp_send_batch_ecn
@@ -98,51 +95,14 @@ ssize_t transport_udp_send_batch_ecn(int fd, const struct sockaddr *destination,
   return (ssize_t)sent;
 }
 
-typedef struct {
-  transport_t *transport;
-  transport_conn_t *conn;
-  bool server, authenticated, subscribed;
-  size_t received;
-} endpoint_t;
-
-static void event(void *data, const transport_event_t *e) {
-  endpoint_t *ep = data;
-  ep->conn = e->conn;
-  switch (e->type) {
-  case TRANSPORT_EVENT_CONNECTED:
-    if (!ep->server)
-      assert(transport_send_auth(ep->transport, e->conn,
-                                 (const uint8_t *)"test", 4));
-    break;
-  case TRANSPORT_EVENT_AUTH:
-    assert(transport_respond_auth(ep->transport, e->conn, true));
-    ep->authenticated = true;
-    break;
-  case TRANSPORT_EVENT_AUTH_COMPLETE:
-    assert(e->auth.success);
-    ep->authenticated = true;
-    break;
-  case TRANSPORT_EVENT_SUBSCRIBE:
-    ep->subscribed = true;
-    break;
-  case TRANSPORT_EVENT_OBJECT:
-    assert(e->object.object_id == ep->received && e->object.size == 4096);
-    for (size_t i = 0; i < e->object.size; i++)
-      assert(e->object.data[i] == (uint8_t)(ep->received + i));
-    ep->received++;
-    break;
-  case TRANSPORT_EVENT_DISCONNECTED:
-    assert(!"unexpected disconnect");
-    break;
-  default:
-    break;
-  }
-}
-
-static void tick(endpoint_t *server, endpoint_t *client) {
-  transport_tick(client->transport);
-  transport_tick(server->transport);
-  usleep(1000);
+static void check_ordered_object(fixture_endpoint_t *ep,
+                                 const transport_event_t *e) {
+  if (e->type != TRANSPORT_EVENT_OBJECT)
+    return;
+  size_t idx = ep->objects - 1;
+  assert(e->object.object_id == idx && e->object.size == 4096);
+  for (size_t i = 0; i < e->object.size; i++)
+    assert(e->object.data[i] == (uint8_t)(idx + i));
 }
 
 static void release_startup_flight(void) {
@@ -164,30 +124,27 @@ static void release_startup_flight(void) {
 }
 
 static bool run_startup(bool delay_primary) {
-  endpoint_t server = {.server = true}, client = {0};
-  transport_config_t config = {.bind_hosts = {"127.85.1.1"},
-                               .num_bind_hosts = 1,
-                               .port = (uint16_t)(19873 + delay_primary),
-                               .allow_insecure_peer = true,
-                               .congestion_control = TRANSPORT_CC_CUBIC,
-                               .pacing = TRANSPORT_PACING_ENABLED,
-                               .callback = event,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .user_data = &server};
-  server.transport = transport_create(&config);
-  assert(server.transport);
-  config.bind_hosts[0] = "127.85.1.2";
-  config.bind_hosts[1] = "127.85.2.2";
-  config.num_bind_hosts = 2;
-  config.remote_hosts[0] = "127.85.1.1";
-  config.num_remote_hosts = 1;
-  config.user_data = &client;
-  client.transport = transport_create(&config);
-  assert(client.transport);
-  client.conn = client.transport->client_conn;
-  assert(client.conn);
-  startup_client = client.transport;
+  transport_fixture_t f = {0};
+  f.server.server = true;
+  f.server.on_event = check_ordered_object;
+  f.client.on_event = check_ordered_object;
+  uint16_t port = (uint16_t)(19873 + delay_primary);
+  transport_config_t scfg = transport_test_multipath_config(
+      true, port, "127.85.1.1", NULL, NULL, NULL, fixture_event, &f.server);
+  scfg.ep.congestion_control = QLINQ_CC_CUBIC;
+  scfg.ep.pacing = QLINQ_PACING_ENABLED;
+  f.server.transport = transport_create(&scfg);
+  assert(f.server.transport);
+  transport_config_t ccfg = transport_test_multipath_config(
+      false, port, "127.85.1.2", "127.85.2.2", "127.85.1.1", NULL,
+      fixture_event, &f.client);
+  ccfg.ep.congestion_control = QLINQ_CC_CUBIC;
+  ccfg.ep.pacing = QLINQ_PACING_ENABLED;
+  f.client.transport = transport_create(&ccfg);
+  assert(f.client.transport);
+  f.client.conn = f.client.transport->client_conn;
+  assert(f.client.conn);
+  startup_client = f.client.transport;
   startup_delay = delay_primary;
   startup_released = !delay_primary;
   startup_hold_at = 0;
@@ -199,12 +156,12 @@ static bool run_startup(bool delay_primary) {
   size_t settled = 0;
   for (size_t i = 0; i < 3000; i++) {
     release_startup_flight();
-    tick(&server, &client);
+    fixture_tick(&f);
     quicly_stats_t stats;
-    assert(quicly_get_stats(client.conn->quic, &stats) == 0);
+    assert(quicly_get_stats(f.client.conn->quic, &stats) == 0);
     quicly_path_stats_t secondary;
     size_t path = transport_path_get_stats_by_local(
-        client.conn->quic, &client.transport->sockets[1].local_addr,
+        f.client.conn->quic, &f.client.transport->sockets[1].local_addr,
         &secondary);
     if (path == SIZE_MAX)
       continue;
@@ -213,18 +170,18 @@ static bool run_startup(bool delay_primary) {
       minimum_cwnd = secondary.cwnd;
     losses = secondary.lost;
     validated = secondary.validated && !secondary.probe_only;
-    if (validated && server.authenticated && client.authenticated &&
+    if (validated && f.server.authenticated && f.client.authenticated &&
         ++settled == 250)
       break;
   }
   uint32_t initial_cwnd = quicly_cc_calc_initial_cwnd(
-      client.transport->quic_ctx.egress[0].cc.initcwnd_packets,
-      client.transport->quic_ctx.initial_egress_max_udp_payload_size);
+      f.client.transport->quic_ctx.egress[0].cc.initcwnd_packets,
+      f.client.transport->quic_ctx.initial_egress_max_udp_payload_size);
   bool success = startup_released &&
                  (!delay_primary || startup_held_count != 0) &&
                  startup_held_count == startup_delivered && !opened_early &&
                  startup_early_secondary == 0 && validated &&
-                 server.authenticated && client.authenticated &&
+                 f.server.authenticated && f.client.authenticated &&
                  minimum_cwnd >= initial_cwnd && losses == 0 && settled == 250;
   fprintf(success ? stdout : stderr,
           "startup %s: held=%zu delivered=%zu early_packets=%zu early_path=%d "
@@ -233,12 +190,11 @@ static bool run_startup(bool delay_primary) {
           startup_delivered, startup_early_secondary, opened_early, validated,
           minimum_cwnd, initial_cwnd, (unsigned long long)losses);
   startup_client = NULL;
-  transport_destroy(client.transport);
-  transport_destroy(server.transport);
+  fixture_destroy(&f);
   return success;
 }
 
-static quicly_path_stats_t path_stats(endpoint_t *ep, size_t physical) {
+static quicly_path_stats_t path_stats(fixture_endpoint_t *ep, size_t physical) {
   quicly_path_stats_t stats;
   assert(transport_path_get_stats_by_local(
              ep->conn->quic, &ep->transport->sockets[physical].local_addr,
@@ -246,12 +202,13 @@ static quicly_path_stats_t path_stats(endpoint_t *ep, size_t physical) {
   return stats;
 }
 
-static bool path_is_suspect(endpoint_t *ep, size_t physical) {
+static bool path_is_suspect(fixture_endpoint_t *ep, size_t physical) {
   quicly_path_stats_t stats = path_stats(ep, physical);
   return transport_path_is_suspect(&stats);
 }
 
-static void publish(endpoint_t *ep, moq_track_id_t track, size_t *offered) {
+static void publish(fixture_endpoint_t *ep, moq_track_id_t track,
+                    size_t *offered) {
   for (size_t n = 0; n < 8; n++) {
     uint8_t payload[4096];
     for (size_t i = 0; i < sizeof(payload); i++)
@@ -268,107 +225,81 @@ static void publish(endpoint_t *ep, moq_track_id_t track, size_t *offered) {
 }
 
 static void run(size_t failed_path, bool bidirectional) {
-  endpoint_t server = {.server = true}, client = {0};
-  transport_config_t config = {
-      .bind_hosts = {"127.82.1.1", "127.82.2.1"},
-      .num_bind_hosts = 2,
-      .port = (uint16_t)(19880 + failed_path + 2 * bidirectional),
-      .allow_insecure_peer = true,
-      .callback = event,
-      .cert_file = "t/assets/server.crt",
-      .key_file = "t/assets/server.key",
-      .user_data = &server};
-  server.transport = transport_create(&config);
-  assert(server.transport);
-  config.bind_hosts[0] = "127.82.1.2";
-  config.bind_hosts[1] = "127.82.2.2";
-  config.remote_hosts[0] = "127.82.1.1";
-  config.remote_hosts[1] = "127.82.2.1";
-  config.num_remote_hosts = 2;
-  config.user_data = &client;
-  client.transport = transport_create(&config);
-  assert(client.transport);
+  transport_fixture_t f = {0};
+  fixture_create_multipath(
+      &f, (uint16_t)(19880 + failed_path + 2 * bidirectional), "127.82.1.1",
+      "127.82.2.1", "127.82.1.2", "127.82.2.2");
+  f.server.on_event = check_ordered_object;
+  f.client.on_event = check_ordered_object;
   for (size_t i = 0; i < 2000; i++) {
-    tick(&server, &client);
+    fixture_tick(&f);
     transport_conn_stats_t stats;
-    if (client.authenticated && server.authenticated &&
-        transport_get_conn_stats(client.transport, client.conn, &stats) &&
-        stats.quic_paths_validated >= 2)
+    if (transport_get_conn_stats(f.client.transport, f.client.conn, &stats) &&
+        stats.peer.paths_validated >= 2)
       break;
   }
-  assert(client.authenticated && server.authenticated);
-  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
-                          .flags = MOQ_TRACK_FLAG_RELIABLE,
-                          .name = "failover"};
-  assert(transport_subscribe_conn(server.transport, server.conn, track));
-  for (size_t i = 0; i < 2000 && !client.subscribed; i++)
-    tick(&server, &client);
-  assert(client.subscribed);
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_RELIABLE, "failover");
+  fixture_subscribe(&f, &f.server, track);
   size_t offered = 0;
   for (size_t i = 0; i < 100; i++) {
-    publish(&client, track, &offered);
-    tick(&server, &client);
+    publish(&f.client, track, &offered);
+    fixture_tick(&f);
   }
-  size_t before = server.received;
+  size_t before = f.server.objects;
   assert(before > 0);
   quicly_path_scheduler_t *scheduler =
-      client.transport->quic_ctx.path_scheduler;
-  client.transport->quic_ctx.path_scheduler = &forced_scheduler;
-  /* Exercise both paths before faulting either one, even at loopback rates
-   * where the normal scheduler can satisfy all demand with one path. */
+      f.client.transport->quic_ctx.path_scheduler;
+  f.client.transport->quic_ctx.path_scheduler = &forced_scheduler;
+  /* exercise both paths before faulting either one, even at loopback rates */
   size_t warm_paths[2];
   for (size_t p = 0; p < 2; p++) {
     quicly_path_stats_t stats;
     warm_paths[p] = transport_path_get_stats_by_local(
-        client.conn->quic, &client.transport->sockets[p].local_addr, &stats);
+        f.client.conn->quic, &f.client.transport->sockets[p].local_addr,
+        &stats);
     assert(warm_paths[p] != SIZE_MAX);
   }
-  /* Alternate while warming so outstanding work on either path can progress.
-   * Forcing one path for seconds can make the other suspect before the fault.
-   */
   for (size_t i = 0; i < 4000; i++) {
     forced_path = warm_paths[i % 2];
-    publish(&client, track, &offered);
-    tick(&server, &client);
-    if (path_stats(&client, 0).acked > 10 &&
-        path_stats(&client, 1).acked > 10 && !path_is_suspect(&client, 0) &&
-        !path_is_suspect(&client, 1))
+    publish(&f.client, track, &offered);
+    fixture_tick(&f);
+    if (path_stats(&f.client, 0).acked > 10 &&
+        path_stats(&f.client, 1).acked > 10 && !path_is_suspect(&f.client, 0) &&
+        !path_is_suspect(&f.client, 1))
       break;
   }
   for (size_t p = 0; p < 2; p++) {
-    quicly_path_stats_t warm = path_stats(&client, p);
+    quicly_path_stats_t warm = path_stats(&f.client, p);
     if (warm.acked <= 10 || transport_path_is_suspect(&warm))
       fprintf(stderr,
               "warm p%zu sent=%llu acked=%llu pto=%d cwnd=%u flight=%zu "
               "received=%zu offered=%zu\n",
               p, (unsigned long long)warm.sent, (unsigned long long)warm.acked,
-              warm.pto_count, warm.cwnd, warm.bytes_in_flight, server.received,
+              warm.pto_count, warm.cwnd, warm.bytes_in_flight, f.server.objects,
               offered);
     assert(warm.acked > 10 && !transport_path_is_suspect(&warm));
   }
   dropped_fds[0] =
-      transport_poll_host(client.transport)->sockets[failed_path].fd;
+      transport_poll_host(f.client.transport)->sockets[failed_path].fd;
   dropped_fds[1] =
       bidirectional
-          ? transport_poll_host(server.transport)->sockets[failed_path].fd
+          ? transport_poll_host(f.server.transport)->sockets[failed_path].fd
           : -1;
   dropped_packets = 0;
   quicly_path_stats_t stats;
   forced_path = transport_path_get_stats_by_local(
-      client.conn->quic, &client.transport->sockets[failed_path].local_addr,
+      f.client.conn->quic, &f.client.transport->sockets[failed_path].local_addr,
       &stats);
-  publish(&client, track, &offered);
-  tick(&server, &client);
-  client.transport->quic_ctx.path_scheduler = scheduler;
-  /* wait for repeated PTOs to mark the blackholed path suspect before measuring
-   * post-failover progress so CI RTT jitter cannot starve the delivery window
-   */
+  publish(&f.client, track, &offered);
+  fixture_tick(&f);
+  f.client.transport->quic_ctx.path_scheduler = scheduler;
   bool suspected = false;
   size_t suspect_tick = 0;
   for (size_t i = 0; i < 3000; i++) {
-    publish(&client, track, &offered);
-    tick(&server, &client);
-    if (path_is_suspect(&client, failed_path)) {
+    publish(&f.client, track, &offered);
+    fixture_tick(&f);
+    if (path_is_suspect(&f.client, failed_path)) {
       suspected = true;
       suspect_tick = i;
       break;
@@ -378,31 +309,31 @@ static void run(size_t failed_path, bool bidirectional) {
     fprintf(
         stderr,
         "no suspicion: path=%zu drop=%zu before=%zu received=%zu offered=%zu\n",
-        failed_path, dropped_packets, before, server.received, offered);
+        failed_path, dropped_packets, before, f.server.objects, offered);
     for (size_t p = 0; p < 2; p++) {
-      quicly_path_stats_t s = path_stats(&client, p);
+      quicly_path_stats_t s = path_stats(&f.client, p);
       fprintf(stderr, "p%zu pto=%d sent=%llu acked=%llu flight=%zu cwnd=%u\n",
               p, s.pto_count, (unsigned long long)s.sent,
               (unsigned long long)s.acked, s.bytes_in_flight, s.cwnd);
     }
   }
   assert(dropped_packets > 0 && suspected);
-  size_t received_mid_fault = server.received;
+  size_t received_mid_fault = f.server.objects;
   for (size_t i = 0; i < 1500; i++) {
-    publish(&client, track, &offered);
-    tick(&server, &client);
-    if (i >= 500 && server.received > received_mid_fault + 100)
+    publish(&f.client, track, &offered);
+    fixture_tick(&f);
+    if (i >= 500 && f.server.objects > received_mid_fault + 100)
       break;
   }
-  if (server.received <= received_mid_fault + 100) {
+  if (f.server.objects <= received_mid_fault + 100) {
     fprintf(stderr,
             "outage stalled: path=%zu bidirectional=%d suspect_tick=%zu "
             "mid=%zu end=%zu offered=%zu\n",
             failed_path, bidirectional, suspect_tick, received_mid_fault,
-            server.received, offered);
+            f.server.objects, offered);
     for (size_t p = 0; p < 2; p++) {
-      quicly_path_stats_t cs = path_stats(&client, p);
-      quicly_path_stats_t ss = path_stats(&server, p);
+      quicly_path_stats_t cs = path_stats(&f.client, p);
+      quicly_path_stats_t ss = path_stats(&f.server, p);
       fprintf(stderr,
               "client p%zu pto=%d sent=%llu acked=%llu flight=%zu cwnd=%u\n", p,
               cs.pto_count, (unsigned long long)cs.sent,
@@ -413,26 +344,24 @@ static void run(size_t failed_path, bool bidirectional) {
               (unsigned long long)ss.acked, ss.bytes_in_flight, ss.cwnd);
     }
   }
-  assert(server.received > received_mid_fault + 100);
+  assert(f.server.objects > received_mid_fault + 100);
   dropped_fds[0] = dropped_fds[1] = -1;
   bool recovered = false;
   for (size_t i = 0; i < 5000; i++) {
-    publish(&client, track, &offered);
-    tick(&server, &client);
-    if (!path_is_suspect(&client, failed_path)) {
+    publish(&f.client, track, &offered);
+    fixture_tick(&f);
+    if (!path_is_suspect(&f.client, failed_path)) {
       recovered = true;
       break;
     }
   }
   assert(recovered);
-  for (size_t i = 0; i < 3000 && server.received != offered; i++)
-    tick(&server, &client);
-  assert(server.received == offered);
+  FIXTURE_PUMP_UNTIL(&f, f.server.objects == offered, 3000);
+  assert(f.server.objects == offered);
   printf("path %zu %s: %zu records delivered, %zu packets dropped\n",
          failed_path, bidirectional ? "bidirectional" : "forward", offered,
          dropped_packets);
-  transport_destroy(client.transport);
-  transport_destroy(server.transport);
+  fixture_destroy(&f);
 }
 
 int main(int argc, char **argv) {

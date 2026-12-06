@@ -3,8 +3,23 @@
 
 #include "qlinq_bridge.h"
 
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
+
+typedef struct {
+  struct sigaction prev_int;
+  struct sigaction prev_term;
+#ifdef SIGHUP
+  struct sigaction prev_hup;
+#endif
+} app_signals_t;
+
+void app_signals_install(app_signals_t *saved);
+void app_signals_restore(const app_signals_t *saved);
+bool app_signal_stopping(void);
+bool app_signal_consume_reload(void);
+int64_t app_monotonic_ms(void);
 
 typedef struct {
   qlinq_bridge_config_t bridge;

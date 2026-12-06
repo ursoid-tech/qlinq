@@ -1,58 +1,15 @@
+#include "transport_fixture.h"
 #include "transport_poll_host.h"
 #include <arpa/inet.h>
 #include "cli_parse.h"
-#include "transport_config.h"
-#include "transport_internal.h"
 #include "transport_recovery.h"
 #include "transport_stream.h"
 #include "transport_wire.h"
 
-#include <assert.h>
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-
-typedef struct {
-  transport_t *transport;
-  bool server, authenticated;
-  unsigned objects, lost, disconnected;
-  uint64_t error;
-  char reason[64];
-} endpoint_t;
-
-static void event(void *data, const transport_event_t *ev) {
-  endpoint_t *ep = data;
-  switch (ev->type) {
-  case TRANSPORT_EVENT_CONNECTED:
-    if (!ep->server)
-      assert(transport_send_auth(ep->transport, ev->conn, (const uint8_t *)"x",
-                                 1));
-    break;
-  case TRANSPORT_EVENT_AUTH:
-    assert(transport_respond_auth(ep->transport, ev->conn, true));
-    break;
-  case TRANSPORT_EVENT_AUTH_COMPLETE:
-    assert(ev->auth.success);
-    ep->authenticated = true;
-    break;
-  case TRANSPORT_EVENT_OBJECT:
-    ep->objects++;
-    break;
-  case TRANSPORT_EVENT_OBJECT_LOST:
-    ep->lost++;
-    break;
-  case TRANSPORT_EVENT_DISCONNECTED:
-    ep->disconnected++;
-    ep->error = ev->disconnect.error_code;
-    snprintf(ep->reason, sizeof(ep->reason), "%s", ev->disconnect.reason);
-    break;
-  default:
-    break;
-  }
-}
 
 static void parsers_and_limits(void) {
   uint64_t number = 77;
@@ -141,7 +98,7 @@ static void parsers_and_limits(void) {
   assert(!transport_repair_limiter_take(&limiter, 2, 1499));
   assert(transport_repair_limiter_take(&limiter, 2, 1500));
   assert(transport_repair_limiter_wait_ms(&limiter, 0, 1500) == UINT64_MAX);
-  transport_limits_t requested = {0}, resolved;
+  qlinq_limits_t requested = {0}, resolved;
   char error[128];
   assert(transport_limits_resolve(&requested, &resolved, error, sizeof(error)));
   assert(resolved.max_aggregate_nack_requests_per_second == 16);
@@ -181,10 +138,10 @@ static void telemetry_and_wakeup(transport_t *t, transport_conn_t *conn) {
   receive_telemetry(t, conn, wire, 15000000, 1000000);
   assert(conn->paths[1].latest_owd_fp == latest &&
          conn->paths[1].last_telemetry_s_ns == 20000000);
-  uint64_t invalid = t->stats.malformed_datagrams;
+  uint64_t invalid = t->stats.ep.malformed_datagrams;
   receive_telemetry(t, conn, wire, UINT64_C(1) << 63, 1);
   receive_telemetry(t, conn, wire, 1, UINT64_MAX);
-  assert(t->stats.malformed_datagrams == invalid + 2);
+  assert(t->stats.ep.malformed_datagrams == invalid + 2);
   conn->paths[1].owd_initialized = false;
   receive_telemetry(t, conn, wire, INT64_MAX - 1, 0);
   receive_telemetry(t, conn, wire, INT64_MAX, INT64_MAX);
@@ -211,14 +168,10 @@ static void telemetry_and_wakeup(transport_t *t, transport_conn_t *conn) {
 }
 
 static void receive_fairness(void) {
-  transport_config_t config = {.bind_hosts = {"127.0.0.1", "127.0.0.2"},
-                               .num_bind_hosts = 2,
-                               .port = 19934,
-                               .callback = event,
-                               .allow_insecure_peer = true,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .limits = {.max_packets_per_tick = 2}};
+  transport_config_t config = transport_test_multipath_config(
+      true, 19934, "127.0.0.1", "127.0.0.2", NULL, NULL,
+      transport_test_ignore_event, NULL);
+  config.ep.limits.max_packets_per_service = 2;
   transport_t *t = transport_create(&config);
   assert(t && t->socket_count == 2);
   int sender = socket(AF_INET, SOCK_DGRAM, 0);
@@ -239,26 +192,22 @@ static void receive_fairness(void) {
   transport_destroy(t);
 }
 
-static void tick_all(endpoint_t ep[3]) {
+static void tick_all(fixture_endpoint_t ep[3]) {
   for (size_t i = 0; i < 3; i++)
     transport_tick(ep[i].transport);
   usleep(1000);
 }
 
 static void transport_regressions(void) {
-  endpoint_t ep[3] = {{.server = true}, {0}, {0}};
-  transport_config_t config = {
-      .bind_hosts = {"127.0.0.1"},
-      .num_bind_hosts = 1,
-      .port = 19933,
-      .allow_insecure_peer = true,
-      .callback = event,
-      .cert_file = "t/assets/server.crt",
-      .key_file = "t/assets/server.key",
-      .fec_assembler_timeout_ms = 10000,
-      .initial_rtt_ms = 125,
-      .handshake_timeout_rtt_multiplier = 40,
-      .limits = {.max_aggregate_nack_requests_per_second = 1}};
+  fixture_endpoint_t ep[3] = {{.server = true, .allow_disconnect = true},
+                              {.allow_disconnect = true, .auth_token = "x"},
+                              {.allow_disconnect = true, .auth_token = "x"}};
+  transport_config_t config =
+      transport_test_loopback_config(true, 19933, fixture_event, &ep[0]);
+  config.ep.receive_object_timeout_ms = 10000;
+  config.ep.initial_rtt_ms = 125;
+  config.ep.handshake_timeout_rtt_multiplier = 40;
+  config.ep.limits.max_aggregate_nack_requests_per_second = 1;
   for (size_t i = 0; i < 3; i++) {
     config.user_data = &ep[i];
     ep[i].transport = transport_create(&config);
@@ -266,8 +215,8 @@ static void transport_regressions(void) {
     assert(ep[i].transport->fec_assembler_timeout_ms == 10000);
     assert(ep[i].transport->quic_ctx.egress[0].loss.default_initial_rtt == 125);
     assert(ep[i].transport->quic_ctx.handshake_timeout_rtt_multiplier == 40);
-    config.remote_hosts[0] = "127.0.0.1";
-    config.num_remote_hosts = 1;
+    config.ep.remote_addresses[0] = "127.0.0.1";
+    config.ep.remote_address_count = 1;
   }
   for (size_t n = 0; n < 2000 && (!ep[1].authenticated || !ep[2].authenticated);
        n++)
@@ -333,8 +282,8 @@ static void transport_regressions(void) {
          b->nack_request_limiter.tokens_milli ==
              t->limits.max_repair_requests_per_second * 1000);
   assert(transport_recovery_send_nack(a, 8, 0, 100, NULL, 0, true));
-  assert(t->stats.repair_requests_sent == 1 &&
-         t->stats.repair_requests_coalesced == 1);
+  assert(t->stats.ep.repair_requests_sent == 1 &&
+         t->stats.ep.repair_requests_coalesced == 1);
 
   /* Only one fresh request can be admitted per refill; the second peer gets
    * the next turn even while the first peer still has missing objects. */
@@ -348,7 +297,7 @@ static void transport_regressions(void) {
   for (size_t turn = 0; turn < 2; turn++) {
     t->aggregate_nack_limiter.last_refill_ms = transport_get_time_ms() - 1000;
     transport_tick(t);
-    assert(t->stats.repair_requests_sent == turn + 2);
+    assert(t->stats.ep.repair_requests_sent == turn + 2);
     assert(t->recovery_conn_cursor == (turn + 1) % 2);
     assert(t->aggregate_nack_retry_at_ms > transport_get_time_ms());
     assert(transport_get_first_timeout(t) <= t->aggregate_nack_retry_at_ms);
@@ -368,7 +317,7 @@ static void transport_regressions(void) {
   t->receive_datagram.cb(&t->receive_datagram, a->quic,
                          ptls_iovec_init(packet, sizeof(packet)));
   frame_assembler_t *assembler = NULL;
-  for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+  for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
     if (a->receive->assemblers[i].total_symbols)
       assembler = &a->receive->assemblers[i];
   assert(assembler && t->assembler_memory_bytes > 0);
@@ -400,9 +349,9 @@ static void transport_regressions(void) {
                          .size = TRANSPORT_MAX_RELIABLE_OBJECT_SIZE};
   assert(transport_stream_write_object_frame(blocked->stream, blocked->alias,
                                              &object));
-  uint64_t before = t->stats.stream_egress_frames;
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BACKPRESSURE);
-  assert(t->stats.stream_egress_frames == before);
+  uint64_t before = t->stats.ep.stream_egress_frames;
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
+  assert(t->stats.ep.stream_egress_frames == before);
   track_subscription_t *untouched =
       transport_subscriptions_find(&a->send_subscriptions, &admission);
   assert(untouched->stream &&
@@ -419,7 +368,7 @@ static void transport_regressions(void) {
                                   "application capacity");
   transport_close_conn_with_error(t, b, TRANSPORT_APP_ERROR_PROTOCOL,
                                   "replace");
-  assert(t->stats.resource_limit_errors == 1);
+  assert(t->stats.ep.resource_limit_errors == 1);
   assert(quicly_get_close_reason(b->quic, NULL, NULL, NULL) ==
          TRANSPORT_APP_ERROR_RESOURCE_LIMIT);
   /* Pending recovery requests need no further peer service in this fixture. */

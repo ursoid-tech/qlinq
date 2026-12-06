@@ -81,21 +81,22 @@ static bool stream_can_accept_reserved(quicly_stream_t *stream,
                         sb->vecs.capacity * sizeof(quicly_sendbuf_vec_t);
   if (sb->vecs.size >= frame_limit || stream_bytes > stream_limit ||
       frame_bytes > stream_limit - stream_bytes ||
-      t->stats.stream_egress_bytes > endpoint_limit ||
-      *reserved_bytes > endpoint_limit - t->stats.stream_egress_bytes ||
+      t->stats.ep.stream_egress_bytes > endpoint_limit ||
+      *reserved_bytes > endpoint_limit - t->stats.ep.stream_egress_bytes ||
       frame_bytes >
-          endpoint_limit - t->stats.stream_egress_bytes - *reserved_bytes ||
-      t->stats.stream_egress_vector_capacity > vector_limit ||
-      *reserved_vectors > vector_limit - t->stats.stream_egress_vector_capacity)
+          endpoint_limit - t->stats.ep.stream_egress_bytes - *reserved_bytes ||
+      t->stats.ep.stream_egress_vector_capacity > vector_limit ||
+      *reserved_vectors >
+          vector_limit - t->stats.ep.stream_egress_vector_capacity)
     return false;
   /* Quicly normally doubles the vector array. Near a byte/vector limit, use
    * the remaining capacity instead of stranding up to half the budget. */
   size_t growth = vector_growth(sb);
-  size_t available =
-      vector_limit - t->stats.stream_egress_vector_capacity - *reserved_vectors;
+  size_t available = vector_limit - t->stats.ep.stream_egress_vector_capacity -
+                     *reserved_vectors;
   size_t stream_slots = (stream_limit - stream_bytes - frame_bytes) /
                         sizeof(quicly_sendbuf_vec_t);
-  size_t endpoint_slots = (endpoint_limit - t->stats.stream_egress_bytes -
+  size_t endpoint_slots = (endpoint_limit - t->stats.ep.stream_egress_bytes -
                            *reserved_bytes - frame_bytes) /
                           sizeof(quicly_sendbuf_vec_t);
   if (growth > available)
@@ -136,11 +137,11 @@ static void discard_frame(quicly_sendbuf_vec_t *vec) {
   size_t bytes = sizeof(*frame) + vec->len;
   transport_stream_ctx_t *ctx = frame->ctx;
   assert(ctx->retained_frame_bytes >= bytes &&
-         ctx->owner->stats.stream_egress_bytes >= bytes);
+         ctx->owner->stats.ep.stream_egress_bytes >= bytes);
   ctx->retained_frame_bytes -= bytes;
-  ctx->owner->stats.stream_egress_bytes -= bytes;
-  assert(ctx->owner->stats.stream_egress_frames != 0);
-  ctx->owner->stats.stream_egress_frames--;
+  ctx->owner->stats.ep.stream_egress_bytes -= bytes;
+  assert(ctx->owner->stats.ep.stream_egress_frames != 0);
+  ctx->owner->stats.ep.stream_egress_frames--;
   free(frame);
 }
 
@@ -186,11 +187,11 @@ static void release_vector_capacity(transport_stream_ctx_t *ctx, size_t count) {
   if (!count)
     return;
   assert(ctx->owner &&
-         ctx->owner->stats.stream_egress_vector_capacity >= count);
-  ctx->owner->stats.stream_egress_vector_capacity -= count;
+         ctx->owner->stats.ep.stream_egress_vector_capacity >= count);
+  ctx->owner->stats.ep.stream_egress_vector_capacity -= count;
   size_t bytes = count * sizeof(quicly_sendbuf_vec_t);
-  assert(ctx->owner->stats.stream_egress_bytes >= bytes);
-  ctx->owner->stats.stream_egress_bytes -= bytes;
+  assert(ctx->owner->stats.ep.stream_egress_bytes >= bytes);
+  ctx->owner->stats.ep.stream_egress_bytes -= bytes;
 }
 
 void transport_stream_egress_shift(quicly_stream_t *stream, size_t delta) {
@@ -278,7 +279,7 @@ int transport_stream_ingress_receive(quicly_stream_t *stream, size_t off,
       len > SIZE_MAX - ctx->ingress_prefix - off) {
     transport_t *t = stream_owner(stream);
     if (t)
-      t->stats.resource_limit_errors++;
+      t->stats.ep.resource_limit_errors++;
     quicly_close(stream->conn, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                  "stream receive offset overflow");
     return -1;
@@ -323,8 +324,8 @@ static bool write_failed(quicly_stream_t *stream, bool application_data) {
   if (!application_data) {
     transport_conn_t *conn = *quicly_get_data(stream->conn);
     if (conn && quicly_get_state(stream->conn) < QUICLY_STATE_CLOSING) {
-      conn->transport->stats.stream_control_failures++;
-      conn->transport->stats.resource_limit_errors++;
+      conn->transport->stats.ep.stream_control_failures++;
+      conn->transport->stats.ep.resource_limit_errors++;
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                    "reliable control queue exhausted");
     }
@@ -354,7 +355,7 @@ bool transport_stream_write_parts(quicly_stream_t *stream, uint8_t type,
                                   &reserved_bytes, &planned_growth)) {
     transport_t *t = stream_owner(stream);
     if (t)
-      t->stats.stream_egress_blocked++;
+      t->stats.ep.stream_egress_blocked++;
     return write_failed(stream, application_data);
   }
   transport_stream_ctx_t *ctx = stream->data;
@@ -393,25 +394,27 @@ bool transport_stream_write_parts(quicly_stream_t *stream, uint8_t type,
   int ret = quicly_streambuf_egress_write_vec(stream, &vec);
   transport_stats_t *stats = &ctx->owner->stats;
   size_t growth = sb->vecs.capacity - old_capacity;
-  stats->stream_egress_vector_capacity += growth;
-  stats->stream_egress_bytes += growth * sizeof(quicly_sendbuf_vec_t);
+  stats->ep.stream_egress_vector_capacity += growth;
+  stats->ep.stream_egress_bytes += growth * sizeof(quicly_sendbuf_vec_t);
   bool appended = sb->vecs.size != old_size;
   if (appended) {
     if (!application_data)
       ctx->control_end = sb->bytes_written;
     size_t bytes = sizeof(*retained) + frame_len;
     ctx->retained_frame_bytes += bytes;
-    stats->stream_egress_bytes += bytes;
-    stats->stream_egress_frames++;
+    stats->ep.stream_egress_bytes += bytes;
+    stats->ep.stream_egress_frames++;
   } else {
     free(retained);
   }
-  if (stats->stream_egress_bytes > stats->stream_egress_peak_bytes)
-    stats->stream_egress_peak_bytes = stats->stream_egress_bytes;
-  if (stats->stream_egress_frames > stats->stream_egress_peak_frames)
-    stats->stream_egress_peak_frames = stats->stream_egress_frames;
-  if (stats->stream_egress_vector_capacity > stats->stream_egress_peak_vectors)
-    stats->stream_egress_peak_vectors = stats->stream_egress_vector_capacity;
+  if (stats->ep.stream_egress_bytes > stats->ep.stream_egress_peak_bytes)
+    stats->ep.stream_egress_peak_bytes = stats->ep.stream_egress_bytes;
+  if (stats->ep.stream_egress_frames > stats->ep.stream_egress_peak_frames)
+    stats->ep.stream_egress_peak_frames = stats->ep.stream_egress_frames;
+  if (stats->ep.stream_egress_vector_capacity >
+      stats->ep.stream_egress_peak_vectors)
+    stats->ep.stream_egress_peak_vectors =
+        stats->ep.stream_egress_vector_capacity;
   /* A send-state allocation can fail after Quicly appended the vector. The
    * stream owns it in that case; fail the connection rather than free it twice
    * or let an application retry a frame that could subsequently be sent. */

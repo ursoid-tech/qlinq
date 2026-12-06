@@ -1,6 +1,8 @@
 #include "qlinq_bridge.h"
+#include "qlinq_fixture.h"
 
 #include "transport.h"
+#include "transport_fixture.h"
 #include "transport_internal.h"
 #include "transport_recovery.h"
 #include "transport_stream.h"
@@ -14,52 +16,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-static qlinq_endpoint_config_t make_ep(bool listen, uint16_t port,
-                                       const char *secret) {
-  qlinq_endpoint_config_t ep = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .port = port,
-      .security = {.shared_secret = secret,
-                   .shared_secret_size = secret ? strlen(secret) : 0,
-                   .allow_insecure_peer = true}};
-  if (listen) {
-    ep.security.certificate_file = "t/assets/server.crt";
-    ep.security.private_key_file = "t/assets/server.key";
-  } else {
-    ep.remote_addresses[0] = "127.0.0.1";
-    ep.remote_address_count = 1;
-  }
-  return ep;
-}
-
-static qlinq_endpoint_config_t make_fc_ep(bool listen, uint16_t port,
-                                          const char *secret, const char *group,
-                                          uint16_t group_port) {
-  qlinq_endpoint_config_t ep = make_ep(listen, port, secret);
-  ep.group_delivery.enabled = true;
-  ep.group_delivery.interface_address = "127.0.0.1";
-  if (listen) {
-    ep.group_delivery.group_address = group;
-    ep.group_delivery.port = group_port;
-  }
-  return ep;
-}
-
-static void set_verified_tls(qlinq_endpoint_config_t *ep) {
-  ep->security.certificate_file = "t/assets/verified.crt";
-  ep->security.private_key_file = "t/assets/verified.key";
-  ep->security.trust_store_file = "t/assets/verified.crt";
-  ep->security.verify_peer = true;
-  ep->security.allow_insecure_peer = false;
-}
-
-static qlinq_stream_config_t make_stream(qlinq_content_type_t type,
-                                         qlinq_delivery_t delivery,
-                                         const char *name) {
-  return (qlinq_stream_config_t){
-      .content_type = type, .delivery = delivery, .name = name};
-}
+#define make_ep qlinq_test_endpoint_config
+#define make_fc_ep qlinq_test_fc_endpoint_config
+#define set_verified_tls qlinq_test_set_verified_tls
+#define make_stream qlinq_test_stream_config
+#define make_raw_tp_cfg transport_test_loopback_config
+#define drain_other_events qlinq_test_drain_events
 
 static qlinq_bridge_config_t make_bridge_cfg(qlinq_endpoint_config_t up_ep,
                                              qlinq_stream_config_t up_st,
@@ -80,45 +42,11 @@ make_p2p_bridge_cfg(uint16_t up_port, uint16_t dn_port, const char *secret,
                          make_stream(QLINQ_CONTENT_DATA, dn_deliv, name));
 }
 
-static transport_config_t make_raw_tp_cfg(bool listen, uint16_t port,
-                                          transport_callback_t cb,
-                                          void *user_data) {
-  transport_config_t cfg = {.bind_hosts = {"127.0.0.1"},
-                            .num_bind_hosts = 1,
-                            .port = port,
-                            .allow_insecure_peer = true,
-                            .callback = cb,
-                            .user_data = user_data};
-  if (listen) {
-    cfg.cert_file = "t/assets/server.crt";
-    cfg.key_file = "t/assets/server.key";
-  } else {
-    cfg.remote_hosts[0] = "127.0.0.1";
-    cfg.num_remote_hosts = 1;
-  }
-  return cfg;
-}
-
 static size_t drain_rx_records(qlinq_context_t *ctx, qlinq_stream_t *target,
                                uint8_t *buf, size_t cap, size_t *offset) {
-  size_t count = 0;
-  qlinq_event_t ev;
-  while (qlinq_next_event(ctx, &ev)) {
-    if (ev.type == QLINQ_EVENT_RECORD && ev.stream == target) {
-      assert(*offset + ev.record.size <= cap);
-      memcpy(buf + *offset, ev.record.data, ev.record.size);
-      *offset += ev.record.size;
-      count++;
-    }
-    qlinq_event_release(&ev);
-  }
+  size_t count = qlinq_test_drain_records(ctx, target, buf, cap, offset);
+  assert(count != SIZE_MAX);
   return count;
-}
-
-static void drain_other_events(qlinq_context_t *ctx) {
-  qlinq_event_t ev;
-  while (qlinq_next_event(ctx, &ev))
-    qlinq_event_release(&ev);
 }
 
 static void pump_ctx_bridge(qlinq_context_t *ctx, qlinq_bridge_t *bridge,
@@ -259,8 +187,8 @@ static void open_raw_rx(raw_rx_t *rx, uint16_t port, bool flexicast) {
   memset(rx, 0, sizeof(*rx));
   transport_config_t cfg = make_raw_tp_cfg(false, port, on_raw_rx, rx);
   if (flexicast) {
-    cfg.enable_flexicast = true;
-    cfg.flexicast_interface = "127.0.0.1";
+    cfg.ep.group_delivery.enabled = true;
+    cfg.ep.group_delivery.interface_address = "127.0.0.1";
   }
   rx->tp = transport_create(&cfg);
   assert(rx->tp != NULL);
@@ -401,7 +329,7 @@ static void recv_records_loop(transport_t *t1, transport_t *t2,
 static void publish_raw_obj(transport_t *src, transport_t *other,
                             qlinq_bridge_t *bridge, udp_proxy_t *proxy,
                             const moq_object_t *obj, bool flush) {
-  while (transport_publish_ex(src, obj) == TRANSPORT_PUBLISH_BACKPRESSURE) {
+  while (transport_publish_ex(src, obj) == QLINQ_SEND_WOULD_BLOCK) {
     transport_tick(src);
     if (other)
       transport_tick(other);
@@ -503,6 +431,7 @@ static void test_config_validation(void) {
   assert(qlinq_bridge_open(&bad) == NULL);
 }
 
+#if QUICLY_HAVE_FLEXICAST
 /* test p2p reliable -> flexicast rateless with demand gating and separate PKI
  */
 static void test_p2p_to_flexicast_demand_gate(void) {
@@ -746,7 +675,7 @@ static void test_lossy_track_end_propagation(void) {
   lossy_src_t src_state = {0};
   transport_config_t src_cfg =
       make_raw_tp_cfg(true, 19840, on_lossy_src, &src_state);
-  src_cfg.simulated_loss_rate = 12;
+  src_cfg.ep.simulated_loss_rate = 12;
   src_state.tp = transport_create(&src_cfg);
   assert(src_state.tp != NULL);
 
@@ -798,6 +727,7 @@ static void test_lossy_track_end_propagation(void) {
   qlinq_bridge_close(bridge);
   transport_destroy(src_state.tp);
 }
+#endif
 
 /* test p2p -> p2p and multicast-fanout -> multicast-fanout hops */
 static void test_same_mode_hop(bool multicast, uint16_t base_port) {
@@ -896,7 +826,7 @@ static void test_rateless_demand_baseline_and_unsubscribe(void) {
     memset(pre, (int)(0xa0U + r), sizeof(pre));
     moq_object_t obj = {
         .track_id = track, .object_id = r, .data = pre, .size = sizeof(pre)};
-    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    assert(transport_publish_ex(src_state.tp, &obj) != QLINQ_SEND_FAILED);
     (void)transport_publish_flush(src_state.tp);
     transport_tick(src_state.tp);
     transport_tick(tap_state.tp);
@@ -939,7 +869,7 @@ static void test_rateless_demand_baseline_and_unsubscribe(void) {
                         .object_id = 24 + r,
                         .data = batch1 + r * 128,
                         .size = 128};
-    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    assert(transport_publish_ex(src_state.tp, &obj) != QLINQ_SEND_FAILED);
   }
   assert(transport_finish_track(src_state.tp, track));
 
@@ -1060,7 +990,7 @@ static void test_settled_track_end_across_disconnect(void) {
                         .object_id = r,
                         .data = expected + r * 128,
                         .size = 128};
-    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    assert(transport_publish_ex(src_state.tp, &obj) != QLINQ_SEND_FAILED);
   }
   assert(transport_finish_track(src_state.tp, track));
 
@@ -1294,7 +1224,7 @@ static void test_fifo_overflow_surfaces_loss(void) {
     memset(rec, (int)(r + 1U), sizeof(rec));
     moq_object_t obj = {
         .track_id = track, .object_id = r, .data = rec, .size = sizeof(rec)};
-    assert(transport_publish_ex(src_state.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    assert(transport_publish_ex(src_state.tp, &obj) != QLINQ_SEND_FAILED);
   }
   assert(transport_publish_flush(src_state.tp));
 
@@ -1375,11 +1305,11 @@ static transport_config_t make_verified_raw_client(uint16_t port,
                                                    transport_callback_t cb,
                                                    void *user_data) {
   transport_config_t cfg = make_raw_tp_cfg(false, port, cb, user_data);
-  cfg.ca_file = "t/assets/verified.crt";
-  cfg.cert_file = "t/assets/verified.crt";
-  cfg.key_file = "t/assets/verified.key";
-  cfg.verify_peer = true;
-  cfg.allow_insecure_peer = false;
+  cfg.ep.security.trust_store_file = QLINQ_TEST_VERIFIED_CERT;
+  cfg.ep.security.certificate_file = QLINQ_TEST_VERIFIED_CERT;
+  cfg.ep.security.private_key_file = QLINQ_TEST_VERIFIED_KEY;
+  cfg.ep.security.verify_peer = true;
+  cfg.ep.security.allow_insecure_peer = false;
   return cfg;
 }
 
@@ -1467,7 +1397,7 @@ static void test_rateless_media_keyframe_and_reload(void) {
                         .data = frame,
                         .size = sizeof(frame),
                         .is_keyframe = f == 0};
-    assert(transport_publish_ex(pub.tp, &obj) != TRANSPORT_PUBLISH_ERROR);
+    assert(transport_publish_ex(pub.tp, &obj) != QLINQ_SEND_FAILED);
   }
 
   qlinq_bridge_stats_t bstats = {0};
@@ -1635,8 +1565,7 @@ static void test_one_shot_fencing_and_empty_end(void) {
                             .object_id = 0,
                             .data = first_rec,
                             .size = sizeof(first_rec)};
-  assert(transport_publish_ex(src_state.tp, &first_obj) !=
-         TRANSPORT_PUBLISH_ERROR);
+  assert(transport_publish_ex(src_state.tp, &first_obj) != QLINQ_SEND_FAILED);
   assert(transport_finish_track(src_state.tp, track));
 
   /* inject a rogue post-end object_id=1 and second TRACK_END from publisher */
@@ -1894,7 +1823,8 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
   assert(u_alias2 >= 8);
   transport_stats_t u_stats = {0};
   assert(transport_get_stats(u_rx.tp, &u_stats));
-  assert(u_stats.protocol_errors == 0 && u_stats.repair_requests_sent == 0);
+  assert(u_stats.ep.protocol_errors == 0 &&
+         u_stats.ep.repair_requests_sent == 0);
   assert(transport_unsubscribe(u_rx.tp, utrack));
 
   /* 300 ordinary fixed-rate subscribe/unsubscribe cycles must never exhaust
@@ -1921,7 +1851,7 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
   pump_pair(u_rx.tp, src_state.tp, 10);
   assert(!transport_subscribe(u_rx.tp, idle_rl));
   assert(transport_get_stats(u_rx.tp, &u_stats));
-  assert(u_stats.protocol_errors == 0);
+  assert(u_stats.ep.protocol_errors == 0);
 
   transport_destroy(u_rx.tp);
   transport_destroy(src_state.tp);
@@ -1932,7 +1862,7 @@ static void test_fixedrate_byte_pressure_incoming_bound(void) {
   lossy_src_t src_state = {0};
   transport_config_t src_cfg =
       make_raw_tp_cfg(true, 19898, on_lossy_src, &src_state);
-  src_cfg.limits.max_udp_payload_size = 1500;
+  src_cfg.ep.limits.max_udp_payload_bytes = 1500;
   src_state.tp = transport_create(&src_cfg);
   assert(src_state.tp != NULL);
 
@@ -1954,7 +1884,7 @@ static void test_fixedrate_byte_pressure_incoming_bound(void) {
       make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "loss/feed");
   transport_conn_t *sconn = NULL;
   uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
-  sconn->negotiated_limits.max_fec_object_size = TRANSPORT_MAX_FEC_OBJECT_SIZE;
+  sconn->negotiated_limits.max_fec_record_bytes = TRANSPORT_MAX_FEC_OBJECT_SIZE;
 
   /* send object 0 so startup clears and reorder_next_object_id == 1 */
   uint8_t grp0[6] = {0, 4, 0xaa, 0, 0, 0};
@@ -2144,11 +2074,15 @@ static void test_disconnect_flush_and_backpressure_wait(void) {
 
 int main(void) {
   test_config_validation();
+#if QUICLY_HAVE_FLEXICAST
   test_p2p_to_flexicast_demand_gate();
   test_mesh_chain_and_eager_subscribe();
+#endif
   test_same_mode_hop(false, 19850);
+#if QUICLY_HAVE_FLEXICAST
   test_same_mode_hop(true, 19854);
   test_lossy_track_end_propagation();
+#endif
   test_rateless_demand_baseline_and_unsubscribe();
   test_settled_track_end_across_disconnect();
   test_fixedrate_wholly_lost_progress();

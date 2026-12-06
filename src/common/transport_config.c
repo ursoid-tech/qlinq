@@ -1,4 +1,4 @@
-#include "transport_config.h"
+#include "transport_internal.h"
 #include "transport_stream.h"
 
 #include <stdio.h>
@@ -17,8 +17,45 @@ static bool fail(char *error, size_t capacity, const char *message) {
   return false;
 }
 
-bool transport_limits_resolve(const transport_limits_t *configured,
-                              transport_limits_t *resolved, char *error,
+bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
+                                     bool allow_raw_cuback) {
+  if (!ep || ep->port == 0 || ep->bind_address_count == 0 ||
+      ep->bind_address_count > TRANSPORT_MAX_PATHS ||
+      ep->remote_address_count > TRANSPORT_MAX_PATHS ||
+      ep->path_interface_count > TRANSPORT_MAX_PATHS ||
+      ep->simulated_loss_rate > 100 ||
+      ep->initial_cwnd_packets > TRANSPORT_MAX_INITIAL_CWND_PACKETS ||
+      !qlinq_tls_group_policy_name(ep->security.tls_group_policy) ||
+      (unsigned)ep->congestion_control > QLINQ_CC_BBR ||
+      (!allow_raw_cuback &&
+       (unsigned)ep->congestion_control == TRANSPORT_CC_CUBACK) ||
+      (ep->experimental_cuback && ep->congestion_control != QLINQ_CC_DEFAULT) ||
+      (unsigned)ep->pacing > QLINQ_PACING_ENABLED ||
+      (ep->congestion_control == QLINQ_CC_BBR &&
+       ep->pacing == QLINQ_PACING_DISABLED) ||
+      (ep->repair_mode != QLINQ_REPAIR_AUTO &&
+       ep->repair_mode != QLINQ_REPAIR_INDEXED &&
+       ep->repair_mode != QLINQ_REPAIR_RATELESS))
+    return false;
+  for (size_t i = 0; i < ep->bind_address_count; i++) {
+    if (!ep->bind_addresses[i])
+      return false;
+  }
+  for (size_t i = 0; i < ep->remote_address_count; i++) {
+    if (!ep->remote_addresses[i])
+      return false;
+  }
+  for (size_t i = 0; i < ep->path_interface_count; i++) {
+    if (!ep->path_interface_names[i] ||
+        strlen(ep->path_interface_names[i]) >=
+            sizeof(((transport_t *)0)->path_interface_names[0]))
+      return false;
+  }
+  return true;
+}
+
+bool transport_limits_resolve(const qlinq_limits_t *configured,
+                              qlinq_limits_t *resolved, char *error,
                               size_t error_capacity) {
   if (!configured || !resolved)
     return fail(error, error_capacity, "missing transport limits");
@@ -26,11 +63,11 @@ bool transport_limits_resolve(const transport_limits_t *configured,
   memset(resolved, 0, sizeof(*resolved));
   resolved->max_connections = value_or_default(
       configured->max_connections, TRANSPORT_DEFAULT_MAX_CONNECTIONS);
-  resolved->max_subscriptions_per_connection =
-      value_or_default(configured->max_subscriptions_per_connection,
+  resolved->max_subscriptions_per_peer =
+      value_or_default(configured->max_subscriptions_per_peer,
                        TRANSPORT_DEFAULT_MAX_SUBSCRIPTIONS);
-  resolved->max_assemblers_per_connection =
-      value_or_default(configured->max_assemblers_per_connection,
+  resolved->max_active_receive_objects_per_peer =
+      value_or_default(configured->max_active_receive_objects_per_peer,
                        TRANSPORT_DEFAULT_MAX_ASSEMBLERS);
   resolved->max_repair_requests_per_second =
       value_or_default(configured->max_repair_requests_per_second,
@@ -47,8 +84,8 @@ bool transport_limits_resolve(const transport_limits_t *configured,
   resolved->max_egress_bytes_per_socket =
       value_or_default(configured->max_egress_bytes_per_socket,
                        TRANSPORT_DEFAULT_MAX_EGRESS_BYTES);
-  resolved->max_assembler_memory_bytes =
-      value_or_default(configured->max_assembler_memory_bytes,
+  resolved->max_receive_memory_bytes =
+      value_or_default(configured->max_receive_memory_bytes,
                        TRANSPORT_DEFAULT_ASSEMBLER_MEMORY_BUDGET);
   resolved->max_codec_memory_bytes =
       value_or_default(configured->max_codec_memory_bytes,
@@ -62,24 +99,26 @@ bool transport_limits_resolve(const transport_limits_t *configured,
   resolved->max_recovery_cache_bytes =
       value_or_default(configured->max_recovery_cache_bytes,
                        TRANSPORT_DEFAULT_RECOVERY_CACHE_BYTES);
-  resolved->max_reliable_object_size = value_or_default(
-      configured->max_reliable_object_size, TRANSPORT_MAX_RELIABLE_OBJECT_SIZE);
-  resolved->max_fec_object_size = value_or_default(
-      configured->max_fec_object_size, TRANSPORT_MAX_FEC_OBJECT_SIZE);
-  resolved->max_udp_payload_size =
-      value_or_default(configured->max_udp_payload_size, 1280U);
-  resolved->max_packets_per_tick = value_or_default(
-      configured->max_packets_per_tick, TRANSPORT_DEFAULT_MAX_PACKETS_PER_TICK);
+  resolved->max_reliable_record_bytes =
+      value_or_default(configured->max_reliable_record_bytes,
+                       TRANSPORT_MAX_RELIABLE_OBJECT_SIZE);
+  resolved->max_fec_record_bytes = value_or_default(
+      configured->max_fec_record_bytes, TRANSPORT_MAX_FEC_OBJECT_SIZE);
+  resolved->max_udp_payload_bytes =
+      value_or_default(configured->max_udp_payload_bytes, 1280U);
+  resolved->max_packets_per_service =
+      value_or_default(configured->max_packets_per_service,
+                       TRANSPORT_DEFAULT_MAX_PACKETS_PER_TICK);
 
   if (resolved->max_connections > TRANSPORT_HARD_MAX_CONNECTIONS)
     return fail(error, error_capacity, "max_connections exceeds hard limit");
-  if (resolved->max_subscriptions_per_connection >
-      TRANSPORT_HARD_MAX_SUBSCRIPTIONS)
+  if (resolved->max_subscriptions_per_peer > TRANSPORT_HARD_MAX_SUBSCRIPTIONS)
     return fail(error, error_capacity,
-                "max_subscriptions_per_connection exceeds alias space");
-  if (resolved->max_assemblers_per_connection > TRANSPORT_HARD_MAX_ASSEMBLERS)
+                "max_subscriptions_per_peer exceeds alias space");
+  if (resolved->max_active_receive_objects_per_peer >
+      TRANSPORT_HARD_MAX_ASSEMBLERS)
     return fail(error, error_capacity,
-                "max_assemblers_per_connection exceeds hard limit");
+                "max_active_receive_objects_per_peer exceeds hard limit");
   if (resolved->max_repair_requests_per_second > UINT16_MAX)
     return fail(error, error_capacity,
                 "max_repair_requests_per_second exceeds hard limit");
@@ -97,32 +136,32 @@ bool transport_limits_resolve(const transport_limits_t *configured,
   if (resolved->max_egress_bytes_per_socket < QLINQ_MIN_EGRESS_BYTES)
     return fail(error, error_capacity,
                 "max_egress_bytes_per_socket cannot hold one send batch");
-  if (resolved->max_assembler_memory_bytes < 1024U * 1024U)
+  if (resolved->max_receive_memory_bytes < 1024U * 1024U)
     return fail(error, error_capacity,
-                "max_assembler_memory_bytes must be at least 1 MiB");
+                "max_receive_memory_bytes must be at least 1 MiB");
   if (resolved->max_codec_memory_bytes < 1024U * 1024U)
     return fail(error, error_capacity,
                 "max_codec_memory_bytes must be at least 1 MiB");
-  if (resolved->max_reliable_object_size > TRANSPORT_MAX_RELIABLE_OBJECT_SIZE)
+  if (resolved->max_reliable_record_bytes > TRANSPORT_MAX_RELIABLE_OBJECT_SIZE)
     return fail(error, error_capacity,
                 "max_reliable_object_size exceeds wire implementation");
-  if (resolved->max_fec_object_size > TRANSPORT_MAX_FEC_OBJECT_SIZE)
+  if (resolved->max_fec_record_bytes > TRANSPORT_MAX_FEC_OBJECT_SIZE)
     return fail(error, error_capacity,
                 "max_fec_object_size exceeds wire implementation");
   /* One active track must reach its rolling checkpoint before the cache
    * fills. Grouped records have a two-byte prefix and a 16-bit length. */
   size_t grouped_max =
-      resolved->max_fec_object_size < TRANSPORT_MAX_FEC_RECORD_SIZE + 2U
-          ? resolved->max_fec_object_size
+      resolved->max_fec_record_bytes < TRANSPORT_MAX_FEC_RECORD_SIZE + 2U
+          ? resolved->max_fec_record_bytes
           : TRANSPORT_MAX_FEC_RECORD_SIZE + 2U;
   size_t minimum_cache = TRANSPORT_RECOVERY_WINDOW_OBJECTS * grouped_max;
-  if (minimum_cache < resolved->max_fec_object_size)
-    minimum_cache = resolved->max_fec_object_size;
+  if (minimum_cache < resolved->max_fec_record_bytes)
+    minimum_cache = resolved->max_fec_record_bytes;
   if (resolved->max_recovery_cache_bytes < minimum_cache)
     return fail(error, error_capacity,
                 "recovery cache must hold one recovery window");
   if (resolved->max_stream_egress_bytes <
-      resolved->max_reliable_object_size + 1024U +
+      resolved->max_reliable_record_bytes + 1024U +
           TRANSPORT_STREAM_CONTROL_BYTE_RESERVE)
     return fail(error, error_capacity,
                 "stream budget must hold a maximum object and control reserve");
@@ -133,12 +172,12 @@ bool transport_limits_resolve(const transport_limits_t *configured,
               TRANSPORT_STREAM_ENDPOINT_CONTROL_BYTE_RESERVE)
     return fail(error, error_capacity,
                 "total stream budget must hold a stream and control reserve");
-  if (resolved->max_udp_payload_size < 1200U ||
-      resolved->max_udp_payload_size > 1500U)
+  if (resolved->max_udp_payload_bytes < 1200U ||
+      resolved->max_udp_payload_bytes > 1500U)
     return fail(error, error_capacity,
                 "max_udp_payload_size is outside supported range");
-  if (resolved->max_packets_per_tick > 65536U)
+  if (resolved->max_packets_per_service > 65536U)
     return fail(error, error_capacity,
-                "max_packets_per_tick exceeds hard limit");
+                "max_packets_per_service exceeds hard limit");
   return true;
 }

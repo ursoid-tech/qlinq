@@ -20,4 +20,8 @@ bool cli_parse_u64(const char *text, uint64_t maximum, uint64_t *value);
 bool cli_parse_endpoint(const char *text, char *host, size_t host_capacity,
                         uint16_t *port, bool *has_port);
 
+/* parses canonical IPv4 CIDR (network/prefix with zero host bits, prefix 1..32)
+ */
+bool cli_parse_ipv4_cidr(const char *text, uint32_t *network, uint32_t *mask);
+
 #endif

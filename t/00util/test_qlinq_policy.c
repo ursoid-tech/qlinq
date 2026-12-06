@@ -1,5 +1,6 @@
 /* Inspect effective native configuration through the real public bridge. */
 #include "../../src/common/qlinq.c"
+#include "qlinq_fixture.h"
 #include "transport_internal.h"
 #include "transport_recovery.h"
 #include "quicly/defaults.h"
@@ -47,12 +48,8 @@ static bool filter_interface(void *user_data, qlinq_endpoint_t *endpoint,
 static void test_stream_policy_lifecycle(void) {
   qlinq_context_t *context = qlinq_context_create(NULL);
   assert(context);
-  qlinq_endpoint_config_t config = {.bind_addresses = {"127.0.0.1"},
-                                    .bind_address_count = 1,
-                                    .remote_addresses = {"127.0.0.1"},
-                                    .remote_address_count = 1,
-                                    .port = 19938,
-                                    .security = {.allow_insecure_peer = true}};
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(false, 19938, NULL);
   qlinq_endpoint_t *endpoint = qlinq_connect(context, &config);
   assert(endpoint);
   qlinq_stream_config_t stream_config = {
@@ -155,12 +152,8 @@ int main(void) {
   test_stream_policy_lifecycle();
   qlinq_context_t *context = qlinq_context_create(NULL);
   assert(context);
-  qlinq_endpoint_config_t config = {.bind_addresses = {"127.0.0.1"},
-                                    .bind_address_count = 1,
-                                    .remote_addresses = {"127.0.0.1"},
-                                    .remote_address_count = 1,
-                                    .port = 19938,
-                                    .security = {.allow_insecure_peer = true}};
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(false, 19938, NULL);
   for (unsigned cc = QLINQ_CC_DEFAULT; cc <= QLINQ_CC_CUBIC; cc++) {
     for (unsigned pacing = QLINQ_PACING_DEFAULT; pacing <= QLINQ_PACING_ENABLED;
          pacing++) {
@@ -261,12 +254,12 @@ int main(void) {
   config.max_jumpstart_packets = 0;
 
   /* Internal callers bypass the public bridge and require the same bound. */
-  transport_config_t native_config = {.bind_hosts = {"127.0.0.1"},
-                                      .num_bind_hosts = 1,
-                                      .remote_hosts = {"127.0.0.1"},
-                                      .num_remote_hosts = 1,
-                                      .port = 19939,
-                                      .allow_insecure_peer = true,
+  transport_config_t native_config = {.ep.bind_addresses = {"127.0.0.1"},
+                                      .ep.bind_address_count = 1,
+                                      .ep.remote_addresses = {"127.0.0.1"},
+                                      .ep.remote_address_count = 1,
+                                      .ep.port = 19939,
+                                      .ep.security.allow_insecure_peer = true,
                                       .callback = ignore_transport_event};
   transport_t *native = transport_create(&native_config);
   assert(native);
@@ -274,11 +267,11 @@ int main(void) {
   transport_destroy(native);
   for (size_t i = 0; i < sizeof(invalid_windows) / sizeof(invalid_windows[0]);
        i++) {
-    native_config.initial_cwnd_packets = invalid_windows[i];
+    native_config.ep.initial_cwnd_packets = invalid_windows[i];
     assert(!transport_create(&native_config));
   }
-  native_config.initial_cwnd_packets = 0;
-  native_config.congestion_control = TRANSPORT_CC_BBR;
+  native_config.ep.initial_cwnd_packets = 0;
+  native_config.ep.congestion_control = QLINQ_CC_BBR;
   native = transport_create(&native_config);
   assert(native && native->client_conn);
   quicly_stats_t native_stats;
@@ -286,8 +279,8 @@ int main(void) {
   assert(native_stats.cc.type == &quicly_cc_type_bbr);
   assert(native->quic_ctx.egress[0].pacing == 1);
   transport_destroy(native);
-  native_config.pacing = TRANSPORT_PACING_DISABLED;
-  native_config.default_jumpstart_packets = 256;
+  native_config.ep.pacing = QLINQ_PACING_DISABLED;
+  native_config.ep.default_jumpstart_packets = 256;
   assert(!transport_create(&native_config));
   config.congestion_control = (qlinq_congestion_control_t)-1;
   assert(!qlinq_connect(context, &config));
@@ -333,15 +326,10 @@ int main(void) {
   assert(!qlinq_connect(context, &config));
   assert(qlinq_context_last_status(context) == QLINQ_STATUS_INVALID);
   /* Verify the public peer snapshot carries the actual verified TLS result. */
-  qlinq_endpoint_config_t server_config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .port = 20203,
-      .security = {.certificate_file = "t/assets/verified.crt",
-                   .private_key_file = "t/assets/verified.key",
-                   .trust_store_file = "t/assets/verified.crt",
-                   .verify_peer = true,
-                   .tls_group_policy = QLINQ_TLS_GROUP_PREFER_HYBRID}};
+  qlinq_endpoint_config_t server_config =
+      qlinq_test_endpoint_config(true, 20203, NULL);
+  qlinq_test_set_verified_tls(&server_config);
+  server_config.security.tls_group_policy = QLINQ_TLS_GROUP_PREFER_HYBRID;
   qlinq_endpoint_t *server = qlinq_listen(context, &server_config);
   assert(server);
   qlinq_endpoint_config_t client_config = server_config;
@@ -351,9 +339,7 @@ int main(void) {
   assert(client);
   for (int i = 0; i < 3000; i++) {
     assert(qlinq_service(context, 1) == QLINQ_STATUS_OK);
-    qlinq_event_t event;
-    while (qlinq_next_event(context, &event))
-      qlinq_event_release(&event);
+    qlinq_test_drain_events(context);
     if (server->peers && client->peers && server->peers->ready &&
         client->peers->ready)
       break;
@@ -458,17 +444,7 @@ int main(void) {
   assert(vid_eff.enabled && vid_eff.min_initial_parity_symbols == 2 &&
          vid_eff.max_extra_percent == 100);
 
-  bool sub_joined = false;
-  for (int i = 0; i < 1000 && !sub_joined; i++) {
-    assert(qlinq_service(context, 2) == QLINQ_STATUS_OK);
-    qlinq_event_t ev;
-    while (qlinq_next_event(context, &ev)) {
-      if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED)
-        sub_joined = true;
-      qlinq_event_release(&ev);
-    }
-  }
-  assert(sub_joined);
+  assert(qlinq_test_wait_joined(context, NULL, 1000, 2));
 
   uint8_t frame_buf[2400];
   memset(frame_buf, 0x5a, sizeof(frame_buf));
@@ -500,17 +476,7 @@ int main(void) {
   qlinq_stream_t *fixed_pub = qlinq_publish(server, &fixed_cfg);
   qlinq_stream_t *fixed_sub = qlinq_subscribe(client, &fixed_cfg);
   assert(fixed_pub && fixed_sub);
-  sub_joined = false;
-  for (int i = 0; i < 1000 && !sub_joined; i++) {
-    assert(qlinq_service(context, 2) == QLINQ_STATUS_OK);
-    qlinq_event_t ev;
-    while (qlinq_next_event(context, &ev)) {
-      if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED && ev.stream == fixed_pub)
-        sub_joined = true;
-      qlinq_event_release(&ev);
-    }
-  }
-  assert(sub_joined);
+  assert(qlinq_test_wait_joined(context, fixed_pub, 1000, 2));
 
   qlinq_record_t fixed_rec = {.group_id = 2,
                               .sequence = 10,
@@ -527,22 +493,19 @@ int main(void) {
   assert(transport_subscriptions_find_alias(
              &client->transport->client_conn->receive_subscriptions,
              &fixed_sub->track, &fixed_alias) == 0);
-  uint64_t prev_sent = server->transport->stats.repair_symbols_sent;
-  uint64_t prev_misses = server->transport->stats.repair_cache_misses;
+  uint64_t prev_sent = server->transport->stats.ep.repair_symbols_sent;
+  uint64_t prev_misses = server->transport->stats.ep.repair_cache_misses;
   uint16_t missing_sym = 0;
   assert(transport_recovery_send_nack(client->transport->client_conn,
                                       fixed_alias, 2, 10, &missing_sym, 1,
                                       false));
   for (int i = 0; i < 200; i++) {
-    assert(qlinq_service(context, 2) == QLINQ_STATUS_OK);
-    qlinq_event_t ev;
-    while (qlinq_next_event(context, &ev))
-      qlinq_event_release(&ev);
-    if (server->transport->stats.repair_symbols_sent > prev_sent)
+    assert(qlinq_test_service_drain(context, 2) == QLINQ_STATUS_OK);
+    if (server->transport->stats.ep.repair_symbols_sent > prev_sent)
       break;
   }
-  assert(server->transport->stats.repair_symbols_sent == prev_sent + 1);
-  assert(server->transport->stats.repair_cache_misses == prev_misses);
+  assert(server->transport->stats.ep.repair_symbols_sent == prev_sent + 1);
+  assert(server->transport->stats.ep.repair_cache_misses == prev_misses);
   assert(cached_fixed->remaining_repair_symbols == 0);
 
   /* second repair request exceeds max_extra_percent budget and is rejected */
@@ -551,15 +514,12 @@ int main(void) {
                                       fixed_alias, 2, 10, &missing_sym, 1,
                                       false));
   for (int i = 0; i < 200; i++) {
-    assert(qlinq_service(context, 2) == QLINQ_STATUS_OK);
-    qlinq_event_t ev;
-    while (qlinq_next_event(context, &ev))
-      qlinq_event_release(&ev);
-    if (server->transport->stats.repair_cache_misses > prev_misses)
+    assert(qlinq_test_service_drain(context, 2) == QLINQ_STATUS_OK);
+    if (server->transport->stats.ep.repair_cache_misses > prev_misses)
       break;
   }
-  assert(server->transport->stats.repair_cache_misses == prev_misses + 1);
-  assert(server->transport->stats.repair_symbols_sent == prev_sent + 1);
+  assert(server->transport->stats.ep.repair_cache_misses == prev_misses + 1);
+  assert(server->transport->stats.ep.repair_symbols_sent == prev_sent + 1);
 
   qlinq_context_destroy(context);
   puts("===QLINQ POLICY OK===");

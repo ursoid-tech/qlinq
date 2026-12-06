@@ -1,8 +1,7 @@
 /* default socket host for the explicit transport engine boundary */
 #include "transport_poll_host.h"
 #include "transport_flexicast.h"
-#include "transport_protocol.h"
-extern const transport_flexicast_io_t transport_poll_flexicast_io;
+#include "transport_internal.h"
 #include "portable_sockets.h"
 #include "quicly/sendstate.h"
 #include <assert.h>
@@ -19,7 +18,7 @@ extern const transport_flexicast_io_t transport_poll_flexicast_io;
 static void copy_interface_name(char out[64], const char *name) {
   snprintf(out, 64, "%s", name);
 }
-static void host_log(transport_poll_host_t *host, transport_log_level_t level,
+static void host_log(transport_poll_host_t *host, qlinq_log_level_t level,
                      const char *component, uint32_t conn, size_t path,
                      const char *format, ...) {
   char message[512];
@@ -30,11 +29,11 @@ static void host_log(transport_poll_host_t *host, transport_log_level_t level,
   if (host->transport)
     transport_log(host->transport, level, component, conn, path, "%s", message);
   else if (host->log_callback) {
-    transport_log_event_t event = {.level = level,
-                                   .component = component,
-                                   .connection_id = conn,
-                                   .path_index = path,
-                                   .message = message};
+    qlinq_log_event_t event = {.level = level,
+                               .component = component,
+                               .peer_id = conn,
+                               .path_index = path,
+                               .message = message};
     host->log_callback(host->log_user_data, &event);
   }
 }
@@ -257,7 +256,7 @@ static void configure_socket_buffers(transport_poll_host_t *t, int fd) {
 #else
   if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size)) != 0)
 #endif
-    host_log(t, TRANSPORT_LOG_WARNING, "udp", 0, SIZE_MAX,
+    host_log(t, QLINQ_LOG_WARNING, "udp", 0, SIZE_MAX,
              "unable to enlarge send buffer: %s", strerror(errno));
 #ifdef SO_RCVBUFFORCE
   if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &buf_size, sizeof(buf_size)) !=
@@ -266,7 +265,7 @@ static void configure_socket_buffers(transport_poll_host_t *t, int fd) {
 #else
   if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size)) != 0)
 #endif
-    host_log(t, TRANSPORT_LOG_WARNING, "udp", 0, SIZE_MAX,
+    host_log(t, QLINQ_LOG_WARNING, "udp", 0, SIZE_MAX,
              "unable to enlarge receive buffer: %s", strerror(errno));
   int send_size = 0, receive_size = 0;
   socklen_t size_len = sizeof(send_size);
@@ -283,7 +282,7 @@ static void configure_socket_buffers(transport_poll_host_t *t, int fd) {
     expected_size *= 2;
 #endif
     bool clamped = send_size < expected_size || receive_size < expected_size;
-    host_log(t, clamped ? TRANSPORT_LOG_WARNING : TRANSPORT_LOG_INFO, "udp", 0,
+    host_log(t, clamped ? QLINQ_LOG_WARNING : QLINQ_LOG_INFO, "udp", 0,
              SIZE_MAX,
              "socket buffers requested=%d send=%d receive=%d expected=%d%s",
              buf_size, send_size, receive_size, expected_size,
@@ -417,7 +416,7 @@ static void host_dispose(void *context) {
 transport_drive_host_t
 transport_poll_host_adapter(transport_poll_host_t *host) {
   return (transport_drive_host_t){.context = host,
-                                  .flexicast_io = &transport_poll_flexicast_io,
+                                  .flexicast_io = qlinq_fc_get_poll_io(),
                                   .initial_time_ns = host_now(host),
                                   .open = host_open,
                                   .close = host_close,
@@ -435,9 +434,9 @@ transport_t *transport_create(const transport_config_t *config) {
     return NULL;
   host->ifmon_pipe[0] = host->ifmon_pipe[1] = -1;
   atomic_init(&host->interface_updates, NULL);
-  host->multihome = config->multihome;
-  host->custom_iface_filter = config->interface_callback != NULL ||
-                              config->num_path_interface_names > 0;
+  host->multihome = config->ep.multihome;
+  host->custom_iface_filter =
+      config->interface_callback != NULL || config->ep.path_interface_count > 0;
   host->log_callback = config->log_callback;
   host->log_user_data = config->log_user_data;
   /* capture interface changes during TLS and path construction */
@@ -478,7 +477,7 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
                             size_t count) {
   transport_poll_host_t *host = transport_poll_host(t);
   assert_socket_alignment(t, host);
-  size_t receive_budget = t->limits.max_packets_per_tick;
+  size_t receive_budget = t->limits.max_packets_per_service;
   size_t multicast_budget = (receive_budget + 1U) / 2U;
   for (size_t slot = 0; t->flexicast_enabled && slot < 2 && multicast_budget;
        slot++) {
@@ -489,8 +488,11 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
       uint8_t packet[2048];
       transport_conn_t *source = NULL;
       ptls_iovec_t payload = ptls_iovec_init(NULL, 0);
-      ssize_t received = transport_flexicast_receive_native(
-          t, slot, packet, sizeof(packet), &source, &payload);
+      const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+      ssize_t received =
+          fc ? fc->receive_native(t, slot, packet, sizeof(packet), &source,
+                                  &payload)
+             : -1;
       if (received < 0) {
         if (errno == EINTR)
           continue;

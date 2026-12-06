@@ -105,16 +105,16 @@ static void create_family(driven_fixture_t *f, bool loss, bool driven,
     client.random_bytes = entropy;
   }
   transport_config_t config = {
-      .bind_hosts = {family == AF_INET6 ? "::1" : "127.0.0.1"},
-      .num_bind_hosts = 1,
-      .port = 19928,
+      .ep.bind_addresses = {family == AF_INET6 ? "::1" : "127.0.0.1"},
+      .ep.bind_address_count = 1,
+      .ep.port = 19928,
       .callback = driven_event,
       .user_data = &f->server,
-      .allow_insecure_peer = true,
-      .cert_file = "t/assets/server.crt",
-      .key_file = "t/assets/server.key",
+      .ep.security.allow_insecure_peer = true,
+      .ep.security.certificate_file = "t/assets/server.crt",
+      .ep.security.private_key_file = "t/assets/server.key",
       .drive_host = driven ? &server : NULL,
-      .reconnect_enabled = driven};
+      .ep.reconnect_enabled = driven};
 #ifdef TRANSPORT_ENGINE_ONLY
   assert(driven);
 #define test_create transport_drive_create
@@ -124,10 +124,10 @@ static void create_family(driven_fixture_t *f, bool loss, bool driven,
   f->server.base.transport = test_create(&config);
   assert(f->server.base.transport);
   f->server_host.transport = f->server.base.transport;
-  config.bind_hosts[0] =
+  config.ep.bind_addresses[0] =
       family == AF_INET6 ? (driven ? "::2" : "::1") : "127.0.0.2";
-  config.remote_hosts[0] = family == AF_INET6 ? "::1" : "127.0.0.1";
-  config.num_remote_hosts = 1;
+  config.ep.remote_addresses[0] = family == AF_INET6 ? "::1" : "127.0.0.1";
+  config.ep.remote_address_count = 1;
   config.user_data = &f->client;
   config.drive_host = driven ? &client : NULL;
   f->client.base.transport = test_create(&config);
@@ -187,10 +187,9 @@ static void transfer_ip(bool loss, uint8_t flags, bool driven, bool ipv6) {
     obj.object_id = i;
     for (size_t j = 0; j < sizeof(payload); j++)
       payload[j] = (uint8_t)(j + i);
-    transport_publish_result_t result =
+    qlinq_send_result_t result =
         transport_publish_ex(f->server.base.transport, &obj);
-    assert(result == TRANSPORT_PUBLISH_DELIVERED ||
-           result == TRANSPORT_PUBLISH_BUFFERED);
+    assert(result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED);
   }
   assert(transport_publish_flush(f->server.base.transport));
   if (loss)
@@ -244,7 +243,7 @@ static void deadlines_and_paths(void) {
     payload[i] = (uint8_t)i;
   moq_object_t obj = {
       .track_id = track, .data = payload, .size = sizeof(payload)};
-  assert(transport_publish_ex(t, &obj) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(t, &obj) == QLINQ_SEND_BUFFERED);
   assert(t->pending_group.started_at_ms == f->network.now_ns / 1000000U);
   int64_t now = transport_now_ms(t), deadline = transport_get_first_timeout(t);
   assert(deadline <= now + 3);
@@ -325,7 +324,7 @@ static void simulated_loss_provider(void) {
   moq_object_t object = {.track_id = track, .data = data, .size = sizeof(data)};
   size_t before = entropy_calls;
   assert(transport_publish_ex(f->server.base.transport, &object) ==
-         TRANSPORT_PUBLISH_DELIVERED);
+         QLINQ_SEND_SENT);
   for (unsigned i = 0; i < 100; i++)
     step(f);
   assert(!f->client.records && entropy_calls > before);
@@ -350,7 +349,7 @@ static void lifecycle(void) {
   }
   assert(f->client.closed && f->client.base.authenticated);
   assert(f->client.base.conn && f->client.base.conn->id != old);
-  assert(f->client.base.transport->stats.reconnect_attempts > 0);
+  assert(f->client.base.transport->stats.ep.reconnect_attempts > 0);
   transport_shutdown(f->server.base.transport, "drive shutdown");
   transport_shutdown(f->client.base.transport, "drive shutdown");
   for (unsigned i = 0;
@@ -465,11 +464,11 @@ int main(int argc, char **argv) {
   (void)argv;
   transport_drive_host_t invalid_host = {
       .open = sim_open, .close = sim_close, .send = sim_send};
-  transport_config_t invalid_config = {.bind_hosts = {"127.0.0.1"},
-                                       .num_bind_hosts = 1,
-                                       .port = 19928,
+  transport_config_t invalid_config = {.ep.bind_addresses = {"127.0.0.1"},
+                                       .ep.bind_address_count = 1,
+                                       .ep.port = 19928,
                                        .callback = fixture_event,
-                                       .allow_insecure_peer = true,
+                                       .ep.security.allow_insecure_peer = true,
                                        .drive_host = &invalid_host};
   assert(!test_create(&invalid_config));
   driven_fixture_t *zero = calloc(1, sizeof(*zero));

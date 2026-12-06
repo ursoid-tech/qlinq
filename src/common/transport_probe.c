@@ -1,5 +1,4 @@
 #include "transport_internal.h"
-#include "transport_probe.h"
 
 static int64_t next_probe_at(int64_t now, uint32_t interval) {
   return now > INT64_MAX - interval ? INT64_MAX : now + interval;

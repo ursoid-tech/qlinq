@@ -1,4 +1,4 @@
-#include "qlinq.h"
+#include "qlinq_fixture.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -21,36 +21,21 @@ int main(void) {
   int result = 1;
   CHECK(context, "create context");
 
-  qlinq_endpoint_config_t listener_config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .port = 18992,
-      .idle_timeout_ms = 500,
-      .security = {.shared_secret = secret,
-                   .shared_secret_size = sizeof(secret) - 1U,
-                   .certificate_file = "t/assets/server.crt",
-                   .private_key_file = "t/assets/server.key",
-                   .allow_insecure_peer = true}};
-  qlinq_endpoint_config_t client_config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .remote_addresses = {"127.0.0.1"},
-      .remote_address_count = 1,
-      .port = 18992,
-      .idle_timeout_ms = 500,
-      .reconnect_enabled = true,
-      .reconnect_initial_delay_ms = 10,
-      .reconnect_max_delay_ms = 50,
-      .security = {.shared_secret = secret,
-                   .shared_secret_size = sizeof(secret) - 1U,
-                   .allow_insecure_peer = true}};
+  qlinq_endpoint_config_t listener_config =
+      qlinq_test_endpoint_config(true, 18992, secret);
+  listener_config.idle_timeout_ms = 500;
+  qlinq_endpoint_config_t client_config =
+      qlinq_test_endpoint_config(false, 18992, secret);
+  client_config.idle_timeout_ms = 500;
+  client_config.reconnect_enabled = true;
+  client_config.reconnect_initial_delay_ms = 10;
+  client_config.reconnect_max_delay_ms = 50;
   listener = qlinq_listen(context, &listener_config);
   client = qlinq_connect(context, &client_config);
   CHECK(listener && client, "create initial endpoints");
 
-  qlinq_stream_config_t stream_config = {.content_type = QLINQ_CONTENT_DATA,
-                                         .delivery = QLINQ_DELIVERY_FIXEDRATE,
-                                         .name = "api/reconnect"};
+  qlinq_stream_config_t stream_config = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_FIXEDRATE, "api/reconnect");
   publisher = qlinq_publish(listener, &stream_config);
   subscription = qlinq_subscribe(client, &stream_config);
   CHECK(publisher && subscription, "create initial streams");
@@ -113,8 +98,7 @@ int main(void) {
                            .data = payload,
                            .size = sizeof(payload) - 1U};
   qlinq_send_result_t sent = qlinq_stream_send(replacement_publisher, &record);
-  CHECK(sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED,
-        "publish after reconnect");
+  CHECK(qlinq_test_send_ok(sent), "publish after reconnect");
   bool received = false;
   for (size_t attempt = 0; attempt < 500 && !received; attempt++) {
     CHECK(qlinq_service(context, 10) >= QLINQ_STATUS_OK,

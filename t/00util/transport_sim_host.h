@@ -223,4 +223,8 @@ static inline void sim_advance(sim_network_t *net, uint64_t delta) {
     if (net->nodes[n]->transport)
       assert(transport_drive_tick(net->nodes[n]->transport, net->now_ns));
 }
+static inline void sim_advance_ms(sim_network_t *net, unsigned ms) {
+  for (unsigned i = 0; i < ms; i++)
+    sim_advance(net, 1000000U);
+}
 #endif

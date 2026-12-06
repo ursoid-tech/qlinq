@@ -1,4 +1,4 @@
-/* qlinq-app: direct transport API file and stream bridge. */
+/* qlinq-app: public qlinq API file and stream bridge. */
 
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
@@ -6,19 +6,13 @@
 
 #include "bridge.h"
 #include "cli_parse.h"
-#include "portable_sockets.h"
-#include "qlinq_reorder.h"
-#include "transport.h"
-#include "transport_internal.h"
-#include "transport_tracks.h"
-#include "transport_wire.h"
-#include "quicly/constants.h"
+#include "qlinq.h"
+#include "qlinq_bridge.h"
 #include "xfer.h"
 
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <openssl/crypto.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -28,12 +22,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#define APP_REORDER_OBJECTS 65536U
-#define APP_REORDER_MAX_BYTES (64U * 1024U * 1024U)
 #define APP_PV_INTERVAL_MS 1000U
 
 typedef struct {
-  uint32_t interface_index;
+  char interface_name[64];
   char local_address[64];
   uint64_t bytes_sent;
   uint64_t bytes_received;
@@ -46,6 +38,29 @@ typedef enum {
   NETWORK_BRIDGE
 } network_mode_t;
 
+enum { LEG_UPSTREAM = 0, LEG_DOWNSTREAM = 1 };
+
+typedef struct {
+  network_mode_t net_mode;
+  bool net_mode_set;
+  uint16_t listen_port;
+  const char *peers[QLINQ_MAX_PATHS];
+  size_t num_peers;
+  const char *binds[QLINQ_MAX_PATHS];
+  size_t num_binds;
+  const char *group;
+  const char *group_interface;
+  uint16_t group_port;
+  qlinq_delivery_t delivery;
+  bool mode_set;
+  const char *track_name;
+  const char *cert_file;
+  const char *key_file;
+  const char *ca_file;
+  const char *auth_token;
+  bool allow_insecure;
+} bridge_leg_opts_t;
+
 typedef struct {
   network_mode_t network_mode;
   const char *group;
@@ -53,46 +68,13 @@ typedef struct {
   uint16_t group_port;
 
   /* bridge per-leg options */
-  network_mode_t upstream_net_mode;
-  network_mode_t downstream_net_mode;
-  bool upstream_net_mode_set;
-  bool downstream_net_mode_set;
-  uint16_t upstream_listen_port;
-  uint16_t downstream_listen_port;
-  const char *upstream_peers[QLINQ_MAX_PATHS];
-  size_t num_upstream_peers;
-  const char *downstream_peers[QLINQ_MAX_PATHS];
-  size_t num_downstream_peers;
-  const char *upstream_binds[QLINQ_MAX_PATHS];
-  size_t num_upstream_binds;
-  const char *downstream_binds[QLINQ_MAX_PATHS];
-  size_t num_downstream_binds;
-  const char *upstream_group_interface;
-  const char *downstream_group;
-  const char *downstream_group_interface;
-  uint16_t downstream_group_port;
+  bridge_leg_opts_t legs[2];
   qlinq_delivery_t default_delivery;
-  qlinq_delivery_t upstream_delivery;
-  qlinq_delivery_t downstream_delivery;
-  bool upstream_mode_set;
-  bool downstream_mode_set;
-  const char *upstream_track_name;
-  const char *downstream_track_name;
-  const char *upstream_cert_file;
-  const char *upstream_key_file;
-  const char *upstream_ca_file;
-  const char *upstream_auth_token;
-  bool upstream_allow_insecure;
-  const char *downstream_cert_file;
-  const char *downstream_key_file;
-  const char *downstream_ca_file;
-  const char *downstream_auth_token;
-  bool downstream_allow_insecure;
   bool eager_subscribe;
   bool unordered;
   bool wait_subscribers_set;
 
-  moq_track_id_t track;
+  char track_name[QLINQ_STREAM_NAME_CAPACITY];
   const uint8_t *auth_token;
   size_t auth_token_len;
   const char *node_id;
@@ -112,14 +94,15 @@ typedef struct {
   bool verbose;
   bool help;
   const char *bind_host;
-  const char *bind_hosts[TRANSPORT_MAX_PATHS];
+  const char *bind_hosts[QLINQ_MAX_PATHS];
   size_t num_bind_hosts;
   const char *peer_arg;
-  const char *peer_args[TRANSPORT_MAX_PATHS];
+  const char *peer_args[QLINQ_MAX_PATHS];
   size_t num_peer_args;
   size_t stripes;
   bool multihome;
-  unsigned congestion_control;
+  qlinq_congestion_control_t congestion_control;
+  bool experimental_cuback;
   uint32_t initial_cwnd_packets;
   size_t max_udp_payload_size;
   uint32_t jumpstart_packets;
@@ -139,7 +122,7 @@ typedef struct {
   size_t max_connections;
   size_t max_repair_requests;
   size_t max_aggregate_repairs;
-  transport_repair_mode_t repair_mode;
+  qlinq_repair_mode_t repair_mode;
   size_t send_batch;
   double mbps;
   bool verify_peer;
@@ -148,10 +131,12 @@ typedef struct {
 
 typedef struct {
   const options_t *options;
-  transport_t *transport;
+  qlinq_context_t *context;
+  qlinq_endpoint_t *endpoint;
+  qlinq_stream_t *pub_stream;
+  qlinq_stream_t *sub_stream;
   app_xfer_t *xfer;
-  transport_conn_t *xfer_conn;
-  transport_conn_t *receive_conn;
+  uint32_t xfer_peer_id;
   int64_t transfer_progress_at;
   int64_t transfer_notify_at;
   int64_t transfer_failure_at;
@@ -178,23 +163,8 @@ typedef struct {
   bool input_eof;
   bool track_finished;
   bool failed;
-  qlinq_reorder_t reorder;
-  pv_path_t pv_paths[TRANSPORT_MAX_PATHS];
+  pv_path_t pv_paths[QLINQ_MAX_PATHS];
 } app_t;
-
-static volatile sig_atomic_t running = 1;
-static volatile sig_atomic_t reload_credentials_requested = 0;
-
-static void handle_signal(int sig) {
-#ifdef SIGHUP
-  if (sig == SIGHUP) {
-    reload_credentials_requested = 1;
-    return;
-  }
-#endif
-  (void)sig;
-  running = 0;
-}
 
 static void show_help(FILE *out, const char *program) {
   fprintf(
@@ -283,281 +253,127 @@ static void show_help(FILE *out, const char *program) {
       program);
 }
 
-static bool write_payload(app_t *app, const moq_track_id_t *track,
-                          const uint8_t *data, size_t size) {
-  if (track->type == MOQ_TRACK_DATA &&
-      (track->flags &
-       (MOQ_TRACK_FLAG_FEC_ENABLED | MOQ_TRACK_FLAG_FEC_RATELESS)) != 0) {
-    qlinq_wire_cursor_t cursor = {data, size};
-    while (cursor.remaining != 0) {
-      const uint8_t *record;
-      size_t record_size;
-      if (!qlinq_wire_next_record(&cursor, &record, &record_size) ||
-          record_size == 0) {
-        fprintf(stderr, "qlinq-app: invalid wire record remaining=%zu\n",
-                cursor.remaining);
-        return false;
-      }
-      if (app->xfer) {
-        if (!app_xfer_receive(app->xfer, record, record_size)) {
-          fprintf(stderr, "qlinq-app: invalid transfer record size=%zu\n",
-                  record_size);
-          return false;
-        }
-        app->transfer_progress_at = transport_get_time_ms();
-      } else if (app->output &&
-                 fwrite(record, 1, record_size, app->output) != record_size) {
-        return false;
-      }
-      app->received_records++;
-      app->received_bytes += record_size;
-    }
-  } else {
-    if (app->xfer) {
-      if (!app_xfer_receive(app->xfer, data, size)) {
-        fprintf(stderr,
-                "qlinq-app: app_xfer_receive un-grouped failed size=%zu\n",
-                size);
-        return false;
-      }
-      app->transfer_progress_at = transport_get_time_ms();
-    } else if (app->output && size != 0 &&
-               fwrite(data, 1, size, app->output) != size) {
-      return false;
-    }
-    app->received_records++;
-    app->received_bytes += size;
-  }
-  if (!app->xfer && app->options->receive_limit != 0 &&
-      app->received_records >= app->options->receive_limit) {
-    if (app->output && fflush(app->output) != 0)
-      return false;
-    if (app->received_at == 0)
-      app->received_at = transport_get_time_ms();
-  }
-  return true;
-}
-
 static bool app_wants_receive(const options_t *options) {
   return options &&
          (options->output_path != NULL || options->receive_limit != 0);
 }
 
-static transport_conn_t *active_app_receive_conn(const app_t *app) {
-  if (!app || !app->transport || !app->receive_conn)
-    return NULL;
-  size_t count = transport_connection_count(app->transport);
-  for (size_t i = 0; i < count; i++) {
-    transport_conn_t *conn = transport_connection_at(app->transport, i);
-    if (conn == app->receive_conn && conn->authenticated &&
-        conn->protocol_ready && conn->quic &&
-        quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING)
-      return conn;
-  }
-  return NULL;
-}
-
-static bool app_emit_reordered(void *ctx, uint64_t group_id,
-                               const uint8_t *data, size_t size, bool keyframe,
-                               uint8_t priority) {
-  (void)group_id;
-  (void)keyframe;
-  (void)priority;
-  app_t *app = ctx;
-  return write_payload(app, &app->options->track, data, size);
-}
-
-static bool sync_app_reorder_baseline(app_t *app) {
-  if (!app || app->xfer || !app_wants_receive(app->options))
-    return true;
-  return qlinq_reorder_sync_baseline(
-      &app->reorder, active_app_receive_conn(app), &app->options->track);
-}
-
-static bool write_object(app_t *app, const transport_event_t *event) {
-  bool ordered = event->track_id.type == MOQ_TRACK_DATA &&
-                 (event->track_id.flags & (MOQ_TRACK_FLAG_FEC_ENABLED |
-                                           MOQ_TRACK_FLAG_FEC_RATELESS)) != 0;
-  if (!ordered)
-    return write_payload(app, &event->track_id, event->object.data,
-                         event->object.size);
-  qlinq_reorder_result_t rc = qlinq_reorder_receive(
-      &app->reorder, app->transport, active_app_receive_conn(app),
-      &app->options->track, event);
-  if (rc == QLINQ_REORDER_OK)
-    return true;
-  if (rc == QLINQ_REORDER_LIMIT) {
-    uint64_t distance = event->object.object_id - app->reorder.next_object_id;
-    fprintf(stderr,
-            "qlinq-app: reorder reject obj=%" PRIu64 " next=%" PRIu64
-            " distance=%" PRIu64 " bytes=%zu (max %u)\n",
-            event->object.object_id, app->reorder.next_object_id, distance,
-            app->reorder.bytes, APP_REORDER_MAX_BYTES);
-  }
-  return false;
-}
-
-static void handle_app_object_lost(app_t *app, const transport_event_t *event) {
-  if (app->xfer || !event->loss_terminal || !app_wants_receive(app->options))
-    return;
-  bool ordered = event->track_id.type == MOQ_TRACK_DATA &&
-                 (event->track_id.flags & (MOQ_TRACK_FLAG_FEC_ENABLED |
-                                           MOQ_TRACK_FLAG_FEC_RATELESS)) != 0;
-  if (!ordered)
-    return;
-  if (!qlinq_reorder_object_lost(&app->reorder, app->transport,
-                                 active_app_receive_conn(app),
-                                 &app->options->track, event))
-    app->failed = true;
-}
-
-static void subscribe(app_t *app, transport_conn_t *conn) {
-  if (!transport_subscribe_conn(app->transport, conn, app->options->track)) {
-    fprintf(stderr, "qlinq-app: unable to subscribe to '%s'\n",
-            app->options->track.name);
-    app->failed = true;
-  }
-}
-
-static void on_event(void *user_data, const transport_event_t *event) {
+static bool on_record(void *user_data, const qlinq_event_t *event) {
   app_t *app = user_data;
-  const options_t *options = app->options;
-  switch (event->type) {
-  case TRANSPORT_EVENT_CONNECTED:
-    if (options->pv) {
-      transport_conn_stats_t stats;
-      if (transport_get_conn_stats(app->transport, event->conn, &stats))
-        fprintf(stderr, "qlinq-app: conn=%u cc=%s\n", stats.id,
-                stats.congestion_control);
+  if (!app || !event || event->stream != app->sub_stream)
+    return true;
+  if (app->xfer) {
+    if (app->xfer_peer_id == 0) {
+      app->xfer_peer_id = event->peer_id;
+      app_xfer_link(app->xfer, true);
+    } else if (event->peer_id != app->xfer_peer_id) {
+      return true;
     }
-    if (options->verbose)
-      fprintf(stderr, "qlinq-app: peer connected\n");
-    if (!options->is_server &&
-        !transport_send_auth(app->transport, event->conn, options->auth_token,
-                             options->auth_token_len))
-      app->failed = true;
-    break;
-  case TRANSPORT_EVENT_AUTH: {
-    bool accepted = options->is_server &&
-                    event->auth.token_len == options->auth_token_len &&
-                    CRYPTO_memcmp(event->auth.token, options->auth_token,
-                                  options->auth_token_len) == 0;
-    if (!transport_respond_auth(app->transport, event->conn, accepted))
-      app->failed = true;
-    if (accepted) {
-      if (app->xfer) {
-        app->xfer_conn = event->conn;
-        app_xfer_link(app->xfer, true);
-        subscribe(app, event->conn);
-      } else if (app_wants_receive(options)) {
-        if (!app->receive_conn) {
-          app->receive_conn = event->conn;
-          subscribe(app, event->conn);
-        }
-      } else {
-        subscribe(app, event->conn);
-      }
-    }
-    break;
   }
-  case TRANSPORT_EVENT_AUTH_COMPLETE:
-    if (event->auth.success) {
-      if (app->xfer) {
-        app->xfer_conn = event->conn;
-        app_xfer_link(app->xfer, true);
-        subscribe(app, event->conn);
-      } else if (app_wants_receive(options)) {
-        if (!app->receive_conn) {
-          app->receive_conn = event->conn;
-          subscribe(app, event->conn);
-        }
-      } else {
-        subscribe(app, event->conn);
-      }
-    } else {
+
+  const uint8_t *data = event->record.data;
+  size_t size = event->record.size;
+  if (app->xfer) {
+    if (!app_xfer_receive(app->xfer, data, size)) {
+      fprintf(stderr, "qlinq-app: invalid transfer record size=%zu\n", size);
       app->failed = true;
+      return false;
     }
-    break;
-  case TRANSPORT_EVENT_SUBSCRIBE:
-    if (event->track_id.type == options->track.type &&
-        strcmp(event->track_id.name, options->track.name) == 0)
-      app->subscriptions++;
-    break;
-  case TRANSPORT_EVENT_UNSUBSCRIBE:
-    if (event->track_id.type == options->track.type &&
-        strcmp(event->track_id.name, options->track.name) == 0 &&
-        app->subscriptions != 0)
-      app->subscriptions--;
-    break;
-  case TRANSPORT_EVENT_OBJECT:
-    if (event->track_id.type == options->track.type &&
-        strcmp(event->track_id.name, options->track.name) == 0) {
-      if (app->xfer && event->conn != app->xfer_conn)
-        break;
-      if (!app->xfer && app_wants_receive(options) &&
-          event->conn != app->receive_conn)
-        break;
-      if (!write_object(app, event)) {
+    app->transfer_progress_at = app_monotonic_ms();
+  } else if (app->output && size != 0 &&
+             fwrite(data, 1, size, app->output) != size) {
+    fprintf(stderr, "qlinq-app: malformed object or output error\n");
+    app->failed = true;
+    return false;
+  }
+  app->received_records++;
+  app->received_bytes += size;
+  if (!app->xfer && app->options->receive_limit != 0 &&
+      app->received_records >= app->options->receive_limit) {
+    if (app->output && fflush(app->output) != 0) {
+      fprintf(stderr, "qlinq-app: malformed object or output error\n");
+      app->failed = true;
+      return false;
+    }
+    if (app->received_at == 0)
+      app->received_at = app_monotonic_ms();
+  }
+  return true;
+}
+
+static void handle_app_events(app_t *app) {
+  const options_t *options = app->options;
+  qlinq_event_t event;
+  while (qlinq_next_event(app->context, &event)) {
+    switch (event.type) {
+    case QLINQ_EVENT_PEER_READY: {
+      if (options->pv) {
+        qlinq_peer_info_t info;
+        if (qlinq_endpoint_get_peer(app->endpoint, event.peer_id, &info))
+          fprintf(stderr, "qlinq-app: conn=%u cc=%s\n", info.peer_id,
+                  info.congestion_control);
+      }
+      if (options->verbose)
+        fprintf(stderr, "qlinq-app: peer connected\n");
+      if (app->xfer) {
+        if (app->xfer_peer_id != event.peer_id) {
+          app->xfer_peer_id = event.peer_id;
+          app_xfer_link(app->xfer, true);
+        }
+      }
+      break;
+    }
+    case QLINQ_EVENT_PEER_REJECTED:
+      if (!options->is_server)
+        app->failed = true;
+      break;
+    case QLINQ_EVENT_SUBSCRIBER_JOINED:
+      if (event.stream == app->pub_stream)
+        app->subscriptions++;
+      break;
+    case QLINQ_EVENT_SUBSCRIBER_LEFT:
+      if (event.stream == app->pub_stream && app->subscriptions != 0)
+        app->subscriptions--;
+      break;
+    case QLINQ_EVENT_PEER_DISCONNECTED:
+      if (app->xfer && event.peer_id == app->xfer_peer_id) {
+        app->subscriptions = 0;
+        app->xfer_peer_id = 0;
+        app_xfer_link(app->xfer, false);
+      }
+      if (options->verbose)
+        fprintf(stderr,
+                "qlinq-app: peer disconnected origin=%s class=%s code=%" PRIu64
+                " raw=%" PRId64 " reason=%s\n",
+                event.disconnect.remote ? "remote" : "local",
+                event.disconnect.application_error
+                    ? "application"
+                    : (event.disconnect.quic_error ? "transport" : "internal"),
+                event.disconnect.error_code, event.disconnect.raw_error,
+                event.disconnect.reason && event.disconnect.reason[0]
+                    ? event.disconnect.reason
+                    : "none");
+      break;
+    case QLINQ_EVENT_RECORD_LOST:
+      if (options->verbose)
+        fprintf(stderr, "qlinq-app: object recovery failed\n");
+      break;
+    case QLINQ_EVENT_ERROR:
+      if (event.status == QLINQ_STATUS_INVALID) {
         fprintf(stderr, "qlinq-app: malformed object or output error\n");
         app->failed = true;
       }
+      break;
+    case QLINQ_EVENT_RECORD:
+    case QLINQ_EVENT_KEYFRAME_REQUESTED:
+    case QLINQ_EVENT_STREAM_WRITABLE:
+      break;
     }
-    break;
-  case TRANSPORT_EVENT_DISCONNECTED:
-    if (app->xfer && event->conn == app->xfer_conn) {
-      app->subscriptions = 0;
-      app->xfer_conn = NULL;
-      app_xfer_link(app->xfer, false);
-    } else if (!app->xfer && event->conn == app->receive_conn) {
-      if (!qlinq_reorder_flush(&app->reorder))
-        app->failed = true;
-      app->receive_conn = NULL;
-      size_t count = transport_connection_count(app->transport);
-      for (size_t i = 0; i < count; i++) {
-        transport_conn_t *cand = transport_connection_at(app->transport, i);
-        if (cand && cand != event->conn && cand->authenticated &&
-            cand->protocol_ready && cand->quic &&
-            quicly_get_state(cand->quic) < QUICLY_STATE_CLOSING) {
-          app->receive_conn = cand;
-          subscribe(app, cand);
-          break;
-        }
-      }
-    }
-    if (options->verbose)
-      fprintf(stderr,
-              "qlinq-app: peer disconnected origin=%s class=%s code=%" PRIu64
-              " raw=%" PRId64 " reason=%s\n",
-              event->disconnect.remote ? "remote" : "local",
-              event->disconnect.application_error ? "application"
-              : event->disconnect.quic_error      ? "transport"
-                                                  : "internal",
-              event->disconnect.error_code, event->disconnect.raw_error,
-              event->disconnect.reason && event->disconnect.reason[0]
-                  ? event->disconnect.reason
-                  : "none");
-    break;
-  case TRANSPORT_EVENT_OBJECT_LOST:
-    if (event->track_id.type == options->track.type &&
-        strcmp(event->track_id.name, options->track.name) == 0 && !app->xfer &&
-        app_wants_receive(options) && event->conn == app->receive_conn)
-      handle_app_object_lost(app, event);
-    if (options->verbose)
-      fprintf(stderr, "qlinq-app: object recovery failed\n");
-    break;
-  case TRANSPORT_EVENT_KEYFRAME_REQUEST:
-    break;
-  case TRANSPORT_EVENT_TRACK_END:
-    if (event->track_id.type == options->track.type &&
-        strcmp(event->track_id.name, options->track.name) == 0 && !app->xfer &&
-        app_wants_receive(options) && event->conn == app->receive_conn &&
-        !sync_app_reorder_baseline(app))
-      app->failed = true;
-    break;
+    qlinq_event_release(&event);
   }
 }
 
-static void on_log(void *user_data, const transport_log_event_t *event) {
+static void on_log(void *user_data, const qlinq_log_event_t *event) {
   const app_t *app = user_data;
   if (!event || !event->component || !event->message)
     return;
@@ -565,7 +381,7 @@ static void on_log(void *user_data, const transport_log_event_t *event) {
                       strstr(event->message, "accepted=1") != NULL;
   bool explicit_crypto = strcmp(event->component, "crypto") == 0 &&
                          getenv("QLINQ_CRYPTO_BACKEND") != NULL;
-  if (event->level >= TRANSPORT_LOG_WARNING ||
+  if (event->level >= QLINQ_LOG_WARNING ||
       (app && app->options && app->options->verbose) || accepted_tls ||
       explicit_crypto) {
     fprintf(stderr, "qlinq[%s] %s\n", event->component, event->message);
@@ -617,19 +433,16 @@ static void service_publish(app_t *app, int64_t now) {
       }
     }
 
-    moq_object_t object = {.track_id = app->options->track,
-                           .group_id = 0,
-                           .object_id = app->sent_records,
-                           .data = app->message,
-                           .size = app->pending_size,
-                           .priority = 1};
-    transport_publish_result_t result =
-        transport_publish_ex(app->transport, &object);
-    if (result == TRANSPORT_PUBLISH_BACKPRESSURE)
+    qlinq_record_t record = {.group_id = 0,
+                             .sequence = app->sent_records,
+                             .data = app->message,
+                             .size = app->pending_size,
+                             .priority = 1};
+    qlinq_send_result_t result = qlinq_stream_send(app->pub_stream, &record);
+    if (result == QLINQ_SEND_WOULD_BLOCK)
       break;
-    if (result == TRANSPORT_PUBLISH_INVALID ||
-        result == TRANSPORT_PUBLISH_ERROR ||
-        result == TRANSPORT_PUBLISH_PARTIAL) {
+    if (result == QLINQ_SEND_INVALID || result == QLINQ_SEND_FAILED ||
+        result == QLINQ_SEND_PARTIAL) {
       fprintf(stderr, "qlinq-app: publication failed (%d)\n", result);
       app->failed = true;
       break;
@@ -643,9 +456,8 @@ static void service_publish(app_t *app, int64_t now) {
 static void finish_track(app_t *app, int64_t now) {
   if (!app->input_eof || app->pending_size != 0 || app->track_finished)
     return;
-  if (transport_get_track_profile(app->transport, &app->options->track)
-          .checkpoint_recovery &&
-      !transport_finish_track(app->transport, app->options->track))
+  if (app->pub_stream &&
+      qlinq_stream_finish(app->pub_stream) != QLINQ_STATUS_OK)
     return;
   app->track_finished = true;
   app->finished_at = now;
@@ -656,8 +468,8 @@ static void print_stats(app_t *app, int64_t now, bool force) {
     return;
   if (app->options->stats_ms == 0 && !app->stats_output)
     return;
-  transport_stats_t stats = {0};
-  if (!transport_get_stats(app->transport, &stats))
+  qlinq_endpoint_stats_t stats = {0};
+  if (!qlinq_endpoint_get_stats(app->endpoint, &stats))
     return;
   if (app->stats_output) {
     fprintf(app->stats_output,
@@ -676,11 +488,10 @@ static void print_stats(app_t *app, int64_t now, bool force) {
             stats.repair_requests_throttled +
                 stats.repair_requests_aggregate_throttled,
             stats.recovery_checkpoints_pending,
-            stats.recovery_oldest_checkpoint_age_ms,
-            stats.egress_current_packets, stats.egress_current_bytes,
-            stats.egress_peak_packets, stats.egress_peak_bytes,
-            stats.udp_would_block, stats.publish_backpressure,
-            stats.publish_errors);
+            stats.recovery_oldest_checkpoint_age_ms, stats.queued_packets,
+            stats.queued_bytes, stats.egress_peak_packets,
+            stats.egress_peak_bytes, stats.udp_would_block,
+            stats.publish_backpressure, stats.publish_errors);
     fflush(app->stats_output);
   } else {
     fprintf(stderr,
@@ -714,14 +525,15 @@ static void print_pv(app_t *app, int64_t now, bool force) {
   uint64_t elapsed_seconds =
       now > app->started_at ? (uint64_t)(now - app->started_at) / 1000U : 0;
 
-  for (size_t path = 0; path < TRANSPORT_MAX_PATHS; path++) {
-    transport_path_stats_t stats;
-    if (!transport_get_path_stats(app->transport, path, &stats))
+  for (size_t path = 0; path < QLINQ_MAX_PATHS; path++) {
+    qlinq_path_info_t stats;
+    if (!qlinq_endpoint_get_path(app->endpoint, path, &stats))
       break;
     pv_path_t *previous = &app->pv_paths[path];
-    bool same_path = previous->initialized &&
-                     previous->interface_index == stats.interface_index &&
-                     strcmp(previous->local_address, stats.local_address) == 0;
+    bool same_path =
+        previous->initialized &&
+        strcmp(previous->interface_name, stats.interface_name) == 0 &&
+        strcmp(previous->local_address, stats.local_address) == 0;
     uint64_t sent_delta = same_path && stats.bytes_sent >= previous->bytes_sent
                               ? stats.bytes_sent - previous->bytes_sent
                               : stats.bytes_sent;
@@ -755,27 +567,29 @@ static void print_pv(app_t *app, int64_t now, bool force) {
             label, sent_total, elapsed_seconds / 3600U,
             (elapsed_seconds / 60U) % 60U, elapsed_seconds % 60U,
             sent_per_second, received_total, received_per_second, path,
-            (unsigned)stats.lifecycle, stats.rtt, stats.cwnd,
-            stats.bytes_in_flight, stats.bytes_sent, stats.bytes_received,
-            stats.sent, stats.acked, stats.lost);
+            (unsigned)stats.state, stats.smoothed_rtt_ms,
+            stats.congestion_window_bytes, stats.bytes_in_flight,
+            stats.bytes_sent, stats.bytes_received, stats.packets_sent,
+            stats.packets_acked, stats.packets_lost);
 
-    previous->interface_index = stats.interface_index;
+    memcpy(previous->interface_name, stats.interface_name,
+           sizeof(previous->interface_name));
     memcpy(previous->local_address, stats.local_address,
            sizeof(previous->local_address));
     previous->bytes_sent = stats.bytes_sent;
     previous->bytes_received = stats.bytes_received;
     previous->initialized = true;
   }
-  transport_conn_stats_t conn_stats;
-  if (app->xfer_conn &&
-      transport_get_conn_stats(app->transport, app->xfer_conn, &conn_stats)) {
+  qlinq_peer_info_t conn_stats;
+  if (app->xfer_peer_id != 0 &&
+      qlinq_endpoint_get_peer(app->endpoint, app->xfer_peer_id, &conn_stats)) {
     fprintf(stderr,
             "qlinq-app: pv conn=%u cc=%s jumpstart_applicable=%" PRIu64
             " primary_jumpstart_cwnd=%u quic_packets_sent=%" PRIu64
             " quic_packets_lost=%" PRIu64
             " quic_packets_lost_time_threshold=%" PRIu64
             " quic_packets_late_acked=%" PRIu64 "\n",
-            conn_stats.id, conn_stats.congestion_control,
+            conn_stats.peer_id, conn_stats.congestion_control,
             conn_stats.jumpstart_applicable, conn_stats.primary_jumpstart_cwnd,
             conn_stats.quic_packets_sent, conn_stats.quic_packets_lost,
             conn_stats.quic_packets_lost_time_threshold,
@@ -796,8 +610,8 @@ static void print_pv(app_t *app, int64_t now, bool force) {
   if (app->xfer) {
     app_xfer_status_t status;
     app_xfer_status(app->xfer, &status);
-    transport_stats_t aggregate_stats = {0};
-    (void)transport_get_stats(app->transport, &aggregate_stats);
+    qlinq_endpoint_stats_t aggregate_stats = {0};
+    (void)qlinq_endpoint_get_stats(app->endpoint, &aggregate_stats);
     fprintf(stderr,
             "qlinq-app: pv file source_prepare_ms=%" PRIu64
             " commit_ms=%" PRIu64 " credit_wait_ms=%" PRIu64
@@ -810,10 +624,6 @@ static void print_pv(app_t *app, int64_t now, bool force) {
   }
   app->pv_last_at = now;
   app->next_pv_at = now + app->options->pv_ms;
-}
-
-static void cleanup_reorder(app_t *app) {
-  qlinq_reorder_destroy(&app->reorder);
 }
 
 static bool parse_net_mode_leg(const char *value, network_mode_t *out) {
@@ -849,141 +659,150 @@ static bool parse_peer_list(const char *const *peers, size_t count,
   return true;
 }
 
-static bool validate_bridge_options(options_t *options) {
-  if (options->congestion_control == TRANSPORT_CC_CUBACK ||
+static bool parse_bridge_leg_opt(bridge_leg_opts_t *leg, const char *suffix,
+                                 const char *value, bool is_downstream) {
+  uint64_t parsed;
+  if (strcmp(suffix, "network-mode") == 0) {
+    if (!parse_net_mode_leg(value, &leg->net_mode))
+      return false;
+    leg->net_mode_set = true;
+  } else if (strcmp(suffix, "listen") == 0) {
+    if (!cli_parse_u64(value, UINT16_MAX, &parsed) || parsed == 0)
+      return false;
+    leg->listen_port = (uint16_t)parsed;
+  } else if (strcmp(suffix, "peer") == 0) {
+    if (leg->num_peers >= QLINQ_MAX_PATHS)
+      return false;
+    leg->peers[leg->num_peers++] = value;
+  } else if (strcmp(suffix, "bind") == 0) {
+    if (leg->num_binds >= QLINQ_MAX_PATHS)
+      return false;
+    leg->binds[leg->num_binds++] = value;
+  } else if (strcmp(suffix, "group-interface") == 0) {
+    leg->group_interface = value;
+  } else if (is_downstream && strcmp(suffix, "group") == 0) {
+    leg->group = value;
+  } else if (is_downstream && strcmp(suffix, "group-port") == 0) {
+    if (!cli_parse_u64(value, UINT16_MAX, &parsed) || parsed == 0)
+      return false;
+    leg->group_port = (uint16_t)parsed;
+  } else if (strcmp(suffix, "mode") == 0) {
+    if (!cli_parse_delivery(value, &leg->delivery))
+      return false;
+    leg->mode_set = true;
+  } else if (strcmp(suffix, "track") == 0) {
+    if (!value[0] || strlen(value) >= QLINQ_STREAM_NAME_CAPACITY)
+      return false;
+    leg->track_name = value;
+  } else if (strcmp(suffix, "cert") == 0) {
+    leg->cert_file = value;
+  } else if (strcmp(suffix, "key") == 0) {
+    leg->key_file = value;
+  } else if (strcmp(suffix, "ca") == 0) {
+    leg->ca_file = value;
+  } else if (strcmp(suffix, "auth-token") == 0) {
+    leg->auth_token = value;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+/* returns 1 if valid, 0 if invalid (print usage), -1 if error already printed
+ */
+static int validate_bridge_options(options_t *options) {
+  if (options->experimental_cuback ||
       (options->eager_subscribe && options->wait_subscribers_set) ||
       (options->count_limit != 0 && options->receive_limit != 0 &&
        options->count_limit != options->receive_limit))
-    return false;
+    return 0;
 
-  if ((options->upstream_listen_port != 0) ==
-          (options->num_upstream_peers != 0) ||
-      (options->downstream_listen_port != 0) ==
-          (options->num_downstream_peers != 0))
-    return false;
-
+  bridge_leg_opts_t *up = &options->legs[LEG_UPSTREAM];
+  bridge_leg_opts_t *down = &options->legs[LEG_DOWNSTREAM];
   char peer_hosts[QLINQ_MAX_PATHS][256];
-  if (options->num_upstream_peers != 0 &&
-      !parse_peer_list(options->upstream_peers, options->num_upstream_peers,
-                       peer_hosts, NULL))
-    return false;
-  if (options->num_downstream_peers != 0 &&
-      !parse_peer_list(options->downstream_peers, options->num_downstream_peers,
-                       peer_hosts, NULL))
-    return false;
 
-  const char *d_group =
-      options->downstream_group ? options->downstream_group : options->group;
-  uint16_t d_port = options->downstream_group_port
-                        ? options->downstream_group_port
-                        : options->group_port;
-  const char *d_if = options->downstream_group_interface
-                         ? options->downstream_group_interface
-                         : options->group_interface;
-
-  if (!options->downstream_net_mode_set) {
-    options->downstream_net_mode =
-        (d_group || d_port != 0 || d_if) ? NETWORK_MULTICAST : NETWORK_P2P;
+  for (int i = 0; i < 2; i++) {
+    bridge_leg_opts_t *leg = &options->legs[i];
+    if ((leg->listen_port != 0) == (leg->num_peers != 0))
+      return 0;
+    if (leg->num_peers != 0 &&
+        !parse_peer_list(leg->peers, leg->num_peers, peer_hosts, NULL))
+      return 0;
   }
 
-  if (options->upstream_net_mode == NETWORK_P2P) {
-    if (options->upstream_group_interface != NULL)
-      return false;
-  } else {
-    if (options->upstream_listen_port != 0)
-      return false;
+  down->group = down->group ? down->group : options->group;
+  down->group_port = down->group_port ? down->group_port : options->group_port;
+  down->group_interface =
+      down->group_interface ? down->group_interface : options->group_interface;
+  if (!down->net_mode_set)
+    down->net_mode =
+        (down->group || down->group_port != 0 || down->group_interface)
+            ? NETWORK_MULTICAST
+            : NETWORK_P2P;
+
+  if (up->net_mode == NETWORK_P2P ? (up->group_interface != NULL)
+                                  : (up->listen_port != 0))
+    return 0;
+  if (down->net_mode == NETWORK_P2P
+          ? (down->group || down->group_port != 0 || down->group_interface)
+          : (down->listen_port == 0 || !down->group || down->group_port == 0 ||
+             !down->group_interface))
+    return 0;
+
+  for (int i = 0; i < 2; i++) {
+    bridge_leg_opts_t *leg = &options->legs[i];
+    if (!leg->mode_set)
+      leg->delivery = options->default_delivery;
+    if (leg->net_mode == NETWORK_MULTICAST &&
+        leg->delivery == QLINQ_DELIVERY_RELIABLE)
+      return 0;
   }
-
-  if (options->downstream_net_mode == NETWORK_P2P) {
-    if (d_group || d_port != 0 || d_if)
-      return false;
-  } else {
-    if (options->downstream_listen_port == 0 || !d_group || d_port == 0 ||
-        !d_if)
-      return false;
-  }
-  options->downstream_group = d_group;
-  options->downstream_group_port = d_port;
-  options->downstream_group_interface = d_if;
-
-  qlinq_delivery_t up_del = options->upstream_mode_set
-                                ? options->upstream_delivery
-                                : options->default_delivery;
-  qlinq_delivery_t down_del = options->downstream_mode_set
-                                  ? options->downstream_delivery
-                                  : options->default_delivery;
-  if ((options->upstream_net_mode == NETWORK_MULTICAST &&
-       up_del == QLINQ_DELIVERY_RELIABLE) ||
-      (options->downstream_net_mode == NETWORK_MULTICAST &&
-       down_del == QLINQ_DELIVERY_RELIABLE))
-    return false;
-
-  options->upstream_delivery = up_del;
-  options->downstream_delivery = down_del;
 
   uint64_t limit =
       options->count_limit != 0 ? options->count_limit : options->receive_limit;
-  if (options->one_shot && limit == 0 && up_del != QLINQ_DELIVERY_RATELESS)
-    return false;
+  if (options->one_shot && limit == 0 &&
+      up->delivery != QLINQ_DELIVERY_RATELESS)
+    return 0;
 
-  if ((options->cert_file == NULL) != (options->key_file == NULL) ||
-      (options->upstream_cert_file == NULL) !=
-          (options->upstream_key_file == NULL) ||
-      (options->downstream_cert_file == NULL) !=
-          (options->downstream_key_file == NULL)) {
+  bool bad_tls = (options->cert_file == NULL) != (options->key_file == NULL);
+  for (int i = 0; i < 2 && !bad_tls; i++) {
+    const bridge_leg_opts_t *leg = &options->legs[i];
+    const char *cert = leg->cert_file ? leg->cert_file : options->cert_file;
+    bool insecure = options->allow_insecure || leg->allow_insecure;
+    if ((leg->cert_file == NULL) != (leg->key_file == NULL) ||
+        ((leg->listen_port != 0 || !insecure) && !cert))
+      bad_tls = true;
+  }
+  if (bad_tls) {
     fprintf(stderr,
             "qlinq-app: a TLS identity is required; use both --cert and "
             "--key (insecure clients may omit both)\n");
-    return false;
+    return -1;
   }
 
-  const char *up_cert = options->upstream_cert_file
-                            ? options->upstream_cert_file
-                            : options->cert_file;
-  const char *down_cert = options->downstream_cert_file
-                              ? options->downstream_cert_file
-                              : options->cert_file;
-  bool up_insecure =
-      options->allow_insecure || options->upstream_allow_insecure;
-  bool down_insecure =
-      options->allow_insecure || options->downstream_allow_insecure;
-  if (((options->upstream_listen_port != 0 || !up_insecure) && !up_cert) ||
-      ((options->downstream_listen_port != 0 || !down_insecure) &&
-       !down_cert)) {
-    fprintf(stderr,
-            "qlinq-app: a TLS identity is required; use both --cert and "
-            "--key (insecure clients may omit both)\n");
-    return false;
+  for (int i = 0; i < 2; i++) {
+    const char *auth = options->legs[i].auth_token
+                           ? options->legs[i].auth_token
+                           : (const char *)options->auth_token;
+    if (!auth || !auth[0] || strlen(auth) > UINT16_MAX)
+      return 0;
   }
-
-  const char *up_auth = options->upstream_auth_token
-                            ? options->upstream_auth_token
-                            : (const char *)options->auth_token;
-  const char *down_auth = options->downstream_auth_token
-                              ? options->downstream_auth_token
-                              : (const char *)options->auth_token;
-  if (!up_auth || !up_auth[0] || strlen(up_auth) > UINT16_MAX || !down_auth ||
-      !down_auth[0] || strlen(down_auth) > UINT16_MAX)
-    return false;
-
-  return true;
+  return 1;
 }
 
 static bool parse_options(int argc, char **argv, options_t *options) {
   *options = (options_t){.default_delivery = QLINQ_DELIVERY_RATELESS,
-                         .track = {.type = MOQ_TRACK_DATA,
-                                   .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                                   .name = "qlinq-app/data"},
+                         .track_name = "qlinq-app/data",
                          .drain_ms = 1000,
                          .pv_ms = APP_PV_INTERVAL_MS,
                          .transfer_timeout_ms = 60000,
                          .node_id = "qlinq-app",
                          .message_size = 1200,
                          .send_batch = 32,
-                         .congestion_control = TRANSPORT_CC_CUBIC,
+                         .congestion_control = QLINQ_CC_CUBIC,
                          .initial_cwnd_packets = 4096,
                          .mbps = 0.0,
-                         .repair_mode = TRANSPORT_REPAIR_MODE_AUTO,
+                         .repair_mode = QLINQ_REPAIR_AUTO,
                          .verify_peer = true};
   uint64_t parsed;
   bool mode_set = false, raw_options = false, transfer_timeout_set = false;
@@ -1001,12 +820,12 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       continue;
     }
     if (strcmp(arg, "--upstream-insecure-no-verify") == 0) {
-      options->upstream_allow_insecure = true;
+      options->legs[LEG_UPSTREAM].allow_insecure = true;
       bridge_only = true;
       continue;
     }
     if (strcmp(arg, "--downstream-insecure-no-verify") == 0) {
-      options->downstream_allow_insecure = true;
+      options->legs[LEG_DOWNSTREAM].allow_insecure = true;
       bridge_only = true;
       continue;
     }
@@ -1080,80 +899,14 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       if (!cli_parse_u64(value, UINT16_MAX, &parsed) || parsed == 0)
         goto invalid;
       options->group_port = (uint16_t)parsed;
-    } else if (strcmp(arg, "--upstream-network-mode") == 0) {
-      if (!parse_net_mode_leg(value, &options->upstream_net_mode))
+    } else if (strncmp(arg, "--upstream-", 11) == 0) {
+      if (!parse_bridge_leg_opt(&options->legs[LEG_UPSTREAM], arg + 11, value,
+                                false))
         goto invalid;
-      options->upstream_net_mode_set = true;
-    } else if (strcmp(arg, "--downstream-network-mode") == 0) {
-      if (!parse_net_mode_leg(value, &options->downstream_net_mode))
+    } else if (strncmp(arg, "--downstream-", 13) == 0) {
+      if (!parse_bridge_leg_opt(&options->legs[LEG_DOWNSTREAM], arg + 13, value,
+                                true))
         goto invalid;
-      options->downstream_net_mode_set = true;
-    } else if (strcmp(arg, "--upstream-listen") == 0) {
-      if (!cli_parse_u64(value, UINT16_MAX, &parsed) || parsed == 0)
-        goto invalid;
-      options->upstream_listen_port = (uint16_t)parsed;
-    } else if (strcmp(arg, "--downstream-listen") == 0) {
-      if (!cli_parse_u64(value, UINT16_MAX, &parsed) || parsed == 0)
-        goto invalid;
-      options->downstream_listen_port = (uint16_t)parsed;
-    } else if (strcmp(arg, "--upstream-peer") == 0) {
-      if (options->num_upstream_peers >= QLINQ_MAX_PATHS)
-        goto invalid;
-      options->upstream_peers[options->num_upstream_peers++] = value;
-    } else if (strcmp(arg, "--downstream-peer") == 0) {
-      if (options->num_downstream_peers >= QLINQ_MAX_PATHS)
-        goto invalid;
-      options->downstream_peers[options->num_downstream_peers++] = value;
-    } else if (strcmp(arg, "--upstream-bind") == 0) {
-      if (options->num_upstream_binds >= QLINQ_MAX_PATHS)
-        goto invalid;
-      options->upstream_binds[options->num_upstream_binds++] = value;
-    } else if (strcmp(arg, "--downstream-bind") == 0) {
-      if (options->num_downstream_binds >= QLINQ_MAX_PATHS)
-        goto invalid;
-      options->downstream_binds[options->num_downstream_binds++] = value;
-    } else if (strcmp(arg, "--upstream-group-interface") == 0) {
-      options->upstream_group_interface = value;
-    } else if (strcmp(arg, "--downstream-group") == 0) {
-      options->downstream_group = value;
-    } else if (strcmp(arg, "--downstream-group-interface") == 0) {
-      options->downstream_group_interface = value;
-    } else if (strcmp(arg, "--downstream-group-port") == 0) {
-      if (!cli_parse_u64(value, UINT16_MAX, &parsed) || parsed == 0)
-        goto invalid;
-      options->downstream_group_port = (uint16_t)parsed;
-    } else if (strcmp(arg, "--upstream-mode") == 0) {
-      if (!cli_parse_delivery(value, &options->upstream_delivery))
-        goto invalid;
-      options->upstream_mode_set = true;
-    } else if (strcmp(arg, "--downstream-mode") == 0) {
-      if (!cli_parse_delivery(value, &options->downstream_delivery))
-        goto invalid;
-      options->downstream_mode_set = true;
-    } else if (strcmp(arg, "--upstream-track") == 0) {
-      if (!value[0] || strlen(value) >= QLINQ_STREAM_NAME_CAPACITY)
-        goto invalid;
-      options->upstream_track_name = value;
-    } else if (strcmp(arg, "--downstream-track") == 0) {
-      if (!value[0] || strlen(value) >= QLINQ_STREAM_NAME_CAPACITY)
-        goto invalid;
-      options->downstream_track_name = value;
-    } else if (strcmp(arg, "--upstream-cert") == 0) {
-      options->upstream_cert_file = value;
-    } else if (strcmp(arg, "--upstream-key") == 0) {
-      options->upstream_key_file = value;
-    } else if (strcmp(arg, "--upstream-ca") == 0) {
-      options->upstream_ca_file = value;
-    } else if (strcmp(arg, "--upstream-auth-token") == 0) {
-      options->upstream_auth_token = value;
-    } else if (strcmp(arg, "--downstream-cert") == 0) {
-      options->downstream_cert_file = value;
-    } else if (strcmp(arg, "--downstream-key") == 0) {
-      options->downstream_key_file = value;
-    } else if (strcmp(arg, "--downstream-ca") == 0) {
-      options->downstream_ca_file = value;
-    } else if (strcmp(arg, "--downstream-auth-token") == 0) {
-      options->downstream_auth_token = value;
     } else if (strcmp(arg, "--transfer-timeout-ms") == 0) {
       if (!cli_parse_u64(value, UINT32_MAX, &parsed) || parsed == 0)
         goto invalid;
@@ -1164,28 +917,30 @@ static bool parse_options(int argc, char **argv, options_t *options) {
         goto invalid;
       options->listen_port = (uint16_t)parsed;
     } else if (strcmp(arg, "--peer") == 0) {
-      if (options->num_peer_args < TRANSPORT_MAX_PATHS) {
+      if (options->num_peer_args < QLINQ_MAX_PATHS) {
         options->peer_args[options->num_peer_args++] = value;
       }
       options->peer_arg = options->peer_args[0];
     } else if (strcmp(arg, "--bind") == 0) {
-      if (options->num_bind_hosts < TRANSPORT_MAX_PATHS) {
+      if (options->num_bind_hosts < QLINQ_MAX_PATHS) {
         options->bind_hosts[options->num_bind_hosts++] = value;
       }
       options->bind_host = options->bind_hosts[0];
     } else if (strcmp(arg, "--stripes") == 0) {
-      if (!cli_parse_u64(value, TRANSPORT_MAX_PATHS, &parsed) || parsed == 0)
+      if (!cli_parse_u64(value, QLINQ_MAX_PATHS, &parsed) || parsed == 0)
         goto invalid;
       options->stripes = (size_t)parsed;
     } else if (strcmp(arg, "--multihome") == 0) {
       options->multihome = true;
     } else if (strcmp(arg, "--cc") == 0) {
+      options->experimental_cuback = false;
       if (strcmp(value, "cubic") == 0)
-        options->congestion_control = TRANSPORT_CC_CUBIC;
-      else if (strcmp(value, "cuback") == 0)
-        options->congestion_control = TRANSPORT_CC_CUBACK;
-      else if (strcmp(value, "bbr") == 0)
-        options->congestion_control = TRANSPORT_CC_BBR;
+        options->congestion_control = QLINQ_CC_CUBIC;
+      else if (strcmp(value, "cuback") == 0) {
+        options->congestion_control = QLINQ_CC_DEFAULT;
+        options->experimental_cuback = true;
+      } else if (strcmp(value, "bbr") == 0)
+        options->congestion_control = QLINQ_CC_BBR;
       else
         goto invalid;
     } else if (strcmp(arg, "--initial-cwnd") == 0) {
@@ -1222,8 +977,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
         goto invalid;
       options->path_probe_interval_ms = (uint32_t)parsed;
     } else if (strcmp(arg, "--max-connections") == 0) {
-      if (!cli_parse_u64(value, TRANSPORT_HARD_MAX_CONNECTIONS, &parsed) ||
-          parsed == 0)
+      if (!cli_parse_u64(value, QLINQ_MAX_CONNECTIONS, &parsed) || parsed == 0)
         goto invalid;
       options->max_connections = (size_t)parsed;
     } else if (strcmp(arg, "--max-repair-requests") == 0) {
@@ -1240,21 +994,20 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       options->simulated_loss = (uint8_t)parsed;
     } else if (strcmp(arg, "--track") == 0) {
       track_set = true;
-      if (strlen(value) >= sizeof(options->track.name))
+      if (strlen(value) >= sizeof(options->track_name))
         goto invalid;
-      strcpy(options->track.name, value);
+      strcpy(options->track_name, value);
     } else if (strcmp(arg, "--mode") == 0) {
       mode_set = true;
-      if (!cli_parse_track_mode(value, &options->track.flags) ||
-          !cli_parse_delivery(value, &options->default_delivery))
+      if (!cli_parse_delivery(value, &options->default_delivery))
         goto invalid;
     } else if (strcmp(arg, "--repair-mode") == 0) {
       if (strcmp(value, "auto") == 0)
-        options->repair_mode = TRANSPORT_REPAIR_MODE_AUTO;
+        options->repair_mode = QLINQ_REPAIR_AUTO;
       else if (strcmp(value, "indexed") == 0)
-        options->repair_mode = TRANSPORT_REPAIR_MODE_INDEXED;
+        options->repair_mode = QLINQ_REPAIR_INDEXED;
       else if (strcmp(value, "rateless") == 0)
-        options->repair_mode = TRANSPORT_REPAIR_MODE_RATELESS;
+        options->repair_mode = QLINQ_REPAIR_RATELESS;
       else
         goto invalid;
     } else if (strcmp(arg, "--input") == 0) {
@@ -1262,7 +1015,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
     } else if (strcmp(arg, "--output") == 0) {
       options->output_path = value;
     } else if (strcmp(arg, "--message-size") == 0) {
-      if (!cli_parse_u64(value, TRANSPORT_MAX_FEC_OBJECT_SIZE, &parsed) ||
+      if (!cli_parse_u64(value, QLINQ_MAX_FEC_OBJECT_BYTES, &parsed) ||
           parsed == 0)
         goto invalid;
       options->message_size = (size_t)parsed;
@@ -1318,29 +1071,11 @@ static bool parse_options(int argc, char **argv, options_t *options) {
   if (options->network_mode == NETWORK_BRIDGE) {
     if (bridge_incompatible)
       goto invalid;
-    if (!validate_bridge_options(options)) {
-      if ((options->cert_file == NULL) != (options->key_file == NULL) ||
-          (options->upstream_cert_file == NULL) !=
-              (options->upstream_key_file == NULL) ||
-          (options->downstream_cert_file == NULL) !=
-              (options->downstream_key_file == NULL))
-        return false;
-      const char *up_cert = options->upstream_cert_file
-                                ? options->upstream_cert_file
-                                : options->cert_file;
-      const char *down_cert = options->downstream_cert_file
-                                  ? options->downstream_cert_file
-                                  : options->cert_file;
-      bool up_insecure =
-          options->allow_insecure || options->upstream_allow_insecure;
-      bool down_insecure =
-          options->allow_insecure || options->downstream_allow_insecure;
-      if (((options->upstream_listen_port != 0 || !up_insecure) && !up_cert) ||
-          ((options->downstream_listen_port != 0 || !down_insecure) &&
-           !down_cert))
-        return false;
+    int valid = validate_bridge_options(options);
+    if (valid < 0)
+      return false;
+    if (valid == 0)
       goto invalid;
-    }
     return true;
   }
   if (bridge_only)
@@ -1349,7 +1084,8 @@ static bool parse_options(int argc, char **argv, options_t *options) {
     if (options->group || options->group_port != 0 || options->group_interface)
       goto invalid;
   } else {
-    if (options->transfer || options->track.flags == MOQ_TRACK_FLAG_RELIABLE)
+    if (options->transfer ||
+        options->default_delivery == QLINQ_DELIVERY_RELIABLE)
       goto invalid;
     if (options->listen_port != 0) {
       if (!options->input_path || !options->group || options->group_port == 0 ||
@@ -1382,10 +1118,10 @@ static bool parse_options(int argc, char **argv, options_t *options) {
         strcmp(options->input_path ? options->input_path : options->output_path,
                "-") == 0 ||
         raw_options || options->max_connections > 1 ||
-        options->track.name[0] == '\0' ||
-        (mode_set && options->track.flags != MOQ_TRACK_FLAG_RELIABLE &&
-         options->track.flags != MOQ_TRACK_FLAG_FEC_ENABLED &&
-         options->track.flags != MOQ_TRACK_FLAG_FEC_RATELESS)) {
+        options->track_name[0] == '\0' ||
+        (mode_set && options->default_delivery != QLINQ_DELIVERY_RELIABLE &&
+         options->default_delivery != QLINQ_DELIVERY_FIXEDRATE &&
+         options->default_delivery != QLINQ_DELIVERY_RATELESS)) {
       fprintf(stderr,
               "qlinq-app: --transfer requires one regular input or output "
               "file, valid mode (reliable, fixedrate, rateless), and one peer; "
@@ -1393,18 +1129,18 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       return false;
     }
     if (!track_set)
-      strcpy(options->track.name, "qlinq-app/xfer-v1");
+      strcpy(options->track_name, "qlinq-app/xfer-v1");
     if (!mode_set)
-      options->track.flags = MOQ_TRACK_FLAG_RELIABLE;
+      options->default_delivery = QLINQ_DELIVERY_RELIABLE;
     options->max_connections = 1;
   } else if (transfer_timeout_set) {
     goto invalid;
   }
   options->auth_token_len = strlen((const char *)options->auth_token);
   if (options->auth_token_len > UINT16_MAX ||
-      ((options->track.flags &
-        (MOQ_TRACK_FLAG_FEC_ENABLED | MOQ_TRACK_FLAG_FEC_RATELESS)) != 0 &&
-       options->message_size > TRANSPORT_MAX_FEC_RECORD_SIZE))
+      ((options->default_delivery == QLINQ_DELIVERY_FIXEDRATE ||
+        options->default_delivery == QLINQ_DELIVERY_RATELESS) &&
+       options->message_size > QLINQ_MAX_FEC_RECORD_BYTES))
     goto invalid;
   options->is_server = options->listen_port != 0;
   if (options->input_path && options->required_subscriptions == 0)
@@ -1434,7 +1170,7 @@ static bool service_transfer(app_t *app, int64_t now) {
   unsigned published = 0;
   for (; app->subscriptions != 0 && published < 64; published++) {
     if (app->transfer_flush_pending) {
-      if (!transport_publish_flush(app->transport))
+      if (qlinq_endpoint_flush(app->endpoint) != QLINQ_STATUS_OK)
         break;
       app->transfer_flush_pending = false;
     }
@@ -1444,18 +1180,14 @@ static bool service_transfer(app_t *app, int64_t now) {
     if (!app_xfer_peek(app->xfer, &data, &size, &is_data) ||
         (is_data && now < app->next_send_at))
       break;
-    moq_object_t object = {.track_id = options->track,
-                           .object_id = app->sent_records,
-                           .data = data,
-                           .size = size,
-                           .priority = 1};
-    transport_publish_result_t result =
-        transport_publish_ex(app->transport, &object);
-    if (result == TRANSPORT_PUBLISH_BACKPRESSURE ||
-        result == TRANSPORT_PUBLISH_NO_RECIPIENTS)
+    qlinq_record_t record = {.sequence = app->sent_records,
+                             .data = data,
+                             .size = size,
+                             .priority = 1};
+    qlinq_send_result_t result = qlinq_stream_send(app->pub_stream, &record);
+    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_NO_SUBSCRIBERS)
       break;
-    if (result != TRANSPORT_PUBLISH_DELIVERED &&
-        result != TRANSPORT_PUBLISH_BUFFERED) {
+    if (result != QLINQ_SEND_SENT && result != QLINQ_SEND_BUFFERED) {
       fprintf(stderr, "qlinq-app: transfer publication failed (%d)\n", result);
       app->failed = true;
       return false;
@@ -1466,19 +1198,20 @@ static bool service_transfer(app_t *app, int64_t now) {
     if (is_data)
       app->next_send_at = now + options->interval_ms;
     else
-      app->transfer_flush_pending = !transport_publish_flush(app->transport);
+      app->transfer_flush_pending =
+          qlinq_endpoint_flush(app->endpoint) != QLINQ_STATUS_OK;
   }
   app->transfer_batch_ready = published == 64;
   app_xfer_status_t status;
   app_xfer_status(app->xfer, &status);
-  transport_stats_t stats;
-  transport_get_stats(app->transport, &stats);
+  qlinq_endpoint_stats_t stats = {0};
+  (void)qlinq_endpoint_get_stats(app->endpoint, &stats);
   if (status.failed) {
     /* allow time for diagnostic egress to drain */
     if (app->transfer_failure_at == 0)
       app->transfer_failure_at = now;
     if ((!status.output_pending && stats.stream_egress_bytes == 0) ||
-        !app->xfer_conn ||
+        app->xfer_peer_id == 0 ||
         now - app->transfer_failure_at >= options->drain_ms) {
       fprintf(stderr, "qlinq-app: transfer failed: %s\n", status.error);
       app->failed = true;
@@ -1487,16 +1220,16 @@ static bool service_transfer(app_t *app, int64_t now) {
   }
   if (status.done &&
       (!status.output_pending && stats.stream_egress_bytes == 0)) {
-    (void)transport_publish_flush(app->transport);
+    (void)qlinq_endpoint_flush(app->endpoint);
     if (app->transfer_done_at == 0)
       app->transfer_done_at = now;
-    if (!options->input_path || !app->xfer_conn ||
+    if (!options->input_path || app->xfer_peer_id == 0 ||
         now - app->transfer_done_at >= 100) {
       fprintf(stderr, "qlinq-app: transfer committed\n");
       return true;
     }
-  } else if (status.done && !app->xfer_conn) {
-    (void)transport_publish_flush(app->transport);
+  } else if (status.done && app->xfer_peer_id == 0) {
+    (void)qlinq_endpoint_flush(app->endpoint);
     fprintf(stderr, "qlinq-app: transfer committed\n");
     return true;
   }
@@ -1513,40 +1246,35 @@ static bool service_transfer(app_t *app, int64_t now) {
 
 static void service_app(app_t *app) {
   const options_t *options = app->options;
-  app->started_at = transport_get_time_ms();
+  app->started_at = app_monotonic_ms();
   app->transfer_progress_at = app->started_at;
   app->next_stats_at = app->started_at + options->stats_ms;
   app->pv_last_at = app->started_at;
   app->next_pv_at = app->started_at + options->pv_ms;
-  while (running && !app->failed) {
-    int64_t now = transport_get_time_ms();
+  while (!app_signal_stopping() && !app->failed) {
+    int64_t now = app_monotonic_ms();
 #ifdef SIGHUP
-    if (reload_credentials_requested) {
-      reload_credentials_requested = 0;
+    if (app_signal_consume_reload()) {
       if (!options->cert_file) {
         fprintf(stderr, "qlinq-app: TLS credential reload skipped; no identity "
                         "configured\n");
-      } else if (!transport_reload_credentials(
-                     app->transport, options->cert_file, options->key_file)) {
+      } else if (qlinq_endpoint_reload_credentials(
+                     app->endpoint, options->cert_file, options->key_file) !=
+                 QLINQ_STATUS_OK) {
         fprintf(stderr, "qlinq-app: TLS credential reload failed\n");
       } else {
         fprintf(stderr, "qlinq-app: TLS credentials reloaded\n");
       }
     }
 #endif
-    transport_tick(app->transport);
+    handle_app_events(app);
+    if (app->failed)
+      break;
     if (app->xfer) {
       app_xfer_drain(app->xfer);
       if (service_transfer(app, now))
         break;
     } else {
-      if (!sync_app_reorder_baseline(app) ||
-          !qlinq_reorder_advance_fixedrate(
-              &app->reorder, app->transport, active_app_receive_conn(app),
-              &app->options->track, transport_now_ms(app->transport), false)) {
-        app->failed = true;
-        break;
-      }
       service_publish(app, now);
       finish_track(app, now);
     }
@@ -1563,45 +1291,16 @@ static void service_app(app_t *app) {
         send_done && receive_done)
       break;
 
-    struct pollfd fds[TRANSPORT_MAX_POLL_FDS + 1];
-    size_t num_fds = transport_get_poll_fds(app->transport, fds,
-                                            sizeof(fds) / sizeof(fds[0]));
-    if (app->xfer)
-      fds[num_fds++] =
-          (struct pollfd){.fd = app_xfer_get_fd(app->xfer), .events = POLLIN};
     int timeout = 10;
-    int64_t deadline = transport_get_first_timeout(app->transport);
-    int64_t gap_dl =
-        !app->xfer && app_wants_receive(app->options)
-            ? qlinq_reorder_deadline_ms(&app->reorder, app->transport,
-                                        active_app_receive_conn(app),
-                                        &app->options->track)
-            : INT64_MAX;
-    if (gap_dl < deadline)
-      deadline = gap_dl;
-    /* Packet and file service can consume part of a pacing interval. Calculate
-     * the remaining wait against the clock after that work, not loop entry. */
-    int64_t poll_now = transport_get_time_ms();
-    if (deadline != INT64_MAX && deadline <= poll_now)
-      timeout = 0;
-    else if (deadline != INT64_MAX && deadline - poll_now < timeout)
-      timeout = (int)(deadline - poll_now);
-
-    /* A full transfer batch is runnable work, not an application idle period.
-     * Sleeping 10 ms after every 64 x 16 KiB batch caps bulk publication near
-     * 839 Mbps. An empty, paced, or backpressured batch still uses normal poll.
-     */
     if (app->transfer_batch_ready)
       timeout = 0;
 
-    /* if actively sending and not paced or backpressured, poll with 0 timeout
-     */
     if (app->input && !app->input_eof && app->pending_size == 0 &&
         app->subscriptions >= options->required_subscriptions) {
       if (options->mbps <= 0) {
         timeout = 0;
       } else {
-        int64_t elapsed_ms = poll_now - app->started_at;
+        int64_t elapsed_ms = app_monotonic_ms() - app->started_at;
         uint64_t target =
             (uint64_t)((double)elapsed_ms / 1000.0 * (options->mbps * 1e6) /
                        (8.0 * options->message_size));
@@ -1609,28 +1308,12 @@ static void service_app(app_t *app) {
           timeout = 0;
       }
     }
-    if (num_fds) {
-#ifdef __linux__
-      /* Transport deadlines name absolute millisecond boundaries. Waiting a
-       * whole relative millisecond from partway through the current tick can
-       * oversleep a pacing deadline by almost another millisecond. */
-      struct timespec wait = {.tv_nsec = (long)timeout * 1000000L};
-      if (timeout > 0 && deadline != INT64_MAX) {
-        struct timespec current;
-        clock_gettime(CLOCK_MONOTONIC, &current);
-        int64_t current_ms =
-            (int64_t)current.tv_sec * 1000 + current.tv_nsec / 1000000;
-        int64_t remaining_ms = deadline - current_ms;
-        if (remaining_ms <= 0)
-          wait.tv_nsec = 0;
-        else if (remaining_ms <= timeout)
-          wait.tv_nsec =
-              (long)remaining_ms * 1000000L - current.tv_nsec % 1000000L;
-      }
-      ppoll(fds, num_fds, &wait, NULL);
-#else
-      poll(fds, num_fds, timeout);
-#endif
+    int xfer_fd = app->xfer ? app_xfer_get_fd(app->xfer) : -1;
+    qlinq_status_t st =
+        qlinq_service_fd(app->context, timeout, xfer_fd, POLLIN, NULL);
+    if (st < QLINQ_STATUS_OK && st != QLINQ_STATUS_AGAIN) {
+      app->failed = true;
+      break;
     }
   }
   if (app->xfer) {
@@ -1639,17 +1322,59 @@ static void service_app(app_t *app) {
     if (!status.done || status.failed)
       app->failed = true;
   }
-  int64_t shutdown_started = transport_get_time_ms();
-  transport_shutdown(app->transport,
-                     running ? "application complete" : "signal shutdown");
-  while (!transport_is_drained(app->transport) &&
-         transport_get_time_ms() - shutdown_started < options->drain_ms) {
-    transport_tick(app->transport);
-    usleep(1000);
+  int64_t shutdown_started = app_monotonic_ms();
+  (void)qlinq_endpoint_shutdown(app->endpoint, !app_signal_stopping()
+                                                   ? "application complete"
+                                                   : "signal shutdown");
+  while (!qlinq_endpoint_is_drained(app->endpoint) &&
+         app_monotonic_ms() - shutdown_started < options->drain_ms) {
+    (void)qlinq_service(app->context, 1);
+    handle_app_events(app);
   }
-  int64_t stopped_at = transport_get_time_ms();
+  int64_t stopped_at = app_monotonic_ms();
   print_stats(app, stopped_at, true);
   print_pv(app, stopped_at, true);
+}
+
+static void populate_binds(const char **out, size_t *out_count,
+                           const char *const *preferred, size_t preferred_count,
+                           const options_t *options, const char *default_bind) {
+  size_t stripes = options->stripes ? options->stripes : 1;
+  const char *const *binds =
+      preferred_count > 0 ? preferred : options->bind_hosts;
+  size_t num_binds =
+      preferred_count > 0 ? preferred_count : options->num_bind_hosts;
+  if (num_binds > 0) {
+    for (size_t i = 0; i < num_binds && i < QLINQ_MAX_PATHS; i++)
+      out[i] = binds[i];
+    *out_count = num_binds;
+    if (num_binds == 1 && stripes > 1) {
+      for (size_t i = 1; i < stripes && i < QLINQ_MAX_PATHS; i++)
+        out[i] = binds[0];
+      *out_count = stripes;
+    }
+  } else {
+    for (size_t i = 0; i < stripes && i < QLINQ_MAX_PATHS; i++)
+      out[i] = default_bind;
+    *out_count = stripes;
+  }
+}
+
+static void populate_limits(qlinq_limits_t *limits, const options_t *options,
+                            bool include_max_connections) {
+  limits->max_stream_egress_bytes = 128 * 1024 * 1024;
+  limits->max_total_stream_egress_bytes = 256 * 1024 * 1024;
+  limits->max_egress_packets_per_socket = 8192;
+  limits->max_egress_bytes_per_socket = 16 * 1024 * 1024;
+  limits->max_recovery_cache_bytes = 64 * 1024 * 1024;
+  if (include_max_connections)
+    limits->max_connections = options->max_connections;
+  limits->max_repair_requests_per_second =
+      options->max_repair_requests ? options->max_repair_requests : 16384;
+  limits->max_aggregate_repair_requests_per_second =
+      options->max_aggregate_repairs ? options->max_aggregate_repairs : 32768;
+  limits->max_aggregate_nack_requests_per_second = 32768;
+  limits->max_udp_payload_bytes = options->max_udp_payload_size;
 }
 
 static int run_app(const options_t *options) {
@@ -1709,31 +1434,9 @@ static int run_app(const options_t *options) {
     app.failed = true;
     goto cleanup;
   }
-  bool ordered_track =
-      options->track.type == MOQ_TRACK_DATA &&
-      (options->track.flags &
-       (MOQ_TRACK_FLAG_FEC_ENABLED | MOQ_TRACK_FLAG_FEC_RATELESS)) != 0;
-  bool checkpoint_recovery =
-      !app.xfer && transport_track_profile(&options->track).checkpoint_recovery;
-  if (!qlinq_reorder_init(&app.reorder, APP_REORDER_OBJECTS,
-                          APP_REORDER_MAX_BYTES, checkpoint_recovery,
-                          !app.xfer && ordered_track && !checkpoint_recovery,
-                          false, app_emit_reordered, &app, NULL)) {
-    app.failed = true;
-    goto cleanup;
-  }
+  app_signals_install(NULL);
 
-  if (portable_socket_init() != 0) {
-    app.failed = true;
-    goto cleanup;
-  }
-  signal(SIGINT, handle_signal);
-  signal(SIGTERM, handle_signal);
-#ifdef SIGHUP
-  signal(SIGHUP, handle_signal);
-#endif
-
-  char peer_hosts[TRANSPORT_MAX_PATHS][256];
+  char peer_hosts[QLINQ_MAX_PATHS][256];
   memset(peer_hosts, 0, sizeof(peer_hosts));
   uint16_t port = options->listen_port;
   size_t num_remotes = options->num_peer_args;
@@ -1744,18 +1447,28 @@ static int run_app(const options_t *options) {
       if (!cli_parse_endpoint(options->peer_args[i], peer_hosts[i],
                               sizeof(peer_hosts[i]), &p, NULL)) {
         app.failed = true;
-        goto cleanup_sockets;
+        goto cleanup;
       }
       if (i == 0)
         port = p;
     }
   }
 
-  transport_config_t config = {0};
-  config.enable_flexicast = options->network_mode == NETWORK_MULTICAST;
-  config.flexicast_group = options->group;
-  config.flexicast_group_port = options->group_port;
-  config.flexicast_interface = options->group_interface;
+  qlinq_context_config_t ctx_cfg = {.log_callback = on_log,
+                                    .log_user_data = &app,
+                                    .record_callback = on_record,
+                                    .record_user_data = &app};
+  app.context = qlinq_context_create(&ctx_cfg);
+  if (!app.context) {
+    app.failed = true;
+    goto cleanup;
+  }
+
+  qlinq_endpoint_config_t config = {0};
+  config.group_delivery.enabled = options->network_mode == NETWORK_MULTICAST;
+  config.group_delivery.group_address = options->group;
+  config.group_delivery.port = options->group_port;
+  config.group_delivery.interface_address = options->group_interface;
   config.multihome = options->multihome;
   const char *default_bind =
       num_remotes > 0 ? (strchr(peer_hosts[0], ':') ? "::" : "0.0.0.0")
@@ -1764,60 +1477,35 @@ static int run_app(const options_t *options) {
                            strchr(options->group_interface, ':')))
                              ? "::"
                              : "0.0.0.0");
-  size_t effective_stripes = options->stripes ? options->stripes : 1;
-  if (options->num_bind_hosts > 0) {
-    for (size_t i = 0; i < options->num_bind_hosts; i++)
-      config.bind_hosts[i] = options->bind_hosts[i];
-    config.num_bind_hosts = options->num_bind_hosts;
-    if (options->num_bind_hosts == 1 && effective_stripes > 1) {
-      for (size_t i = 1; i < effective_stripes && i < TRANSPORT_MAX_PATHS; i++)
-        config.bind_hosts[i] = options->bind_hosts[0];
-      config.num_bind_hosts = effective_stripes;
-    }
-  } else {
-    for (size_t i = 0; i < effective_stripes && i < TRANSPORT_MAX_PATHS; i++)
-      config.bind_hosts[i] = default_bind;
-    config.num_bind_hosts = effective_stripes;
-  }
+  populate_binds(config.bind_addresses, &config.bind_address_count, NULL, 0,
+                 options, default_bind);
   if (num_remotes > 0) {
-    for (size_t i = 0; i < num_remotes && i < TRANSPORT_MAX_PATHS; i++)
-      config.remote_hosts[i] = peer_hosts[i];
-    config.num_remote_hosts = num_remotes;
+    for (size_t i = 0; i < num_remotes && i < QLINQ_MAX_PATHS; i++)
+      config.remote_addresses[i] = peer_hosts[i];
+    config.remote_address_count = num_remotes;
   }
   config.port = port;
-  config.quic_idle_timeout_ms = options->idle_timeout_ms;
+  config.idle_timeout_ms = options->idle_timeout_ms;
   config.path_probe_interval_ms = options->path_probe_interval_ms;
-  config.cert_file = options->cert_file;
-  config.key_file = options->key_file;
-  config.tls_group_policy = options->tls_group_policy;
-  config.ca_file = options->ca_file;
-  config.verify_peer = options->verify_peer;
-  config.allow_insecure_peer = options->allow_insecure;
-  config.callback = on_event;
-  config.user_data = &app;
-  config.log_callback = on_log;
-  config.log_user_data = &app;
+  config.security.shared_secret = options->auth_token;
+  config.security.shared_secret_size = options->auth_token_len;
+  config.security.certificate_file = options->cert_file;
+  config.security.private_key_file = options->key_file;
+  config.security.tls_group_policy = options->tls_group_policy;
+  config.security.trust_store_file = options->ca_file;
+  config.security.verify_peer = options->verify_peer;
+  config.security.allow_insecure_peer = options->allow_insecure;
   config.simulated_loss_rate = options->simulated_loss;
   config.reconnect_enabled = options->peer_arg != NULL;
   config.repair_mode = options->repair_mode;
   config.congestion_control = options->congestion_control;
-  config.limits.max_stream_egress_bytes = 128 * 1024 * 1024;
-  config.limits.max_total_stream_egress_bytes = 256 * 1024 * 1024;
-  config.limits.max_egress_packets_per_socket = 8192;
-  config.limits.max_egress_bytes_per_socket = 16 * 1024 * 1024;
-  config.limits.max_recovery_cache_bytes = 64 * 1024 * 1024;
+  config.experimental_cuback = options->experimental_cuback;
+  populate_limits(&config.limits, options, true);
   /* A transfer has one connection. Return to ACK and file-worker service
    * after a short packet turn rather than draining the full default budget. */
   if (options->transfer)
-    config.limits.max_packets_per_tick = 128;
-  config.limits.max_connections = options->max_connections;
-  config.limits.max_repair_requests_per_second =
-      options->max_repair_requests ? options->max_repair_requests : 16384;
-  config.limits.max_aggregate_repair_requests_per_second =
-      options->max_aggregate_repairs ? options->max_aggregate_repairs : 32768;
-  config.limits.max_aggregate_nack_requests_per_second = 32768;
+    config.limits.max_packets_per_service = 128;
   config.initial_cwnd_packets = options->initial_cwnd_packets;
-  config.limits.max_udp_payload_size = options->max_udp_payload_size;
   if (options->jumpstart_set) {
     config.default_jumpstart_packets = options->jumpstart_packets;
     config.max_jumpstart_packets =
@@ -1828,22 +1516,44 @@ static int run_app(const options_t *options) {
   }
   fprintf(stderr, "qlinq-app: tls-group-policy=%s\n",
           qlinq_tls_group_policy_name(options->tls_group_policy));
-  app.transport = transport_create(&config);
-  if (!app.transport) {
+  app.endpoint = options->is_server ? qlinq_listen(app.context, &config)
+                                    : qlinq_connect(app.context, &config);
+  if (!app.endpoint) {
     fprintf(stderr, "qlinq-app: unable to create transport\n");
     app.failed = true;
-    goto cleanup_sockets;
+    goto cleanup;
+  }
+
+  qlinq_stream_config_t sc = {.content_type = QLINQ_CONTENT_DATA,
+                              .delivery = options->default_delivery,
+                              .name = options->track_name,
+                              .ordered_delivery = true};
+  if (options->input_path || options->transfer) {
+    app.pub_stream = qlinq_publish(app.endpoint, &sc);
+    if (!app.pub_stream) {
+      fprintf(stderr, "qlinq-app: unable to open publish stream\n");
+      app.failed = true;
+      goto cleanup;
+    }
+  }
+  if (app_wants_receive(options) || options->transfer) {
+    qlinq_stream_config_t sub_sc = sc;
+    sub_sc.single_publisher = !options->transfer && app_wants_receive(options);
+    app.sub_stream = qlinq_subscribe(app.endpoint, &sub_sc);
+    if (!app.sub_stream) {
+      fprintf(stderr, "qlinq-app: unable to subscribe to '%s'\n",
+              options->track_name);
+      app.failed = true;
+      goto cleanup;
+    }
   }
 
   service_app(&app);
 
-cleanup_sockets:
-  if (app.transport)
-    transport_destroy(app.transport);
-  portable_socket_cleanup();
 cleanup:
+  if (app.context)
+    qlinq_context_destroy(app.context);
   app_xfer_destroy(app.xfer);
-  cleanup_reorder(&app);
   free(app.message);
   if (app.input && app.input != stdin)
     fclose(app.input);
@@ -1856,67 +1566,76 @@ cleanup:
   return app.failed ? 1 : 0;
 }
 
-static void populate_bridge_leg_binds(qlinq_endpoint_config_t *ep,
-                                      const char *const *leg_binds,
-                                      size_t num_leg_binds,
-                                      const options_t *options,
-                                      const char *default_bind) {
-  size_t stripes = options->stripes ? options->stripes : 1;
-  const char *const *binds =
-      num_leg_binds > 0 ? leg_binds : options->bind_hosts;
-  size_t num_binds =
-      num_leg_binds > 0 ? num_leg_binds : options->num_bind_hosts;
-  if (num_binds > 0) {
-    for (size_t i = 0; i < num_binds && i < QLINQ_MAX_PATHS; i++)
-      ep->bind_addresses[i] = binds[i];
-    ep->bind_address_count = num_binds;
-    if (num_binds == 1 && stripes > 1) {
-      for (size_t i = 1; i < stripes && i < QLINQ_MAX_PATHS; i++)
-        ep->bind_addresses[i] = binds[0];
-      ep->bind_address_count = stripes;
-    }
-  } else {
-    for (size_t i = 0; i < stripes && i < QLINQ_MAX_PATHS; i++)
-      ep->bind_addresses[i] = default_bind;
-    ep->bind_address_count = stripes;
+static bool configure_bridge_leg(qlinq_bridge_leg_config_t *dst,
+                                 const bridge_leg_opts_t *leg,
+                                 const options_t *options, bool is_downstream,
+                                 char peer_hosts[QLINQ_MAX_PATHS][256]) {
+  dst->listen = leg->listen_port != 0;
+  uint16_t port = leg->listen_port;
+  if (!dst->listen) {
+    if (!parse_peer_list(leg->peers, leg->num_peers, peer_hosts, &port))
+      return false;
+    for (size_t i = 0; i < leg->num_peers; i++)
+      dst->endpoint.remote_addresses[i] = peer_hosts[i];
+    dst->endpoint.remote_address_count = leg->num_peers;
+    dst->endpoint.reconnect_enabled = true;
   }
-}
+  dst->endpoint.port = port;
+  bool ipv6_default =
+      !dst->listen
+          ? (strchr(peer_hosts[0], ':') != NULL)
+          : (is_downstream &&
+             ((leg->group && strchr(leg->group, ':')) ||
+              (leg->group_interface && strchr(leg->group_interface, ':'))));
+  populate_binds(dst->endpoint.bind_addresses,
+                 &dst->endpoint.bind_address_count, leg->binds, leg->num_binds,
+                 options, ipv6_default ? "::" : "0.0.0.0");
 
-static void populate_bridge_leg_common(qlinq_endpoint_config_t *ep,
-                                       const options_t *options,
-                                       bool is_downstream) {
-  ep->idle_timeout_ms = options->idle_timeout_ms;
-  ep->path_probe_interval_ms = options->path_probe_interval_ms;
-  ep->repair_mode = (qlinq_repair_mode_t)options->repair_mode;
-  ep->congestion_control =
+  dst->endpoint.idle_timeout_ms = options->idle_timeout_ms;
+  dst->endpoint.path_probe_interval_ms = options->path_probe_interval_ms;
+  dst->endpoint.repair_mode = options->repair_mode;
+  dst->endpoint.congestion_control =
       (qlinq_congestion_control_t)options->congestion_control;
-  ep->initial_cwnd_packets = options->initial_cwnd_packets;
-  ep->multihome = options->multihome;
+  dst->endpoint.initial_cwnd_packets = options->initial_cwnd_packets;
+  dst->endpoint.multihome = options->multihome;
   if (options->jumpstart_set) {
-    ep->default_jumpstart_packets = options->jumpstart_packets;
-    ep->max_jumpstart_packets =
+    dst->endpoint.default_jumpstart_packets = options->jumpstart_packets;
+    dst->endpoint.max_jumpstart_packets =
         options->jumpstart_packets != 0 ? options->jumpstart_packets : 4096;
   }
-  ep->limits.max_stream_egress_bytes = 128 * 1024 * 1024;
-  ep->limits.max_total_stream_egress_bytes = 256 * 1024 * 1024;
-  ep->limits.max_egress_packets_per_socket = 8192;
-  ep->limits.max_egress_bytes_per_socket = 16 * 1024 * 1024;
-  ep->limits.max_recovery_cache_bytes = 64 * 1024 * 1024;
-  if (is_downstream)
-    ep->limits.max_connections = options->max_connections;
-  ep->limits.max_repair_requests_per_second =
-      options->max_repair_requests ? options->max_repair_requests : 16384;
-  ep->limits.max_aggregate_repair_requests_per_second =
-      options->max_aggregate_repairs ? options->max_aggregate_repairs : 32768;
-  ep->limits.max_aggregate_nack_requests_per_second = 32768;
-  ep->limits.max_udp_payload_bytes = options->max_udp_payload_size;
+  populate_limits(&dst->endpoint.limits, options, is_downstream);
+
+  const char *auth =
+      leg->auth_token ? leg->auth_token : (const char *)options->auth_token;
+  bool insecure = options->allow_insecure || leg->allow_insecure;
+  dst->endpoint.security.shared_secret = auth;
+  dst->endpoint.security.shared_secret_size = strlen(auth);
+  dst->endpoint.security.certificate_file =
+      leg->cert_file ? leg->cert_file : options->cert_file;
+  dst->endpoint.security.private_key_file =
+      leg->key_file ? leg->key_file : options->key_file;
+  dst->endpoint.security.trust_store_file =
+      leg->ca_file ? leg->ca_file : options->ca_file;
+  dst->endpoint.security.allow_insecure_peer = insecure;
+  dst->endpoint.security.verify_peer = !insecure;
+  dst->endpoint.security.tls_group_policy = options->tls_group_policy;
+  if (leg->net_mode == NETWORK_MULTICAST) {
+    dst->endpoint.group_delivery.enabled = true;
+    if (is_downstream) {
+      dst->endpoint.group_delivery.group_address = leg->group;
+      dst->endpoint.group_delivery.port = leg->group_port;
+    }
+    dst->endpoint.group_delivery.interface_address = leg->group_interface;
+  }
+  dst->stream.content_type = QLINQ_CONTENT_DATA;
+  dst->stream.delivery = leg->delivery;
+  dst->stream.name = leg->track_name ? leg->track_name : options->track_name;
+  return true;
 }
 
 static int run_bridge_app(const options_t *options) {
-  char up_hosts[QLINQ_MAX_PATHS][256];
-  char down_hosts[QLINQ_MAX_PATHS][256];
-  memset(up_hosts, 0, sizeof(up_hosts));
-  memset(down_hosts, 0, sizeof(down_hosts));
+  char peer_hosts[2][QLINQ_MAX_PATHS][256];
+  memset(peer_hosts, 0, sizeof(peer_hosts));
 
   app_bridge_options_t bopt = {0};
   bopt.node_id = options->node_id;
@@ -1936,118 +1655,21 @@ static int run_bridge_app(const options_t *options) {
   bopt.bridge.ordered_fec_data = !options->unordered;
   bopt.bridge.propagate_track_end = options->one_shot;
 
-  /* configure upstream leg */
-  qlinq_bridge_leg_config_t *up = &bopt.bridge.upstream;
-  up->listen = options->upstream_listen_port != 0;
-  uint16_t up_port = options->upstream_listen_port;
-  if (!up->listen) {
-    if (!parse_peer_list(options->upstream_peers, options->num_upstream_peers,
-                         up_hosts, &up_port))
-      return 1;
-    for (size_t i = 0; i < options->num_upstream_peers; i++)
-      up->endpoint.remote_addresses[i] = up_hosts[i];
-    up->endpoint.remote_address_count = options->num_upstream_peers;
-    up->endpoint.reconnect_enabled = true;
-  }
-  up->endpoint.port = up_port;
-  const char *up_default_bind =
-      (!up->listen && strchr(up_hosts[0], ':')) ? "::" : "0.0.0.0";
-  populate_bridge_leg_binds(&up->endpoint, options->upstream_binds,
-                            options->num_upstream_binds, options,
-                            up_default_bind);
-  populate_bridge_leg_common(&up->endpoint, options, false);
+  if (!configure_bridge_leg(&bopt.bridge.upstream, &options->legs[LEG_UPSTREAM],
+                            options, false, peer_hosts[LEG_UPSTREAM]) ||
+      !configure_bridge_leg(&bopt.bridge.downstream,
+                            &options->legs[LEG_DOWNSTREAM], options, true,
+                            peer_hosts[LEG_DOWNSTREAM]))
+    return 1;
 
-  const char *up_auth = options->upstream_auth_token
-                            ? options->upstream_auth_token
-                            : (const char *)options->auth_token;
-  bool up_insecure =
-      options->allow_insecure || options->upstream_allow_insecure;
-  up->endpoint.security.shared_secret = up_auth;
-  up->endpoint.security.shared_secret_size = strlen(up_auth);
-  up->endpoint.security.certificate_file = options->upstream_cert_file
-                                               ? options->upstream_cert_file
-                                               : options->cert_file;
-  up->endpoint.security.private_key_file = options->upstream_key_file
-                                               ? options->upstream_key_file
-                                               : options->key_file;
-  up->endpoint.security.trust_store_file =
-      options->upstream_ca_file ? options->upstream_ca_file : options->ca_file;
-  up->endpoint.security.allow_insecure_peer = up_insecure;
-  up->endpoint.security.verify_peer = !up_insecure;
-  up->endpoint.security.tls_group_policy = options->tls_group_policy;
-  if (options->upstream_net_mode == NETWORK_MULTICAST) {
-    up->endpoint.group_delivery.enabled = true;
-    up->endpoint.group_delivery.interface_address =
-        options->upstream_group_interface;
-  }
-  up->stream.content_type = QLINQ_CONTENT_DATA;
-  up->stream.delivery = options->upstream_delivery;
-  up->stream.name = options->upstream_track_name ? options->upstream_track_name
-                                                 : options->track.name;
-
-  /* configure downstream leg */
-  qlinq_bridge_leg_config_t *down = &bopt.bridge.downstream;
-  down->listen = options->downstream_listen_port != 0;
-  uint16_t down_port = options->downstream_listen_port;
-  if (!down->listen) {
-    if (!parse_peer_list(options->downstream_peers,
-                         options->num_downstream_peers, down_hosts, &down_port))
-      return 1;
-    for (size_t i = 0; i < options->num_downstream_peers; i++)
-      down->endpoint.remote_addresses[i] = down_hosts[i];
-    down->endpoint.remote_address_count = options->num_downstream_peers;
-    down->endpoint.reconnect_enabled = true;
-  }
-  down->endpoint.port = down_port;
-  const char *down_default_bind =
-      !down->listen ? (strchr(down_hosts[0], ':') ? "::" : "0.0.0.0")
-                    : (((options->downstream_group &&
-                         strchr(options->downstream_group, ':')) ||
-                        (options->downstream_group_interface &&
-                         strchr(options->downstream_group_interface, ':')))
-                           ? "::"
-                           : "0.0.0.0");
-  populate_bridge_leg_binds(&down->endpoint, options->downstream_binds,
-                            options->num_downstream_binds, options,
-                            down_default_bind);
-  populate_bridge_leg_common(&down->endpoint, options, true);
-
-  const char *down_auth = options->downstream_auth_token
-                              ? options->downstream_auth_token
-                              : (const char *)options->auth_token;
-  bool down_insecure =
-      options->allow_insecure || options->downstream_allow_insecure;
-  down->endpoint.security.shared_secret = down_auth;
-  down->endpoint.security.shared_secret_size = strlen(down_auth);
-  down->endpoint.security.certificate_file = options->downstream_cert_file
-                                                 ? options->downstream_cert_file
-                                                 : options->cert_file;
-  down->endpoint.security.private_key_file = options->downstream_key_file
-                                                 ? options->downstream_key_file
-                                                 : options->key_file;
-  down->endpoint.security.trust_store_file = options->downstream_ca_file
-                                                 ? options->downstream_ca_file
-                                                 : options->ca_file;
-  down->endpoint.security.allow_insecure_peer = down_insecure;
-  down->endpoint.security.verify_peer = !down_insecure;
-  down->endpoint.security.tls_group_policy = options->tls_group_policy;
-  if (options->downstream_net_mode == NETWORK_MULTICAST) {
-    down->endpoint.group_delivery.enabled = true;
-    down->endpoint.group_delivery.group_address = options->downstream_group;
-    down->endpoint.group_delivery.port = options->downstream_group_port;
-    down->endpoint.group_delivery.interface_address =
-        options->downstream_group_interface;
-  }
-  down->stream.content_type = QLINQ_CONTENT_DATA;
-  down->stream.delivery = options->downstream_delivery;
-  down->stream.name = options->downstream_track_name
-                          ? options->downstream_track_name
-                          : options->track.name;
-
-  bopt.upstream_cert_file = up->endpoint.security.certificate_file;
-  bopt.upstream_key_file = up->endpoint.security.private_key_file;
-  bopt.downstream_cert_file = down->endpoint.security.certificate_file;
-  bopt.downstream_key_file = down->endpoint.security.private_key_file;
+  bopt.upstream_cert_file =
+      bopt.bridge.upstream.endpoint.security.certificate_file;
+  bopt.upstream_key_file =
+      bopt.bridge.upstream.endpoint.security.private_key_file;
+  bopt.downstream_cert_file =
+      bopt.bridge.downstream.endpoint.security.certificate_file;
+  bopt.downstream_key_file =
+      bopt.bridge.downstream.endpoint.security.private_key_file;
 
   fprintf(stderr, "qlinq-app: tls-group-policy=%s\n",
           qlinq_tls_group_policy_name(options->tls_group_policy));

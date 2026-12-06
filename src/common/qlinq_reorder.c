@@ -67,7 +67,7 @@ static uint64_t earliest_observed_id(const qlinq_reorder_t *r,
         transport_subscriptions_find_const(&conn->receive_subscriptions, track);
     if (sub) {
       for (size_t i = transport_next_assembler(conn, 0);
-           i < t->limits.max_assemblers_per_connection;
+           i < t->limits.max_active_receive_objects_per_peer;
            i = transport_next_assembler(conn, i + 1U)) {
         const frame_assembler_t *a = &conn->receive->assemblers[i];
         if (a->total_symbols != 0 && a->track_id == sub->alias &&
@@ -91,14 +91,15 @@ static bool drain_reorder(qlinq_reorder_t *r) {
     if (!entry->retired) {
       uint8_t *payload = entry->data;
       size_t payload_size = entry->size;
+      uint64_t object_id = entry->object_id;
       bool keyframe = entry->keyframe;
       uint8_t priority = entry->priority;
       r->bytes -= payload_size;
       r->active_count--;
       memset(entry, 0, sizeof(*entry));
       r->next_object_id++;
-      bool ok = r->emit(r->emit_ctx, r->group_id, payload, payload_size,
-                        keyframe, priority);
+      bool ok = r->emit(r->emit_ctx, r->group_id, object_id, payload,
+                        payload_size, keyframe, priority);
       free(payload);
       if (!ok)
         return false;
@@ -132,7 +133,7 @@ static void init_fixedrate_group(qlinq_reorder_t *r, const transport_t *t,
            : NULL;
   if (sub && t) {
     for (size_t i = transport_next_assembler(conn, 0);
-         i < t->limits.max_assemblers_per_connection;
+         i < t->limits.max_active_receive_objects_per_peer;
          i = transport_next_assembler(conn, i + 1U)) {
       const frame_assembler_t *a = &conn->receive->assemblers[i];
       if (a->total_symbols != 0 && a->track_id == sub->alias &&
@@ -477,8 +478,9 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
   if (!r->awaiting_baseline && !r->startup &&
       ev->object.object_id == r->next_object_id) {
     r->next_object_id++;
-    if (!r->emit(r->emit_ctx, ev->object.group_id, ev->object.data,
-                 ev->object.size, ev->object.is_keyframe, ev->object.priority))
+    if (!r->emit(r->emit_ctx, ev->object.group_id, ev->object.object_id,
+                 ev->object.data, ev->object.size, ev->object.is_keyframe,
+                 ev->object.priority))
       return QLINQ_REORDER_EMIT_FAILED;
     return drain_reorder(r) ? QLINQ_REORDER_OK : QLINQ_REORDER_EMIT_FAILED;
   }

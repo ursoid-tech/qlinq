@@ -1,17 +1,11 @@
 #include "portable_sockets.h"
-#include "transport.h"
+#include "transport_fixture.h"
 
 #include <stdio.h>
-#include <string.h>
-#include <unistd.h>
 
 #define CLIENTS 64
-static void ignore_event(void *data, const transport_event_t *event) {
-  (void)data;
-  (void)event;
-}
 
-static void ignore_log(void *data, const transport_log_event_t *event) {
+static void ignore_log(void *data, const qlinq_log_event_t *event) {
   (void)data;
   (void)event;
 }
@@ -41,20 +35,15 @@ static unsigned exclusive_port(transport_t *transport, int family) {
 }
 
 static int run_family(const char *host, int family) {
-  transport_config_t config = {.bind_hosts = {host},
-                               .num_bind_hosts = 1,
-                               .port = 19865,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = ignore_event,
-                               .log_callback = ignore_log,
-                               .limits = {.max_connections = CLIENTS}};
+  transport_config_t config = transport_test_multipath_config(
+      true, 19865, host, NULL, NULL, NULL, transport_test_ignore_event, NULL);
+  config.log_callback = ignore_log;
+  config.ep.limits.max_connections = CLIENTS;
   transport_t *listener = NULL, *duplicate = NULL, *clients[CLIENTS] = {0};
   unsigned ports[CLIENTS] = {0};
   int result = 1;
   listener = transport_create(&config);
-  if (!listener || exclusive_port(listener, family) != config.port)
+  if (!listener || exclusive_port(listener, family) != config.ep.port)
     goto Exit;
   duplicate = transport_create(&config);
   if (duplicate)
@@ -68,17 +57,17 @@ static int run_family(const char *host, int family) {
         goto Exit;
       transport_mock_iface_add(listener, host);
       transport_tick(listener);
-      if (exclusive_port(listener, family) != config.port)
+      if (exclusive_port(listener, family) != config.ep.port)
         goto Exit;
     }
   }
-  config.remote_hosts[0] = host;
-  config.num_remote_hosts = 1;
-  config.limits.max_connections = 1;
+  config.ep.remote_addresses[0] = host;
+  config.ep.remote_address_count = 1;
+  config.ep.limits.max_connections = 1;
   for (size_t i = 0; i < CLIENTS; i++) {
     clients[i] = transport_create(&config);
     if (!clients[i] || !(ports[i] = exclusive_port(clients[i], family)) ||
-        ports[i] == config.port)
+        ports[i] == config.ep.port)
       goto Exit;
     for (size_t j = 0; j < i; j++)
       if (ports[j] == ports[i])
@@ -125,8 +114,8 @@ static void recovery_event(void *data, const transport_event_t *event) {
     break;
   case TRANSPORT_EVENT_DISCONNECTED:
     state->conn = NULL;
-    state->disconnected =
-        !event->disconnect.remote && event->disconnect.error_code == 0x10;
+    state->disconnected = !event->disconnect.info.remote &&
+                          event->disconnect.info.error_code == 0x10;
     break;
   case TRANSPORT_EVENT_OBJECT:
     state->received = event->object.size == 8 &&
@@ -139,23 +128,17 @@ static void recovery_event(void *data, const transport_event_t *event) {
 
 static int run_last_interface_recovery(void) {
   recovery_state_t server = {0}, client = {.is_client = true};
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .port = 19869,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = recovery_event,
-                               .user_data = &server,
-                               .log_callback = ignore_log,
-                               .limits = {.max_connections = 4}};
+  transport_config_t config =
+      transport_test_loopback_config(true, 19869, recovery_event, &server);
+  config.log_callback = ignore_log;
+  config.ep.limits.max_connections = 4;
   int result = 1;
   server.transport = transport_create(&config);
-  config.remote_hosts[0] = "127.0.0.1";
-  config.num_remote_hosts = 1;
-  config.reconnect_enabled = true;
-  config.reconnect_initial_delay_ms = 10;
-  config.reconnect_max_delay_ms = 50;
+  config.ep.remote_addresses[0] = "127.0.0.1";
+  config.ep.remote_address_count = 1;
+  config.ep.reconnect_enabled = true;
+  config.ep.reconnect_initial_delay_ms = 10;
+  config.ep.reconnect_max_delay_ms = 50;
   config.user_data = &client;
   client.transport = transport_create(&config);
   if (!server.transport || !client.transport)
@@ -203,19 +186,15 @@ Exit:
 static int run_dual_wildcard(void) {
   const char *hosts[] = {"0.0.0.0", "::"};
   for (size_t order = 0; order < 2; order++) {
-    transport_config_t config = {.bind_hosts = {hosts[order], hosts[1 - order]},
-                                 .num_bind_hosts = 2,
-                                 .port = 19866,
-                                 .cert_file = "t/assets/server.crt",
-                                 .key_file = "t/assets/server.key",
-                                 .allow_insecure_peer = true,
-                                 .callback = ignore_event,
-                                 .log_callback = ignore_log};
+    transport_config_t config = transport_test_multipath_config(
+        true, 19866, hosts[order], hosts[1 - order], NULL, NULL,
+        transport_test_ignore_event, NULL);
+    config.log_callback = ignore_log;
     transport_t *listener = transport_create(&config);
     if (!listener)
       return 1;
-    bool valid = exclusive_port(listener, AF_INET) == config.port &&
-                 exclusive_port(listener, AF_INET6) == config.port;
+    bool valid = exclusive_port(listener, AF_INET) == config.ep.port &&
+                 exclusive_port(listener, AF_INET6) == config.ep.port;
     transport_destroy(listener);
     if (!valid)
       return 1;
@@ -226,23 +205,20 @@ static int run_dual_wildcard(void) {
 static int run_partial_bind_failure(const char *host, int family) {
   const char *second_hosts[] = {"invalid-address", host};
   for (size_t i = 0; i < sizeof(second_hosts) / sizeof(*second_hosts); i++) {
-    transport_config_t config = {.bind_hosts = {host, second_hosts[i]},
-                                 .num_bind_hosts = 2,
-                                 .port = 19867,
-                                 .cert_file = "t/assets/server.crt",
-                                 .key_file = "t/assets/server.key",
-                                 .allow_insecure_peer = true,
-                                 .callback = ignore_event,
-                                 .log_callback = ignore_log};
+    transport_config_t config = transport_test_multipath_config(
+        true, 19867, host, second_hosts[i], NULL, NULL,
+        transport_test_ignore_event, NULL);
+    config.log_callback = ignore_log;
     transport_t *transport = transport_create(&config);
     if (transport) {
       transport_destroy(transport);
       return 1;
     }
     /* A parse or bind failure on the second socket must release the first. */
-    config.num_bind_hosts = 1;
+    config.ep.bind_address_count = 1;
     transport = transport_create(&config);
-    bool valid = transport && exclusive_port(transport, family) == config.port;
+    bool valid =
+        transport && exclusive_port(transport, family) == config.ep.port;
     transport_destroy(transport);
     if (!valid)
       return 1;
@@ -251,20 +227,17 @@ static int run_partial_bind_failure(const char *host, int family) {
 }
 
 static int run_wildcard_stripes(const char *wildcard, const char *peer) {
-  transport_config_t config = {.bind_hosts = {wildcard},
-                               .num_bind_hosts = 1,
-                               .port = 19868,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = ignore_event,
-                               .log_callback = ignore_log};
+  transport_config_t config =
+      transport_test_multipath_config(true, 19868, wildcard, NULL, NULL, NULL,
+                                      transport_test_ignore_event, NULL);
+  config.log_callback = ignore_log;
   transport_t *listener = transport_create(&config);
-  config.cert_file = config.key_file = NULL;
-  config.remote_hosts[0] = peer;
-  config.num_remote_hosts = 1;
-  config.bind_hosts[1] = config.bind_hosts[2] = wildcard;
-  config.num_bind_hosts = 3;
+  config.ep.security.certificate_file = config.ep.security.private_key_file =
+      NULL;
+  config.ep.remote_addresses[0] = peer;
+  config.ep.remote_address_count = 1;
+  config.ep.bind_addresses[1] = config.ep.bind_addresses[2] = wildcard;
+  config.ep.bind_address_count = 3;
   transport_t *client = transport_create(&config);
   bool all_active = false;
   if (listener && client) {
@@ -276,7 +249,7 @@ static int run_wildcard_stripes(const char *wildcard, const char *peer) {
       for (size_t i = 0; i < 3; i++) {
         transport_path_stats_t stats;
         if (!transport_get_path_stats(client, i, &stats) ||
-            stats.lifecycle != TRANSPORT_PATH_ACTIVE)
+            stats.state != QLINQ_PATH_ACTIVE)
           all_active = false;
       }
       if (all_active)
@@ -289,8 +262,9 @@ static int run_wildcard_stripes(const char *wildcard, const char *peer) {
       transport_path_stats_t stats;
       if (transport_get_path_stats(client, i, &stats))
         fprintf(stderr, "stripe %zu state=%d tx=%llu rx=%llu rtt=%u\n", i,
-                stats.lifecycle, (unsigned long long)stats.bytes_sent,
-                (unsigned long long)stats.bytes_received, stats.rtt);
+                stats.state, (unsigned long long)stats.bytes_sent,
+                (unsigned long long)stats.bytes_received,
+                stats.smoothed_rtt_ms);
     }
   }
   transport_destroy(client);

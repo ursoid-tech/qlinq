@@ -255,3 +255,7 @@ const transport_flexicast_io_t transport_poll_flexicast_io = {
     .membership = change_source_group,
     .close = close_multicast,
     .receive = receive_native};
+
+const transport_flexicast_io_t *qlinq_fc_get_poll_io(void) {
+  return &transport_poll_flexicast_io;
+}

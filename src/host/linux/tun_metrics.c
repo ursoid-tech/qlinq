@@ -1,5 +1,4 @@
 #include "tun_metrics.h"
-#include "tun_json.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -95,17 +94,14 @@ static const metric path_metrics[] = {
      "Packets lost on the current QUIC path connection; resets on reconnect."},
 };
 
-char *tm_format(const char *name, const char *reply, size_t *size) {
+char *tm_format(const char *name, const tj_doc *doc, size_t *size) {
   size_t local_size = 0;
   if (!size)
     size = &local_size;
-  tj_doc *doc = calloc(1, sizeof(*doc));
-  if (!doc)
-    return NULL;
   char *text = NULL;
   FILE *out = NULL;
   bool ok = false;
-  if (!tj_parse(doc, reply) || doc->nodes[0].type != TJ_OBJECT)
+  if (!doc || doc->nodes[0].type != TJ_OBJECT)
     goto done;
   const tj_node *root = &doc->nodes[0];
   const char *state = tj_string(doc, root, "state");
@@ -225,7 +221,6 @@ done:
     if (fclose(out))
       ok = false;
   }
-  free(doc);
   if (!ok) {
     free(text);
     errno = EINVAL;

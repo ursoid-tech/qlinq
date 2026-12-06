@@ -5,7 +5,9 @@
 #include "transport_tracks.h"
 #include "transport_wire.h"
 
+#if QUICLY_HAVE_FLEXICAST
 #include "quicly/flexicast.h"
+#endif
 
 #define TRANSPORT_FLEXICAST_MAX_FLOWS 256U
 #define TRANSPORT_FLEXICAST_FLOW_ID_SIZE 8U
@@ -24,6 +26,8 @@ typedef struct transport_flexicast_io {
   ssize_t (*receive)(transport_t *, size_t, uint8_t *, size_t,
                      transport_conn_t **, ptls_iovec_t *);
 } transport_flexicast_io_t;
+
+#if QUICLY_HAVE_FLEXICAST
 
 typedef struct transport_flexicast_member_t {
   transport_conn_t *conn;
@@ -233,5 +237,81 @@ bool tf_rotate_source_flow(transport_t *t, transport_flexicast_flow_t *flow);
 bool tf_enqueue_payload(transport_t *, transport_flexicast_flow_t *,
                         ptls_iovec_t);
 void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow);
+
+#else /* !QUICLY_HAVE_FLEXICAST */
+
+typedef struct transport_flexicast_flow_t transport_flexicast_flow_t;
+typedef struct transport_flexicast_registry_t {
+  uint8_t unused;
+} transport_flexicast_registry_t;
+
+#endif /* QUICLY_HAVE_FLEXICAST */
+
+/* optional flexicast module vtable registered by libqlinq_flexicast.a */
+typedef struct {
+  bool (*registry_init)(transport_flexicast_registry_t *registry,
+                        size_t capacity, size_t member_capacity);
+  void (*dispose)(transport_t *t);
+  bool (*configure)(transport_t *t, const char *group, uint16_t port,
+                    const char *interface);
+  bool (*offer)(transport_t *t, transport_conn_t *conn,
+                const moq_track_id_t *track, uint8_t alias);
+  void (*remove_member)(transport_t *t, transport_conn_t *conn,
+                        const moq_track_id_t *track);
+  void (*unsubscribe)(transport_t *t, transport_conn_t *conn,
+                      const moq_track_id_t *track);
+  void (*remove_connection)(transport_t *t, transport_conn_t *conn);
+  void (*interface_added)(transport_t *t, uint8_t ip_version,
+                          const uint8_t *address, uint32_t interface_index);
+  void (*interface_removed)(transport_t *t, uint8_t ip_version,
+                            const uint8_t *address, uint32_t interface_index);
+  bool (*receive_bind)(transport_t *t, transport_conn_t *conn,
+                       const qlinq_wire_flexicast_bind_t *bind);
+#if QUICLY_HAVE_FLEXICAST
+  bool (*receive_quic_frame)(transport_t *t, transport_conn_t *conn,
+                             const quicly_flexicast_frame_t *frame);
+  bool (*receive_path_ack)(transport_t *t, transport_conn_t *conn,
+                           const quicly_flexicast_flow_id_t *flow_id,
+                           const quicly_ack_frame_t *ack);
+#endif
+  ssize_t (*receive_native)(transport_t *, size_t, uint8_t *, size_t,
+                            transport_conn_t **, ptls_iovec_t *);
+  bool (*receive_unicast_ecn)(transport_t *, uint8_t *, size_t,
+                              const struct sockaddr *, transport_conn_t **,
+                              ptls_iovec_t *, uint8_t);
+  size_t (*listening_members)(const transport_flexicast_flow_t *flow);
+  bool (*member_is_listening)(const transport_flexicast_flow_t *flow,
+                              const transport_conn_t *conn);
+  bool (*can_queue)(const transport_t *t,
+                    const transport_flexicast_flow_t *flow, size_t packets,
+                    size_t bytes);
+  size_t (*datagram_size)(const transport_flexicast_flow_t *flow,
+                          size_t payload_size);
+  int32_t (*member_loss_fp)(const transport_flexicast_flow_t *flow,
+                            uint32_t member_id);
+  bool (*reserve_queue_slots)(transport_flexicast_flow_t *flow, size_t count,
+                              size_t slot_bytes);
+  bool (*enqueue_payload)(transport_t *t, transport_flexicast_flow_t *flow,
+                          ptls_iovec_t payload);
+  void (*drain_paced_payloads)(transport_t *t,
+                               transport_flexicast_flow_t *flow);
+  void (*tick)(transport_t *t);
+  int64_t (*get_first_timeout)(transport_t *t);
+  bool (*track_ready)(transport_t *t, const moq_track_id_t *track);
+  void (*close_socket)(transport_t *t, int fd);
+  void (*collect_stats)(transport_t *t, transport_stats_t *stats);
+} qlinq_fc_ops_t;
+
+#if QUICLY_HAVE_FLEXICAST
+const qlinq_fc_ops_t *qlinq_fc_get_ops(void);
+const transport_flexicast_io_t *qlinq_fc_get_poll_io(void);
+#else
+static inline const qlinq_fc_ops_t *qlinq_fc_get_ops(void) {
+  return NULL;
+}
+static inline const transport_flexicast_io_t *qlinq_fc_get_poll_io(void) {
+  return NULL;
+}
+#endif
 
 #endif

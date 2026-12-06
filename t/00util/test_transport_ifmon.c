@@ -50,13 +50,13 @@ static void fixture_event(void *context, const transport_event_t *event) {
   (void)event;
 }
 
-static void fixture_log(void *context, const transport_log_event_t *event) {
+static void fixture_log(void *context, const qlinq_log_event_t *event) {
   (void)context;
   (void)event;
 }
 
 static bool fixture_candidate(void *context,
-                              const transport_interface_info_t *info) {
+                              const qlinq_interface_info_t *info) {
   ifmon_fixture_t *f = context;
   f->callbacks++;
   if (strcmp(info->interface_name, "lo") == 0)
@@ -85,34 +85,35 @@ static void fixture_init_addresses(ifmon_fixture_t *f, const char *bind_address,
                                     .open = fixture_open,
                                     .close = fixture_close,
                                     .send = fixture_send};
-  transport_config_t config = {.bind_hosts = {bind_address},
-                               .num_bind_hosts = 1,
-                               .port = 19867,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .reconnect_enabled = reconnect,
-                               .callback = fixture_event,
-                               .log_callback = fixture_log,
-                               .drive_host = &adapter,
-                               .interface_callback =
-                                   callback ? fixture_candidate : NULL,
-                               .interface_user_data = f};
+  transport_config_t config = {
+      .ep.bind_addresses = {bind_address},
+      .ep.bind_address_count = 1,
+      .ep.port = 19867,
+      .ep.security.certificate_file = "t/assets/server.crt",
+      .ep.security.private_key_file = "t/assets/server.key",
+      .ep.security.allow_insecure_peer = true,
+      .ep.reconnect_enabled = reconnect,
+      .callback = fixture_event,
+      .log_callback = fixture_log,
+      .drive_host = &adapter,
+      .interface_callback = callback ? fixture_candidate : NULL,
+      .interface_user_data = f};
   if (second_address) {
-    config.bind_hosts[1] = second_address;
-    config.num_bind_hosts = 2;
+    config.ep.bind_addresses[1] = second_address;
+    config.ep.bind_address_count = 2;
   }
   if (remote_addresses) {
-    config.remote_hosts[0] = remote_addresses[0];
-    config.remote_hosts[1] = remote_addresses[1];
-    config.num_remote_hosts = remote_addresses[1] ? 2 : 1;
+    config.ep.remote_addresses[0] = remote_addresses[0];
+    config.ep.remote_addresses[1] = remote_addresses[1];
+    config.ep.remote_address_count = remote_addresses[1] ? 2 : 1;
   }
   if (allow_name) {
-    config.path_interface_names[0] = allow_name;
-    config.num_path_interface_names = 1;
+    config.ep.path_interface_names[0] = allow_name;
+    config.ep.path_interface_count = 1;
   }
   f->transport = transport_drive_create(&config);
-  assert(f->transport && f->transport->socket_count == config.num_bind_hosts);
+  assert(f->transport &&
+         f->transport->socket_count == config.ep.bind_address_count);
   f->host.transport = f->transport;
   /* service_interfaces uses the polling wrapper's queue while path opening
    * and closing continue through the independent simulated drive host */

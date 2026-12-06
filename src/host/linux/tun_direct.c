@@ -79,10 +79,7 @@ static void stop_on_signal(int signal_number) {
 }
 
 static uint64_t monotonic_ms(void) {
-  struct timespec now;
-  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
-    return 0;
-  return (uint64_t)now.tv_sec * 1000U + (uint64_t)now.tv_nsec / 1000000U;
+  return (uint64_t)qlinq_monotonic_ms();
 }
 
 static void usage(FILE *out, const char *program) {
@@ -252,25 +249,13 @@ static bool validate_options(const options_t *options, bool have_role) {
       return false;
   }
   for (size_t i = 0; i < options->route_count; i++) {
-    char cidr[64];
-    if (!options->peer_ip || !options->routes[i] ||
-        strlen(options->routes[i]) >= sizeof(cidr))
-      return false;
-    strcpy(cidr, options->routes[i]);
-    char *slash = strchr(cidr, '/');
-    uint64_t prefix;
-    struct in_addr network, remote;
-    if (!slash)
-      return false;
-    *slash++ = 0;
-    if (!cli_parse_u64(slash, 32, &prefix) || prefix == 0 ||
-        inet_pton(AF_INET, cidr, &network) != 1)
-      return false;
-    uint32_t mask = UINT32_MAX << (32U - prefix);
-    if ((ntohl(network.s_addr) & ~mask) != 0)
+    uint32_t network, mask;
+    struct in_addr remote;
+    if (!options->peer_ip ||
+        !cli_parse_ipv4_cidr(options->routes[i], &network, &mask))
       return false;
     if (!options->listen && inet_pton(AF_INET, options->peer, &remote) == 1 &&
-        (ntohl(remote.s_addr) & mask) == ntohl(network.s_addr)) {
+        (ntohl(remote.s_addr) & mask) == network) {
       fprintf(stderr, "route would capture the transport peer\n");
       return false;
     }
@@ -623,17 +608,6 @@ static ssize_t read_transmit(tunnel_transmitter_t *tx, int fd, uint8_t *frame,
   return (ssize_t)output->packet.size;
 }
 
-static void json_string(const char *value) {
-  putchar('"');
-  for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
-    if (*p < 32 || *p == '"' || *p == '\\')
-      printf("\\u%04x", *p);
-    else
-      putchar(*p);
-  }
-  putchar('"');
-}
-
 static void print_tls(qlinq_endpoint_t *endpoint, uint32_t peer_id,
                       qlinq_tls_group_policy_t policy) {
   printf("\"tls_group_policy\":\"%s\",\"peer_id\":%u,\"tls\":",
@@ -649,34 +623,35 @@ static void print_tls(qlinq_endpoint_t *endpoint, uint32_t peer_id,
          tls->complete ? "true" : "false",
          tls->policy_accepted ? "true" : "false", tls->selected_group,
          tls->verify_peer ? "true" : "false");
-  json_string(tls->selected_group_name);
+  tj_quote(stdout, tls->selected_group_name);
   fputs(",\"exchange\":", stdout);
-  json_string(tls->exchange == QLINQ_TLS_EXCHANGE_HYBRID      ? "hybrid"
-              : tls->exchange == QLINQ_TLS_EXCHANGE_CLASSICAL ? "classical"
-              : tls->exchange == QLINQ_TLS_EXCHANGE_REJECTED  ? "rejected"
-                                                              : "pending");
+  tj_quote(stdout, tls->exchange == QLINQ_TLS_EXCHANGE_HYBRID      ? "hybrid"
+                   : tls->exchange == QLINQ_TLS_EXCHANGE_CLASSICAL ? "classical"
+                   : tls->exchange == QLINQ_TLS_EXCHANGE_REJECTED  ? "rejected"
+                                                                   : "pending");
   fputs(",\"handshake\":", stdout);
-  json_string(tls->handshake == QLINQ_TLS_HANDSHAKE_FULL  ? "full"
-              : tls->handshake == QLINQ_TLS_HANDSHAKE_PSK ? "psk"
-                                                          : "pending");
+  tj_quote(stdout, tls->handshake == QLINQ_TLS_HANDSHAKE_FULL  ? "full"
+                   : tls->handshake == QLINQ_TLS_HANDSHAKE_PSK ? "psk"
+                                                               : "pending");
   fputs(",\"local_hybrid_capability\":", stdout);
-  json_string(tls->local_hybrid_capability == QLINQ_TLS_HYBRID_AVAILABLE
-                  ? "available"
-              : tls->local_hybrid_capability == QLINQ_TLS_HYBRID_UNAVAILABLE
-                  ? "unavailable"
-                  : "not-probed");
+  tj_quote(stdout,
+           tls->local_hybrid_capability == QLINQ_TLS_HYBRID_AVAILABLE
+               ? "available"
+           : tls->local_hybrid_capability == QLINQ_TLS_HYBRID_UNAVAILABLE
+               ? "unavailable"
+               : "not-probed");
   fputs(",\"local_hybrid_reason\":", stdout);
-  json_string(tls->local_hybrid_reason);
+  tj_quote(stdout, tls->local_hybrid_reason);
   fputs(",\"rejection_reason\":", stdout);
-  json_string(tls->rejection_reason);
+  tj_quote(stdout, tls->rejection_reason);
   putchar('}');
 }
 
 static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
                         qlinq_tls_group_policy_t policy, const char *state,
                         uint64_t sent, uint64_t received, uint64_t tx_bytes,
-                        uint64_t rx_bytes, uint64_t dropped,
-                        const tunnel_transmitter_t *tx,
+                        uint64_t rx_bytes, double tx_rate, double rx_rate,
+                        uint64_t dropped, const tunnel_transmitter_t *tx,
                         const tunnel_receiver_t *rx) {
   qlinq_endpoint_stats_t stats = {0};
   qlinq_endpoint_get_stats(endpoint, &stats);
@@ -692,7 +667,8 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
   fputs("QLINQ_STATUS {", stdout);
   print_tls(endpoint, peer_id, policy);
   printf(",\"state\":\"%s\",\"sent\":%llu,\"received\":%llu,"
-         "\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"dropped\":%llu,"
+         "\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"tx_mbps\":%.3f,"
+         "\"rx_mbps\":%.3f,\"dropped\":%llu,"
          "\"fec_recovered\":%llu,\"fec_decoded\":%llu,\"fec_lost\":%llu,"
          "\"reconnects\":%llu,"
          "\"queued_bytes\":%zu,\"tx_gso_active\":%s,"
@@ -703,8 +679,8 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
          "\"tx_gso_reads\":%llu,\"tx_gso_packets\":%llu,"
          "\"tx_csum_packets\":%llu,\"tx_gso_pending_packets\":%zu,\"paths\":[",
          state, (unsigned long long)sent, (unsigned long long)received,
-         (unsigned long long)tx_bytes, (unsigned long long)rx_bytes,
-         (unsigned long long)dropped,
+         (unsigned long long)tx_bytes, (unsigned long long)rx_bytes, tx_rate,
+         rx_rate, (unsigned long long)dropped,
          (unsigned long long)stats.fec_objects_recovered,
          (unsigned long long)stats.fec_objects_decoded,
          (unsigned long long)stats.fec_objects_lost,
@@ -727,9 +703,9 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
     tun_resolve_interface_name(path.local_address, path.interface_name,
                                interface_name);
     printf("%s{\"interface\":", first ? "" : ",");
-    json_string(interface_name);
+    tj_quote(stdout, interface_name);
     printf(",\"address\":");
-    json_string(path.local_address);
+    tj_quote(stdout, path.local_address);
     printf(",\"active\":%s,\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"rtt_ms\":%u,"
            "\"packets_lost\":%llu}",
            path.state == QLINQ_PATH_ACTIVE ? "true" : "false",
@@ -898,6 +874,7 @@ static int run_tunnel(const options_t *options) {
                                        .max_packet_size = PACKET_CAPACITY};
   uint64_t sent = 0, partial = 0;
   uint64_t tx_bytes = 0, tx_dropped = 0, last_stats = 0;
+  uint64_t prev_tx_bytes = 0, prev_rx_bytes = 0;
   uint32_t peer_id = 0;
   const char *state = options->listen ? "listening" : "connecting";
   uint64_t started = monotonic_ms(), last_mock = 0;
@@ -971,8 +948,21 @@ static int run_tunnel(const options_t *options) {
     }
     uint64_t now_ms = monotonic_ms();
     if (options->stats_ms && now_ms - last_stats >= options->stats_ms) {
+      uint64_t prev_stats = last_stats ? last_stats : started;
+      double elapsed =
+          now_ms > prev_stats ? (double)(now_ms - prev_stats) : 1.0;
+      double tx_rate =
+          tx_bytes >= prev_tx_bytes
+              ? (double)(tx_bytes - prev_tx_bytes) * 0.008 / elapsed
+              : 0.0;
+      double rx_rate =
+          receiver.bytes >= prev_rx_bytes
+              ? (double)(receiver.bytes - prev_rx_bytes) * 0.008 / elapsed
+              : 0.0;
+      prev_tx_bytes = tx_bytes;
+      prev_rx_bytes = receiver.bytes;
       print_stats(endpoint, peer_id, options->tls_group_policy, state, sent,
-                  receiver.received, tx_bytes, receiver.bytes,
+                  receiver.received, tx_bytes, receiver.bytes, tx_rate, rx_rate,
                   queue.dropped + tx_dropped + tx.dropped, &tx, &receiver);
       last_stats = now_ms;
     }
@@ -1090,7 +1080,7 @@ static int run_tunnel(const options_t *options) {
   tun_rx_batch_cancel(&queue);
   if (options->stats_ms)
     print_stats(endpoint, peer_id, options->tls_group_policy, "stopped", sent,
-                receiver.received, tx_bytes, receiver.bytes,
+                receiver.received, tx_bytes, receiver.bytes, 0.0, 0.0,
                 queue.dropped + tx_dropped + tx.dropped, &tx, &receiver);
   printf("direct TUN summary: sent=%llu received=%llu partial=%llu "
          "dropped=%llu\n",

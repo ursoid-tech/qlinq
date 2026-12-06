@@ -1,18 +1,19 @@
 # Transport architecture
 
-The low-level public transport API remains in `transport.h`. The application
-wrapper in `qlinq.h` adds owned events and named streams; see
-[Native application API](application-api.md). The Quicly implementation is
-split into internal modules for connection lifecycle, publication, receive
-recovery, path scheduling, and bounded storage.
+The public library API is in `qlinq.h`, which provides owned events, named
+streams, and endpoint management; see [Native application API](application-api.md).
+`transport.h` is an internal engine interface used by `qlinq.c`,
+`qlinq_bridge.c`, and engine unit tests (with endpoint configuration nested
+under `transport_config_t.ep`). The Quicly implementation is split into
+internal modules for connection lifecycle, publication, receive recovery, path
+scheduling, and bounded storage.
 
 | Module | Responsibility |
 | --- | --- |
 | `qlinq.c` | Application contexts, endpoints, named streams and owned event queues |
 | `transport_quicly.c` | Protocol engine, logical local paths, connection lifecycle, and control/query API |
 | `transport_poll_host.c` | Default socket host, UDP receive/GRO, interface watching and readiness integration |
-| `transport_drive.c` | Explicit host input, time and engine turn boundary |
-| `transport_time.c` | Standalone platform clock helpers for compatibility APIs |
+| `transport_drive.c` | Explicit host input, platform clock, and engine turn boundary |
 | `transport_internal.h` | Private shared transport and connection state |
 | `transport_fp.h` | Internal Q46.17 fixed-point arithmetic helpers |
 | `cli_parse.c` | Shared bounded numeric and endpoint parsing for CLI tools |
@@ -78,7 +79,7 @@ connections, sockets, and caches.
 
 ## Timing and connection control
 
-`transport_config_t.fec_assembler_timeout_ms` sets the inactivity timeout for
+`qlinq_endpoint_config_t.receive_object_timeout_ms` sets the inactivity timeout for
 partial FEC objects; zero preserves the 2000 ms default. Expiration releases
 assembler memory and reports `TRANSPORT_EVENT_OBJECT_LOST`, including while
 outbound NACKs are rate limited. Poll deadlines include assembler expiration
@@ -268,67 +269,19 @@ tests cover connection establishment, authentication, reliable streams,
 datagrams, FEC/NACK recovery, IPv4/IPv6 mutual TLS, reconnect after peer
 restart, live interface removal, and multipath behavior.
 
-`make check-multipath-demo` runs the dynamically discovered Cellular, Wi-Fi,
-Satcom and Ethernet profiles in an isolated user/network namespace. It shapes
-delay and loss, not bandwidth. The benchmark reports a shared server-traffic
-window after all four paths have been active for 500 ms, and fails if the
-window is shorter than one second or Ethernet carries no more than half of
-the server's UDP payload bytes. This avoids comparing lifetime totals from
-paths that joined at different times. Rates include protocol traffic and are
-not capacity measurements. Reported QUIC RTT can include an ACK returned on
-another link, so it need not equal the configured same-link round-trip delay.
+`make check-transit-smoke` runs a routed multipath smoke test via
+`./examples/multipath_transit_demo` in an isolated Linux network namespace
+(set `QLINQ_SKIP_PRIVILEGED=1` to skip when unprivileged). The public-API
+transit benchmark (`examples/transit_benchmark.c`) and qualification runner
+(`examples/multipath_reliable_qualification`) exercise the three recovery-capable
+delivery modes (`QLINQ_DELIVERY_FIXEDRATE`, `QLINQ_DELIVERY_RATELESS`, and
+`QLINQ_DELIVERY_RELIABLE`) and record kernel
+queue occupancy, UDP send shares, goodput, delivery, and completion latency.
+Run the report-validator tests with `make check-transit-reports` (or
+`python3 examples/test_multipath_transit_demo.py`).
 
-`./examples/multipath_bw_demo --all-modes` (or `make check-multipath-bw-demo`)
-runs a separate bandwidth experiment for each delivery mode. All three paths
-are validated before sending; each has a 20 ms one-way delay and independent
-forward/reverse HTB caps of 500, 1,000 and 2,000 Mbps. The veth MTU is 1,500 bytes;
-the benchmark's UDP payload ceiling is 1,452 bytes, leaving room for IPv6 and
-UDP headers within that MTU. Shaping is applied to loopback by destination
-address. There is no injected loss, though overflowing a bounded kernel queue
-can still drop packets. The workload ramps from 250 to 2,000 Mbps over four
-seconds, followed by eight seconds at 2,000 Mbps and a three-second drain.
-`--offered-mbps`, `--initial-mbps`, and `--single-path` vary the workload.
-Publication backpressure is counted as undelivered offered traffic.
-
-All four public delivery modes use 8,000-byte DATA records: `--datagram`
-corresponds to `QLINQ_DELIVERY_DATAGRAM`, `--fixedrate` to
-`QLINQ_DELIVERY_FIXEDRATE`, `--rateless` to `QLINQ_DELIVERY_RATELESS`, and
-`--reliable` to `QLINQ_DELIVERY_RELIABLE`. Without a delivery flag the demo runs
-rateless only. `--all-modes` builds once and runs the four modes sequentially,
-each in a fresh user/network namespace, continuing after a failed mode.
+For side-by-side paced-record comparisons against native Linux MPTCP/TLS 1.3,
+see `examples/mtcp/` (`cd examples/mtcp && ./build.sh`).
 
 Default builds use `-O2` and track compiler, codec, and crypto flag changes
 through `.build-config`.
-The benchmark explicitly configures bounded retained stream budgets of
-32 MiB per stream and 64 MiB per transport. The UDP ceiling and stream budgets
-are benchmark settings, reported or configured explicitly for this profile.
-The producer services both endpoints after at most four records (32 KB),
-and during pacing waits; path statistics are sampled at most once per ms.
-
-The demo records actual kernel dequeue rates, UDP send shares, sampled kernel
-queue occupancy and growth, queue drops, application goodput, delivery, and
-mean/p95/p99 completion latency. Goodput counts records completed during the
-measurement window; delivery/latency cover records offered in that window,
-including completions during the drain. Kernel queue milliseconds include the
-configured propagation delay and do not include QUIC or application queues.
-The kernel samples omit an additional half-second at the start and quarter-
-second at the end of the steady window to allow for sampler timing.
-
-The explicit checks require cap compliance within 5%, increasing dequeue rates
-with increasing caps among paths carrying material traffic, goodput of at least
-99% of the configured offer (1,980 Mbps at the default target), at least 99%
-delivery of offered records, p99 latency at most 250 ms, no steady
-queue drops, and late median kernel queues at most 100 ms with growth at most
-50 ms. A failing check returns nonzero and preserves `benchmark.log`,
-`queues.json`, and `report.json` in a printed temporary directory. Use
-`--output-dir PATH` to choose it, or `--benchmark PATH` to compare a compatible
-benchmark built with another transport version. Run the report-validator tests
-with `python3 examples/test_multipath_bw_demo.py`.
-
-With `--all-modes`, each mode keeps those files in `PATH/<mode>/`; the parent
-`PATH/report.json` records each exit status and report path. The overall command
-returns nonzero if any mode fails. A successful all-mode qualification requires
-all four per-mode reports to pass.
-
-This is a diagnostic target, not part of `release-check`. The benchmark is
-intended to expose capacity-estimation and backpressure behavior.

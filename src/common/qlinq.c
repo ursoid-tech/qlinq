@@ -1,5 +1,6 @@
 #include "qlinq.h"
 #include "qlinq_internal.h"
+#include "qlinq_reorder.h"
 
 #include "portable_sockets.h"
 #include "transport.h"
@@ -40,6 +41,13 @@ typedef struct qlinq_peer_state {
   bool ready;
 } qlinq_peer_state_t;
 
+typedef struct qlinq_stream_reorder {
+  struct qlinq_stream_reorder *next;
+  qlinq_stream_t *stream;
+  transport_conn_t *conn;
+  qlinq_reorder_t reorder;
+} qlinq_stream_reorder_t;
+
 struct qlinq_stream {
   struct qlinq_stream *next;
   qlinq_endpoint_t *endpoint;
@@ -51,6 +59,11 @@ struct qlinq_stream {
   uint64_t records_received;
   uint64_t objects_lost;
   bool writable_announced;
+  bool ordered;
+  bool ordered_checkpoint_recovery;
+  bool single_publisher;
+  transport_conn_t *active_sub_conn;
+  qlinq_stream_reorder_t *reorders;
 };
 
 struct qlinq_endpoint {
@@ -60,8 +73,7 @@ struct qlinq_endpoint {
   qlinq_stream_t *streams;
   qlinq_stream_t *closed_streams;
   qlinq_peer_state_t *peers;
-  uint8_t *shared_secret;
-  size_t shared_secret_size;
+  qlinq_secret_t secret;
   qlinq_repair_policy_t repair_policy;
   uint64_t records_received;
   uint64_t record_events_queued;
@@ -108,22 +120,6 @@ struct qlinq_context {
 
 _Static_assert(TRANSPORT_MAX_PATHS == QLINQ_MAX_PATHS,
                "public and transport local path limits must match");
-_Static_assert((int)QLINQ_CC_DEFAULT == TRANSPORT_CC_DEFAULT,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_CC_RENO == TRANSPORT_CC_RENO,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_CC_PICO == TRANSPORT_CC_PICO,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_CC_CUBIC == TRANSPORT_CC_CUBIC,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_CC_BBR == TRANSPORT_CC_BBR,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_PACING_DEFAULT == TRANSPORT_PACING_DEFAULT,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_PACING_DISABLED == TRANSPORT_PACING_DISABLED,
-               "public and transport policy values must match");
-_Static_assert((int)QLINQ_PACING_ENABLED == TRANSPORT_PACING_ENABLED,
-               "public and transport policy values must match");
 
 static bool context_access(const qlinq_context_t *context) {
   return context && pthread_equal(context->owner_thread, pthread_self()) &&
@@ -211,37 +207,49 @@ static void add_counter(uint64_t *counter, size_t value) {
     *counter += value;
 }
 
-static void on_transport_log(void *user_data,
-                             const transport_log_event_t *source) {
-  qlinq_endpoint_t *endpoint = user_data;
-  if (!endpoint || !source || !endpoint->context ||
-      !endpoint->context->log_callback)
+void qlinq_dispatch_log(qlinq_log_callback_t callback, void *user_data,
+                        bool *reentry_guard, const qlinq_log_event_t *event) {
+  if (!callback || !event || (reentry_guard && *reentry_guard))
     return;
-  qlinq_log_event_t event = {.level = (qlinq_log_level_t)source->level,
-                             .component = source->component,
-                             .peer_id = source->connection_id,
-                             .path_index = source->path_index,
-                             .message = source->message};
-  endpoint->context->in_log = true;
-  endpoint->context->log_callback(endpoint->context->log_user_data, &event);
-  endpoint->context->in_log = false;
+  if (reentry_guard)
+    *reentry_guard = true;
+  callback(user_data, event);
+  if (reentry_guard)
+    *reentry_guard = false;
+}
+
+bool qlinq_dispatch_interface(qlinq_interface_callback_t callback,
+                              void *user_data, qlinq_endpoint_t *endpoint,
+                              bool *reentry_guard,
+                              const qlinq_interface_info_t *info,
+                              bool default_allow) {
+  if (!callback || !info || (reentry_guard && *reentry_guard))
+    return default_allow;
+  if (reentry_guard)
+    *reentry_guard = true;
+  bool allowed = callback(user_data, endpoint, info);
+  if (reentry_guard)
+    *reentry_guard = false;
+  return allowed;
+}
+
+static void on_transport_log(void *user_data, const qlinq_log_event_t *source) {
+  qlinq_endpoint_t *endpoint = user_data;
+  if (!endpoint || !endpoint->context)
+    return;
+  qlinq_dispatch_log(endpoint->context->log_callback,
+                     endpoint->context->log_user_data,
+                     &endpoint->context->in_log, source);
 }
 
 static bool on_transport_interface(void *user_data,
-                                   const transport_interface_info_t *source) {
+                                   const qlinq_interface_info_t *source) {
   qlinq_endpoint_t *endpoint = user_data;
-  if (!endpoint || !source || !endpoint->context ||
-      !endpoint->interface_callback)
+  if (!endpoint || !endpoint->context)
     return true;
-  qlinq_interface_info_t info = {.interface_index = source->interface_index,
-                                 .interface_name = source->interface_name,
-                                 .local_address = source->local_address,
-                                 .address_family = source->address_family};
-  endpoint->context->in_interface_callback = true;
-  bool allowed = endpoint->interface_callback(endpoint->interface_user_data,
-                                              endpoint, &info);
-  endpoint->context->in_interface_callback = false;
-  return allowed;
+  return qlinq_dispatch_interface(
+      endpoint->interface_callback, endpoint->interface_user_data, endpoint,
+      &endpoint->context->in_interface_callback, source, true);
 }
 
 static bool queue_event(qlinq_context_t *context, const qlinq_event_t *source,
@@ -368,10 +376,43 @@ static void remove_peer(qlinq_endpoint_t *endpoint,
   }
 }
 
-static bool secret_equal(const qlinq_endpoint_t *endpoint, const uint8_t *data,
-                         size_t size) {
-  return size == endpoint->shared_secret_size &&
-         (size == 0 || CRYPTO_memcmp(endpoint->shared_secret, data, size) == 0);
+bool qlinq_secret_copy(qlinq_secret_t *dst, const void *src, size_t size) {
+  *dst = (qlinq_secret_t){0};
+  if (size == 0)
+    return true;
+  dst->bytes = malloc(size);
+  if (!dst->bytes)
+    return false;
+  memcpy(dst->bytes, src, size);
+  dst->size = size;
+  return true;
+}
+
+void qlinq_secret_clear(qlinq_secret_t *secret) {
+  if (!secret || !secret->bytes)
+    return;
+  OPENSSL_cleanse(secret->bytes, secret->size);
+  free(secret->bytes);
+  *secret = (qlinq_secret_t){0};
+}
+
+bool qlinq_secret_equal(const qlinq_secret_t *secret, const uint8_t *token,
+                        size_t len) {
+  if (!secret || len != secret->size)
+    return false;
+  if (len == 0)
+    return true;
+  return token && CRYPTO_memcmp(secret->bytes, token, len) == 0;
+}
+
+bool qlinq_auth_respond(transport_t *transport, transport_conn_t *conn,
+                        bool listener, const qlinq_secret_t *secret,
+                        const uint8_t *token, size_t token_len,
+                        bool *accepted_out) {
+  bool accepted = listener && qlinq_secret_equal(secret, token, token_len);
+  if (accepted_out)
+    *accepted_out = accepted;
+  return transport_respond_auth(transport, conn, accepted);
 }
 
 static void fill_event_stream(qlinq_event_t *event, const moq_track_id_t *track,
@@ -424,24 +465,138 @@ static bool deliver_record(qlinq_endpoint_t *endpoint, transport_conn_t *conn,
   return true;
 }
 
-static void reject_received_record(qlinq_endpoint_t *endpoint,
-                                   const transport_event_t *source,
-                                   const char *reason) {
+static void reject_stream_record(qlinq_endpoint_t *endpoint,
+                                 transport_conn_t *conn,
+                                 const moq_track_id_t *track,
+                                 const char *reason) {
   queue_error(endpoint, QLINQ_STATUS_RESOURCE_LIMIT, reason);
   /* Error-event admission can fail under the same pressure. The receiver's
    * rejection remains observable through this service call either way. */
   endpoint->context->service_status = QLINQ_STATUS_RESOURCE_LIMIT;
   set_status(endpoint->context, QLINQ_STATUS_RESOURCE_LIMIT);
-  if ((source->track_id.flags &
-       (MOQ_TRACK_FLAG_RELIABLE | MOQ_TRACK_FLAG_FEC_ENABLED |
-        MOQ_TRACK_FLAG_FEC_RATELESS)) != 0) {
+  if ((track->flags & (MOQ_TRACK_FLAG_RELIABLE | MOQ_TRACK_FLAG_FEC_ENABLED |
+                       MOQ_TRACK_FLAG_FEC_RATELESS)) != 0) {
     /* The transport callback is synchronous: closing here prevents queued
      * recovery receipts from reaching the publisher for an application record
      * we could not retain. Report the failed peer instead of false completion.
      * The context status remains observable even when its error queue is full.
      */
-    transport_close_conn_with_error(endpoint->transport, source->conn,
+    transport_close_conn_with_error(endpoint->transport, conn,
                                     TRANSPORT_APP_ERROR_RESOURCE_LIMIT, reason);
+  }
+}
+
+static void reject_received_record(qlinq_endpoint_t *endpoint,
+                                   const transport_event_t *source,
+                                   const char *reason) {
+  reject_stream_record(endpoint, source->conn, &source->track_id, reason);
+}
+
+static bool deliver_grouped_payload(qlinq_endpoint_t *endpoint,
+                                    transport_conn_t *conn,
+                                    const moq_track_id_t *track,
+                                    const moq_object_t *object,
+                                    const uint8_t *data, size_t size,
+                                    const transport_event_t *source) {
+  qlinq_wire_cursor_t cursor = {data, size};
+  while (cursor.remaining != 0) {
+    const uint8_t *record_data;
+    size_t record_size;
+    if (!qlinq_wire_next_record(&cursor, &record_data, &record_size)) {
+      queue_error(endpoint, QLINQ_STATUS_INVALID,
+                  cursor.remaining < 2U ? "malformed grouped record payload"
+                                        : "malformed grouped record length");
+      return false;
+    }
+    if (record_size == 0) {
+      queue_error(endpoint, QLINQ_STATUS_INVALID,
+                  "malformed grouped record length");
+      return false;
+    }
+    if (!deliver_record(endpoint, conn, track, object, record_data,
+                        record_size)) {
+      if (source)
+        reject_received_record(endpoint, source,
+                               endpoint->context->record_callback
+                                   ? "record callback rejected recovered record"
+                                   : "unable to queue recovered record");
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool on_stream_reordered(void *ctx, uint64_t group_id,
+                                uint64_t object_id, const uint8_t *data,
+                                size_t size, bool keyframe, uint8_t priority) {
+  qlinq_stream_reorder_t *entry = ctx;
+  qlinq_stream_t *stream = entry->stream;
+  moq_object_t object = {.track_id = stream->track,
+                         .group_id = group_id,
+                         .object_id = object_id,
+                         .data = data,
+                         .size = size,
+                         .is_keyframe = keyframe,
+                         .priority = priority};
+  return deliver_grouped_payload(stream->endpoint, entry->conn, &stream->track,
+                                 &object, data, size, NULL);
+}
+
+static qlinq_stream_reorder_t *find_stream_reorder(qlinq_stream_t *stream,
+                                                   transport_conn_t *conn) {
+  for (qlinq_stream_reorder_t *entry = stream->reorders; entry;
+       entry = entry->next) {
+    if (entry->conn == conn)
+      return entry;
+  }
+  return NULL;
+}
+
+static qlinq_stream_reorder_t *
+get_or_create_stream_reorder(qlinq_stream_t *stream, transport_conn_t *conn) {
+  qlinq_stream_reorder_t *entry = find_stream_reorder(stream, conn);
+  if (entry)
+    return entry;
+  entry = calloc(1, sizeof(*entry));
+  if (!entry)
+    return NULL;
+  entry->stream = stream;
+  entry->conn = conn;
+  if (!qlinq_reorder_init(&entry->reorder, 4096U, 64U * 1024U * 1024U,
+                          stream->ordered_checkpoint_recovery,
+                          !stream->ordered_checkpoint_recovery, false,
+                          on_stream_reordered, entry, NULL)) {
+    free(entry);
+    return NULL;
+  }
+  entry->next = stream->reorders;
+  stream->reorders = entry;
+  return entry;
+}
+
+static bool remove_stream_reorder(qlinq_stream_t *stream,
+                                  transport_conn_t *conn, bool flush) {
+  qlinq_stream_reorder_t **cursor = &stream->reorders;
+  while (*cursor) {
+    qlinq_stream_reorder_t *entry = *cursor;
+    if (entry->conn == conn) {
+      *cursor = entry->next;
+      bool ok = !flush || qlinq_reorder_flush(&entry->reorder);
+      qlinq_reorder_destroy(&entry->reorder);
+      free(entry);
+      return ok;
+    }
+    cursor = &entry->next;
+  }
+  return true;
+}
+
+static void destroy_stream_reorders(qlinq_stream_t *stream) {
+  while (stream->reorders) {
+    qlinq_stream_reorder_t *entry = stream->reorders;
+    stream->reorders = entry->next;
+    qlinq_reorder_destroy(&entry->reorder);
+    free(entry);
   }
 }
 
@@ -461,30 +616,85 @@ static void queue_received_object(qlinq_endpoint_t *endpoint,
     return;
   }
 
-  qlinq_wire_cursor_t cursor = {source->object.data, source->object.size};
-  while (cursor.remaining != 0) {
-    const uint8_t *data;
-    size_t size;
-    if (!qlinq_wire_next_record(&cursor, &data, &size)) {
-      queue_error(endpoint, QLINQ_STATUS_INVALID,
-                  cursor.remaining < 2U ? "malformed grouped record payload"
-                                        : "malformed grouped record length");
-      return;
-    }
-    if (size == 0) {
-      queue_error(endpoint, QLINQ_STATUS_INVALID,
-                  "malformed grouped record length");
-      return;
-    }
-    if (!deliver_record(endpoint, source->conn, &source->track_id,
-                        &source->object, data, size)) {
+  qlinq_stream_t *stream =
+      find_stream(endpoint, &source->track_id, QLINQ_STREAM_SUBSCRIBE);
+  if (stream && stream->ordered) {
+    qlinq_stream_reorder_t *entry =
+        get_or_create_stream_reorder(stream, source->conn);
+    if (!entry) {
       reject_received_record(endpoint, source,
-                             endpoint->context->record_callback
-                                 ? "record callback rejected recovered record"
-                                 : "unable to queue recovered record");
+                             "unable to allocate ordered receive buffer");
       return;
+    }
+    qlinq_reorder_result_t rc =
+        qlinq_reorder_receive(&entry->reorder, endpoint->transport, entry->conn,
+                              &stream->track, source);
+    if (rc != QLINQ_REORDER_OK)
+      reject_received_record(endpoint, source,
+                             rc == QLINQ_REORDER_LIMIT
+                                 ? "ordered receive buffer limit exceeded"
+                                 : "unable to deliver reordered record");
+    return;
+  }
+
+  (void)deliver_grouped_payload(endpoint, source->conn, &source->track_id,
+                                &source->object, source->object.data,
+                                source->object.size, source);
+}
+
+static bool conn_is_open(const transport_conn_t *conn) {
+  return conn && conn->quic &&
+         quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING;
+}
+
+static bool activate_stream_for_peer(qlinq_endpoint_t *endpoint,
+                                     qlinq_stream_t *stream,
+                                     transport_conn_t *connection,
+                                     bool report_error) {
+  if (stream->single_publisher) {
+    if (conn_is_open(stream->active_sub_conn))
+      return true;
+    stream->active_sub_conn = connection;
+  }
+  if (!transport_subscribe_conn(endpoint->transport, connection,
+                                stream->track)) {
+    if (stream->single_publisher && stream->active_sub_conn == connection)
+      stream->active_sub_conn = NULL;
+    if (report_error)
+      queue_error(endpoint, QLINQ_STATUS_STATE,
+                  "unable to activate stream subscription");
+    return false;
+  }
+  return true;
+}
+
+static void failover_single_publisher(qlinq_endpoint_t *endpoint,
+                                      qlinq_stream_t *stream,
+                                      bool report_error) {
+  if (!stream->single_publisher || stream->state != QLINQ_STREAM_OPEN ||
+      stream->direction != QLINQ_STREAM_SUBSCRIBE ||
+      conn_is_open(stream->active_sub_conn))
+    return;
+  transport_conn_t *old_conn = stream->active_sub_conn;
+  stream->active_sub_conn = NULL;
+  if (old_conn && stream->ordered &&
+      !remove_stream_reorder(stream, old_conn, true)) {
+    reject_stream_record(endpoint, old_conn, &stream->track,
+                         endpoint->context->record_callback
+                             ? "record callback rejected final record"
+                             : "unable to queue final record");
+  }
+  bool tried = false;
+  for (qlinq_peer_state_t *peer = endpoint->peers; peer; peer = peer->next) {
+    if (peer->ready && conn_is_open(peer->connection)) {
+      tried = true;
+      if (activate_stream_for_peer(endpoint, stream, peer->connection, false))
+        return;
     }
   }
+  if (tried && report_error)
+    queue_error(endpoint, QLINQ_STATUS_STATE,
+                "unable to activate stream subscription");
 }
 
 static void activate_subscriptions(qlinq_endpoint_t *endpoint,
@@ -494,10 +704,10 @@ static void activate_subscriptions(qlinq_endpoint_t *endpoint,
     if (stream->state != QLINQ_STREAM_OPEN ||
         stream->direction != QLINQ_STREAM_SUBSCRIBE)
       continue;
-    if (!transport_subscribe_conn(endpoint->transport, connection,
-                                  stream->track))
-      queue_error(endpoint, QLINQ_STATUS_STATE,
-                  "unable to activate stream subscription");
+    if (stream->single_publisher)
+      failover_single_publisher(endpoint, stream, true);
+    else
+      (void)activate_stream_for_peer(endpoint, stream, connection, true);
   }
 }
 
@@ -526,16 +736,16 @@ static void on_transport_event(void *user_data,
     (void)add_peer(endpoint, source->conn);
     if (!endpoint->listener &&
         !transport_send_auth(endpoint->transport, source->conn,
-                             endpoint->shared_secret,
-                             endpoint->shared_secret_size))
+                             endpoint->secret.bytes, endpoint->secret.size))
       queue_error(endpoint, QLINQ_STATUS_STATE,
                   "unable to authenticate connected peer");
     break;
   case TRANSPORT_EVENT_AUTH: {
-    bool accepted =
-        endpoint->listener &&
-        secret_equal(endpoint, source->auth.token, source->auth.token_len);
-    if (!transport_respond_auth(endpoint->transport, source->conn, accepted)) {
+    bool accepted = false;
+    if (!qlinq_auth_respond(endpoint->transport, source->conn,
+                            endpoint->listener, &endpoint->secret,
+                            source->auth.token, source->auth.token_len,
+                            &accepted)) {
       queue_error(endpoint, QLINQ_STATUS_STATE,
                   "unable to send authentication response");
       break;
@@ -564,26 +774,34 @@ static void on_transport_event(void *user_data,
     break;
   case TRANSPORT_EVENT_DISCONNECTED: {
     const qlinq_peer_state_t *peer = find_peer(endpoint, source->conn);
-    qlinq_event_t event = {
-        .type = QLINQ_EVENT_PEER_DISCONNECTED,
-        .endpoint = endpoint,
-        .peer_id = peer_id(endpoint, source->conn),
-        .disconnect = {.error_code = source->disconnect.error_code,
-                       .raw_error = source->disconnect.raw_error,
-                       .application_error =
-                           source->disconnect.application_error,
-                       .offending_frame_type =
-                           source->disconnect.offending_frame_type,
-                       .remote = source->disconnect.remote,
-                       .was_ready = peer && peer->ready,
-                       .outgoing = !endpoint->listener},
-        .status = QLINQ_STATUS_OK};
-    const char *reason =
-        source->disconnect.reason && source->disconnect.reason[0] != '\0'
-            ? source->disconnect.reason
-            : "unspecified";
+    qlinq_event_t event = {.type = QLINQ_EVENT_PEER_DISCONNECTED,
+                           .endpoint = endpoint,
+                           .peer_id = peer_id(endpoint, source->conn),
+                           .disconnect = source->disconnect.info,
+                           .status = QLINQ_STATUS_OK};
+    event.disconnect.was_ready = peer && peer->ready;
+    event.disconnect.outgoing = !endpoint->listener;
+    const char *reason = source->disconnect.info.reason &&
+                                 source->disconnect.info.reason[0] != '\0'
+                             ? source->disconnect.info.reason
+                             : "unspecified";
+    for (qlinq_stream_t *stream = endpoint->streams; stream;
+         stream = stream->next) {
+      if (stream->ordered && !remove_stream_reorder(stream, source->conn, true))
+        reject_stream_record(endpoint, source->conn, &stream->track,
+                             endpoint->context->record_callback
+                                 ? "record callback rejected final record"
+                                 : "unable to queue final record");
+    }
     (void)queue_event(endpoint->context, &event, NULL, 0, reason);
     remove_peer(endpoint, source->conn);
+    for (qlinq_stream_t *stream = endpoint->streams; stream;
+         stream = stream->next) {
+      if (stream->active_sub_conn == source->conn) {
+        stream->active_sub_conn = NULL;
+        failover_single_publisher(endpoint, stream, true);
+      }
+    }
     break;
   }
   case TRANSPORT_EVENT_SUBSCRIBE:
@@ -616,86 +834,47 @@ static void on_transport_event(void *user_data,
                                       .sequence = source->object.object_id},
                            .status = QLINQ_STATUS_OK};
     fill_event_stream(&event, &source->track_id, stream);
-    if (stream)
+    if (stream) {
       stream->objects_lost++;
+      if (stream->ordered && source->loss_terminal) {
+        qlinq_stream_reorder_t *entry =
+            get_or_create_stream_reorder(stream, source->conn);
+        if (!entry ||
+            !qlinq_reorder_object_lost(&entry->reorder, endpoint->transport,
+                                       entry->conn, &stream->track, source))
+          reject_stream_record(endpoint, source->conn, &stream->track,
+                               "unable to deliver reordered record");
+      }
+    }
     (void)queue_event(endpoint->context, &event, NULL, 0, NULL);
     break;
   }
-  case TRANSPORT_EVENT_TRACK_END:
+  case TRANSPORT_EVENT_TRACK_END: {
+    qlinq_stream_t *stream =
+        find_stream(endpoint, &source->track_id, QLINQ_STREAM_SUBSCRIBE);
+    if (stream && stream->ordered) {
+      qlinq_stream_reorder_t *entry = find_stream_reorder(stream, source->conn);
+      if (entry && !qlinq_reorder_sync_baseline(&entry->reorder, entry->conn,
+                                                &stream->track))
+        reject_stream_record(endpoint, source->conn, &stream->track,
+                             "unable to deliver reordered record");
+    }
     break;
   }
-}
-
-void qlinq_map_limits(const qlinq_limits_t *input, transport_limits_t *output) {
-  output->max_connections = input->max_connections;
-  output->max_subscriptions_per_connection = input->max_subscriptions_per_peer;
-  output->max_assemblers_per_connection =
-      input->max_active_receive_objects_per_peer;
-  output->max_repair_requests_per_second =
-      input->max_repair_requests_per_second;
-  output->max_aggregate_repair_requests_per_second =
-      input->max_aggregate_repair_requests_per_second;
-  output->max_aggregate_nack_requests_per_second =
-      input->max_aggregate_nack_requests_per_second;
-  output->max_egress_packets_per_socket = input->max_egress_packets_per_socket;
-  output->max_egress_bytes_per_socket = input->max_egress_bytes_per_socket;
-  output->max_assembler_memory_bytes = input->max_receive_memory_bytes;
-  output->max_codec_memory_bytes = input->max_codec_memory_bytes;
-  output->max_recovery_cache_bytes = input->max_recovery_cache_bytes;
-  output->max_stream_egress_bytes = input->max_stream_egress_bytes;
-  output->max_total_stream_egress_bytes = input->max_total_stream_egress_bytes;
-  output->max_reliable_object_size = input->max_reliable_record_bytes;
-  output->max_fec_object_size = input->max_fec_record_bytes;
-  output->max_udp_payload_size = input->max_udp_payload_bytes;
-  output->max_packets_per_tick = input->max_packets_per_service;
-}
-
-transport_repair_mode_t qlinq_map_repair_mode(qlinq_repair_mode_t mode) {
-  switch (mode) {
-  case QLINQ_REPAIR_INDEXED:
-    return TRANSPORT_REPAIR_MODE_INDEXED;
-  case QLINQ_REPAIR_RATELESS:
-    return TRANSPORT_REPAIR_MODE_RATELESS;
-  case QLINQ_REPAIR_AUTO:
-    return TRANSPORT_REPAIR_MODE_AUTO;
   }
-  return TRANSPORT_REPAIR_MODE_AUTO;
 }
 
 bool qlinq_validate_endpoint_config(const qlinq_endpoint_config_t *config,
                                     bool listener) {
-  if (!config || config->port == 0 || config->bind_address_count == 0 ||
-      config->bind_address_count > QLINQ_MAX_PATHS ||
-      config->remote_address_count > QLINQ_MAX_PATHS ||
-      config->path_interface_count > QLINQ_MAX_PATHS ||
+  if (!transport_endpoint_config_valid(config, false) ||
       (listener && config->remote_address_count != 0) ||
       (!listener && config->remote_address_count == 0) ||
       (config->security.shared_secret_size != 0 &&
        !config->security.shared_secret) ||
-      config->security.shared_secret_size > UINT16_MAX ||
-      !qlinq_tls_group_policy_name(config->security.tls_group_policy) ||
-      ((unsigned)config->congestion_control > QLINQ_CC_CUBIC &&
-       config->congestion_control != QLINQ_CC_BBR) ||
-      (unsigned)config->pacing > QLINQ_PACING_ENABLED ||
-      (config->congestion_control == QLINQ_CC_BBR &&
-       config->pacing == QLINQ_PACING_DISABLED) ||
-      config->initial_cwnd_packets > QLINQ_MAX_INITIAL_CWND_PACKETS ||
-      (config->repair_mode != QLINQ_REPAIR_AUTO &&
-       config->repair_mode != QLINQ_REPAIR_INDEXED &&
-       config->repair_mode != QLINQ_REPAIR_RATELESS))
+      config->security.shared_secret_size > UINT16_MAX)
     return false;
-  for (size_t i = 0; i < config->bind_address_count; i++) {
-    if (!config->bind_addresses[i])
-      return false;
-  }
-  for (size_t i = 0; i < config->remote_address_count; i++) {
-    if (!config->remote_addresses[i])
-      return false;
-  }
   for (size_t i = 0; i < config->path_interface_count; i++) {
-    if (!config->path_interface_names[i] ||
-        !config->path_interface_names[i][0] ||
-        strlen(config->path_interface_names[i]) >= 64)
+    if (!config->path_interface_names[i][0])
       return false;
   }
   return true;
@@ -703,59 +882,9 @@ bool qlinq_validate_endpoint_config(const qlinq_endpoint_config_t *config,
 
 void qlinq_populate_transport_config(const qlinq_endpoint_config_t *config,
                                      transport_config_t *out) {
-  memset(out, 0, sizeof(*out));
-  for (size_t i = 0; i < config->bind_address_count; i++)
-    out->bind_hosts[out->num_bind_hosts++] = config->bind_addresses[i];
-  for (size_t i = 0; i < config->remote_address_count; i++)
-    out->remote_hosts[out->num_remote_hosts++] = config->remote_addresses[i];
-  out->port = config->port;
-  for (size_t i = 0; i < config->path_interface_count; i++)
-    out->path_interface_names[out->num_path_interface_names++] =
-        config->path_interface_names[i];
-  out->quic_idle_timeout_ms = config->idle_timeout_ms;
-  out->path_probe_interval_ms = config->path_probe_interval_ms;
-  out->fec_assembler_timeout_ms = config->receive_object_timeout_ms;
-  out->handshake_timeout_rtt_multiplier =
-      config->handshake_timeout_rtt_multiplier;
-  out->initial_rtt_ms = config->initial_rtt_ms;
-  out->reconnect_enabled = config->reconnect_enabled;
-  out->reconnect_initial_delay_ms = config->reconnect_initial_delay_ms;
-  out->reconnect_max_delay_ms = config->reconnect_max_delay_ms;
-  out->tls_group_policy = config->security.tls_group_policy;
-  out->cert_file = config->security.certificate_file;
-  out->key_file = config->security.private_key_file;
-  out->ca_file = config->security.trust_store_file;
-  out->allow_insecure_peer = config->security.allow_insecure_peer;
-  out->verify_peer =
+  *out = (transport_config_t){.ep = *config};
+  out->ep.security.verify_peer =
       config->security.verify_peer || !config->security.allow_insecure_peer;
-  out->certificate_pem = config->security.certificate_pem;
-  out->private_key_pem = config->security.private_key_pem;
-  out->trust_store_pem = config->security.trust_store_pem;
-  out->peer_spki_sha256 = config->security.peer_spki_sha256;
-  out->tls_server_name = config->security.tls_server_name;
-  out->enable_flexicast = config->group_delivery.enabled;
-  out->flexicast_group = config->group_delivery.group_address;
-  out->flexicast_group_port = config->group_delivery.port;
-  out->flexicast_interface = config->group_delivery.interface_address;
-  out->flexicast_cc_startup_rate =
-      config->group_delivery.startup_rate_bytes_per_second;
-  out->flexicast_cc_minimum_rate =
-      config->group_delivery.minimum_rate_bytes_per_second;
-  out->flexicast_cc_maximum_rate =
-      config->group_delivery.maximum_rate_bytes_per_second;
-  out->flexicast_cc_aggregate_rate_limit =
-      config->group_delivery.aggregate_rate_bytes_per_second;
-  out->flexicast_cc_feedback_timeout_ms =
-      config->group_delivery.feedback_timeout_ms;
-  out->repair_mode = qlinq_map_repair_mode(config->repair_mode);
-  out->repair_policy = config->repair_policy;
-  out->congestion_control = config->congestion_control;
-  out->pacing = config->pacing;
-  out->initial_cwnd_packets = config->initial_cwnd_packets;
-  out->default_jumpstart_packets = config->default_jumpstart_packets;
-  out->max_jumpstart_packets = config->max_jumpstart_packets;
-  out->multihome = config->multihome;
-  qlinq_map_limits(&config->limits, &out->limits);
 }
 
 static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
@@ -774,7 +903,7 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
 
   transport_config_t transport_config;
   qlinq_populate_transport_config(config, &transport_config);
-  if (!transport_tls_credentials_valid(&transport_config)) {
+  if (!transport_tls_credentials_valid(&transport_config.ep)) {
     set_status(context, QLINQ_STATUS_INVALID);
     return NULL;
   }
@@ -790,16 +919,11 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
   endpoint->repair_policy = config->repair_policy;
   endpoint->interface_callback = config->interface_callback;
   endpoint->interface_user_data = config->interface_user_data;
-  if (config->security.shared_secret_size != 0) {
-    endpoint->shared_secret = malloc(config->security.shared_secret_size);
-    if (!endpoint->shared_secret) {
-      free(endpoint);
-      set_status(context, QLINQ_STATUS_NO_MEMORY);
-      return NULL;
-    }
-    memcpy(endpoint->shared_secret, config->security.shared_secret,
-           config->security.shared_secret_size);
-    endpoint->shared_secret_size = config->security.shared_secret_size;
+  if (!qlinq_secret_copy(&endpoint->secret, config->security.shared_secret,
+                         config->security.shared_secret_size)) {
+    free(endpoint);
+    set_status(context, QLINQ_STATUS_NO_MEMORY);
+    return NULL;
   }
 
   transport_config.callback = on_transport_event;
@@ -815,9 +939,7 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
 
   endpoint->transport = transport_create(&transport_config);
   if (!endpoint->transport) {
-    if (endpoint->shared_secret)
-      OPENSSL_cleanse(endpoint->shared_secret, endpoint->shared_secret_size);
-    free(endpoint->shared_secret);
+    qlinq_secret_clear(&endpoint->secret);
     free(endpoint);
     set_status(context, QLINQ_STATUS_IO);
     return NULL;
@@ -861,11 +983,13 @@ static void free_endpoint(qlinq_endpoint_t *endpoint) {
   while (endpoint->streams) {
     qlinq_stream_t *stream = endpoint->streams;
     endpoint->streams = stream->next;
+    destroy_stream_reorders(stream);
     free(stream);
   }
   while (endpoint->closed_streams) {
     qlinq_stream_t *stream = endpoint->closed_streams;
     endpoint->closed_streams = stream->next;
+    destroy_stream_reorders(stream);
     free(stream);
   }
   while (endpoint->peers) {
@@ -873,10 +997,7 @@ static void free_endpoint(qlinq_endpoint_t *endpoint) {
     endpoint->peers = peer->next;
     free(peer);
   }
-  if (endpoint->shared_secret) {
-    OPENSSL_cleanse(endpoint->shared_secret, endpoint->shared_secret_size);
-    free(endpoint->shared_secret);
-  }
+  qlinq_secret_clear(&endpoint->secret);
   free(endpoint);
 }
 
@@ -929,49 +1050,18 @@ bool qlinq_endpoint_get_peer(qlinq_endpoint_t *endpoint, uint32_t id,
     if (!transport_get_conn_stats(endpoint->transport, peer->connection,
                                   &stats))
       return false;
-    *info = (qlinq_peer_info_t){.peer_id = id,
-                                .outgoing = !endpoint->listener,
-                                .ready = peer->ready,
-                                .quic_ready = stats.quic_ready,
-                                .protocol_ready = stats.protocol_ready,
-                                .authenticated = stats.authenticated,
-                                .tls = stats.tls,
-                                .paths_validated = stats.quic_paths_validated,
-                                .paths_validation_failed =
-                                    stats.quic_paths_validation_failed};
+    *info = stats.peer;
+    info->ready = peer->ready;
     return true;
   }
   return false;
 }
 
-static bool read_endpoint_path(qlinq_endpoint_t *endpoint, size_t index,
-                               transport_path_stats_t *stats) {
-  return endpoint_access(endpoint) && endpoint->active && endpoint->transport &&
-         stats && transport_get_path_stats(endpoint->transport, index, stats);
-}
-
 bool qlinq_endpoint_get_path(qlinq_endpoint_t *endpoint, size_t path_index,
                              qlinq_path_info_t *info) {
-  transport_path_stats_t stats;
-  if (!info || !read_endpoint_path(endpoint, path_index, &stats))
-    return false;
-  memset(info, 0, sizeof(*info));
-  memcpy(info->interface_name, stats.interface_name,
-         sizeof(info->interface_name));
-  memcpy(info->local_address, stats.local_address, sizeof(info->local_address));
-  info->state = (qlinq_path_state_t)stats.lifecycle;
-  info->bytes_sent = stats.bytes_sent;
-  info->bytes_received = stats.bytes_received;
-  info->packets_sent = stats.sent;
-  info->packets_acked = stats.acked;
-  info->packets_lost = stats.lost;
-  info->bytes_acked = stats.bytes_acked;
-  info->smoothed_rtt_ms = stats.rtt;
-  info->congestion_window_bytes = stats.cwnd;
-  info->bytes_in_flight = stats.bytes_in_flight;
-  info->relative_one_way_delay_ms = stats.relative_owd;
-  info->ewma_latency_ms = stats.ewma_latency;
-  return true;
+  return endpoint_access(endpoint) && endpoint->active && endpoint->transport &&
+         info &&
+         transport_get_path_stats(endpoint->transport, path_index, info);
 }
 
 qlinq_status_t qlinq_endpoint_flush(qlinq_endpoint_t *endpoint) {
@@ -1043,6 +1133,7 @@ void qlinq_endpoint_close(qlinq_endpoint_t *endpoint) {
   while (endpoint->streams) {
     qlinq_stream_t *stream = endpoint->streams;
     endpoint->streams = stream->next;
+    destroy_stream_reorders(stream);
     stream->state = QLINQ_STREAM_CLOSED;
     stream->next = endpoint->closed_streams;
     endpoint->closed_streams = stream;
@@ -1056,12 +1147,7 @@ void qlinq_endpoint_close(qlinq_endpoint_t *endpoint) {
     endpoint->peers = peer->next;
     free(peer);
   }
-  if (endpoint->shared_secret) {
-    OPENSSL_cleanse(endpoint->shared_secret, endpoint->shared_secret_size);
-    free(endpoint->shared_secret);
-    endpoint->shared_secret = NULL;
-    endpoint->shared_secret_size = 0;
-  }
+  qlinq_secret_clear(&endpoint->secret);
   qlinq_endpoint_t **cursor = &endpoint->context->endpoints;
   while (*cursor) {
     if (*cursor == endpoint) {
@@ -1074,34 +1160,43 @@ void qlinq_endpoint_close(qlinq_endpoint_t *endpoint) {
   }
 }
 
+bool qlinq_validate_stream_config(
+    const qlinq_stream_config_t *config,
+    const qlinq_repair_policy_t *endpoint_policy) {
+  if (!config || !config->name || config->name[0] == '\0' ||
+      strlen(config->name) >= QLINQ_STREAM_NAME_CAPACITY ||
+      !content_type_valid(config->content_type) ||
+      !qlinq_delivery_valid(config->delivery) ||
+      (config->repair_policy.present != 0 &&
+       (config->delivery == QLINQ_DELIVERY_DATAGRAM ||
+        config->delivery == QLINQ_DELIVERY_RELIABLE)))
+    return false;
+  qlinq_effective_repair_policy_t effective_policy;
+  return qlinq_repair_policy_resolve(endpoint_policy, &config->repair_policy,
+                                     &effective_policy, NULL, 0);
+}
+
+void qlinq_stream_to_track(const qlinq_stream_config_t *config,
+                           moq_track_id_t *out) {
+  *out = (moq_track_id_t){.type = (moq_track_type_t)config->content_type,
+                          .flags = qlinq_delivery_flags(config->delivery)};
+  memcpy(out->name, config->name, strlen(config->name) + 1U);
+}
+
 static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
                                    const qlinq_stream_config_t *config,
                                    qlinq_stream_direction_t direction) {
   if (!endpoint_access(endpoint))
     return NULL;
 
-  if (!endpoint->active || !endpoint->transport || !config || !config->name ||
-      config->name[0] == '\0' ||
-      strlen(config->name) >= QLINQ_STREAM_NAME_CAPACITY ||
-      !content_type_valid(config->content_type) ||
-      !qlinq_delivery_valid(config->delivery) ||
-      (config->repair_policy.present != 0 &&
-       (config->delivery == QLINQ_DELIVERY_DATAGRAM ||
-        config->delivery == QLINQ_DELIVERY_RELIABLE))) {
-    set_status(endpoint->context, QLINQ_STATUS_INVALID);
-    return NULL;
-  }
-  qlinq_effective_repair_policy_t effective_policy;
-  if (!qlinq_repair_policy_resolve(&endpoint->repair_policy,
-                                   &config->repair_policy, &effective_policy,
-                                   NULL, 0)) {
+  if (!endpoint->active || !endpoint->transport ||
+      !qlinq_validate_stream_config(config, &endpoint->repair_policy)) {
     set_status(endpoint->context, QLINQ_STATUS_INVALID);
     return NULL;
   }
 
-  moq_track_id_t track = {.type = (moq_track_type_t)config->content_type,
-                          .flags = qlinq_delivery_flags(config->delivery)};
-  memcpy(track.name, config->name, strlen(config->name) + 1U);
+  moq_track_id_t track;
+  qlinq_stream_to_track(config, &track);
   for (qlinq_stream_t *existing = endpoint->streams; existing;
        existing = existing->next) {
     if (existing->state == QLINQ_STREAM_OPEN &&
@@ -1133,6 +1228,16 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   stream->repair_policy = config->repair_policy;
   stream->direction = direction;
   stream->state = QLINQ_STREAM_OPEN;
+  if (direction == QLINQ_STREAM_SUBSCRIBE) {
+    stream->single_publisher = config->single_publisher;
+    if (config->ordered_delivery) {
+      transport_track_profile_t prof = transport_track_profile(&track);
+      if (prof.grouped_records) {
+        stream->ordered = true;
+        stream->ordered_checkpoint_recovery = prof.checkpoint_recovery;
+      }
+    }
+  }
   stream->next = endpoint->streams;
   endpoint->streams = stream;
   endpoint->service_pending = true;
@@ -1142,17 +1247,22 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   bool activation_failed = false;
   if (direction == QLINQ_STREAM_SUBSCRIBE) {
     for (qlinq_peer_state_t *peer = endpoint->peers; peer; peer = peer->next) {
-      if (peer->ready &&
-          !transport_subscribe_conn(endpoint->transport, peer->connection,
-                                    stream->track)) {
-        activation_failed = true;
-        queue_error(endpoint, QLINQ_STATUS_STATE,
-                    "unable to activate stream subscription");
+      if (peer->ready && conn_is_open(peer->connection)) {
+        if (!activate_stream_for_peer(endpoint, stream, peer->connection,
+                                      !stream->single_publisher))
+          activation_failed = true;
+        if (stream->single_publisher && stream->active_sub_conn) {
+          activation_failed = false;
+          break;
+        }
       }
     }
   }
   if (!activation_failed)
     set_status(endpoint->context, QLINQ_STATUS_OK);
+  else if (stream->single_publisher)
+    queue_error(endpoint, QLINQ_STATUS_STATE,
+                "unable to activate stream subscription");
   return stream;
 }
 
@@ -1182,6 +1292,8 @@ void qlinq_stream_close(qlinq_stream_t *stream) {
         stream->direction == QLINQ_STREAM_PUBLISH ? TRANSPORT_TRACK_SEND
                                                   : TRANSPORT_TRACK_RECEIVE);
   }
+  destroy_stream_reorders(stream);
+  stream->active_sub_conn = NULL;
   stream->state = QLINQ_STREAM_CLOSED;
   qlinq_stream_t **cursor = &stream->endpoint->streams;
   while (*cursor) {
@@ -1205,26 +1317,6 @@ bool qlinq_stream_is_writable(qlinq_stream_t *stream) {
          transport_is_track_ready(stream->endpoint->transport, &stream->track);
 }
 
-static qlinq_send_result_t map_send_result(transport_publish_result_t result) {
-  switch (result) {
-  case TRANSPORT_PUBLISH_DELIVERED:
-    return QLINQ_SEND_SENT;
-  case TRANSPORT_PUBLISH_BUFFERED:
-    return QLINQ_SEND_BUFFERED;
-  case TRANSPORT_PUBLISH_NO_RECIPIENTS:
-    return QLINQ_SEND_NO_SUBSCRIBERS;
-  case TRANSPORT_PUBLISH_PARTIAL:
-    return QLINQ_SEND_PARTIAL;
-  case TRANSPORT_PUBLISH_BACKPRESSURE:
-    return QLINQ_SEND_WOULD_BLOCK;
-  case TRANSPORT_PUBLISH_INVALID:
-    return QLINQ_SEND_INVALID;
-  case TRANSPORT_PUBLISH_ERROR:
-    return QLINQ_SEND_FAILED;
-  }
-  return QLINQ_SEND_FAILED;
-}
-
 qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                                       const qlinq_record_t *record) {
   if (!stream_access(stream))
@@ -1243,17 +1335,16 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                          .is_keyframe = record->keyframe,
                          .priority = record->priority};
   stream->endpoint->service_pending = true;
-  transport_publish_result_t result =
+  qlinq_send_result_t result =
       transport_publish_ex(stream->endpoint->transport, &object);
-  qlinq_send_result_t mapped = map_send_result(result);
-  if (mapped == QLINQ_SEND_SENT || mapped == QLINQ_SEND_BUFFERED ||
-      mapped == QLINQ_SEND_PARTIAL)
+  if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED ||
+      result == QLINQ_SEND_PARTIAL)
     stream->records_sent++;
-  if (mapped == QLINQ_SEND_WOULD_BLOCK) {
+  if (result == QLINQ_SEND_WOULD_BLOCK) {
     stream->writable_announced = false;
     stream->endpoint->context->writable_pending = true;
   }
-  return mapped;
+  return result;
 }
 
 qlinq_status_t qlinq_stream_finish(qlinq_stream_t *stream) {
@@ -1324,6 +1415,29 @@ static void service_endpoint(qlinq_endpoint_t *endpoint,
    * request another service tick. */
   endpoint->service_pending = false;
   transport_tick_ready(endpoint->transport, fds, count);
+  int64_t now = transport_now_ms(endpoint->transport);
+  for (qlinq_stream_t *stream = endpoint->streams; stream;
+       stream = stream->next) {
+    if (stream->single_publisher && !conn_is_open(stream->active_sub_conn))
+      failover_single_publisher(endpoint, stream,
+                                stream->active_sub_conn != NULL);
+    if (!stream->ordered)
+      continue;
+    for (qlinq_stream_reorder_t *entry = stream->reorders; entry;) {
+      qlinq_stream_reorder_t *next = entry->next;
+      if (!qlinq_reorder_sync_baseline(&entry->reorder, entry->conn,
+                                       &stream->track) ||
+          !qlinq_reorder_advance_fixedrate(&entry->reorder, endpoint->transport,
+                                           entry->conn, &stream->track, now,
+                                           false)) {
+        reject_stream_record(endpoint, entry->conn, &stream->track,
+                             endpoint->context->record_callback
+                                 ? "record callback rejected deferred record"
+                                 : "unable to queue deferred record");
+      }
+      entry = next;
+    }
+  }
 }
 
 static size_t count_active_endpoints(qlinq_context_t *context) {
@@ -1387,6 +1501,17 @@ static qlinq_status_t poll_endpoints(qlinq_context_t *context,
       continue;
     }
     int64_t deadline = transport_get_first_timeout(endpoint->transport);
+    for (qlinq_stream_t *stream = endpoint->streams; stream;
+         stream = stream->next) {
+      if (!stream->ordered)
+        continue;
+      for (qlinq_stream_reorder_t *r = stream->reorders; r; r = r->next) {
+        int64_t rdead = qlinq_reorder_deadline_ms(
+            &r->reorder, endpoint->transport, r->conn, &stream->track);
+        if (rdead >= 0 && (deadline < 0 || rdead < deadline))
+          deadline = rdead;
+      }
+    }
     entry->deadline = deadline;
     if (deadline >= 0) {
       int64_t now = transport_now_ms(endpoint->transport);
@@ -1502,93 +1627,6 @@ qlinq_status_t qlinq_context_last_status(const qlinq_context_t *context) {
   return context->last_status;
 }
 
-void qlinq_map_endpoint_stats(const transport_stats_t *ts, uint64_t rx_records,
-                              qlinq_endpoint_stats_t *out) {
-  *out = (qlinq_endpoint_stats_t){
-      .connections_accepted = ts->connections_accepted,
-      .connections_rejected = ts->connections_rejected,
-      .connections_closed = ts->connections_closed,
-      .reconnect_attempts = ts->reconnect_attempts,
-      .reconnect_succeeded = ts->reconnect_succeeded,
-      .reconnect_failed = ts->reconnect_failed,
-      .protocol_errors = ts->protocol_errors,
-      .records_received = rx_records,
-      .fec_objects_recovered = ts->fec_objects_recovered,
-      .fec_objects_lost = ts->fec_objects_lost,
-      .repair_requests_sent = ts->repair_requests_sent,
-      .repair_requests_coalesced = ts->repair_requests_coalesced,
-      .repair_requests_deferred = ts->repair_requests_deferred,
-      .repair_requests_received = ts->repair_requests_received,
-      .repair_symbols_sent = ts->repair_symbols_sent,
-      .stream_egress_bytes = ts->stream_egress_bytes,
-      .recovery_cache_payload_bytes = ts->recovery_cache_payload_bytes,
-      .recovery_cache_peak_payload_bytes =
-          ts->recovery_cache_peak_payload_bytes,
-      .recovery_cache_entries = ts->recovery_cache_entries,
-      .recovery_cache_peak_entries = ts->recovery_cache_peak_entries,
-      .stream_egress_peak_bytes = ts->stream_egress_peak_bytes,
-      .stream_egress_frames = ts->stream_egress_frames,
-      .stream_egress_peak_frames = ts->stream_egress_peak_frames,
-      .stream_egress_vector_capacity = ts->stream_egress_vector_capacity,
-      .stream_egress_peak_vectors = ts->stream_egress_peak_vectors,
-      .stream_egress_blocked = ts->stream_egress_blocked,
-      .stream_control_failures = ts->stream_control_failures,
-      .group_packets_sent = ts->flexicast_packets_sent,
-      .group_packets_received = ts->flexicast_packets_received,
-      .group_native_packets_sent = ts->flexicast_native_packets_sent,
-      .group_fallbacks = ts->flexicast_fallbacks,
-      .group_rekeys = ts->flexicast_rekeys,
-      .active_group_flows = ts->flexicast_active_flows,
-      .active_group_members = ts->flexicast_active_members,
-      .active_connections = ts->active_connections,
-      .queued_packets = ts->egress_current_packets,
-      .queued_bytes = ts->egress_current_bytes,
-      .repair_indexed_requests_sent = ts->repair_indexed_requests_sent,
-      .repair_indexed_requests_received = ts->repair_indexed_requests_received,
-      .repair_rateless_requests_sent = ts->repair_rateless_requests_sent,
-      .repair_rateless_requests_received =
-          ts->repair_rateless_requests_received,
-      .repair_whole_object_requests_sent =
-          ts->repair_whole_object_requests_sent,
-      .repair_rateless_symbols_sent = ts->repair_rateless_symbols_sent,
-      .repair_requests_throttled = ts->repair_requests_throttled,
-      .repair_requests_aggregate_throttled =
-          ts->repair_requests_aggregate_throttled,
-      .repair_rateless_exhausted = ts->repair_rateless_exhausted,
-      .repair_cache_misses = ts->repair_cache_misses,
-      .repair_build_failures = ts->repair_build_failures,
-      .repair_queue_failures = ts->repair_queue_failures,
-      .fec_objects_decoded = ts->fec_objects_decoded,
-      .recovery_checkpoints_sent = ts->recovery_checkpoints_sent,
-      .recovery_checkpoints_received = ts->recovery_checkpoints_received,
-      .recovery_checkpoint_acks_sent = ts->recovery_checkpoint_acks_sent,
-      .recovery_checkpoint_acks_received =
-          ts->recovery_checkpoint_acks_received,
-      .recovery_cache_releases = ts->recovery_cache_releases,
-      .recovery_cache_backpressure = ts->recovery_cache_backpressure,
-      .recovery_checkpoints_pending = ts->recovery_checkpoints_pending,
-      .recovery_oldest_checkpoint_age_ms =
-          ts->recovery_oldest_checkpoint_age_ms,
-      .udp_would_block = ts->udp_would_block,
-      .udp_send_errors = ts->udp_send_errors,
-      .egress_packets_dropped = ts->egress_packets_dropped,
-      .egress_peak_packets = ts->egress_peak_packets,
-      .egress_peak_bytes = ts->egress_peak_bytes,
-      .publish_delivered = ts->publish_delivered,
-      .publish_buffered = ts->publish_buffered,
-      .publish_no_recipients = ts->publish_no_recipients,
-      .publish_partial = ts->publish_partial,
-      .publish_backpressure = ts->publish_backpressure,
-      .publish_invalid = ts->publish_invalid,
-      .publish_errors = ts->publish_errors,
-      .assembler_memory_bytes = ts->assembler_memory_bytes,
-      .codec_memory_bytes = ts->codec_memory_bytes,
-      .resource_limit_errors = ts->resource_limit_errors,
-      .malformed_datagrams = ts->malformed_datagrams,
-      .datagrams_received = ts->datagrams_received,
-      .stream_frames_received = ts->stream_frames_received};
-}
-
 bool qlinq_endpoint_get_stats(qlinq_endpoint_t *endpoint,
                               qlinq_endpoint_stats_t *stats) {
   if (!endpoint_access(endpoint))
@@ -1599,7 +1637,8 @@ bool qlinq_endpoint_get_stats(qlinq_endpoint_t *endpoint,
   transport_stats_t transport_stats;
   if (!transport_get_stats(endpoint->transport, &transport_stats))
     return false;
-  qlinq_map_endpoint_stats(&transport_stats, endpoint->records_received, stats);
+  *stats = transport_stats.ep;
+  stats->records_received = endpoint->records_received;
   stats->record_events_queued = endpoint->record_events_queued;
   stats->record_payload_bytes_copied = endpoint->record_payload_bytes_copied;
   stats->record_callbacks_accepted = endpoint->record_callbacks_accepted;
@@ -1725,4 +1764,8 @@ bool qlinq_stream_get_repair_policy(
     *configured = stream->repair_policy;
   set_status(stream->endpoint->context, QLINQ_STATUS_OK);
   return true;
+}
+
+int64_t qlinq_monotonic_ms(void) {
+  return transport_get_time_ms();
 }

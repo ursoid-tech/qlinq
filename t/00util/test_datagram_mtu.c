@@ -123,23 +123,15 @@ static mtu_fixture_t *create_topology(size_t paths, size_t first_mtu,
     f->hosts[i].mtu[1] = second_mtu;
     transport_drive_host_t host = sim_host(&f->hosts[i].node, &f->network);
     host.send = send_mtu;
-    transport_config_t config = {
-        .bind_hosts = {i ? "127.85.1.2" : "127.85.1.1",
-                       i ? "127.85.2.2" : "127.85.2.1"},
-        .num_bind_hosts = shared_socket && !i ? 1 : paths,
-        .port = 19879,
-        .allow_insecure_peer = true,
-        .callback = fixture_event,
-        .user_data = &f->endpoints[i].base,
-        .cert_file = "t/assets/server.crt",
-        .key_file = "t/assets/server.key",
-        .drive_host = &host,
-        .limits = {.max_udp_payload_size = i ? client_limit : server_limit}};
-    if (i) {
-      config.remote_hosts[0] = "127.85.1.1";
-      config.remote_hosts[1] = "127.85.2.1";
-      config.num_remote_hosts = shared_socket ? 1 : paths;
-    }
+    transport_config_t config = transport_test_multipath_config(
+        i == 0, 19879, i ? "127.85.1.2" : "127.85.1.1",
+        (shared_socket && !i) || paths < 2 ? NULL
+                                           : (i ? "127.85.2.2" : "127.85.2.1"),
+        i ? "127.85.1.1" : NULL,
+        i && !shared_socket && paths >= 2 ? "127.85.2.1" : NULL, fixture_event,
+        &f->endpoints[i].base);
+    config.drive_host = &host;
+    config.ep.limits.max_udp_payload_bytes = i ? client_limit : server_limit;
     transport_t *t = transport_drive_create(&config);
     assert(t && t->quic_ctx.egress[0].enable_pmtud);
     /* Older QLINQ advertised its default native receive size independently
@@ -274,7 +266,7 @@ static void differing_path_mtu(void) {
                          .object_id = 0,
                          .data = payload,
                          .size = sizeof(payload)};
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_SENT);
   receive_object(f, 1, payload, sizeof(payload));
   assert(f->endpoints[1].symbols > 0 &&
          f->endpoints[1].largest_symbol + QLINQ_WIRE_FEC_HEADER_SIZE <=
@@ -340,12 +332,12 @@ static void admission_limits(void) {
   assert(!transport_is_track_ready(t, &track));
   assert(!transport_queue_datagram(conn, path, ptls_iovec_init(payload, 1)));
   moq_object_t object = {.track_id = track, .data = payload, .size = 1000};
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_BACKPRESSURE);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == 4);
   step(f, 100);
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == 0);
   assert(transport_is_track_ready(t, &track));
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_SENT);
   receive_object(f, 1, payload, 1000);
   destroy(f);
 }
@@ -394,15 +386,15 @@ static void mtu_blackhole_fallback(void) {
   assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,
                                             &alias) == 0);
   size_t queued = quicly_get_num_datagram_frames_path(conn->quic, path);
-  uint64_t failures = t->stats.repair_queue_failures;
+  uint64_t failures = t->stats.ep.repair_queue_failures;
   inject_nack(conn->stream, alias, 54, 0, 0);
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == queued &&
-         t->stats.repair_queue_failures > failures &&
+         t->stats.ep.repair_queue_failures > failures &&
          cached->symbol_size == original_symbol);
   assert(transport_mock_path_state(t, 0, 100000, 10, 0));
   object.group_id = 55;
   object.size = sizeof(object_payload);
-  assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_SENT);
   receive_object(f, 1, object_payload, sizeof(object_payload));
   assert(f->endpoints[1].largest_symbol + QLINQ_WIRE_FEC_HEADER_SIZE <=
          small_limit);
@@ -432,7 +424,7 @@ static void legacy_hello_limit(void) {
   mtu_fixture_t *f = create_limits_native(1, 1472, 0, 1200, 1472, true);
   transport_t *sender = f->endpoints[1].base.transport;
   transport_conn_t *conn = f->endpoints[1].base.conn;
-  assert(conn->negotiated_limits.max_udp_payload_size == 1200);
+  assert(conn->negotiated_limits.max_udp_payload_bytes == 1200);
   assert(quicly_get_remote_transport_parameters(conn->quic)
              ->max_udp_payload_size == 1472);
   assert(quicly_set_max_udp_payload_size(conn->quic, 1199) == -1);
@@ -455,7 +447,7 @@ static void legacy_hello_limit(void) {
                          .group_id = 902,
                          .data = payload,
                          .size = sizeof(payload)};
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_SENT);
   for (size_t i = 0; i < 5000 && !receiver->objects; i++)
     step(f, 1);
   assert(receiver->objects == 1 && receiver->payload_size == sizeof(payload));
@@ -550,7 +542,7 @@ static void implicit_source_tails(void) {
                              .group_id = 1000 + i,
                              .data = data,
                              .size = sizes[i]};
-      assert(transport_publish_ex(t, &object) == TRANSPORT_PUBLISH_DELIVERED);
+      assert(transport_publish_ex(t, &object) == QLINQ_SEND_SENT);
       receive_object(f, i + 1, data, sizes[i]);
       step(f, 100);
       assert(receiver->observed_source_bytes == sizes[i]);
@@ -574,7 +566,7 @@ static void implicit_source_tails(void) {
       assert(receiver->observed_symbols == before + 1);
       assert(receiver->observed_source_bytes == 17);
     }
-    assert(f->endpoints[1].base.transport->stats.malformed_datagrams == 0);
+    assert(f->endpoints[1].base.transport->stats.ep.malformed_datagrams == 0);
     destroy(f);
   }
 }
@@ -627,12 +619,12 @@ static void implicit_tail_recovery(void) {
     const size_t invalid_sizes[] = {0, 2, 700, 701};
     for (size_t i = 0; i < sizeof(invalid_sizes) / sizeof(invalid_sizes[0]);
          i++) {
-      uint64_t before = t->stats.malformed_datagrams;
+      uint64_t before = t->stats.ep.malformed_datagrams;
       t->receive_datagram.cb(
           &t->receive_datagram, conn->quic,
           ptls_iovec_init(packet,
                           QLINQ_WIRE_FEC_HEADER_SIZE + invalid_sizes[i]));
-      assert(t->stats.malformed_datagrams == before + 1);
+      assert(t->stats.ep.malformed_datagrams == before + 1);
       assert(f->endpoints[1].base.objects == 0);
     }
     /* lose source zero; keep the compact tail and enough repair equations */
@@ -648,7 +640,7 @@ static void implicit_tail_recovery(void) {
           ptls_iovec_init(packet, QLINQ_WIRE_FEC_HEADER_SIZE + bytes));
     }
     receive_object(f, 1, expected, sizeof(expected));
-    assert(t->stats.fec_objects_decoded > 0);
+    assert(t->stats.ep.fec_objects_decoded > 0);
     destroy(f);
   }
 }

@@ -1,7 +1,7 @@
 #include "transport_poll_host.h"
-/* Exercise the real queue and public ownership operations without socket I/O.
- * Including the implementation exposes allocation charges for this audit. */
+/* exercise the real queue and public ownership operations without socket I/O */
 #include "../../src/common/qlinq.c"
+#include "qlinq_fixture.h"
 #include "transport_internal.h"
 
 #include <stdio.h>
@@ -117,7 +117,7 @@ static int writable_notifications(void) {
   qlinq_context_t *context = qlinq_context_create(&config);
   transport_t transport = {.owner_thread = pthread_self(),
                            .socket_count = 1,
-                           .limits = {.max_fec_object_size = 1024},
+                           .limits = {.max_fec_record_bytes = 1024},
                            .sent_cache = {.max_payload_bytes = 1}};
   transport.sockets[0].egress.capacity = 4;
   transport.sockets[0].egress.max_bytes = 1024;
@@ -217,7 +217,7 @@ static bool service_drain(service_fixture_t *fixture, size_t index) {
 
 static size_t service_retained(qlinq_stream_t *stream) {
   return stream && stream->endpoint && stream->endpoint->transport
-             ? stream->endpoint->transport->stats.stream_egress_bytes
+             ? stream->endpoint->transport->stats.ep.stream_egress_bytes
              : 0;
 }
 
@@ -227,24 +227,15 @@ static int service_progress(void) {
   int application_pipe[2] = {-1, -1};
   service_fixture_t fixture = {0};
   memset(fixture.payload, 0x3c, sizeof(fixture.payload));
-  qlinq_endpoint_config_t config = {
-      .bind_addresses = {"127.0.0.1"},
-      .bind_address_count = 1,
-      .port = 19945,
-      .security = {.shared_secret = "service-progress",
-                   .shared_secret_size = 16,
-                   .certificate_file = "t/assets/server.crt",
-                   .private_key_file = "t/assets/server.key",
-                   .allow_insecure_peer = true},
-      /* The legal minimum for this record size admits several full records,
-       * then leaves enough room for general readiness but not another record.
-       */
-      .limits = {.max_reliable_record_bytes = sizeof(fixture.payload),
-                 .max_stream_egress_bytes =
-                     sizeof(fixture.payload) + 64U * 1024U + 1024U}};
-  qlinq_stream_config_t stream = {.name = "service-progress",
-                                  .content_type = QLINQ_CONTENT_DATA,
-                                  .delivery = QLINQ_DELIVERY_RELIABLE};
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(true, 19945, "service-progress");
+  /* the legal minimum for this record size admits several full records, then
+   * leaves enough room for general readiness but not another record */
+  config.limits = (qlinq_limits_t){
+      .max_reliable_record_bytes = sizeof(fixture.payload),
+      .max_stream_egress_bytes = sizeof(fixture.payload) + 64U * 1024U + 1024U};
+  qlinq_stream_config_t stream = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "service-progress");
   for (size_t i = 0; i < 2; i++) {
     fixture.contexts[i] = qlinq_context_create(NULL);
     CHECK(fixture.contexts[i]);

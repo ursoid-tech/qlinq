@@ -1,5 +1,4 @@
 #include "transport_fixture.h"
-#include "transport_probe.h"
 #include "transport_sim_host.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -189,27 +188,20 @@ static void test_native_probes(bool enabled, bool multipath) {
   f->endpoints[0].server = true;
   transport_drive_host_t hosts[2] = {sim_host(&f->hosts[0], &f->network),
                                      sim_host(&f->hosts[1], &f->network)};
-  transport_config_t config = {.bind_hosts = {"127.90.1.1"},
-                               .num_bind_hosts = 1,
-                               .port = 19846,
-                               .quic_idle_timeout_ms = enabled ? 300 : 30000,
-                               .allow_insecure_peer = true,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .callback = fixture_event,
-                               .user_data = &f->endpoints[0],
-                               .drive_host = &hosts[0]};
+  transport_config_t config =
+      transport_test_multipath_config(true, 19846, "127.90.1.1", NULL, NULL,
+                                      NULL, fixture_event, &f->endpoints[0]);
+  config.ep.idle_timeout_ms = enabled ? 300 : 30000;
+  config.drive_host = &hosts[0];
   f->hosts[0].transport = f->endpoints[0].transport =
       transport_drive_create(&config);
   assert(f->hosts[0].transport);
-  config.bind_hosts[0] = "127.90.1.2";
-  config.bind_hosts[1] = "127.90.2.2";
-  config.num_bind_hosts = multipath ? 2 : 1;
-  config.remote_hosts[0] = "127.90.1.1";
-  config.num_remote_hosts = 1;
-  config.user_data = &f->endpoints[1];
+  config = transport_test_multipath_config(
+      false, 19846, "127.90.1.2", multipath ? "127.90.2.2" : NULL, "127.90.1.1",
+      NULL, fixture_event, &f->endpoints[1]);
+  config.ep.idle_timeout_ms = enabled ? 300 : 30000;
   config.drive_host = &hosts[1];
-  config.path_probe_interval_ms = enabled ? 100 : 0;
+  config.ep.path_probe_interval_ms = enabled ? 100 : 0;
   f->hosts[1].transport = f->endpoints[1].transport =
       transport_drive_create(&config);
   assert(f->hosts[1].transport);

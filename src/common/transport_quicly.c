@@ -3,13 +3,11 @@
 #include "fec.h"
 #include "portable_sockets.h"
 #include "transport.h"
-#include "transport_config.h"
 #include "transport_egress.h"
 #include "transport_fec_state.h"
 #include "transport_internal.h"
 #include "transport_memory.h"
 #include "transport_paths.h"
-#include "transport_protocol.h"
 #include "transport_recovery.h"
 #include "transport_publish.h"
 #include "transport_repair.h"
@@ -131,7 +129,7 @@ size_t transport_assembler_window(transport_conn_t *conn,
   if (!conn || !conn->transport || total_symbols == 0 || symbol_size == 0)
     return QLINQ_MIN_ASSEMBLER_WINDOW;
   transport_t *t = conn->transport;
-  size_t cap = t->limits.max_assemblers_per_connection;
+  size_t cap = t->limits.max_active_receive_objects_per_peer;
   size_t minimum =
       cap < QLINQ_MIN_ASSEMBLER_WINDOW ? cap : QLINQ_MIN_ASSEMBLER_WINDOW;
   if (!conn->receive)
@@ -250,7 +248,7 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
 static void reclaim_pooled_assemblers(transport_t *t,
                                       const frame_assembler_t *keep,
                                       size_t additional_bytes) {
-  size_t limit = t->limits.max_assembler_memory_bytes;
+  size_t limit = t->limits.max_receive_memory_bytes;
   if (t->assembler_pool_bytes == 0)
     return;
   size_t conn_count = transport_connection_count(t);
@@ -263,7 +261,7 @@ static void reclaim_pooled_assemblers(transport_t *t,
     transport_conn_t *conn = transport_connection_at(t, c);
     if (!conn || !conn->receive)
       continue;
-    for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++) {
+    for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++) {
       frame_assembler_t *slot = &conn->receive->assemblers[i];
       if (slot == keep || !slot->pooled)
         continue;
@@ -316,7 +314,7 @@ bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
                                 : t->assembler_memory_bytes;
   /* reserve transient replacement bytes and reclaim idle pooled slots first */
   size_t additional_bytes = needs_allocation ? new_bytes : 0;
-  size_t limit = t->limits.max_assembler_memory_bytes;
+  size_t limit = t->limits.max_receive_memory_bytes;
   if (t->assembler_memory_bytes > limit ||
       t->assembler_pool_bytes > limit - t->assembler_memory_bytes ||
       additional_bytes >
@@ -327,7 +325,7 @@ bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
       t->assembler_pool_bytes > limit - t->assembler_memory_bytes ||
       additional_bytes >
           limit - t->assembler_memory_bytes - t->assembler_pool_bytes) {
-    t->stats.resource_limit_errors++;
+    t->stats.ep.resource_limit_errors++;
     return false;
   }
   if (!transport_assembler_grow(assembler, symbols, symbol_size))
@@ -360,7 +358,7 @@ void transport_emit_event(transport_t *t, const transport_event_t *event) {
   t->callback_depth--;
 }
 
-void transport_log(transport_t *t, transport_log_level_t level,
+void transport_log(transport_t *t, qlinq_log_level_t level,
                    const char *component, uint32_t connection_id,
                    size_t path_index, const char *format, ...) {
   if (!t || !component || !format)
@@ -370,11 +368,11 @@ void transport_log(transport_t *t, transport_log_level_t level,
   va_start(args, format);
   (void)vsnprintf(message, sizeof(message), format, args);
   va_end(args);
-  transport_log_event_t event = {.level = level,
-                                 .component = component,
-                                 .connection_id = connection_id,
-                                 .path_index = path_index,
-                                 .message = message};
+  qlinq_log_event_t event = {.level = level,
+                             .component = component,
+                             .peer_id = connection_id,
+                             .path_index = path_index,
+                             .message = message};
   if (t->log_callback) {
     t->log_callback_active = true;
     t->log_callback(t->log_user_data, &event);
@@ -391,11 +389,11 @@ static void log_config_error(const transport_config_t *config,
   va_start(args, format);
   (void)vsnprintf(message, sizeof(message), format, args);
   va_end(args);
-  transport_log_event_t event = {.level = TRANSPORT_LOG_ERROR,
-                                 .component = component,
-                                 .connection_id = 0,
-                                 .path_index = SIZE_MAX,
-                                 .message = message};
+  qlinq_log_event_t event = {.level = QLINQ_LOG_ERROR,
+                             .component = component,
+                             .peer_id = 0,
+                             .path_index = SIZE_MAX,
+                             .message = message};
   config->log_callback(config->log_user_data, &event);
 }
 
@@ -407,16 +405,16 @@ static void accumulate_egress_stats(transport_stats_t *stats,
                                     bool dropping_pending) {
   stats->udp_packets_sent += egress->packets_sent;
   stats->udp_bytes_sent += egress->bytes_sent;
-  stats->udp_would_block += egress->would_block;
-  stats->udp_send_errors += egress->send_errors;
+  stats->ep.udp_would_block += egress->would_block;
+  stats->ep.udp_send_errors += egress->send_errors;
   stats->egress_packets_queued += egress->packets_queued;
   stats->egress_bytes_queued += egress->bytes_queued;
-  stats->egress_packets_dropped +=
+  stats->ep.egress_packets_dropped +=
       egress->packets_dropped + (dropping_pending ? egress->count : 0U);
-  if (egress->peak_count > stats->egress_peak_packets)
-    stats->egress_peak_packets = egress->peak_count;
-  if (egress->peak_bytes > stats->egress_peak_bytes)
-    stats->egress_peak_bytes = egress->peak_bytes;
+  if (egress->peak_count > stats->ep.egress_peak_packets)
+    stats->ep.egress_peak_packets = egress->peak_count;
+  if (egress->peak_bytes > stats->ep.egress_peak_bytes)
+    stats->ep.egress_peak_bytes = egress->peak_bytes;
 }
 
 /* Resolve local ownership independently of peer wire IDs. Prefer an empty
@@ -971,7 +969,7 @@ static void try_open_pending_paths(transport_t *t, transport_conn_t *conn,
       /* The peer may not have supplied a path ID or CID yet. */
       t->sockets[local_index].open_retry_at_ms = now + QLINQ_PATH_OPEN_RETRY_MS;
     } else {
-      transport_log(t, TRANSPORT_LOG_ERROR, "path", conn->id, local_index,
+      transport_log(t, QLINQ_LOG_ERROR, "path", conn->id, local_index,
                     "unable to open QUIC path: %" PRId64, (int64_t)ret);
       t->sockets[local_index].open_pending = false;
     }
@@ -1007,8 +1005,8 @@ static bool start_client_connection(transport_t *t) {
     return false;
   conn->transport = t;
   conn->id = t->next_conn_id++;
-  if (!init_connection_subscriptions(
-          conn, t->limits.max_subscriptions_per_connection)) {
+  if (!init_connection_subscriptions(conn,
+                                     t->limits.max_subscriptions_per_peer)) {
     free(conn);
     return false;
   }
@@ -1056,70 +1054,48 @@ static void schedule_client_reconnect(transport_t *t, int64_t now_ms) {
 }
 
 transport_t *transport_drive_create(const transport_config_t *config) {
-  if (config && !qlinq_tls_group_policy_name(config->tls_group_policy)) {
+  if (!config)
+    return NULL;
+  const qlinq_endpoint_config_t *ep = &config->ep;
+  const qlinq_security_config_t *sec = &ep->security;
+  const qlinq_group_delivery_config_t *grp = &ep->group_delivery;
+  if (!qlinq_tls_group_policy_name(sec->tls_group_policy)) {
     fprintf(stderr, "transport: invalid TLS group policy\n");
     return NULL;
   }
-  if (config &&
-      config->initial_cwnd_packets > TRANSPORT_MAX_INITIAL_CWND_PACKETS)
-    return NULL;
-  if (config && config->congestion_control == TRANSPORT_CC_BBR &&
-      config->pacing == TRANSPORT_PACING_DISABLED) {
+  if (ep->congestion_control == QLINQ_CC_BBR &&
+      ep->pacing == QLINQ_PACING_DISABLED) {
     fprintf(stderr, "transport: BBR requires pacing\n");
     return NULL;
   }
-  if (!config || !config->drive_host || !config->callback ||
-      config->port == 0 || config->num_bind_hosts == 0 ||
-      config->num_bind_hosts > TRANSPORT_MAX_PATHS ||
-      config->num_path_interface_names > TRANSPORT_MAX_PATHS ||
-      config->num_remote_hosts > TRANSPORT_MAX_PATHS ||
-      config->simulated_loss_rate > 100 ||
-      config->congestion_control > TRANSPORT_CC_BBR ||
-      config->pacing > TRANSPORT_PACING_ENABLED ||
-      (config->num_remote_hosts != 0 &&
-       (config->reconnect_initial_delay_ms != 0
-            ? config->reconnect_initial_delay_ms
+  if (!config->drive_host || !config->callback ||
+      !transport_endpoint_config_valid(ep, true) ||
+      (ep->remote_address_count != 0 &&
+       (ep->reconnect_initial_delay_ms != 0
+            ? ep->reconnect_initial_delay_ms
             : TRANSPORT_DEFAULT_RECONNECT_INITIAL_DELAY_MS) >
-           (config->reconnect_max_delay_ms != 0
-                ? config->reconnect_max_delay_ms
+           (ep->reconnect_max_delay_ms != 0
+                ? ep->reconnect_max_delay_ms
                 : TRANSPORT_DEFAULT_RECONNECT_MAX_DELAY_MS)) ||
       config->simulated_flexicast_feedback_loss_rate > 100 ||
-      (!config->verify_peer && !config->allow_insecure_peer)) {
-    if (config && config->callback && config->port != 0 &&
-        config->num_bind_hosts > 0 &&
-        config->num_bind_hosts <= TRANSPORT_MAX_PATHS &&
-        config->num_path_interface_names <= TRANSPORT_MAX_PATHS &&
-        config->num_remote_hosts <= TRANSPORT_MAX_PATHS &&
-        config->simulated_loss_rate <= 100 &&
-        config->simulated_flexicast_feedback_loss_rate <= 100)
+      (!sec->verify_peer && !sec->allow_insecure_peer)) {
+    if (config->callback && transport_endpoint_config_valid(ep, true) &&
+        config->simulated_flexicast_feedback_loss_rate <= 100 &&
+        !sec->verify_peer && !sec->allow_insecure_peer)
       log_config_error(config, "tls",
                        "peer verification requires verify_peer or explicit "
                        "allow_insecure_peer");
     return NULL;
   }
-  if (!transport_tls_credentials_valid(config)) {
+  if (!transport_tls_credentials_valid(ep)) {
     log_config_error(config, "tls",
                      "invalid TLS credential sources, peer pin or server name");
     return NULL;
   }
-  for (size_t i = 0; i < config->num_bind_hosts; i++) {
-    if (!config->bind_hosts[i])
-      return NULL;
-  }
-  for (size_t i = 0; i < config->num_path_interface_names; i++) {
-    if (!config->path_interface_names[i] ||
-        strlen(config->path_interface_names[i]) >=
-            sizeof(((transport_t *)0)->path_interface_names[0]))
-      return NULL;
-  }
-  for (size_t i = 0; i < config->num_remote_hosts; i++) {
-    if (!config->remote_hosts[i])
-      return NULL;
-  }
 
-  transport_limits_t limits;
+  qlinq_limits_t limits;
   char limits_error[160];
-  if (!transport_limits_resolve(&config->limits, &limits, limits_error,
+  if (!transport_limits_resolve(&ep->limits, &limits, limits_error,
                                 sizeof(limits_error))) {
     log_config_error(config, "config", "invalid limits: %s", limits_error);
     return NULL;
@@ -1160,96 +1136,94 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   t->limits = limits;
   t->fec_cache.memory.limit = limits.max_codec_memory_bytes;
   size_t recovery_object_bytes =
-      limits.max_fec_object_size < TRANSPORT_MAX_FEC_GROUP_SIZE
-          ? limits.max_fec_object_size
+      limits.max_fec_record_bytes < TRANSPORT_MAX_FEC_GROUP_SIZE
+          ? limits.max_fec_record_bytes
           : TRANSPORT_MAX_FEC_GROUP_SIZE;
   if (!transport_sent_cache_init(&t->sent_cache,
                                  limits.max_recovery_cache_bytes,
                                  recovery_object_bytes))
     goto Fail;
 
-  t->flexicast_enabled = config->enable_flexicast;
-  if (config->repair_mode != TRANSPORT_REPAIR_MODE_AUTO &&
-      config->repair_mode != TRANSPORT_REPAIR_MODE_INDEXED &&
-      config->repair_mode != TRANSPORT_REPAIR_MODE_RATELESS)
-    goto Fail;
-  t->repair_mode = config->repair_mode;
+  t->flexicast_enabled = grp->enabled;
+  t->repair_mode = ep->repair_mode;
   char repair_policy_error[160];
-  if (!qlinq_repair_policy_resolve(&config->repair_policy, NULL,
-                                   &t->repair_policy, repair_policy_error,
+  if (!qlinq_repair_policy_resolve(&ep->repair_policy, NULL, &t->repair_policy,
+                                   repair_policy_error,
                                    sizeof(repair_policy_error))) {
-    transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_ERROR, "config", 0, SIZE_MAX,
                   "invalid repair policy: %s", repair_policy_error);
     goto Fail;
   }
-  t->repair_policy_config = config->repair_policy;
-  if ((config->flexicast_cc_minimum_rate != 0 &&
-       config->flexicast_cc_maximum_rate != 0 &&
-       config->flexicast_cc_minimum_rate > config->flexicast_cc_maximum_rate) ||
-      (config->flexicast_cc_startup_rate != 0 &&
-       config->flexicast_cc_minimum_rate != 0 &&
-       config->flexicast_cc_startup_rate < config->flexicast_cc_minimum_rate) ||
-      (config->flexicast_cc_startup_rate != 0 &&
-       config->flexicast_cc_maximum_rate != 0 &&
-       config->flexicast_cc_startup_rate > config->flexicast_cc_maximum_rate)) {
-    transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, SIZE_MAX,
+  t->repair_policy_config = ep->repair_policy;
+  if ((grp->minimum_rate_bytes_per_second != 0 &&
+       grp->maximum_rate_bytes_per_second != 0 &&
+       grp->minimum_rate_bytes_per_second >
+           grp->maximum_rate_bytes_per_second) ||
+      (grp->startup_rate_bytes_per_second != 0 &&
+       grp->minimum_rate_bytes_per_second != 0 &&
+       grp->startup_rate_bytes_per_second <
+           grp->minimum_rate_bytes_per_second) ||
+      (grp->startup_rate_bytes_per_second != 0 &&
+       grp->maximum_rate_bytes_per_second != 0 &&
+       grp->startup_rate_bytes_per_second >
+           grp->maximum_rate_bytes_per_second)) {
+    transport_log(t, QLINQ_LOG_ERROR, "config", 0, SIZE_MAX,
                   "invalid Flexicast congestion-control rates");
     goto Fail;
   }
-  t->flexicast_cc_startup_rate = config->flexicast_cc_startup_rate;
-  t->flexicast_cc_minimum_rate = config->flexicast_cc_minimum_rate;
-  t->flexicast_cc_maximum_rate = config->flexicast_cc_maximum_rate;
-  t->flexicast_cc_aggregate_rate_limit =
-      config->flexicast_cc_aggregate_rate_limit;
-  t->flexicast_cc_feedback_timeout_ms =
-      config->flexicast_cc_feedback_timeout_ms;
+  t->flexicast_cc_startup_rate = grp->startup_rate_bytes_per_second;
+  t->flexicast_cc_minimum_rate = grp->minimum_rate_bytes_per_second;
+  t->flexicast_cc_maximum_rate = grp->maximum_rate_bytes_per_second;
+  t->flexicast_cc_aggregate_rate_limit = grp->aggregate_rate_bytes_per_second;
+  t->flexicast_cc_feedback_timeout_ms = grp->feedback_timeout_ms;
   t->next_conn_id = 1;
 
   t->conns = calloc(t->limits.max_connections, sizeof(*t->conns));
   if (!t->conns)
     goto Fail;
-  if (t->flexicast_enabled && !transport_flexicast_registry_init(
-                                  &t->flexicast, TRANSPORT_FLEXICAST_MAX_FLOWS,
-                                  t->limits.max_connections))
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (t->flexicast_enabled &&
+      (!fc || !fc->registry_init(&t->flexicast, TRANSPORT_FLEXICAST_MAX_FLOWS,
+                                 t->limits.max_connections)))
     goto Fail;
   size_t arena_capacity =
-      t->limits.max_fec_object_size > (SIZE_MAX - 65536U) / 2U
+      t->limits.max_fec_record_bytes > (SIZE_MAX - 65536U) / 2U
           ? 16U * 1024U * 1024U
-          : 2U * t->limits.max_fec_object_size + 65536U;
+          : 2U * t->limits.max_fec_record_bytes + 65536U;
   if (arena_capacity < 128U * 1024U)
     arena_capacity = 128U * 1024U;
   if (arena_capacity > 16U * 1024U * 1024U)
     arena_capacity = 16U * 1024U * 1024U;
   if (!transport_arena_init(&t->arena, arena_capacity)) {
-    transport_log(t, TRANSPORT_LOG_ERROR, "memory", 0, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_ERROR, "memory", 0, SIZE_MAX,
                   "failed to initialize packet arena");
     goto Fail;
   }
 
-  t->is_server = (config->num_remote_hosts == 0);
-  t->bind_port = t->is_server ? config->port : 0;
-  t->reconnect_enabled = !t->is_server && config->reconnect_enabled;
+  t->is_server = (ep->remote_address_count == 0);
+  t->bind_port = t->is_server ? ep->port : 0;
+  t->reconnect_enabled = !t->is_server && ep->reconnect_enabled;
   t->reconnect_initial_delay_ms =
-      config->reconnect_initial_delay_ms != 0
-          ? config->reconnect_initial_delay_ms
+      ep->reconnect_initial_delay_ms != 0
+          ? ep->reconnect_initial_delay_ms
           : TRANSPORT_DEFAULT_RECONNECT_INITIAL_DELAY_MS;
-  t->reconnect_max_delay_ms = config->reconnect_max_delay_ms != 0
-                                  ? config->reconnect_max_delay_ms
+  t->reconnect_max_delay_ms = ep->reconnect_max_delay_ms != 0
+                                  ? ep->reconnect_max_delay_ms
                                   : TRANSPORT_DEFAULT_RECONNECT_MAX_DELAY_MS;
   t->reconnect_current_delay_ms = t->reconnect_initial_delay_ms;
-  t->fec_assembler_timeout_ms = config->fec_assembler_timeout_ms != 0
-                                    ? config->fec_assembler_timeout_ms
+  t->fec_assembler_timeout_ms = ep->receive_object_timeout_ms != 0
+                                    ? ep->receive_object_timeout_ms
                                     : QLINQ_FEC_ASSEMBLER_TIMEOUT_MS;
-  t->simulated_loss_rate = config->simulated_loss_rate;
-  t->num_path_interface_names = config->num_path_interface_names;
+  t->simulated_loss_rate = ep->simulated_loss_rate;
+  t->num_path_interface_names = ep->path_interface_count;
   for (size_t i = 0; i < t->num_path_interface_names; i++)
     copy_interface_name(t->path_interface_names[i],
-                        config->path_interface_names[i]);
-  if (config->allow_insecure_peer)
-    transport_log(t, TRANSPORT_LOG_WARNING, "tls", 0, SIZE_MAX,
+                        ep->path_interface_names[i]);
+  if (sec->allow_insecure_peer)
+    transport_log(t, QLINQ_LOG_WARNING, "tls", 0, SIZE_MAX,
                   "peer certificate verification is disabled");
-  if (config->simulated_loss_rate != 0)
-    transport_log(t, TRANSPORT_LOG_WARNING, "simulation", 0, SIZE_MAX,
+  if (ep->simulated_loss_rate != 0)
+    transport_log(t, QLINQ_LOG_WARNING, "simulation", 0, SIZE_MAX,
                   "simulated packet loss is enabled");
   t->simulated_flexicast_feedback_loss_rate =
       config->simulated_flexicast_feedback_loss_rate;
@@ -1259,7 +1233,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   /* setup cryptographic context */
   t->tls_ctx.random_bytes = ptls_openssl_random_bytes;
   t->tls_ctx.get_time = &ptls_get_time;
-  if (!transport_tls_configure_groups(t, config->tls_group_policy))
+  if (!transport_tls_configure_groups(t, sec->tls_group_policy))
     goto Fail;
   if (!transport_tls_configure_crypto_backend(t))
     goto Fail;
@@ -1273,39 +1247,40 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   t->quic_ctx.transport_params.min_ack_delay_usec =
       QUICLY_LOCAL_MAX_ACK_DELAY * 1000u;
   t->quic_ctx.ack_frequency = 128;
-  if (config->congestion_control == TRANSPORT_CC_RENO)
+  unsigned cc = ep->experimental_cuback ? TRANSPORT_CC_CUBACK
+                                        : (unsigned)ep->congestion_control;
+  if (cc == QLINQ_CC_RENO)
     t->quic_ctx.egress[0].cc.init_cc = &quicly_cc_reno_init;
-  else if (config->congestion_control == TRANSPORT_CC_PICO)
+  else if (cc == QLINQ_CC_PICO)
     t->quic_ctx.egress[0].cc.init_cc = &quicly_cc_pico_init;
-  else if (config->congestion_control == TRANSPORT_CC_CUBIC)
+  else if (cc == QLINQ_CC_CUBIC)
     t->quic_ctx.egress[0].cc.init_cc = &quicly_cc_cubic_init;
-  else if (config->congestion_control == TRANSPORT_CC_CUBACK)
+  else if (cc == TRANSPORT_CC_CUBACK)
     t->quic_ctx.egress[0].cc.init_cc = &quicly_cc_cuback_init;
-  else if (config->congestion_control == TRANSPORT_CC_BBR)
+  else if (cc == QLINQ_CC_BBR)
     t->quic_ctx.egress[0].cc.init_cc = &quicly_cc_bbr_init;
-  if (config->pacing != TRANSPORT_PACING_DEFAULT)
-    t->quic_ctx.egress[0].pacing = config->pacing == TRANSPORT_PACING_ENABLED;
-  if (config->congestion_control == TRANSPORT_CC_BBR) {
+  if (ep->pacing != QLINQ_PACING_DEFAULT)
+    t->quic_ctx.egress[0].pacing = ep->pacing == QLINQ_PACING_ENABLED;
+  if (cc == QLINQ_CC_BBR) {
     /* Native BBR owns its pacing rate and supports classic ECN, not L4S. */
     if (t->quic_ctx.egress[0].ecn == QUICLY_ECN_MODE_L4S)
       goto Fail;
     t->quic_ctx.egress[0].pacing = 1;
   }
-  if (config->default_jumpstart_packets != 0 ||
-      config->max_jumpstart_packets != 0) {
+  if (ep->default_jumpstart_packets != 0 || ep->max_jumpstart_packets != 0) {
     t->quic_ctx.egress[0].default_jumpstart_packets =
-        config->default_jumpstart_packets;
-    t->quic_ctx.egress[0].max_jumpstart_packets = config->max_jumpstart_packets;
+        ep->default_jumpstart_packets;
+    t->quic_ctx.egress[0].max_jumpstart_packets = ep->max_jumpstart_packets;
     /* jumpstart requires pacing and benefits from rapid start */
-    if (config->pacing != TRANSPORT_PACING_DISABLED)
+    if (ep->pacing != QLINQ_PACING_DISABLED)
       t->quic_ctx.egress[0].pacing = 1;
     t->quic_ctx.egress[0].cc.rapid_start = 1;
   }
-  if (config->initial_rtt_ms != 0)
-    t->quic_ctx.egress[0].loss.default_initial_rtt = config->initial_rtt_ms;
-  if (config->handshake_timeout_rtt_multiplier != 0)
+  if (ep->initial_rtt_ms != 0)
+    t->quic_ctx.egress[0].loss.default_initial_rtt = ep->initial_rtt_ms;
+  if (ep->handshake_timeout_rtt_multiplier != 0)
     t->quic_ctx.handshake_timeout_rtt_multiplier =
-        config->handshake_timeout_rtt_multiplier;
+        ep->handshake_timeout_rtt_multiplier;
 
   /* Setup CID encryptor to support active connection migration */
   char cid_key[16];
@@ -1320,31 +1295,32 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   quicly_amend_ptls_context(t->quic_ctx.tls);
   t->quic_ctx.stream_open = &t->stream_open;
   t->quic_ctx.receive_datagram_frame = &t->receive_datagram;
+#if QUICLY_HAVE_FLEXICAST
   t->quic_ctx.receive_flexicast_frame = &t->receive_flexicast;
   t->quic_ctx.receive_flexicast_ack = &t->receive_flexicast_ack;
+#endif
 
   /* Never select a validated QUIC path after its owning physical socket has
    * been removed. Datagram scheduling applies the same invariant. */
   t->quic_ctx.path_scheduler = &qlinq_path_scheduler;
-  t->path_probe_interval_ms = config->path_probe_interval_ms;
+  t->path_probe_interval_ms = ep->path_probe_interval_ms;
 
   t->quic_ctx.egress[0].cc.initcwnd_packets =
-      config->initial_cwnd_packets != 0 ? config->initial_cwnd_packets : 100;
+      ep->initial_cwnd_packets != 0 ? ep->initial_cwnd_packets : 100;
   /* Start at QUIC's minimum and let native per-path probes grow or reduce
    * packet sizes. The configured ceiling applies to probes as well as data. */
   t->quic_ctx.egress[0].enable_pmtud = 1;
-  t->quic_ctx.egress[0].max_udp_payload_size = t->limits.max_udp_payload_size;
+  t->quic_ctx.egress[0].max_udp_payload_size = t->limits.max_udp_payload_bytes;
   t->quic_ctx.initial_egress_max_udp_payload_size = 1200;
   t->quic_ctx.transport_params.max_udp_payload_size =
-      t->limits.max_udp_payload_size;
+      t->limits.max_udp_payload_bytes;
   t->quic_ctx.transport_params.max_datagram_frame_size =
-      t->limits.max_udp_payload_size;
+      t->limits.max_udp_payload_bytes;
   t->quic_ctx.max_datagram_frame_payloads = QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY;
   /* avoid padding variable-size datagrams solely for GSO */
   t->quic_ctx.allow_variable_datagram_sizes = 1;
-  if (config->quic_idle_timeout_ms != 0)
-    t->quic_ctx.transport_params.max_idle_timeout =
-        config->quic_idle_timeout_ms;
+  if (ep->idle_timeout_ms != 0)
+    t->quic_ctx.transport_params.max_idle_timeout = ep->idle_timeout_ms;
   /* Reliable tracks are long-lived unidirectional streams. Advertising only
    * one maximum object as their flow-control window caps a 40 ms path near
    * 200 Mbps. The configured stream budget is already a bounded per-stream
@@ -1352,7 +1328,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
    * minimum for configurations with a smaller budget. */
   uint64_t reliable_stream_window = t->limits.max_stream_egress_bytes;
   uint64_t reliable_object_window =
-      (uint64_t)t->limits.max_reliable_object_size +
+      (uint64_t)t->limits.max_reliable_record_bytes +
       QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE;
   if (reliable_stream_window < reliable_object_window)
     reliable_stream_window = reliable_object_window;
@@ -1377,77 +1353,82 @@ transport_t *transport_drive_create(const transport_config_t *config) {
       QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
   /* advertise MPQUIC only when secondary paths or flexicast are configured */
   bool multipath_capable =
-      t->is_server || config->multihome || config->num_bind_hosts > 1 ||
-      config->num_remote_hosts > 1 || config->num_path_interface_names > 0 ||
+      t->is_server || ep->multihome || ep->bind_address_count > 1 ||
+      ep->remote_address_count > 1 || ep->path_interface_count > 0 ||
       config->interface_callback != NULL;
   t->quic_ctx.transport_params.enable_multipath =
       multipath_capable || t->flexicast_enabled;
   t->quic_ctx.transport_params.initial_max_path_id =
       multipath_capable ? TRANSPORT_INITIAL_MAX_PATH_ID : 0;
+#if QUICLY_HAVE_FLEXICAST
   t->quic_ctx.transport_params.flexicast_support.ipv4 = t->flexicast_enabled;
   t->quic_ctx.transport_params.flexicast_support.ipv6 = t->flexicast_enabled;
+#endif
 
-  t->num_remote_addrs = config->num_remote_hosts;
-  for (size_t i = 0; i < config->num_bind_hosts; i++) {
+  t->num_remote_addrs = ep->remote_address_count;
+  for (size_t i = 0; i < ep->bind_address_count; i++) {
     transport_local_path_t *socket = &t->sockets[i];
-    if (!parse_address(config->bind_hosts[i], t->bind_port, &socket->local_addr,
+    if (!parse_address(ep->bind_addresses[i], t->bind_port, &socket->local_addr,
                        &socket->local_addr_len)) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, i,
+      transport_log(t, QLINQ_LOG_ERROR, "config", 0, i,
                     "invalid IPv%d bind address: %s",
                     socket->local_addr.ss_family == AF_INET6 ? 6 : 4,
-                    config->bind_hosts[i]);
+                    ep->bind_addresses[i]);
       goto Fail;
     }
     t->configured_bind_addrs[t->num_configured_bind_addrs++] =
         socket->local_addr;
     const char *error = transport_engine_open_path(t, socket);
     if (error) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "udp", 0, i, "%s for %s:%u: %s",
-                    error, config->bind_hosts[i], config->port,
-                    strerror(errno));
+      transport_log(t, QLINQ_LOG_ERROR, "udp", 0, i, "%s for %s:%u: %s", error,
+                    ep->bind_addresses[i], ep->port, strerror(errno));
       goto Fail;
     }
     t->socket_count++;
     t->interface_generation++;
   }
 
-  if (!transport_flexicast_configure(t, config->flexicast_group,
-                                     config->flexicast_group_port,
-                                     config->flexicast_interface)) {
+  if (fc) {
+    if (!fc->configure(t, grp->group_address, grp->port,
+                       grp->interface_address)) {
+      transport_destroy(t);
+      return NULL;
+    }
+  } else if (grp->group_address || grp->port != 0 || grp->interface_address) {
     transport_destroy(t);
     return NULL;
   }
 
   int identity_rc = 0;
-  if (config->certificate_pem.data)
-    identity_rc = transport_tls_load_pem_identity(&t->tls_ctx, &t->sign_cert,
-                                                  config->certificate_pem,
-                                                  config->private_key_pem);
-  else if (config->cert_file)
+  if (sec->certificate_pem.data)
+    identity_rc = transport_tls_load_pem_identity(
+        &t->tls_ctx, &t->sign_cert, sec->certificate_pem, sec->private_key_pem);
+  else if (sec->certificate_file)
     identity_rc = transport_tls_load_certificate_and_key(
-        &t->tls_ctx, &t->sign_cert, config->cert_file, config->key_file);
+        &t->tls_ctx, &t->sign_cert, sec->certificate_file,
+        sec->private_key_file);
   if (identity_rc != 0) {
-    transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+    transport_log(t, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                   "failed to load TLS identity");
     goto Fail;
   }
 
-  if (config->verify_peer) {
+  if (sec->verify_peer) {
     X509_STORE *store = NULL;
-    if (config->trust_store_pem.data) {
-      store = transport_tls_load_pem_trust(config->trust_store_pem);
+    if (sec->trust_store_pem.data) {
+      store = transport_tls_load_pem_trust(sec->trust_store_pem);
       if (!store) {
-        transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+        transport_log(t, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                       "failed to load in-memory TLS trust store");
         goto Fail;
       }
-    } else if (config->ca_file) {
+    } else if (sec->trust_store_file) {
       store = X509_STORE_new();
       if (!store ||
-          X509_STORE_load_locations(store, config->ca_file, NULL) != 1) {
-        transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+          X509_STORE_load_locations(store, sec->trust_store_file, NULL) != 1) {
+        transport_log(t, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                       "failed to load CA certificates from %s",
-                      config->ca_file);
+                      sec->trust_store_file);
         if (store)
           X509_STORE_free(store);
         goto Fail;
@@ -1458,7 +1439,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
      * (if provided), or load the system default certificates if store is NULL
      */
     if (ptls_openssl_init_verify_certificate(&t->verifier, store) != 0) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+      transport_log(t, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                     "failed to initialize certificate verifier");
       if (store) {
         X509_STORE_free(store);
@@ -1478,7 +1459,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
 
     t->tls_ctx.verify_certificate = &t->verifier.super;
     t->verifier_initialized = true;
-    transport_tls_set_peer_pin(t, config->peer_spki_sha256);
+    transport_tls_set_peer_pin(t, sec->peer_spki_sha256);
 
     if (t->is_server) {
       t->tls_ctx.require_client_authentication = 1;
@@ -1490,28 +1471,28 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   }
 
   if (!t->is_server) {
-    const char *name = config->tls_server_name ? config->tls_server_name
-                                               : config->remote_hosts[0];
+    const char *name =
+        sec->tls_server_name ? sec->tls_server_name : ep->remote_addresses[0];
     if (strlen(name) >= sizeof(t->server_name)) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, SIZE_MAX,
+      transport_log(t, QLINQ_LOG_ERROR, "config", 0, SIZE_MAX,
                     "remote host name exceeds implementation limit");
       goto Fail;
     }
     strcpy(t->server_name, name);
     for (size_t i = 0; i < t->num_remote_addrs; i++) {
       socklen_t length;
-      if (!parse_address(config->remote_hosts[i], config->port,
-                         &t->remote_addrs[i], &length)) {
-        transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, i,
+      if (!parse_address(ep->remote_addresses[i], ep->port, &t->remote_addrs[i],
+                         &length)) {
+        transport_log(t, QLINQ_LOG_ERROR, "config", 0, i,
                       "invalid IPv%d remote address: %s",
                       t->remote_addrs[i].ss_family == AF_INET6 ? 6 : 4,
-                      config->remote_hosts[i]);
+                      ep->remote_addresses[i]);
         goto Fail;
       }
     }
 
     if (t->num_remote_addrs > 1 && t->socket_count > t->num_remote_addrs) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, SIZE_MAX,
+      transport_log(t, QLINQ_LOG_ERROR, "config", 0, SIZE_MAX,
                     "multiple remote hosts require at least one remote for "
                     "each configured bind host");
       goto Fail;
@@ -1519,7 +1500,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     for (size_t i = 0; i < t->socket_count; i++) {
       size_t remote_index = t->num_remote_addrs == 1 ? 0 : i;
       if (!path_endpoint_families_match(t, i, remote_index)) {
-        transport_log(t, TRANSPORT_LOG_ERROR, "config", 0, i,
+        transport_log(t, QLINQ_LOG_ERROR, "config", 0, i,
                       "remote host %zu uses a different address family",
                       remote_index);
         goto Fail;
@@ -1528,7 +1509,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     }
 
     if (!start_client_connection(t)) {
-      transport_log(t, TRANSPORT_LOG_ERROR, "connection", 0, SIZE_MAX,
+      transport_log(t, QLINQ_LOG_ERROR, "connection", 0, SIZE_MAX,
                     "failed to create initial client connection");
       goto Fail;
     }
@@ -1545,7 +1526,7 @@ static void destroy_connection(transport_conn_t *conn) {
   transport_t *t = conn->transport;
   quicly_free(conn->quic);
   if (conn->receive) {
-    for (size_t i = 0; i < t->limits.max_assemblers_per_connection; i++)
+    for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
     free(conn->receive);
   }
@@ -1577,10 +1558,13 @@ void transport_destroy(transport_t *t) {
     return;
   }
 
-  transport_flexicast_dispose(t);
-  for (size_t i = 0; i < 2; i++)
-    if (t->flexicast_fds[i] >= 0)
-      transport_flexicast_close_socket(t, t->flexicast_fds[i]);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc) {
+    fc->dispose(t);
+    for (size_t i = 0; i < 2; i++)
+      if (t->flexicast_fds[i] >= 0)
+        fc->close_socket(t, t->flexicast_fds[i]);
+  }
   for (size_t i = 0; i < TRANSPORT_MAX_PATHS; i++)
     close_local_path(&t->sockets[i]);
   t->socket_count = 0;
@@ -1647,10 +1631,10 @@ static void add_interface(transport_t *t,
   inet_ntop(msg->addr.ss_family, address, ip_str, sizeof(ip_str));
 
   if (!configured && t->interface_callback) {
-    transport_interface_info_t info = {.interface_index = msg->index,
-                                       .interface_name = msg->name,
-                                       .local_address = ip_str,
-                                       .address_family = msg->addr.ss_family};
+    qlinq_interface_info_t info = {.interface_index = msg->index,
+                                   .interface_name = msg->name,
+                                   .local_address = ip_str,
+                                   .address_family = msg->addr.ss_family};
     t->interface_callback_active = true;
     bool allowed = t->interface_callback(t->interface_user_data, &info);
     t->interface_callback_active = false;
@@ -1683,7 +1667,7 @@ static void add_interface(transport_t *t,
     socket->open_pending = true;
   }
 
-  transport_log(t, TRANSPORT_LOG_INFO, "ifmon", 0, local_index,
+  transport_log(t, QLINQ_LOG_INFO, "ifmon", 0, local_index,
                 "opened socket for local IP %s", ip_str);
 }
 
@@ -1710,7 +1694,7 @@ static void remove_interface(transport_t *t,
     t->sockets[--t->socket_count] =
         (transport_local_path_t){.egress_id = -1, .remote_index = SIZE_MAX};
     t->interface_generation++;
-    transport_log(t, TRANSPORT_LOG_INFO, "ifmon", 0, i,
+    transport_log(t, QLINQ_LOG_INFO, "ifmon", 0, i,
                   "removed socket for local IP");
     /* A returning client socket gets a new ephemeral port. With no surviving
      * local endpoint, the old QUIC paths cannot carry a migration handshake.
@@ -1742,10 +1726,13 @@ void transport_drive_interface_event(transport_t *t, bool added,
       : address->ss_family == AF_INET6
           ? (const uint8_t *)&((const struct sockaddr_in6 *)address)->sin6_addr
           : NULL;
-  if (added)
-    transport_flexicast_interface_added(t, version, bytes, index);
-  else
-    transport_flexicast_interface_removed(t, version, bytes, index);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc) {
+    if (added)
+      fc->interface_added(t, version, bytes, index);
+    else
+      fc->interface_removed(t, version, bytes, index);
+  }
   if (added)
     add_interface(t, &msg);
   else
@@ -1770,14 +1757,16 @@ static transport_disconnect_t describe_disconnect(transport_conn_t *conn,
   uint64_t code = quic        ? QUICLY_ERROR_GET_ERROR_CODE(error)
                   : tls_alert ? 0x100U + (uint64_t)PTLS_ERROR_TO_ALERT(error)
                               : (uint64_t)error;
-  return (transport_disconnect_t){.error_code = code,
-                                  .raw_error = (int64_t)error,
-                                  .application_error =
-                                      QUICLY_ERROR_IS_QUIC_APPLICATION(error),
-                                  .offending_frame_type = frame_type,
-                                  .remote = remote != 0,
-                                  .reason = reason ? reason : "",
-                                  .quic_error = quic || tls_alert};
+  return (transport_disconnect_t){
+      .info = {.error_code = code,
+               .raw_error = (int64_t)error,
+               .application_error = QUICLY_ERROR_IS_QUIC_APPLICATION(error),
+               .quic_error = quic || tls_alert,
+               .offending_frame_type = frame_type,
+               .remote = remote != 0,
+               .outgoing = !conn->transport->is_server,
+               .reason = reason ? reason : ""},
+      .quic_error = quic || tls_alert};
 }
 
 bool transport_get_client_close(transport_t *t, transport_disconnect_t *info) {
@@ -1806,18 +1795,21 @@ static void discard_connection(transport_conn_t *conn, quicly_error_t error,
                           .disconnect =
                               describe_disconnect(conn, error, failure_reason)};
   const transport_disconnect_t *close = &ev.disconnect;
-  transport_log(
-      t, TRANSPORT_LOG_INFO, "connection", conn->id, SIZE_MAX,
-      "closed origin=%s class=%s error=%" PRIu64 " raw=%" PRId64 " reason=%s",
-      close->remote ? "remote" : "local",
-      close->application_error ? "application"
-                               : (close->quic_error ? "transport" : "internal"),
-      close->error_code, close->raw_error,
-      close->reason[0] ? close->reason : "none");
+  transport_log(t, QLINQ_LOG_INFO, "connection", conn->id, SIZE_MAX,
+                "closed origin=%s class=%s error=%" PRIu64 " raw=%" PRId64
+                " reason=%s",
+                close->info.remote ? "remote" : "local",
+                close->info.application_error
+                    ? "application"
+                    : (close->quic_error ? "transport" : "internal"),
+                close->info.error_code, close->info.raw_error,
+                close->info.reason[0] ? close->info.reason : "none");
   transport_emit_event(t, &ev);
-  t->stats.connections_closed++;
+  t->stats.ep.connections_closed++;
 
-  transport_flexicast_remove_connection(t, conn);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->remove_connection(t, conn);
   transport_publish_checkpoint_connection_removed(t, conn);
   transport_connection_cache_forget(t, conn);
   destroy_connection(conn);
@@ -1840,9 +1832,10 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
 
   transport_conn_t *flexicast_source = NULL;
   ptls_iovec_t flexicast_payload = ptls_iovec_init(NULL, 0);
-  if (transport_flexicast_receive_unicast_ecn(
-          t, buf, len, (struct sockaddr *)source, &flexicast_source,
-          &flexicast_payload, ecn)) {
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc &&
+      fc->receive_unicast_ecn(t, buf, len, (struct sockaddr *)source,
+                              &flexicast_source, &flexicast_payload, ecn)) {
     if (flexicast_source && flexicast_payload.base &&
         !(flexicast_source->authenticated &&
           transport_simulated_loss(t, t->simulated_loss_rate)))
@@ -1913,27 +1906,27 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
           target = calloc(1, sizeof(transport_conn_t));
           if (!target) {
             quicly_free(new_quic);
-            t->stats.connections_rejected++;
+            t->stats.ep.connections_rejected++;
             continue;
           }
           target->transport = t;
           target->quic = new_quic;
           target->id = t->next_conn_id++;
           if (!init_connection_subscriptions(
-                  target, t->limits.max_subscriptions_per_connection)) {
+                  target, t->limits.max_subscriptions_per_peer)) {
             quicly_free(new_quic);
             free(target);
             target = NULL;
-            t->stats.connections_rejected++;
+            t->stats.ep.connections_rejected++;
             continue;
           }
           *quicly_get_data(new_quic) = target;
           t->conns[t->conn_count++] = target;
           transport_connection_cache_remember(t, target);
-          t->stats.connections_accepted++;
+          t->stats.ep.connections_accepted++;
         }
       } else if (!target && !t->shutting_down) {
-        t->stats.connections_rejected++;
+        t->stats.ep.connections_rejected++;
       }
     } else {
       target = t->client_conn;
@@ -2090,8 +2083,8 @@ static void service_connections(transport_t *t, uint64_t now) {
   size_t quantum =
       active_count == 0
           ? 0
-          : t->limits.max_packets_per_tick / active_count +
-                (t->limits.max_packets_per_tick % active_count != 0);
+          : t->limits.max_packets_per_service / active_count +
+                (t->limits.max_packets_per_service % active_count != 0);
   for (size_t i = 0; i < active_count; ++i) {
     transport_conn_t *conn = transport_connection_at(t, i);
     if (!conn)
@@ -2180,8 +2173,8 @@ static void service_connections(transport_t *t, uint64_t now) {
         }
 
         if (out_fd_index == SIZE_MAX) {
-          t->stats.udp_send_errors += num_dgrams;
-          transport_log(t, TRANSPORT_LOG_ERROR, "udp", conn->id, SIZE_MAX,
+          t->stats.ep.udp_send_errors += num_dgrams;
+          transport_log(t, QLINQ_LOG_ERROR, "udp", conn->id, SIZE_MAX,
                         "no socket matches QUIC source address");
           continue;
         }
@@ -2217,7 +2210,7 @@ static void service_connections(transport_t *t, uint64_t now) {
                 quicly_get_socklen(&dest.sa), egress_source, egress_ifindex,
                 dgrams, num_dgrams, gso_segments,
                 quicly_send_get_ecn_bits(conn->quic)))
-          transport_log(t, TRANSPORT_LOG_WARNING, "udp", conn->id, out_fd_index,
+          transport_log(t, QLINQ_LOG_WARNING, "udp", conn->id, out_fd_index,
                         "egress queue exhausted");
       } else if (send_res == QUICLY_ERROR_FREE_CONNECTION) {
         discard_connection(conn, send_res, NULL);
@@ -2247,7 +2240,8 @@ static int64_t group_flush_deadline(const transport_t *t) {
   int64_t deadline = (int64_t)group->started_at_ms + QLINQ_GROUP_FLUSH_MS;
   /* a checkpoint ACK can make room before the retry timer; only actual cache
    * releases bypass backoff, not repeated readiness or timeout queries */
-  if (group->flush_retry_cache_releases == t->stats.recovery_cache_releases &&
+  if (group->flush_retry_cache_releases ==
+          t->stats.ep.recovery_cache_releases &&
       group->flush_retry_at_ms > deadline)
     deadline = group->flush_retry_at_ms;
   return deadline;
@@ -2268,7 +2262,7 @@ static void flush_group_on_timer(transport_t *t) {
           ? INT64_MAX
           : now + QLINQ_GROUP_FLUSH_RETRY_MS;
   t->pending_group.flush_retry_cache_releases =
-      t->stats.recovery_cache_releases;
+      t->stats.ep.recovery_cache_releases;
 }
 
 bool transport_engine_begin_turn(transport_t *t) {
@@ -2286,13 +2280,13 @@ bool transport_engine_begin_turn(transport_t *t) {
   int64_t now_nack_ms = transport_now_ms(t);
   if (!t->is_server && !t->client_conn && t->reconnect_enabled &&
       !t->shutting_down && now_nack_ms >= t->reconnect_at_ms) {
-    t->stats.reconnect_attempts++;
+    t->stats.ep.reconnect_attempts++;
     t->reconnect_in_progress = true;
     if (!start_client_connection(t)) {
-      t->stats.reconnect_failed++;
+      t->stats.ep.reconnect_failed++;
       t->reconnect_in_progress = false;
       schedule_client_reconnect(t, now_nack_ms);
-      transport_log(t, TRANSPORT_LOG_WARNING, "connection", 0, SIZE_MAX,
+      transport_log(t, QLINQ_LOG_WARNING, "connection", 0, SIZE_MAX,
                     "reconnect attempt failed; retry scheduled");
     }
   }
@@ -2310,9 +2304,11 @@ void transport_engine_end_turn(transport_t *t) {
   t->tick_active = true;
   if (t->pending_group.size != 0 && t->pending_group.flush_retry_at_ms != 0 &&
       t->pending_group.flush_retry_cache_releases !=
-          t->stats.recovery_cache_releases)
+          t->stats.ep.recovery_cache_releases)
     flush_group_on_timer(t);
-  transport_flexicast_tick(t);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->tick(t);
   uint64_t now = transport_now_ms(t);
   update_path_measurements(t, now);
   service_connections(t, now);
@@ -2339,7 +2335,7 @@ static bool subscribe_connection(transport_conn_t *conn,
   uint8_t alias = existing ? existing->alias : 0;
   if (!existing) {
     if (transport_subscriptions_count(&conn->receive_subscriptions) >=
-        conn->negotiated_limits.max_subscriptions_per_connection)
+        conn->negotiated_limits.max_subscriptions_per_peer)
       return false;
     if (track_id->name[0] == '\0' &&
         !conn->receive_subscriptions.retired_alias[(uint8_t)track_id->type] &&
@@ -2419,11 +2415,13 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
                                           alias, &subscribed_track))
     return false;
 
-  transport_flexicast_unsubscribe(t, conn, &subscribed_track);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->unsubscribe(t, conn, &subscribed_track);
   memset(transport_object_gap(conn, alias), 0,
          sizeof(*transport_object_gap(conn, alias)));
   for (size_t i = transport_next_assembler(conn, 0);
-       i < t->limits.max_assemblers_per_connection;
+       i < t->limits.max_active_receive_objects_per_peer;
        i = transport_next_assembler(conn, i + 1))
     if (conn->receive->assemblers[i].total_symbols &&
         conn->receive->assemblers[i].track_id == alias)
@@ -2510,7 +2508,7 @@ bool transport_request_keyframe(transport_t *t, moq_track_id_t track_id) {
 
 bool transport_send_unicast(transport_t *t, transport_conn_t *conn,
                             const void *data, size_t size) {
-  if (!transport_owner_ok(t) || size > t->limits.max_reliable_object_size ||
+  if (!transport_owner_ok(t) || size > t->limits.max_reliable_record_bytes ||
       (size > 0 && !data))
     return false;
   if (!transport_has_connection(t, conn) ||
@@ -2535,7 +2533,7 @@ void transport_close_conn_with_error(transport_t *t, transport_conn_t *conn,
   if (transport_has_connection(t, conn) && conn->quic &&
       quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING) {
     if (error == TRANSPORT_APP_ERROR_RESOURCE_LIMIT)
-      t->stats.resource_limit_errors++;
+      t->stats.ep.resource_limit_errors++;
     quicly_close(conn->quic, error, reason ? reason : "application close");
   }
 }
@@ -2584,7 +2582,7 @@ bool transport_reload_credentials_pair(
       transport_tls_load_certificate_and_key(&first_candidate, &first_signer,
                                              first_cert, first_key) != 0) {
     dispose_tls_identity(&first_candidate, &first_signer);
-    transport_log(first, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+    transport_log(first, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                   "credential reload failed; retaining current identity");
     return false;
   }
@@ -2597,7 +2595,7 @@ bool transport_reload_credentials_pair(
     dispose_tls_identity(&second_candidate, &second_signer);
     if (first_cert)
       dispose_tls_identity(&first_candidate, &first_signer);
-    transport_log(second, TRANSPORT_LOG_ERROR, "tls", 0, SIZE_MAX,
+    transport_log(second, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
                   "credential reload failed; retaining current identity");
     return false;
   }
@@ -2607,7 +2605,7 @@ bool transport_reload_credentials_pair(
     first->sign_cert = first_signer;
     first->tls_ctx.certificates = first_candidate.certificates;
     first->tls_ctx.sign_certificate = &first->sign_cert.super;
-    transport_log(first, TRANSPORT_LOG_INFO, "tls", 0, SIZE_MAX,
+    transport_log(first, QLINQ_LOG_INFO, "tls", 0, SIZE_MAX,
                   "credentials reloaded for future handshakes");
   }
   if (second_cert) {
@@ -2615,7 +2613,7 @@ bool transport_reload_credentials_pair(
     second->sign_cert = second_signer;
     second->tls_ctx.certificates = second_candidate.certificates;
     second->tls_ctx.sign_certificate = &second->sign_cert.super;
-    transport_log(second, TRANSPORT_LOG_INFO, "tls", 0, SIZE_MAX,
+    transport_log(second, QLINQ_LOG_INFO, "tls", 0, SIZE_MAX,
                   "credentials reloaded for future handshakes");
   }
   return true;
@@ -2665,22 +2663,6 @@ bool transport_respond_auth(transport_t *t, transport_conn_t *conn,
   return true;
 }
 
-uint64_t transport_get_estimated_bandwidth(transport_t *t) {
-  if (!transport_owner_ok(t))
-    return 0;
-  transport_conn_t *conn =
-      t->is_server ? (t->conn_count > 0 ? t->conns[0] : NULL) : t->client_conn;
-  if (!conn || !conn->quic) {
-    return 0;
-  }
-  quicly_stats_t stats;
-  uint64_t rate = 0;
-  if (quicly_get_stats(conn->quic, &stats) == 0) {
-    rate = stats.delivery_rate.latest;
-  }
-  return rate;
-}
-
 static bool transport_has_connection(const transport_t *t,
                                      const transport_conn_t *conn) {
   if (!t || !conn)
@@ -2698,19 +2680,20 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
   if (!transport_owner_ok(t) || !stats)
     return false;
   *stats = t->stats;
-  stats->codec_memory_bytes = t->fec_cache.memory.current;
+  stats->ep.codec_memory_bytes = t->fec_cache.memory.current;
   stats->codec_peak_memory_bytes = t->fec_cache.memory.peak;
   stats->codec_memory_refusals = t->fec_cache.memory.refusals;
-  stats->recovery_cache_payload_bytes = t->sent_cache.payload_bytes;
-  stats->recovery_cache_peak_payload_bytes = t->sent_cache.peak_payload_bytes;
-  stats->recovery_cache_entries = t->sent_cache.count;
-  stats->recovery_cache_peak_entries = t->sent_cache.peak_count;
+  stats->ep.recovery_cache_payload_bytes = t->sent_cache.payload_bytes;
+  stats->ep.recovery_cache_peak_payload_bytes =
+      t->sent_cache.peak_payload_bytes;
+  stats->ep.recovery_cache_entries = t->sent_cache.count;
+  stats->ep.recovery_cache_peak_entries = t->sent_cache.peak_count;
   stats->api_thread_violations +=
       atomic_load_explicit(&t->cross_thread_violations, memory_order_relaxed);
-  stats->active_connections = transport_connection_count(t);
-  stats->assembler_memory_bytes = t->assembler_memory_bytes;
-  stats->flexicast_active_flows = 0;
-  stats->flexicast_active_members = 0;
+  stats->ep.active_connections = transport_connection_count(t);
+  stats->ep.assembler_memory_bytes = t->assembler_memory_bytes;
+  stats->ep.active_group_flows = 0;
+  stats->ep.active_group_members = 0;
   int64_t now_ms = transport_now_ms(t);
   size_t active_count = transport_connection_count(t);
   for (size_t i = 0; i < active_count; i++) {
@@ -2729,38 +2712,23 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
            ack->acked_group_id == ack->sent_group_id &&
            ack->acked_object_id >= ack->sent_object_id))
         continue;
-      stats->recovery_checkpoints_pending++;
+      stats->ep.recovery_checkpoints_pending++;
       if (ack->oldest_unacked_sent_at_ms > 0 &&
           now_ms > ack->oldest_unacked_sent_at_ms &&
           (uint64_t)(now_ms - ack->oldest_unacked_sent_at_ms) >
-              stats->recovery_oldest_checkpoint_age_ms)
-        stats->recovery_oldest_checkpoint_age_ms =
+              stats->ep.recovery_oldest_checkpoint_age_ms)
+        stats->ep.recovery_oldest_checkpoint_age_ms =
             (uint64_t)(now_ms - ack->oldest_unacked_sent_at_ms);
     }
   }
-  for (size_t f = 0; f < t->flexicast.capacity; f++) {
-    const transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
-    if (!flow->active)
-      continue;
-    stats->flexicast_active_flows++;
-    if (flow->source)
-      stats->flexicast_active_members +=
-          transport_flexicast_listening_members(flow);
-    stats->flexicast_queued_packets += flow->data_queue.count;
-    if (flow->pacing_rate_bytes_per_second != 0 &&
-        (stats->flexicast_pacing_rate_bytes_per_second == 0 ||
-         flow->pacing_rate_bytes_per_second <
-             stats->flexicast_pacing_rate_bytes_per_second))
-      stats->flexicast_pacing_rate_bytes_per_second =
-          flow->pacing_rate_bytes_per_second;
-  }
-  for (size_t m = 0; m < t->flexicast.capacity; m++)
-    stats->flexicast_active_memberships += t->flexicast.memberships[m].active;
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->collect_stats(t, stats);
   for (size_t i = 0; i < t->socket_count; i++) {
     const transport_egress_t *egress = &t->sockets[i].egress;
     accumulate_egress_stats(stats, egress, false);
-    stats->egress_current_packets += egress->count;
-    stats->egress_current_bytes += egress->bytes;
+    stats->ep.queued_packets += egress->count;
+    stats->ep.queued_bytes += egress->bytes;
   }
   return true;
 }
@@ -2770,12 +2738,15 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
   if (!transport_owner_ok(t) || !stats || !transport_has_connection(t, conn))
     return false;
   memset(stats, 0, sizeof(*stats));
-  stats->id = conn->id;
-  stats->quic_ready = conn->quic_ready;
+  stats->peer.peer_id = conn->id;
+  stats->peer.outgoing = !t->is_server;
+  stats->peer.closing =
+      !conn->quic || quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING;
+  stats->peer.quic_ready = conn->quic_ready;
   stats->multipath_negotiated = quicly_is_multipath(conn->quic) != 0;
-  stats->protocol_ready = conn->protocol_ready;
-  stats->authenticated = conn->authenticated;
-  transport_tls_get_info(conn, &stats->tls);
+  stats->peer.protocol_ready = conn->protocol_ready;
+  stats->peer.authenticated = conn->authenticated;
+  transport_tls_get_info(conn, &stats->peer.tls);
   stats->subscriptions =
       transport_subscriptions_count(&conn->receive_subscriptions) +
       transport_subscriptions_count(&conn->send_subscriptions);
@@ -2784,8 +2755,8 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
   stats->stream_frames_received = conn->stream_frames_received;
   stats->datagrams_received = conn->datagrams_received;
   stats->malformed_datagrams = conn->malformed_datagrams;
-  quicly_get_max_data(conn->quic, &stats->quic_send_permitted,
-                      &stats->quic_stream_bytes_sent, NULL, NULL);
+  quicly_get_max_data(conn->quic, &stats->peer.quic_send_permitted,
+                      &stats->peer.quic_stream_bytes_sent, NULL, NULL);
   for (size_t i = 0; i < conn->send_subscriptions.capacity; i++) {
     const track_subscription_t *sub = &conn->send_subscriptions.entries[i];
     quicly_stream_t *stream = sub->stream;
@@ -2795,32 +2766,34 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
     uint64_t written = ctx->streambuf.egress.bytes_written;
     uint64_t sent = stream->sendstate.size_inflight;
     uint64_t acked = stream->sendstate.acked.ranges[0].end;
-    stats->track_streams++;
+    stats->peer.track_streams++;
     if (written > acked)
-      stats->track_retained_bytes += written - acked;
+      stats->peer.track_retained_bytes += written - acked;
     if (written > sent) {
-      stats->track_unsent_bytes += written - sent;
+      stats->peer.track_unsent_bytes += written - sent;
       if (sent >= stream->_send_aux.max_stream_data)
-        stats->track_flow_limited_streams++;
+        stats->peer.track_flow_limited_streams++;
     }
   }
   quicly_stats_t quic_stats;
   if (quicly_get_stats(conn->quic, &quic_stats) == 0) {
-    stats->quic_packets_sent = quic_stats.num_packets.sent;
-    stats->quic_packets_lost = quic_stats.num_packets.lost;
-    stats->quic_packets_lost_time_threshold =
+    stats->peer.quic_packets_sent = quic_stats.num_packets.sent;
+    stats->peer.quic_packets_lost = quic_stats.num_packets.lost;
+    stats->peer.quic_packets_lost_time_threshold =
         quic_stats.num_packets.lost_time_threshold;
-    stats->quic_packets_late_acked = quic_stats.num_packets.late_acked;
-    stats->quic_data_blocked_frames = quic_stats.num_frames_sent.data_blocked;
-    stats->quic_stream_data_blocked_frames =
+    stats->peer.quic_packets_late_acked = quic_stats.num_packets.late_acked;
+    stats->peer.quic_data_blocked_frames =
+        quic_stats.num_frames_sent.data_blocked;
+    stats->peer.quic_stream_data_blocked_frames =
         quic_stats.num_frames_sent.stream_data_blocked;
-    snprintf(stats->congestion_control, sizeof(stats->congestion_control), "%s",
+    snprintf(stats->peer.congestion_control,
+             sizeof(stats->peer.congestion_control), "%s",
              quic_stats.cc.type->name);
-    stats->jumpstart_applicable = quic_stats.num_jumpstart_applicable;
-    stats->primary_jumpstart_cwnd = quic_stats.jumpstart.cwnd;
+    stats->peer.jumpstart_applicable = quic_stats.num_jumpstart_applicable;
+    stats->peer.primary_jumpstart_cwnd = quic_stats.jumpstart.cwnd;
     stats->quic_paths_created = quic_stats.num_paths.created;
-    stats->quic_paths_validated = quic_stats.num_paths.validated;
-    stats->quic_paths_validation_failed =
+    stats->peer.paths_validated = quic_stats.num_paths.validated;
+    stats->peer.paths_validation_failed =
         quic_stats.num_paths.validation_failed;
   }
   return true;
@@ -2831,17 +2804,17 @@ uint32_t transport_get_conn_id(transport_t *t, transport_conn_t *conn) {
                                                                     : 0;
 }
 
-transport_repair_mode_t
+qlinq_repair_mode_t
 transport_get_effective_repair_mode(transport_t *t, transport_conn_t *conn,
                                     const moq_track_id_t *track_id) {
   if (!transport_owner_ok(t) || !transport_has_connection(t, conn) ||
       !transport_track_id_valid(track_id))
-    return TRANSPORT_REPAIR_MODE_INDEXED;
-  return t->repair_mode != TRANSPORT_REPAIR_MODE_INDEXED &&
+    return QLINQ_REPAIR_INDEXED;
+  return t->repair_mode != QLINQ_REPAIR_INDEXED &&
                  (track_id->flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0 &&
                  (conn->peer_capabilities & QLINQ_WIRE_CAP_RATELESS_REPAIR) != 0
-             ? TRANSPORT_REPAIR_MODE_RATELESS
-             : TRANSPORT_REPAIR_MODE_INDEXED;
+             ? QLINQ_REPAIR_RATELESS
+             : QLINQ_REPAIR_INDEXED;
 }
 
 bool transport_get_path_stats(transport_t *t, size_t path_idx,
@@ -2850,7 +2823,6 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
     return false;
 
   memset(stats, 0, sizeof(*stats));
-  stats->interface_index = t->sockets[path_idx].interface_index;
   copy_interface_name(stats->interface_name,
                       t->sockets[path_idx].interface_name);
   const void *address = NULL;
@@ -2870,42 +2842,41 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
 
   transport_conn_t *target =
       t->is_server ? (t->conn_count > 0 ? t->conns[0] : NULL) : t->client_conn;
-  stats->lifecycle = t->shutting_down
-                         ? TRANSPORT_PATH_DRAINING
-                         : (target ? TRANSPORT_PATH_DISCOVERED
-                                   : (t->is_server ? TRANSPORT_PATH_DISCOVERED
-                                                   : TRANSPORT_PATH_FAILED));
+  stats->state = t->shutting_down
+                     ? QLINQ_PATH_DRAINING
+                     : (target ? QLINQ_PATH_DISCOVERED
+                               : (t->is_server ? QLINQ_PATH_DISCOVERED
+                                               : QLINQ_PATH_FAILED));
   if (target && target->quic) {
     quicly_path_stats_t path_stats;
     size_t mapped_path_idx = transport_path_get_stats_by_local(
         target->quic, &t->sockets[path_idx].local_addr, &path_stats);
     if (quicly_get_state(target->quic) >= QUICLY_STATE_CLOSING) {
-      stats->lifecycle = TRANSPORT_PATH_DRAINING;
+      stats->state = QLINQ_PATH_DRAINING;
     } else if (mapped_path_idx >= TRANSPORT_MAX_QUIC_PATHS) {
-      stats->lifecycle = t->sockets[path_idx].open_pending
-                             ? TRANSPORT_PATH_OPENING
-                             : TRANSPORT_PATH_DISCOVERED;
+      stats->state = t->sockets[path_idx].open_pending ? QLINQ_PATH_OPENING
+                                                       : QLINQ_PATH_DISCOVERED;
     } else if (!quicly_is_path_available(target->quic, mapped_path_idx)) {
-      stats->lifecycle = TRANSPORT_PATH_VALIDATING;
+      stats->state = QLINQ_PATH_VALIDATING;
     } else {
-      stats->lifecycle = TRANSPORT_PATH_ACTIVE;
-      stats->sent = path_stats.sent;
-      stats->acked = path_stats.acked;
+      stats->state = QLINQ_PATH_ACTIVE;
+      stats->packets_sent = path_stats.sent;
+      stats->packets_acked = path_stats.acked;
       stats->bytes_acked = path_stats.bytes_acked;
-      stats->cwnd = path_stats.cwnd;
+      stats->congestion_window_bytes = path_stats.cwnd;
       stats->bytes_in_flight = path_stats.bytes_in_flight > UINT32_MAX
                                    ? UINT32_MAX
                                    : (uint32_t)path_stats.bytes_in_flight;
-      stats->lost = path_stats.lost;
-      stats->rtt = transport_path_rtt_ms(&path_stats);
+      stats->packets_lost = path_stats.lost;
+      stats->smoothed_rtt_ms = transport_path_rtt_ms(&path_stats);
     }
   }
 
-  stats->relative_owd =
+  stats->relative_one_way_delay_ms =
       target
           ? (double)FP_TO_FLOAT(target->paths[path_idx].latest_owd_fp) * 1000.0
           : 0.0;
-  stats->ewma_latency =
+  stats->ewma_latency_ms =
       target
           ? (double)FP_TO_FLOAT(target->paths[path_idx].state.l_ewma) * 1000.0
           : 0.0;
@@ -3030,8 +3001,9 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
         return false;
     }
   }
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
   if (!profile.reliable && t->is_server && t->flexicast_enabled &&
-      !transport_flexicast_track_ready(t, track_id))
+      (!fc || !fc->track_ready(t, track_id)))
     return false;
 
   size_t active_count = transport_connection_count(t);
@@ -3206,9 +3178,12 @@ int64_t transport_get_first_timeout(transport_t *t) {
     }
   }
 
-  int64_t flexicast_timeout = transport_flexicast_get_first_timeout(t);
-  if (flexicast_timeout < first_timeout)
-    first_timeout = flexicast_timeout;
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc) {
+    int64_t flexicast_timeout = fc->get_first_timeout(t);
+    if (flexicast_timeout < first_timeout)
+      first_timeout = flexicast_timeout;
+  }
 
   return first_timeout;
 }

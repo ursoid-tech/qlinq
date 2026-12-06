@@ -33,8 +33,7 @@ static void deadline_event(void *data, const transport_event_t *event) {
 }
 
 static void advance(deadline_fixture_t *f, unsigned milliseconds) {
-  for (unsigned i = 0; i < milliseconds; i++)
-    sim_advance(&f->net, 1000000);
+  sim_advance_ms(&f->net, milliseconds);
   for (size_t i = 0; i < f->count; i++)
     assert(!f->endpoints[i].endpoint.failed);
 }
@@ -48,19 +47,10 @@ static deadline_fixture_t *create_fixture(size_t count) {
   for (size_t i = 0; i < count; i++) {
     transport_drive_host_t host = sim_host(&f->nodes[i], &f->net);
     f->endpoints[i].endpoint.server = i == 0;
-    transport_config_t config = {.bind_hosts = {addresses[i]},
-                                 .num_bind_hosts = 1,
-                                 .port = 19938,
-                                 .callback = deadline_event,
-                                 .user_data = &f->endpoints[i],
-                                 .allow_insecure_peer = true,
-                                 .cert_file = "t/assets/server.crt",
-                                 .key_file = "t/assets/server.key",
-                                 .drive_host = &host};
-    if (i) {
-      config.remote_hosts[0] = addresses[0];
-      config.num_remote_hosts = 1;
-    }
+    transport_config_t config = transport_test_multipath_config(
+        i == 0, 19938, addresses[i], NULL, i ? addresses[0] : NULL, NULL,
+        deadline_event, &f->endpoints[i]);
+    config.drive_host = &host;
     f->nodes[i].transport = f->endpoints[i].endpoint.transport =
         transport_drive_create(&config);
     assert(f->nodes[i].transport);
@@ -112,7 +102,7 @@ static void test_unsent_expiry(bool attempted, bool receiver_pressure) {
   uint8_t bytes[100] = {42};
   moq_object_t object = {
       .track_id = track, .data = bytes, .size = sizeof(bytes)};
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(!sender->pending_group.pending);
   if (attempted)
     assert(!transport_publish_flush_grouped(sender));
@@ -132,7 +122,7 @@ static void test_unsent_expiry(bool attempted, bool receiver_pressure) {
     receiver->limits.max_stream_egress_bytes = 1;
   assert(transport_publish_flush_grouped(sender));
   assert(sender->pending_group.size == 0 && sender->sent_cache.count == 0);
-  assert(sender->stats.publish_delivered == 0);
+  assert(sender->stats.ep.publish_delivered == 0);
   advance(f, 100);
   if (receiver_pressure) {
     assert(f->endpoints[1].lost == 0);
@@ -141,9 +131,9 @@ static void test_unsent_expiry(bool attempted, bool receiver_pressure) {
   }
   assert(f->endpoints[1].lost == 1 && f->endpoints[1].lost_object_id == 0 &&
          f->endpoints[1].endpoint.objects == 0);
-  assert(sender->stats.recovery_checkpoint_acks_received != 0);
+  assert(sender->stats.ep.recovery_checkpoint_acks_received != 0);
   set_age(sender, &track, 25, true);
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(transport_publish_flush(sender));
   advance(f, 100);
   assert(f->endpoints[1].endpoint.objects == 1 && f->endpoints[1].lost == 1);
@@ -164,7 +154,7 @@ static void test_partial_expiry(void) {
   uint8_t bytes[100] = {7};
   moq_object_t object = {
       .track_id = track, .data = bytes, .size = sizeof(bytes)};
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush_grouped(sender));
   assert(sender->conns[0]->fec_group_delivered &&
          !sender->conns[1]->fec_group_delivered &&
@@ -183,13 +173,13 @@ static void test_partial_expiry(void) {
   sender->limits.max_stream_egress_bytes = limit;
   assert(transport_publish_flush_grouped(sender));
   assert(sender->pending_group.size == 0 && sender->sent_cache.count == 1);
-  assert(sender->stats.publish_delivered == 0);
+  assert(sender->stats.ep.publish_delivered == 0);
   advance(f, 100);
   assert(sender->sent_cache.count == 0);
   for (size_t i = 1; i < f->count; i++)
     assert(f->endpoints[i].endpoint.objects + f->endpoints[i].lost == 1);
   assert(f->endpoints[1].lost + f->endpoints[2].lost == 1);
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(transport_publish_flush(sender));
   advance(f, 100);
   assert(f->endpoints[1].endpoint.objects + f->endpoints[2].endpoint.objects ==
@@ -209,13 +199,13 @@ static void test_fixed_expiry(bool reactive) {
   moq_object_t object = {
       .track_id = track, .data = bytes, .size = sizeof(bytes)};
   assert(transport_mock_path_state(sender, 0, 100000, 5, 0));
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(transport_publish_flush_grouped(sender));
   advance(f, 10);
   assert(f->endpoints[1].endpoint.objects == 1);
   assert(sender->sent_cache.count == (reactive ? 1U : 0U));
   assert(transport_mock_path_state(sender, 0, 100000, 2000, 0));
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush_grouped(sender));
   assert(sender->sent_cache.count == (reactive ? 2U : 0U));
   age_group(f, 100);
@@ -226,7 +216,7 @@ static void test_fixed_expiry(bool reactive) {
     assert(transport_sent_cache_find(&sender->sent_cache, &track, 0, 0));
   assert(!transport_sent_cache_find(&sender->sent_cache, &track, 0, 1));
   assert(transport_mock_path_state(sender, 0, 100000, 5, 0));
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(transport_publish_flush_grouped(sender));
   advance(f, 100);
   assert(f->endpoints[1].endpoint.objects == 2);
@@ -250,12 +240,12 @@ static void test_unrelated_publication(void) {
   uint8_t bytes[100] = {11};
   moq_object_t object = {
       .track_id = data, .data = bytes, .size = sizeof(bytes)};
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush_grouped(sender));
   age_group(f, 100);
   assert(transport_mock_path_state(sender, 0, 100000, 5, 0));
   object.track_id = video;
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_DELIVERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_SENT);
   assert(sender->pending_group.size != 0);
   assert(transport_publish_flush(sender));
   advance(f, 100);
@@ -275,10 +265,10 @@ static void test_expired_before_append(void) {
   uint8_t bytes[100] = {13};
   moq_object_t object = {
       .track_id = track, .data = bytes, .size = sizeof(bytes)};
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   age_group(f, 100);
   assert(!sender->pending_group.pending);
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(sender->pending_group.record_count == 1 &&
          sender->pending_group.size == sizeof(bytes) + 2);
   for (unsigned i = 0; i < 20 && sender->pending_group.size != 0; i++) {
@@ -303,7 +293,7 @@ static void test_unsubscribe_on_expiry(void) {
   uint8_t bytes[100] = {15};
   moq_object_t object = {
       .track_id = track, .data = bytes, .size = sizeof(bytes)};
-  assert(transport_publish_ex(sender, &object) == TRANSPORT_PUBLISH_BUFFERED);
+  assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   age_group(f, 100);
   assert(transport_publish_flush(sender));
   advance(f, 100);
@@ -321,15 +311,9 @@ static void test_zero_start(void) {
   sim_node_t node = {0};
   transport_drive_host_t host = sim_host(&node, net);
   fixture_endpoint_t endpoint = {.server = true};
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .port = 19938,
-                               .callback = fixture_event,
-                               .user_data = &endpoint,
-                               .allow_insecure_peer = true,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .drive_host = &host};
+  transport_config_t config =
+      transport_test_loopback_config(true, 19938, fixture_event, &endpoint);
+  config.drive_host = &host;
   transport_t *sender = node.transport = transport_drive_create(&config);
   endpoint.transport = sender;
   assert(sender && transport_now_ms(sender) == 1);
@@ -347,7 +331,8 @@ static void test_zero_start(void) {
   assert(transport_publish_flush_grouped(sender));
   assert(sender->fec_tracks[0].next_object_id == 1 &&
          sender->fec_tracks[0].checkpoint_initialized &&
-         sender->stats.publish_delivered == 0 && !sender->pending_group.size);
+         sender->stats.ep.publish_delivered == 0 &&
+         !sender->pending_group.size);
   transport_destroy(sender);
   free(net);
 }
