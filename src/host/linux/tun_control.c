@@ -246,10 +246,10 @@ static int export_metrics(const tc_args *a, const char *dir, char *reply,
       return 0;
     if (status < 0)
       return 1;
-    if (!status)
-      strcpy(reply, "{\"state\":\"stopped\"}");
+    if (!status && !tj_parse(doc, "{\"state\":\"stopped\"}"))
+      return 1;
     size_t size = 0;
-    char *text = tm_format(a->name, reply, &size);
+    char *text = tm_format(a->name, doc, &size);
     if (!text) {
       tc_error("cannot format metrics from tunnel status");
       return 1;
@@ -372,11 +372,9 @@ static uint64_t counter(const tj_doc *d, const char *name) {
 }
 
 static void drain_worker_output(int *output, char *pending, size_t *used,
-                                size_t capacity, tj_doc *doc, char *snapshot,
+                                size_t capacity, char *snapshot,
                                 size_t snapshot_size, uint64_t *updated,
-                                uint64_t *tx, uint64_t *rx, double *tx_rate,
-                                double *rx_rate, const char *runtime,
-                                const char *token) {
+                                const char *runtime, const char *token) {
   while (*output >= 0) {
     ssize_t n = read(*output, pending + *used, capacity - 1 - *used);
     if (n < 0) {
@@ -401,18 +399,11 @@ static void drain_worker_output(int *output, char *pending, size_t *used,
       *end = 0;
       if (!strncmp(line, "QLINQ_STATUS ", 13)) {
         const char *text = line + 13;
-        if (strlen(text) < snapshot_size && tj_parse(doc, text) &&
-            doc->nodes[0].type == TJ_OBJECT &&
-            tj_string(doc, &doc->nodes[0], "state")) {
-          uint64_t now = tc_now_ms(), next_tx = counter(doc, "tx_bytes"),
-                   next_rx = counter(doc, "rx_bytes");
-          double elapsed = now > *updated ? (double)(now - *updated) : 1.0;
-          *tx_rate = next_tx >= *tx ? (next_tx - *tx) * 0.008 / elapsed : 0;
-          *rx_rate = next_rx >= *rx ? (next_rx - *rx) * 0.008 / elapsed : 0;
-          *tx = next_tx;
-          *rx = next_rx;
-          *updated = now;
-          strcpy(snapshot, text);
+        size_t len = (size_t)(end - text);
+        if (len >= 2 && len < snapshot_size && text[0] == '{' &&
+            text[len - 1] == '}') {
+          *updated = tc_now_ms();
+          memcpy(snapshot, text, len + 1);
         }
       } else {
         log_line(runtime, line, token);
@@ -432,7 +423,6 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
   bool bound = false, reaped = false;
   char runtime[PATH_MAX], path[PATH_MAX];
   struct sockaddr_un address;
-  tj_doc *doc = NULL;
   if (!tc_path(runtime, dir, "run") || !tc_secure_dir(runtime, true) ||
       !socket_address(dir, &address)) {
     tc_error("cannot prepare runtime directory/control socket");
@@ -458,9 +448,6 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
   bound = true;
   if (chmod(address.sun_path, 0600) || listen(server, 8))
     goto done;
-  doc = calloc(1, sizeof(*doc));
-  if (!doc)
-    goto done;
   int pipes[2];
   if (pipe(pipes))
     goto done;
@@ -480,7 +467,6 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
       _exit(1);
     if (pipes[1] > STDERR_FILENO)
       close(pipes[1]);
-    free(doc);
     int code = worker(a, dir, c, supervisor);
     fflush(NULL);
     _exit(code);
@@ -493,11 +479,11 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
   signal(SIGINT, stop_handler);
   signal(SIGPIPE, SIG_IGN);
   bool signalled = false;
-  uint64_t stopped_at = 0, updated = tc_now_ms(), tx = 0, rx = 0;
-  double tx_rate = 0, rx_rate = 0;
+  uint64_t stopped_at = 0, updated = tc_now_ms();
   char snapshot[16384];
   snprintf(snapshot, sizeof(snapshot),
-           "{\"state\":\"starting\",\"tls_group_policy\":\"%s\",\"paths\":[]}",
+           "{\"state\":\"starting\",\"tls_group_policy\":\"%s\","
+           "\"tx_mbps\":0.000,\"rx_mbps\":0.000,\"paths\":[]}",
            qlinq_tls_group_policy_name(c->tls_group_policy));
   char pending[65536];
   size_t used = 0;
@@ -505,9 +491,8 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
     pid_t waited = waitpid(child, &child_status, WNOHANG);
     if (waited == child) {
       reaped = true;
-      drain_worker_output(&output, pending, &used, sizeof(pending), doc,
-                          snapshot, sizeof(snapshot), &updated, &tx, &rx,
-                          &tx_rate, &rx_rate, runtime, c->token);
+      drain_worker_output(&output, pending, &used, sizeof(pending), snapshot,
+                          sizeof(snapshot), &updated, runtime, c->token);
       break;
     }
     if (waited < 0 && errno != EINTR)
@@ -527,9 +512,8 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
     if (ready <= 0)
       continue;
     if (output >= 0 && (fds[1].revents & (POLLIN | POLLHUP))) {
-      drain_worker_output(&output, pending, &used, sizeof(pending), doc,
-                          snapshot, sizeof(snapshot), &updated, &tx, &rx,
-                          &tx_rate, &rx_rate, runtime, c->token);
+      drain_worker_output(&output, pending, &used, sizeof(pending), snapshot,
+                          sizeof(snapshot), &updated, runtime, c->token);
     }
     if (fds[0].revents & POLLIN) {
 #ifdef __linux__
@@ -570,10 +554,9 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
             fprintf(
                 f,
                 ",\"supervisor_pid\":%ld,\"mock\":%s,\"snapshot_age_ms\":%llu,"
-                "\"tx_mbps\":%.3f,\"rx_mbps\":%.3f,%s",
+                "%s",
                 (long)getpid(), a->mock ? "true" : "false",
-                (unsigned long long)(tc_now_ms() - updated), tx_rate, rx_rate,
-                snapshot + 1);
+                (unsigned long long)(tc_now_ms() - updated), snapshot + 1);
             fclose(f);
             send_all(fd, reply, size);
             free(reply);
@@ -608,7 +591,6 @@ done:
     unlink(address.sun_path);
   if (lock >= 0)
     close(lock);
-  free(doc);
   return result;
 }
 

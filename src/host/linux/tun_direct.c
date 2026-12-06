@@ -650,8 +650,8 @@ static void print_tls(qlinq_endpoint_t *endpoint, uint32_t peer_id,
 static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
                         qlinq_tls_group_policy_t policy, const char *state,
                         uint64_t sent, uint64_t received, uint64_t tx_bytes,
-                        uint64_t rx_bytes, uint64_t dropped,
-                        const tunnel_transmitter_t *tx,
+                        uint64_t rx_bytes, double tx_rate, double rx_rate,
+                        uint64_t dropped, const tunnel_transmitter_t *tx,
                         const tunnel_receiver_t *rx) {
   qlinq_endpoint_stats_t stats = {0};
   qlinq_endpoint_get_stats(endpoint, &stats);
@@ -667,7 +667,8 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
   fputs("QLINQ_STATUS {", stdout);
   print_tls(endpoint, peer_id, policy);
   printf(",\"state\":\"%s\",\"sent\":%llu,\"received\":%llu,"
-         "\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"dropped\":%llu,"
+         "\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"tx_mbps\":%.3f,"
+         "\"rx_mbps\":%.3f,\"dropped\":%llu,"
          "\"fec_recovered\":%llu,\"fec_decoded\":%llu,\"fec_lost\":%llu,"
          "\"reconnects\":%llu,"
          "\"queued_bytes\":%zu,\"tx_gso_active\":%s,"
@@ -678,8 +679,8 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
          "\"tx_gso_reads\":%llu,\"tx_gso_packets\":%llu,"
          "\"tx_csum_packets\":%llu,\"tx_gso_pending_packets\":%zu,\"paths\":[",
          state, (unsigned long long)sent, (unsigned long long)received,
-         (unsigned long long)tx_bytes, (unsigned long long)rx_bytes,
-         (unsigned long long)dropped,
+         (unsigned long long)tx_bytes, (unsigned long long)rx_bytes, tx_rate,
+         rx_rate, (unsigned long long)dropped,
          (unsigned long long)stats.fec_objects_recovered,
          (unsigned long long)stats.fec_objects_decoded,
          (unsigned long long)stats.fec_objects_lost,
@@ -873,6 +874,7 @@ static int run_tunnel(const options_t *options) {
                                        .max_packet_size = PACKET_CAPACITY};
   uint64_t sent = 0, partial = 0;
   uint64_t tx_bytes = 0, tx_dropped = 0, last_stats = 0;
+  uint64_t prev_tx_bytes = 0, prev_rx_bytes = 0;
   uint32_t peer_id = 0;
   const char *state = options->listen ? "listening" : "connecting";
   uint64_t started = monotonic_ms(), last_mock = 0;
@@ -946,8 +948,21 @@ static int run_tunnel(const options_t *options) {
     }
     uint64_t now_ms = monotonic_ms();
     if (options->stats_ms && now_ms - last_stats >= options->stats_ms) {
+      uint64_t prev_stats = last_stats ? last_stats : started;
+      double elapsed =
+          now_ms > prev_stats ? (double)(now_ms - prev_stats) : 1.0;
+      double tx_rate =
+          tx_bytes >= prev_tx_bytes
+              ? (double)(tx_bytes - prev_tx_bytes) * 0.008 / elapsed
+              : 0.0;
+      double rx_rate =
+          receiver.bytes >= prev_rx_bytes
+              ? (double)(receiver.bytes - prev_rx_bytes) * 0.008 / elapsed
+              : 0.0;
+      prev_tx_bytes = tx_bytes;
+      prev_rx_bytes = receiver.bytes;
       print_stats(endpoint, peer_id, options->tls_group_policy, state, sent,
-                  receiver.received, tx_bytes, receiver.bytes,
+                  receiver.received, tx_bytes, receiver.bytes, tx_rate, rx_rate,
                   queue.dropped + tx_dropped + tx.dropped, &tx, &receiver);
       last_stats = now_ms;
     }
@@ -1065,7 +1080,7 @@ static int run_tunnel(const options_t *options) {
   tun_rx_batch_cancel(&queue);
   if (options->stats_ms)
     print_stats(endpoint, peer_id, options->tls_group_policy, "stopped", sent,
-                receiver.received, tx_bytes, receiver.bytes,
+                receiver.received, tx_bytes, receiver.bytes, 0.0, 0.0,
                 queue.dropped + tx_dropped + tx.dropped, &tx, &receiver);
   printf("direct TUN summary: sent=%llu received=%llu partial=%llu "
          "dropped=%llu\n",
