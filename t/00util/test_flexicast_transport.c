@@ -731,6 +731,42 @@ Exit:
   return ok;
 }
 
+static bool check_joiner_native_multicast(transport_t *server,
+                                          transport_flexicast_flow_t *flow,
+                                          moq_object_t object) {
+  if (!flow->native_multicast || flow->data_queue.count != 0 ||
+      flow->listening_count != 2 || flow->member_count < 2)
+    return false;
+  size_t cost = quicly_flexicast_datagram_size(
+      flow->crypto, QLINQ_WIRE_FEC_HEADER_SIZE + object.size);
+  flow->pacing_tokens = cost * 4;
+  flow->pacing_last_refill_ms = INT64_MAX;
+  server->flexicast.pacing_tokens = server->flexicast.pacing_burst;
+
+  /* pre-rekey joiner has no current key; keep native multicast active */
+  flow->members[1].listening = false;
+  flow->members[1].joined = true;
+  flow->members[1].ready_deadline_ms = 0;
+  flow->listening_count = 1;
+  uint64_t native_before = server->stats.ep.group_native_packets_sent;
+  object.object_id += 2100;
+  bool ok = transport_publish(server, &object) &&
+            server->stats.ep.group_native_packets_sent == native_before + 1;
+
+  /* post-rekey joiner may hold current key before LISTEN; replicate instead */
+  if (ok) {
+    flow->members[1].ready_deadline_ms = transport_now_ms(server) + 1000;
+    object.object_id++;
+    ok = transport_publish(server, &object) &&
+         server->stats.ep.group_native_packets_sent == native_before + 1;
+  }
+
+  flow->members[1].ready_deadline_ms = 0;
+  flow->members[1].listening = true;
+  flow->listening_count = 2;
+  return ok;
+}
+
 static bool check_shared_credit(transport_t *server, transport_t *a,
                                 transport_t *b,
                                 transport_flexicast_flow_t *flow,
@@ -1403,6 +1439,13 @@ int main(int argc, char **argv) {
   if (mcbbr_replicated &&
       !check_shared_credit(server, client_a, client_b, flow, object)) {
     fprintf(stderr, "sibling traffic misclassified unused pacing credit\n");
+    goto Fail;
+  }
+  if (native_multicast && !join_fallback && !native6_fallback &&
+      !ack_fallback && !check_joiner_native_multicast(server, flow, object)) {
+    fprintf(stderr,
+            "pre-rekey joiner suppressed native multicast or post-rekey "
+            "joiner bypassed replication\n");
     goto Fail;
   }
   if (mcbbr && !check_closing_recipient(server, flow, object)) {

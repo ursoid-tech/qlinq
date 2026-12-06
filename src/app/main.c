@@ -1497,18 +1497,26 @@ static int run_app(const options_t *options) {
   }
 
   qlinq_endpoint_config_t config = {0};
-  config.group_delivery.enabled = options->network_mode == NETWORK_MULTICAST;
-  config.group_delivery.group_address = options->group;
-  config.group_delivery.port = options->group_port;
-  config.group_delivery.interface_address = options->group_interface;
+  config.group_delivery.enabled =
+      options->network_mode == NETWORK_MULTICAST || options->enable_flexicast;
+  config.group_delivery.group_address =
+      options->flexicast_group ? options->flexicast_group : options->group;
+  config.group_delivery.port =
+      options->flexicast_port ? options->flexicast_port : options->group_port;
+  config.group_delivery.interface_address = options->flexicast_interface
+                                                ? options->flexicast_interface
+                                                : options->group_interface;
+  config.group_delivery.congestion_control = options->flexicast_cc_mode;
   config.multihome = options->multihome;
   const char *default_bind =
-      num_remotes > 0 ? (strchr(peer_hosts[0], ':') ? "::" : "0.0.0.0")
-                      : (((options->group && strchr(options->group, ':')) ||
-                          (options->group_interface &&
-                           strchr(options->group_interface, ':')))
-                             ? "::"
-                             : "0.0.0.0");
+      num_remotes > 0
+          ? (strchr(peer_hosts[0], ':') ? "::" : "0.0.0.0")
+          : (((config.group_delivery.group_address &&
+               strchr(config.group_delivery.group_address, ':')) ||
+              (config.group_delivery.interface_address &&
+               strchr(config.group_delivery.interface_address, ':')))
+                 ? "::"
+                 : "0.0.0.0");
   populate_binds(config.bind_addresses, &config.bind_address_count, NULL, 0,
                  options, default_bind);
   if (num_remotes > 0) {
@@ -1532,11 +1540,6 @@ static int run_app(const options_t *options) {
   config.repair_mode = options->repair_mode;
   config.congestion_control = options->congestion_control;
   config.experimental_cuback = options->experimental_cuback;
-  config.group_delivery.enabled = options->enable_flexicast;
-  config.group_delivery.group_address = options->flexicast_group;
-  config.group_delivery.port = options->flexicast_port;
-  config.group_delivery.interface_address = options->flexicast_interface;
-  config.group_delivery.congestion_control = options->flexicast_cc_mode;
   populate_limits(&config.limits, options, true);
   /* A transfer has one connection. Return to ACK and file-worker service
    * after a short packet turn rather than draining the full default budget. */
@@ -1661,6 +1664,8 @@ static bool configure_bridge_leg(qlinq_bridge_leg_config_t *dst,
     if (is_downstream) {
       dst->endpoint.group_delivery.group_address = leg->group;
       dst->endpoint.group_delivery.port = leg->group_port;
+      dst->endpoint.group_delivery.congestion_control =
+          options->flexicast_cc_mode;
     }
     dst->endpoint.group_delivery.interface_address = leg->group_interface;
   }

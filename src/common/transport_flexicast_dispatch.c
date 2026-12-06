@@ -503,6 +503,11 @@ account_protected_packet(transport_t *t, transport_flexicast_flow_t *flow,
   flow->last_payload_sent_ms = now;
 }
 
+static bool
+member_may_hold_current_key(const transport_flexicast_member_t *member) {
+  return member->listening || (member->joined && member->ready_deadline_ms > 0);
+}
+
 /* queue head keeps the same slot across retries and key rotations;
  * bits follow subscribers when entries are moved by member_remove */
 static void snapshot_recipients(transport_t *t,
@@ -521,7 +526,7 @@ static void snapshot_recipients(transport_t *t,
       queued->recipient_count++;
     } else {
       *pending &= ~bit;
-      if (member->joined)
+      if (member_may_hold_current_key(member))
         queued->replicated = true;
     }
   }
@@ -551,7 +556,7 @@ recheck_queued_recipients(transport_t *t, transport_flexicast_flow_t *flow,
     transport_flexicast_member_t *member = &flow->members[i];
     if (!(member->pending_payloads[word] & bit)) {
       /* joiner may already hold key before LISTEN arrives */
-      if (member->joined)
+      if (member_may_hold_current_key(member))
         queued->replicated = true;
       continue;
     }
