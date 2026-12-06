@@ -8,6 +8,31 @@
 
 #define TRANSPORT_TEST_CERT "t/assets/server.crt"
 #define TRANSPORT_TEST_KEY "t/assets/server.key"
+#define TRANSPORT_TEST_VERIFIED_CERT "t/assets/verified.crt"
+#define TRANSPORT_TEST_VERIFIED_KEY "t/assets/verified.key"
+#define TRANSPORT_TEST_VERIFIED_V6_CERT "t/assets/verified-v6.crt"
+#define TRANSPORT_TEST_VERIFIED_V6_KEY "t/assets/verified-v6.key"
+#define TRANSPORT_TEST_UNTRUSTED_CERT "t/assets/untrusted.crt"
+#define TRANSPORT_TEST_UNTRUSTED_KEY "t/assets/untrusted.key"
+#define TRANSPORT_TEST_UNSAFE_KEY "t/assets/unsafe.key"
+
+static inline void transport_test_ignore_event(void *data,
+                                               const transport_event_t *event) {
+  (void)data;
+  (void)event;
+}
+
+static inline moq_track_id_t
+transport_test_track(moq_track_type_t type, uint8_t flags, const char *name) {
+  moq_track_id_t track = {.type = type, .flags = flags};
+  if (name) {
+    size_t len = strlen(name);
+    if (len >= sizeof(track.name))
+      len = sizeof(track.name) - 1;
+    memcpy(track.name, name, len);
+  }
+  return track;
+}
 
 static inline transport_config_t
 transport_test_loopback_config(bool listen, uint16_t port,
@@ -28,6 +53,31 @@ transport_test_loopback_config(bool listen, uint16_t port,
   return cfg;
 }
 
+static inline transport_config_t
+transport_test_multipath_config(bool listen, uint16_t port, const char *bind0,
+                                const char *bind1, const char *rem0,
+                                const char *rem1, transport_callback_t cb,
+                                void *user_data) {
+  transport_config_t cfg = {.port = port,
+                            .allow_insecure_peer = true,
+                            .callback = cb,
+                            .user_data = user_data};
+  if (bind0)
+    cfg.bind_hosts[cfg.num_bind_hosts++] = bind0;
+  if (bind1)
+    cfg.bind_hosts[cfg.num_bind_hosts++] = bind1;
+  if (listen) {
+    cfg.cert_file = TRANSPORT_TEST_CERT;
+    cfg.key_file = TRANSPORT_TEST_KEY;
+  } else {
+    if (rem0)
+      cfg.remote_hosts[cfg.num_remote_hosts++] = rem0;
+    if (rem1)
+      cfg.remote_hosts[cfg.num_remote_hosts++] = rem1;
+  }
+  return cfg;
+}
+
 static inline void transport_test_tick_pair(transport_t *a, transport_t *b,
                                             useconds_t sleep_us) {
   transport_tick(a);
@@ -36,15 +86,30 @@ static inline void transport_test_tick_pair(transport_t *a, transport_t *b,
     usleep(sleep_us);
 }
 
-typedef struct {
+#define TRANSPORT_TICK_PAIR_UNTIL(a, b, cond, max_iters, sleep_us)             \
+  do {                                                                         \
+    for (size_t _tp_i = 0; _tp_i < (max_iters) && !(cond); _tp_i++)            \
+      transport_test_tick_pair((a), (b), (sleep_us));                          \
+  } while (0)
+
+typedef struct fixture_endpoint fixture_endpoint_t;
+
+struct fixture_endpoint {
   transport_t *transport;
   transport_conn_t *conn;
-  bool server, authenticated, failed;
-  size_t subscriptions, objects;
+  bool server, connected, authenticated, failed;
+  bool allow_disconnect, skip_payload_copy;
+  const char *auth_token;
+  size_t subscriptions, objects, lost, track_ends, disconnected, total_bytes;
   moq_track_id_t last_track;
   uint8_t payload[4096];
   size_t payload_size;
-} fixture_endpoint_t;
+  uint64_t disconnect_error;
+  bool disconnect_remote;
+  char disconnect_reason[128];
+  void (*on_event)(fixture_endpoint_t *endpoint,
+                   const transport_event_t *event);
+};
 
 typedef struct {
   fixture_endpoint_t server, client;
@@ -55,9 +120,12 @@ static inline void fixture_event(void *data, const transport_event_t *event) {
   endpoint->conn = event->conn;
   switch (event->type) {
   case TRANSPORT_EVENT_CONNECTED:
-    if (!endpoint->server)
-      endpoint->failed |= !transport_send_auth(endpoint->transport, event->conn,
-                                               (const uint8_t *)"test", 4);
+    endpoint->connected = true;
+    if (!endpoint->server) {
+      const char *tok = endpoint->auth_token ? endpoint->auth_token : "test";
+      endpoint->failed |= !transport_send_auth(
+          endpoint->transport, event->conn, (const uint8_t *)tok, strlen(tok));
+    }
     break;
   case TRANSPORT_EVENT_AUTH:
     endpoint->failed |=
@@ -75,17 +143,39 @@ static inline void fixture_event(void *data, const transport_event_t *event) {
     endpoint->objects++;
     endpoint->last_track = event->track_id;
     endpoint->payload_size = event->object.size;
-    if (event->object.size <= sizeof(endpoint->payload))
-      memcpy(endpoint->payload, event->object.data, event->object.size);
-    else
-      endpoint->failed = true;
+    endpoint->total_bytes += event->object.size;
+    if (!endpoint->skip_payload_copy) {
+      if (event->object.size <= sizeof(endpoint->payload))
+        memcpy(endpoint->payload, event->object.data, event->object.size);
+      else
+        endpoint->failed = true;
+    }
+    break;
+  case TRANSPORT_EVENT_OBJECT_LOST:
+    endpoint->lost++;
+    break;
+  case TRANSPORT_EVENT_TRACK_END:
+    endpoint->track_ends++;
     break;
   case TRANSPORT_EVENT_DISCONNECTED:
-    endpoint->failed = true;
+    endpoint->disconnected++;
+    endpoint->disconnect_remote = event->disconnect.remote;
+    endpoint->disconnect_error = event->disconnect.error_code;
+    if (event->disconnect.reason) {
+      size_t len = strlen(event->disconnect.reason);
+      if (len >= sizeof(endpoint->disconnect_reason))
+        len = sizeof(endpoint->disconnect_reason) - 1;
+      memcpy(endpoint->disconnect_reason, event->disconnect.reason, len);
+      endpoint->disconnect_reason[len] = '\0';
+    }
+    if (!endpoint->allow_disconnect)
+      endpoint->failed = true;
     break;
   default:
     break;
   }
+  if (endpoint->on_event)
+    endpoint->on_event(endpoint, event);
 }
 
 static inline void fixture_tick(transport_fixture_t *fixture) {
@@ -95,27 +185,53 @@ static inline void fixture_tick(transport_fixture_t *fixture) {
   usleep(1000);
 }
 
+#define FIXTURE_PUMP_UNTIL(fixture_ptr, cond, max_iters)                       \
+  do {                                                                         \
+    for (size_t _fx_i = 0; _fx_i < (max_iters) && !(cond); _fx_i++)            \
+      fixture_tick(fixture_ptr);                                               \
+  } while (0)
+
+static inline void
+fixture_create_configs(transport_fixture_t *fixture,
+                       const transport_config_t *server_cfg,
+                       const transport_config_t *client_cfg) {
+  fixture->server.server = true;
+  fixture->server.transport = transport_create(server_cfg);
+  assert(fixture->server.transport);
+  fixture->client.transport = transport_create(client_cfg);
+  assert(fixture->client.transport);
+  FIXTURE_PUMP_UNTIL(
+      fixture, fixture->client.authenticated && fixture->server.authenticated,
+      2000);
+  assert(fixture->client.authenticated && fixture->server.authenticated);
+}
+
 static inline void fixture_create(transport_fixture_t *fixture, uint16_t port,
                                   const qlinq_limits_t *server_limits,
                                   const qlinq_limits_t *client_limits) {
   memset(fixture, 0, sizeof(*fixture));
-  fixture->server.server = true;
-  transport_config_t config = transport_test_loopback_config(
+  transport_config_t server_cfg = transport_test_loopback_config(
       true, port, fixture_event, &fixture->server);
   if (server_limits)
-    config.limits = *server_limits;
-  fixture->server.transport = transport_create(&config);
-  assert(fixture->server.transport);
-  config = transport_test_loopback_config(false, port, fixture_event,
-                                          &fixture->client);
-  config.cert_file = TRANSPORT_TEST_CERT;
-  config.key_file = TRANSPORT_TEST_KEY;
-  config.limits = client_limits ? *client_limits : (qlinq_limits_t){0};
-  fixture->client.transport = transport_create(&config);
-  assert(fixture->client.transport);
-  for (size_t i = 0; i < 2000 && !fixture->client.authenticated; i++)
-    fixture_tick(fixture);
-  assert(fixture->client.authenticated && fixture->server.authenticated);
+    server_cfg.limits = *server_limits;
+  transport_config_t client_cfg = transport_test_loopback_config(
+      false, port, fixture_event, &fixture->client);
+  client_cfg.cert_file = TRANSPORT_TEST_CERT;
+  client_cfg.key_file = TRANSPORT_TEST_KEY;
+  client_cfg.limits = client_limits ? *client_limits : (qlinq_limits_t){0};
+  fixture_create_configs(fixture, &server_cfg, &client_cfg);
+}
+
+static inline void fixture_create_multipath(transport_fixture_t *fixture,
+                                            uint16_t port, const char *s0,
+                                            const char *s1, const char *c0,
+                                            const char *c1) {
+  memset(fixture, 0, sizeof(*fixture));
+  transport_config_t server_cfg = transport_test_multipath_config(
+      true, port, s0, s1, NULL, NULL, fixture_event, &fixture->server);
+  transport_config_t client_cfg = transport_test_multipath_config(
+      false, port, c0, c1, s0, s1, fixture_event, &fixture->client);
+  fixture_create_configs(fixture, &server_cfg, &client_cfg);
 }
 
 static inline void fixture_subscribe(transport_fixture_t *fixture,

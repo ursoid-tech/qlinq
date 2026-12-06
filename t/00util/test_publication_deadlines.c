@@ -33,8 +33,7 @@ static void deadline_event(void *data, const transport_event_t *event) {
 }
 
 static void advance(deadline_fixture_t *f, unsigned milliseconds) {
-  for (unsigned i = 0; i < milliseconds; i++)
-    sim_advance(&f->net, 1000000);
+  sim_advance_ms(&f->net, milliseconds);
   for (size_t i = 0; i < f->count; i++)
     assert(!f->endpoints[i].endpoint.failed);
 }
@@ -48,19 +47,10 @@ static deadline_fixture_t *create_fixture(size_t count) {
   for (size_t i = 0; i < count; i++) {
     transport_drive_host_t host = sim_host(&f->nodes[i], &f->net);
     f->endpoints[i].endpoint.server = i == 0;
-    transport_config_t config = {.bind_hosts = {addresses[i]},
-                                 .num_bind_hosts = 1,
-                                 .port = 19938,
-                                 .callback = deadline_event,
-                                 .user_data = &f->endpoints[i],
-                                 .allow_insecure_peer = true,
-                                 .cert_file = "t/assets/server.crt",
-                                 .key_file = "t/assets/server.key",
-                                 .drive_host = &host};
-    if (i) {
-      config.remote_hosts[0] = addresses[0];
-      config.num_remote_hosts = 1;
-    }
+    transport_config_t config = transport_test_multipath_config(
+        i == 0, 19938, addresses[i], NULL, i ? addresses[0] : NULL, NULL,
+        deadline_event, &f->endpoints[i]);
+    config.drive_host = &host;
     f->nodes[i].transport = f->endpoints[i].endpoint.transport =
         transport_drive_create(&config);
     assert(f->nodes[i].transport);
@@ -321,15 +311,9 @@ static void test_zero_start(void) {
   sim_node_t node = {0};
   transport_drive_host_t host = sim_host(&node, net);
   fixture_endpoint_t endpoint = {.server = true};
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .port = 19938,
-                               .callback = fixture_event,
-                               .user_data = &endpoint,
-                               .allow_insecure_peer = true,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .drive_host = &host};
+  transport_config_t config =
+      transport_test_loopback_config(true, 19938, fixture_event, &endpoint);
+  config.drive_host = &host;
   transport_t *sender = node.transport = transport_drive_create(&config);
   endpoint.transport = sender;
   assert(sender && transport_now_ms(sender) == 1);

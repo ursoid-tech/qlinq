@@ -133,18 +133,13 @@ static latency_fixture_t *create(uint8_t flags, bool ipv6, bool client_source) {
   f->endpoint[0].base.server = true;
   transport_drive_host_t adapters[2] = {sim_host(&f->host[0], &f->net),
                                         sim_host(&f->host[1], &f->net)};
-  transport_config_t cfg = {.bind_hosts = {ipv6 ? "::1" : "127.0.0.1"},
-                            .num_bind_hosts = 1,
-                            .port = 19929,
-                            .callback = event,
-                            .user_data = &f->endpoint[0],
-                            .allow_insecure_peer = true,
-                            .cert_file = "t/assets/server.crt",
-                            .key_file = "t/assets/server.key",
-                            .drive_host = &adapters[0],
-                            .reconnect_enabled = true,
-                            .reconnect_initial_delay_ms = 20,
-                            .reconnect_max_delay_ms = 80};
+  transport_config_t cfg =
+      transport_test_multipath_config(true, 19929, ipv6 ? "::1" : "127.0.0.1",
+                                      NULL, NULL, NULL, event, &f->endpoint[0]);
+  cfg.drive_host = &adapters[0];
+  cfg.reconnect_enabled = true;
+  cfg.reconnect_initial_delay_ms = 20;
+  cfg.reconnect_max_delay_ms = 80;
   f->host[0].transport = f->endpoint[0].base.transport =
       transport_drive_create(&cfg);
   assert(f->host[0].transport);

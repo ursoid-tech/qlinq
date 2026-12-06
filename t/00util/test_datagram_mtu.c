@@ -123,23 +123,15 @@ static mtu_fixture_t *create_topology(size_t paths, size_t first_mtu,
     f->hosts[i].mtu[1] = second_mtu;
     transport_drive_host_t host = sim_host(&f->hosts[i].node, &f->network);
     host.send = send_mtu;
-    transport_config_t config = {
-        .bind_hosts = {i ? "127.85.1.2" : "127.85.1.1",
-                       i ? "127.85.2.2" : "127.85.2.1"},
-        .num_bind_hosts = shared_socket && !i ? 1 : paths,
-        .port = 19879,
-        .allow_insecure_peer = true,
-        .callback = fixture_event,
-        .user_data = &f->endpoints[i].base,
-        .cert_file = "t/assets/server.crt",
-        .key_file = "t/assets/server.key",
-        .drive_host = &host,
-        .limits = {.max_udp_payload_bytes = i ? client_limit : server_limit}};
-    if (i) {
-      config.remote_hosts[0] = "127.85.1.1";
-      config.remote_hosts[1] = "127.85.2.1";
-      config.num_remote_hosts = shared_socket ? 1 : paths;
-    }
+    transport_config_t config = transport_test_multipath_config(
+        i == 0, 19879, i ? "127.85.1.2" : "127.85.1.1",
+        (shared_socket && !i) || paths < 2 ? NULL
+                                           : (i ? "127.85.2.2" : "127.85.2.1"),
+        i ? "127.85.1.1" : NULL,
+        i && !shared_socket && paths >= 2 ? "127.85.2.1" : NULL, fixture_event,
+        &f->endpoints[i].base);
+    config.drive_host = &host;
+    config.limits.max_udp_payload_bytes = i ? client_limit : server_limit;
     transport_t *t = transport_drive_create(&config);
     assert(t && t->quic_ctx.egress[0].enable_pmtud);
     /* Older QLINQ advertised its default native receive size independently
