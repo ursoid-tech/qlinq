@@ -34,9 +34,8 @@ int main(void) {
   client = qlinq_connect(context, &client_config);
   CHECK(listener && client, "create initial endpoints");
 
-  qlinq_stream_config_t stream_config = {.content_type = QLINQ_CONTENT_DATA,
-                                         .delivery = QLINQ_DELIVERY_FIXEDRATE,
-                                         .name = "api/reconnect"};
+  qlinq_stream_config_t stream_config = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_FIXEDRATE, "api/reconnect");
   publisher = qlinq_publish(listener, &stream_config);
   subscription = qlinq_subscribe(client, &stream_config);
   CHECK(publisher && subscription, "create initial streams");
@@ -99,8 +98,7 @@ int main(void) {
                            .data = payload,
                            .size = sizeof(payload) - 1U};
   qlinq_send_result_t sent = qlinq_stream_send(replacement_publisher, &record);
-  CHECK(sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED,
-        "publish after reconnect");
+  CHECK(qlinq_test_send_ok(sent), "publish after reconnect");
   bool received = false;
   for (size_t attempt = 0; attempt < 500 && !received; attempt++) {
     CHECK(qlinq_service(context, 10) >= QLINQ_STATUS_OK,

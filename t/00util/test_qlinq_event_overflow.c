@@ -87,10 +87,61 @@ static bool pump(fixture_t *f) {
   return true;
 }
 
-/* Saturate bytes with one large record, or count with several small records
- * while servicing transport without consuming application events. Decode can
- * complete, but rejected application records cannot produce successful
- * receipts. */
+static bool setup_fixture(fixture_t *f, uint16_t port, const char *secret,
+                          const char *stream_name, qlinq_delivery_t delivery,
+                          const qlinq_context_config_t *rx_ctx_cfg) {
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(true, port, secret);
+  config.idle_timeout_ms = 2000;
+  config.limits =
+      (qlinq_limits_t){.max_connections = 1, .max_subscriptions_per_peer = 1};
+  for (size_t node = 0; node < 2; node++) {
+    f->ctx[node] = qlinq_context_create(node == 1 ? rx_ctx_cfg : NULL);
+    if (!f->ctx[node])
+      return false;
+    if (node == 1) {
+      config.remote_addresses[0] = "127.0.0.1";
+      config.remote_address_count = 1;
+    }
+    f->endpoint[node] = node == 0 ? qlinq_listen(f->ctx[node], &config)
+                                  : qlinq_connect(f->ctx[node], &config);
+    if (!f->endpoint[node])
+      return false;
+  }
+  int64_t deadline = now_ms() + 10000;
+  while (f->ready < 2 && now_ms() < deadline)
+    if (!pump(f))
+      return false;
+  if (f->ready != 2)
+    return false;
+  qlinq_stream_config_t stream =
+      qlinq_test_stream_config(QLINQ_CONTENT_DATA, delivery, stream_name);
+  f->publisher = qlinq_publish(f->endpoint[0], &stream);
+  f->receiver = qlinq_subscribe(f->endpoint[1], &stream);
+  if (!f->publisher || !f->receiver)
+    return false;
+  bool admitted = false;
+  deadline = now_ms() + 10000;
+  while (!admitted && now_ms() < deadline) {
+    qlinq_stream_stats_t stats;
+    if (!pump(f) || !qlinq_stream_get_stats(f->publisher, &stats))
+      return false;
+    admitted = stats.subscribers == 1 && stats.writable;
+  }
+  if (!admitted)
+    return false;
+  qlinq_record_t record = {.sequence = 1, .data = "warm", .size = 4};
+  if (!qlinq_test_send_ok(qlinq_stream_send(f->publisher, &record)))
+    return false;
+  deadline = now_ms() + 5000;
+  while (f->received == 0 && now_ms() < deadline)
+    if (!pump(f))
+      return false;
+  return f->received == 1;
+}
+
+/* saturate bytes with one large record, or count with several small records
+ * while servicing transport without consuming application events */
 static int run(qlinq_delivery_t delivery, bool count_pressure) {
   fixture_t f = {.count_pressure = count_pressure};
   int result = 1;
@@ -102,68 +153,28 @@ static int run(qlinq_delivery_t delivery, bool count_pressure) {
       goto cleanup;                                                            \
     }                                                                          \
   } while (0)
-  qlinq_endpoint_config_t config =
-      qlinq_test_endpoint_config(true, 19836, "event-overflow-test");
-  config.idle_timeout_ms = 2000;
-  config.limits =
-      (qlinq_limits_t){.max_connections = 1, .max_subscriptions_per_peer = 1};
-  for (size_t node = 0; node < 2; node++) {
-    qlinq_context_config_t context = {.max_queued_events =
-                                          count_pressure ? 4 : 256,
-                                      .max_queued_event_bytes = 32768};
-    f.ctx[node] = qlinq_context_create(node == 1 ? &context : NULL);
-    CHECK(f.ctx[node]);
-    if (node == 1) {
-      config.remote_addresses[0] = "127.0.0.1";
-      config.remote_address_count = 1;
-    }
-    f.endpoint[node] = node == 0 ? qlinq_listen(f.ctx[node], &config)
-                                 : qlinq_connect(f.ctx[node], &config);
-    CHECK(f.endpoint[node]);
-  }
-  int64_t deadline = now_ms() + 10000;
-  while (f.ready < 2 && now_ms() < deadline)
-    CHECK(pump(&f));
-  CHECK(f.ready == 2);
-  qlinq_stream_config_t stream = {.name = "bounded-events",
-                                  .content_type = QLINQ_CONTENT_DATA,
-                                  .delivery = delivery};
-  f.publisher = qlinq_publish(f.endpoint[0], &stream);
-  f.receiver = qlinq_subscribe(f.endpoint[1], &stream);
-  CHECK(f.publisher && f.receiver);
-  bool admitted = false;
-  deadline = now_ms() + 10000;
-  while (!admitted && now_ms() < deadline) {
-    CHECK(pump(&f));
-    qlinq_stream_stats_t stats;
-    CHECK(qlinq_stream_get_stats(f.publisher, &stats));
-    admitted = stats.subscribers == 1 && stats.writable;
-  }
-  CHECK(admitted);
-  qlinq_record_t record = {.sequence = 1, .data = "warm", .size = 4};
-  qlinq_send_result_t sent = qlinq_stream_send(f.publisher, &record);
-  CHECK(sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED);
-  deadline = now_ms() + 5000;
-  while (f.received == 0 && now_ms() < deadline)
-    CHECK(pump(&f));
-  CHECK(f.received == 1);
+  qlinq_context_config_t rx_cfg = {.max_queued_events =
+                                       count_pressure ? 4 : 256,
+                                   .max_queued_event_bytes = 32768};
+  CHECK(setup_fixture(&f, 19836, "event-overflow-test", "bounded-events",
+                      delivery, &rx_cfg));
   uint8_t payload[40000];
   memset(payload, 0x5a, sizeof(payload));
   f.injecting = true;
   f.hold_receiver_events = count_pressure;
   for (size_t i = 0; i < (count_pressure ? 8 : 1); ++i) {
-    record = (qlinq_record_t){.sequence = i + 2,
-                              .data = payload,
-                              .size = count_pressure ? 64 : sizeof(payload)};
-    sent = qlinq_stream_send(f.publisher, &record);
-    CHECK(sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED);
+    qlinq_record_t record = {.sequence = i + 2,
+                             .data = payload,
+                             .size = count_pressure ? 64 : sizeof(payload)};
+    CHECK(qlinq_test_send_ok(qlinq_stream_send(f.publisher, &record)));
   }
+  int64_t deadline;
   if (count_pressure) {
     deadline = now_ms() + 10000;
     while (!f.overflow && now_ms() < deadline)
       CHECK(pump(&f));
-    CHECK(f.overflow); /* The sticky service status must work with no event
-                          slot. */
+    /* sticky service status must work with no event slot */
+    CHECK(f.overflow);
     f.hold_receiver_events = false;
     CHECK(pump(&f));
   }
@@ -171,10 +182,8 @@ static int run(qlinq_delivery_t delivery, bool count_pressure) {
   while (!f.disconnected && now_ms() < deadline)
     CHECK(pump(&f));
   CHECK(f.overflow && f.disconnected);
-  if (count_pressure)
-    CHECK(f.received > 1 && f.received <= 5);
-  else
-    CHECK(f.received == 1);
+  CHECK(count_pressure ? (f.received > 1 && f.received <= 5)
+                       : (f.received == 1));
   printf("event overflow delivery=%d count=%d records=%zu: explicit "
          "resource-limit close\n",
          delivery, count_pressure, f.received);
@@ -197,63 +206,22 @@ static int run_callback_rejection(qlinq_delivery_t delivery) {
       goto cleanup;                                                            \
     }                                                                          \
   } while (0)
-  qlinq_endpoint_config_t config =
-      qlinq_test_endpoint_config(true, 19837, "callback-rejection-test");
-  config.idle_timeout_ms = 2000;
-  config.limits =
-      (qlinq_limits_t){.max_connections = 1, .max_subscriptions_per_peer = 1};
-  for (size_t node = 0; node < 2; node++) {
-    qlinq_context_config_t context = {
-        .max_queued_events = 256,
-        .max_queued_event_bytes = 32768,
-        .record_callback = node == 1 ? reject_record_callback : NULL,
-        .record_user_data = node == 1 ? &f : NULL};
-    f.ctx[node] = qlinq_context_create(node == 1 ? &context : NULL);
-    CHECK(f.ctx[node]);
-    if (node == 1) {
-      config.remote_addresses[0] = "127.0.0.1";
-      config.remote_address_count = 1;
-    }
-    f.endpoint[node] = node == 0 ? qlinq_listen(f.ctx[node], &config)
-                                 : qlinq_connect(f.ctx[node], &config);
-    CHECK(f.endpoint[node]);
-  }
-  int64_t deadline = now_ms() + 10000;
-  while (f.ready < 2 && now_ms() < deadline)
-    CHECK(pump(&f));
-  CHECK(f.ready == 2);
-  qlinq_stream_config_t stream = {.name = "callback-reject",
-                                  .content_type = QLINQ_CONTENT_DATA,
-                                  .delivery = delivery};
-  f.publisher = qlinq_publish(f.endpoint[0], &stream);
-  f.receiver = qlinq_subscribe(f.endpoint[1], &stream);
-  CHECK(f.publisher && f.receiver);
-  bool admitted = false;
-  deadline = now_ms() + 10000;
-  while (!admitted && now_ms() < deadline) {
-    CHECK(pump(&f));
-    qlinq_stream_stats_t stats;
-    CHECK(qlinq_stream_get_stats(f.publisher, &stats));
-    admitted = stats.subscribers == 1 && stats.writable;
-  }
-  CHECK(admitted);
-  qlinq_record_t record = {.sequence = 1, .data = "warm", .size = 4};
-  qlinq_send_result_t sent = qlinq_stream_send(f.publisher, &record);
-  CHECK(sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED);
-  deadline = now_ms() + 5000;
-  while (f.received == 0 && now_ms() < deadline)
-    CHECK(pump(&f));
-  CHECK(f.callback_valid && f.received == 1);
+  qlinq_context_config_t rx_cfg = {.max_queued_events = 256,
+                                   .max_queued_event_bytes = 32768,
+                                   .record_callback = reject_record_callback,
+                                   .record_user_data = &f};
+  CHECK(setup_fixture(&f, 19837, "callback-rejection-test", "callback-reject",
+                      delivery, &rx_cfg));
+  CHECK(f.callback_valid);
 
   uint8_t payload[64];
   memset(payload, 0x5a, sizeof(payload));
   f.injecting = true;
-  record =
-      (qlinq_record_t){.sequence = 2, .data = payload, .size = sizeof(payload)};
-  sent = qlinq_stream_send(f.publisher, &record);
-  CHECK(sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED);
+  qlinq_record_t record = {
+      .sequence = 2, .data = payload, .size = sizeof(payload)};
+  CHECK(qlinq_test_send_ok(qlinq_stream_send(f.publisher, &record)));
   bool reliable = delivery != QLINQ_DELIVERY_DATAGRAM;
-  deadline = now_ms() + 10000;
+  int64_t deadline = now_ms() + 10000;
   while ((!f.overflow || (reliable && !f.disconnected)) && now_ms() < deadline)
     CHECK(pump(&f));
   CHECK(f.callback_valid && f.overflow);

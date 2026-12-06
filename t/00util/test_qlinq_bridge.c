@@ -17,23 +17,11 @@
 #include <unistd.h>
 
 #define make_ep qlinq_test_endpoint_config
+#define make_fc_ep qlinq_test_fc_endpoint_config
 #define set_verified_tls qlinq_test_set_verified_tls
 #define make_stream qlinq_test_stream_config
 #define make_raw_tp_cfg transport_test_loopback_config
 #define drain_other_events qlinq_test_drain_events
-
-static qlinq_endpoint_config_t make_fc_ep(bool listen, uint16_t port,
-                                          const char *secret, const char *group,
-                                          uint16_t group_port) {
-  qlinq_endpoint_config_t ep = make_ep(listen, port, secret);
-  ep.group_delivery.enabled = true;
-  ep.group_delivery.interface_address = "127.0.0.1";
-  if (listen) {
-    ep.group_delivery.group_address = group;
-    ep.group_delivery.port = group_port;
-  }
-  return ep;
-}
 
 static qlinq_bridge_config_t make_bridge_cfg(qlinq_endpoint_config_t up_ep,
                                              qlinq_stream_config_t up_st,
@@ -56,17 +44,8 @@ make_p2p_bridge_cfg(uint16_t up_port, uint16_t dn_port, const char *secret,
 
 static size_t drain_rx_records(qlinq_context_t *ctx, qlinq_stream_t *target,
                                uint8_t *buf, size_t cap, size_t *offset) {
-  size_t count = 0;
-  qlinq_event_t ev;
-  while (qlinq_next_event(ctx, &ev)) {
-    if (ev.type == QLINQ_EVENT_RECORD && ev.stream == target) {
-      assert(*offset + ev.record.size <= cap);
-      memcpy(buf + *offset, ev.record.data, ev.record.size);
-      *offset += ev.record.size;
-      count++;
-    }
-    qlinq_event_release(&ev);
-  }
+  size_t count = qlinq_test_drain_records(ctx, target, buf, cap, offset);
+  assert(count != SIZE_MAX);
   return count;
 }
 
@@ -1324,9 +1303,9 @@ static transport_config_t make_verified_raw_client(uint16_t port,
                                                    transport_callback_t cb,
                                                    void *user_data) {
   transport_config_t cfg = make_raw_tp_cfg(false, port, cb, user_data);
-  cfg.ca_file = "t/assets/verified.crt";
-  cfg.cert_file = "t/assets/verified.crt";
-  cfg.key_file = "t/assets/verified.key";
+  cfg.ca_file = QLINQ_TEST_VERIFIED_CERT;
+  cfg.cert_file = QLINQ_TEST_VERIFIED_CERT;
+  cfg.key_file = QLINQ_TEST_VERIFIED_KEY;
   cfg.verify_peer = true;
   cfg.allow_insecure_peer = false;
   return cfg;

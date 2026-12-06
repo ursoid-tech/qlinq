@@ -444,17 +444,7 @@ int main(void) {
   assert(vid_eff.enabled && vid_eff.min_initial_parity_symbols == 2 &&
          vid_eff.max_extra_percent == 100);
 
-  bool sub_joined = false;
-  for (int i = 0; i < 1000 && !sub_joined; i++) {
-    assert(qlinq_service(context, 2) == QLINQ_STATUS_OK);
-    qlinq_event_t ev;
-    while (qlinq_next_event(context, &ev)) {
-      if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED)
-        sub_joined = true;
-      qlinq_event_release(&ev);
-    }
-  }
-  assert(sub_joined);
+  assert(qlinq_test_wait_joined(context, NULL, 1000, 2));
 
   uint8_t frame_buf[2400];
   memset(frame_buf, 0x5a, sizeof(frame_buf));
@@ -486,17 +476,7 @@ int main(void) {
   qlinq_stream_t *fixed_pub = qlinq_publish(server, &fixed_cfg);
   qlinq_stream_t *fixed_sub = qlinq_subscribe(client, &fixed_cfg);
   assert(fixed_pub && fixed_sub);
-  sub_joined = false;
-  for (int i = 0; i < 1000 && !sub_joined; i++) {
-    assert(qlinq_service(context, 2) == QLINQ_STATUS_OK);
-    qlinq_event_t ev;
-    while (qlinq_next_event(context, &ev)) {
-      if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED && ev.stream == fixed_pub)
-        sub_joined = true;
-      qlinq_event_release(&ev);
-    }
-  }
-  assert(sub_joined);
+  assert(qlinq_test_wait_joined(context, fixed_pub, 1000, 2));
 
   qlinq_record_t fixed_rec = {.group_id = 2,
                               .sequence = 10,
@@ -520,10 +500,7 @@ int main(void) {
                                       fixed_alias, 2, 10, &missing_sym, 1,
                                       false));
   for (int i = 0; i < 200; i++) {
-    assert(qlinq_service(context, 2) == QLINQ_STATUS_OK);
-    qlinq_event_t ev;
-    while (qlinq_next_event(context, &ev))
-      qlinq_event_release(&ev);
+    assert(qlinq_test_service_drain(context, 2) == QLINQ_STATUS_OK);
     if (server->transport->stats.repair_symbols_sent > prev_sent)
       break;
   }
@@ -537,10 +514,7 @@ int main(void) {
                                       fixed_alias, 2, 10, &missing_sym, 1,
                                       false));
   for (int i = 0; i < 200; i++) {
-    assert(qlinq_service(context, 2) == QLINQ_STATUS_OK);
-    qlinq_event_t ev;
-    while (qlinq_next_event(context, &ev))
-      qlinq_event_release(&ev);
+    assert(qlinq_test_service_drain(context, 2) == QLINQ_STATUS_OK);
     if (server->transport->stats.repair_cache_misses > prev_misses)
       break;
   }

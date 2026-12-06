@@ -36,6 +36,11 @@ static void legacy_event(void *data, const transport_event_t *event) {
   }
 }
 
+static void pump_compat(transport_t *tp, qlinq_context_t *ctx) {
+  transport_tick(tp);
+  assert(qlinq_test_service_drain(ctx, 1) >= QLINQ_STATUS_OK);
+}
+
 static void run(qlinq_delivery_t mode, uint8_t flags) {
   legacy_t legacy = {.flags = flags, .payload = {'Q', 'S', 'R', 1}};
   /* Looks like the old wrapper's private envelope. It must remain payload. */
@@ -52,8 +57,8 @@ static void run(qlinq_delivery_t mode, uint8_t flags) {
   config.limits.max_codec_memory_bytes = 8U * 1024U * 1024U;
   qlinq_endpoint_t *ep = qlinq_connect(ctx, &config);
   assert(ep);
-  qlinq_stream_config_t sc = {
-      .content_type = QLINQ_CONTENT_DATA, .delivery = mode, .name = "compat"};
+  qlinq_stream_config_t sc =
+      qlinq_test_stream_config(QLINQ_CONTENT_DATA, mode, "compat");
   qlinq_stream_config_t invalid = sc;
   invalid.content_type = (qlinq_content_type_t)(256 + QLINQ_CONTENT_DATA);
   assert(!qlinq_publish(ep, &invalid) &&
@@ -96,9 +101,7 @@ static void run(qlinq_delivery_t mode, uint8_t flags) {
   for (unsigned attempt = 0; attempt < 20 && !(revents & POLLIN); attempt++) {
     assert(qlinq_service_fd(ctx, 100, application_pipe[0], POLLIN, &revents) >=
            0);
-    qlinq_event_t event;
-    while (qlinq_next_event(ctx, &event))
-      qlinq_event_release(&event);
+    qlinq_test_drain_events(ctx);
   }
   assert(revents & POLLIN);
   char untouched;
@@ -118,7 +121,7 @@ static void run(qlinq_delivery_t mode, uint8_t flags) {
                            .data = legacy.payload,
                            .size = sizeof(legacy.payload)};
   qlinq_send_result_t sent = qlinq_stream_send(pub, &record);
-  assert(sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED);
+  assert(qlinq_test_send_ok(sent));
   if (sent == QLINQ_SEND_BUFFERED)
     assert(qlinq_endpoint_flush(ep) == QLINQ_STATUS_OK);
   moq_object_t object = {
@@ -160,31 +163,18 @@ static void run(qlinq_delivery_t mode, uint8_t flags) {
     sent = qlinq_stream_send(pub, &record);
     if (sent != QLINQ_SEND_WOULD_BLOCK)
       break;
-    transport_tick(legacy.transport);
-    assert(qlinq_service(ctx, 1) >= QLINQ_STATUS_OK);
-    qlinq_event_t event;
-    while (qlinq_next_event(ctx, &event))
-      qlinq_event_release(&event);
+    pump_compat(legacy.transport, ctx);
   }
-  assert(sent == QLINQ_SEND_SENT || sent == QLINQ_SEND_BUFFERED);
+  assert(qlinq_test_send_ok(sent));
   for (size_t i = 0; i < 2000; i++) {
     qlinq_status_t fin = qlinq_stream_finish(pub);
     assert(fin == QLINQ_STATUS_OK || fin == QLINQ_STATUS_AGAIN);
     if (fin == QLINQ_STATUS_OK)
       break;
-    transport_tick(legacy.transport);
-    assert(qlinq_service(ctx, 1) >= QLINQ_STATUS_OK);
-    qlinq_event_t event;
-    while (qlinq_next_event(ctx, &event))
-      qlinq_event_release(&event);
+    pump_compat(legacy.transport, ctx);
   }
-  for (size_t i = 0; i < 2000 && legacy.received < 2; i++) {
-    transport_tick(legacy.transport);
-    assert(qlinq_service(ctx, 1) >= QLINQ_STATUS_OK);
-    qlinq_event_t event;
-    while (qlinq_next_event(ctx, &event))
-      qlinq_event_release(&event);
-  }
+  for (size_t i = 0; i < 2000 && legacy.received < 2; i++)
+    pump_compat(legacy.transport, ctx);
   assert(legacy.received ==
          2); /* Removing the reverse subscription is independent. */
   qlinq_endpoint_stats_t ep_stats = {0};
@@ -198,13 +188,8 @@ static void run(qlinq_delivery_t mode, uint8_t flags) {
   assert(qlinq_stream_get_stats(pub, &stats) &&
          stats.state == QLINQ_STREAM_CLOSED);
   assert(qlinq_endpoint_shutdown(ep, "done") == QLINQ_STATUS_OK);
-  for (size_t i = 0; i < 2000 && !qlinq_endpoint_is_drained(ep); i++) {
-    transport_tick(legacy.transport);
-    assert(qlinq_service(ctx, 1) >= QLINQ_STATUS_OK);
-    qlinq_event_t event;
-    while (qlinq_next_event(ctx, &event))
-      qlinq_event_release(&event);
-  }
+  for (size_t i = 0; i < 2000 && !qlinq_endpoint_is_drained(ep); i++)
+    pump_compat(legacy.transport, ctx);
   assert(qlinq_endpoint_is_drained(ep));
   qlinq_endpoint_close(ep);
   assert(!qlinq_endpoint_get_path(ep, 0, &snapshot));
