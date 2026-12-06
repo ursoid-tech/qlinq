@@ -1,57 +1,15 @@
+#include "transport_fixture.h"
 #include "transport_poll_host.h"
 #include <arpa/inet.h>
 #include "cli_parse.h"
-#include "transport_internal.h"
 #include "transport_recovery.h"
 #include "transport_stream.h"
 #include "transport_wire.h"
 
-#include <assert.h>
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-
-typedef struct {
-  transport_t *transport;
-  bool server, authenticated;
-  unsigned objects, lost, disconnected;
-  uint64_t error;
-  char reason[64];
-} endpoint_t;
-
-static void event(void *data, const transport_event_t *ev) {
-  endpoint_t *ep = data;
-  switch (ev->type) {
-  case TRANSPORT_EVENT_CONNECTED:
-    if (!ep->server)
-      assert(transport_send_auth(ep->transport, ev->conn, (const uint8_t *)"x",
-                                 1));
-    break;
-  case TRANSPORT_EVENT_AUTH:
-    assert(transport_respond_auth(ep->transport, ev->conn, true));
-    break;
-  case TRANSPORT_EVENT_AUTH_COMPLETE:
-    assert(ev->auth.success);
-    ep->authenticated = true;
-    break;
-  case TRANSPORT_EVENT_OBJECT:
-    ep->objects++;
-    break;
-  case TRANSPORT_EVENT_OBJECT_LOST:
-    ep->lost++;
-    break;
-  case TRANSPORT_EVENT_DISCONNECTED:
-    ep->disconnected++;
-    ep->error = ev->disconnect.error_code;
-    snprintf(ep->reason, sizeof(ep->reason), "%s", ev->disconnect.reason);
-    break;
-  default:
-    break;
-  }
-}
 
 static void parsers_and_limits(void) {
   uint64_t number = 77;
@@ -210,14 +168,10 @@ static void telemetry_and_wakeup(transport_t *t, transport_conn_t *conn) {
 }
 
 static void receive_fairness(void) {
-  transport_config_t config = {.bind_hosts = {"127.0.0.1", "127.0.0.2"},
-                               .num_bind_hosts = 2,
-                               .port = 19934,
-                               .callback = event,
-                               .allow_insecure_peer = true,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .limits = {.max_packets_per_service = 2}};
+  transport_config_t config = transport_test_multipath_config(
+      true, 19934, "127.0.0.1", "127.0.0.2", NULL, NULL,
+      transport_test_ignore_event, NULL);
+  config.limits.max_packets_per_service = 2;
   transport_t *t = transport_create(&config);
   assert(t && t->socket_count == 2);
   int sender = socket(AF_INET, SOCK_DGRAM, 0);
@@ -238,26 +192,22 @@ static void receive_fairness(void) {
   transport_destroy(t);
 }
 
-static void tick_all(endpoint_t ep[3]) {
+static void tick_all(fixture_endpoint_t ep[3]) {
   for (size_t i = 0; i < 3; i++)
     transport_tick(ep[i].transport);
   usleep(1000);
 }
 
 static void transport_regressions(void) {
-  endpoint_t ep[3] = {{.server = true}, {0}, {0}};
-  transport_config_t config = {
-      .bind_hosts = {"127.0.0.1"},
-      .num_bind_hosts = 1,
-      .port = 19933,
-      .allow_insecure_peer = true,
-      .callback = event,
-      .cert_file = "t/assets/server.crt",
-      .key_file = "t/assets/server.key",
-      .fec_assembler_timeout_ms = 10000,
-      .initial_rtt_ms = 125,
-      .handshake_timeout_rtt_multiplier = 40,
-      .limits = {.max_aggregate_nack_requests_per_second = 1}};
+  fixture_endpoint_t ep[3] = {{.server = true, .allow_disconnect = true},
+                              {.allow_disconnect = true, .auth_token = "x"},
+                              {.allow_disconnect = true, .auth_token = "x"}};
+  transport_config_t config =
+      transport_test_loopback_config(true, 19933, fixture_event, &ep[0]);
+  config.fec_assembler_timeout_ms = 10000;
+  config.initial_rtt_ms = 125;
+  config.handshake_timeout_rtt_multiplier = 40;
+  config.limits.max_aggregate_nack_requests_per_second = 1;
   for (size_t i = 0; i < 3; i++) {
     config.user_data = &ep[i];
     ep[i].transport = transport_create(&config);

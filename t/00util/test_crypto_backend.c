@@ -1,5 +1,5 @@
 /* backend selection and QUIC packet-protection interoperability */
-#include "transport_internal.h"
+#include "transport_fixture.h"
 #include "transport_tls.h"
 #include "picotls/openssl.h"
 #include "quicly/defaults.h"
@@ -9,8 +9,6 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 
 #define CHECK(condition)                                                       \
   do {                                                                         \
@@ -73,11 +71,6 @@ test_default_cid_constructor(ptls_cipher_algorithm_t *cid_cipher,
 
 static char crypto_log[512];
 
-static void ignore_event(void *data, const transport_event_t *event) {
-  (void)data;
-  (void)event;
-}
-
 static void capture_log(void *data, const qlinq_log_event_t *event) {
   (void)data;
   if (strcmp(event->component, "crypto") == 0)
@@ -85,14 +78,9 @@ static void capture_log(void *data, const qlinq_log_event_t *event) {
 }
 
 static transport_t *create_endpoint(void) {
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .port = 19868,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = ignore_event,
-                               .log_callback = capture_log};
+  transport_config_t config = transport_test_loopback_config(
+      true, 19868, transport_test_ignore_event, NULL);
+  config.log_callback = capture_log;
   crypto_log[0] = '\0';
   return transport_create(&config);
 }
@@ -481,77 +469,40 @@ static void counted_encrypt_packet(quicly_crypto_engine_t *engine,
 }
 
 typedef struct {
-  transport_t *transport;
-  transport_conn_t *conn;
+  fixture_endpoint_t base;
   counted_crypto_t crypto;
-  bool server, authenticated, subscribed, failed;
-  size_t offered, received;
+  size_t offered;
 } crypto_peer_t;
 
-static void mixed_peer_event(void *data, const transport_event_t *event) {
-  crypto_peer_t *peer = data;
-  peer->conn = event->conn;
-  switch (event->type) {
-  case TRANSPORT_EVENT_CONNECTED:
-    if (!peer->server)
-      peer->failed |= !transport_send_auth(peer->transport, event->conn,
-                                           (const uint8_t *)"crypto", 6);
-    break;
-  case TRANSPORT_EVENT_AUTH:
-    peer->failed |= !transport_respond_auth(peer->transport, event->conn, true);
-    peer->authenticated = !peer->failed;
-    break;
-  case TRANSPORT_EVENT_AUTH_COMPLETE:
-    peer->authenticated = event->auth.success;
-    peer->failed |= !event->auth.success;
-    break;
-  case TRANSPORT_EVENT_SUBSCRIBE:
-    peer->subscribed = true;
-    break;
-  case TRANSPORT_EVENT_OBJECT:
-    peer->failed |=
-        event->object.object_id != peer->received || event->object.size != 2048;
-    for (size_t i = 0; i < event->object.size; i++)
-      peer->failed |= event->object.data[i] != (uint8_t)peer->received;
-    peer->received++;
-    break;
-  case TRANSPORT_EVENT_DISCONNECTED:
-    peer->failed = true;
-    break;
-  default:
-    break;
-  }
+static void check_mixed_object(fixture_endpoint_t *ep,
+                               const transport_event_t *event) {
+  if (event->type != TRANSPORT_EVENT_OBJECT)
+    return;
+  size_t idx = ep->objects - 1;
+  ep->failed |= event->object.object_id != idx || event->object.size != 2048;
+  for (size_t i = 0; i < event->object.size; i++)
+    ep->failed |= event->object.data[i] != (uint8_t)idx;
 }
 
 static int create_mixed_peer(crypto_peer_t *peer, const char *backend) {
   CHECK(setenv("QLINQ_CRYPTO_BACKEND", backend, 1) == 0);
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .port = 19867,
-                               .cert_file = "t/assets/verified.crt",
-                               .key_file = "t/assets/verified.key",
-                               .ca_file = "t/assets/verified.crt",
-                               .verify_peer = true,
-                               .callback = mixed_peer_event,
-                               .user_data = peer};
-  if (!peer->server) {
-    config.remote_hosts[0] = "127.0.0.1";
-    config.num_remote_hosts = 1;
-  }
-  peer->transport = transport_create(&config);
-  CHECK(peer->transport);
+  peer->base.auth_token = "crypto";
+  peer->base.on_event = check_mixed_object;
+  transport_config_t config = transport_test_loopback_config(
+      peer->base.server, 19867, fixture_event, &peer->base);
+  config.cert_file = TRANSPORT_TEST_VERIFIED_CERT;
+  config.key_file = TRANSPORT_TEST_VERIFIED_KEY;
+  config.ca_file = TRANSPORT_TEST_VERIFIED_CERT;
+  config.verify_peer = true;
+  config.allow_insecure_peer = false;
+  peer->base.transport = transport_create(&config);
+  CHECK(peer->base.transport);
   peer->crypto.super =
       (quicly_crypto_engine_t){counted_setup_cipher, counted_encrypt_packet};
-  peer->crypto.delegate = peer->transport->quic_ctx.crypto_engine;
-  peer->transport->quic_ctx.crypto_engine = &peer->crypto.super;
-  peer->transport->quic_ctx.max_packets_per_key = 4;
+  peer->crypto.delegate = peer->base.transport->quic_ctx.crypto_engine;
+  peer->base.transport->quic_ctx.crypto_engine = &peer->crypto.super;
+  peer->base.transport->quic_ctx.max_packets_per_key = 4;
   return 0;
-}
-
-static void mixed_tick(crypto_peer_t *server, crypto_peer_t *client) {
-  transport_tick(server->transport);
-  transport_tick(client->transport);
-  usleep(1000);
 }
 
 static void mixed_publish(crypto_peer_t *peer, moq_track_id_t track) {
@@ -562,49 +513,50 @@ static void mixed_publish(crypto_peer_t *peer, moq_track_id_t track) {
                          .object_id = peer->offered,
                          .data = payload,
                          .size = sizeof(payload)};
-  if (transport_publish(peer->transport, &object))
+  if (transport_publish(peer->base.transport, &object))
     peer->offered++;
 }
 
 static int check_mixed_peers_and_key_updates(void) {
-  crypto_peer_t server = {.server = true}, client = {0};
+  crypto_peer_t server = {.base = {.server = true}}, client = {0};
   CHECK(create_mixed_peer(&server, "fusion") == 0);
   CHECK(create_mixed_peer(&client, "openssl") == 0);
-  for (size_t attempt = 0;
-       attempt < 2000 && (!server.authenticated || !client.authenticated);
-       attempt++) {
-    mixed_tick(&server, &client);
-    CHECK(!server.failed && !client.failed);
-  }
-  CHECK(server.authenticated && client.authenticated);
+  TRANSPORT_TICK_PAIR_UNTIL(
+      server.base.transport, client.base.transport,
+      (server.base.authenticated && client.base.authenticated) ||
+          server.base.failed || client.base.failed,
+      2000, 1000);
+  CHECK(!server.base.failed && !client.base.failed &&
+        server.base.authenticated && client.base.authenticated);
   ptls_cipher_suite_t *server_cipher =
-      ptls_get_cipher(quicly_get_tls(server.conn->quic));
+      ptls_get_cipher(quicly_get_tls(server.base.conn->quic));
   ptls_cipher_suite_t *client_cipher =
-      ptls_get_cipher(quicly_get_tls(client.conn->quic));
+      ptls_get_cipher(quicly_get_tls(client.base.conn->quic));
   CHECK(server_cipher->id == PTLS_CIPHER_SUITE_AES_256_GCM_SHA384 &&
         client_cipher->id == PTLS_CIPHER_SUITE_AES_256_GCM_SHA384);
   CHECK(server_cipher->aead ==
-            server.transport->tls_ctx.cipher_suites[0]->aead &&
+            server.base.transport->tls_ctx.cipher_suites[0]->aead &&
         client_cipher->aead == &ptls_openssl_aes256gcm);
-  CHECK(transport_tls_cid_cipher(client.transport) == &ptls_openssl_quiclb);
+  CHECK(transport_tls_cid_cipher(client.base.transport) ==
+        &ptls_openssl_quiclb);
 #if QLINQ_WITH_FUSION
-  CHECK((transport_tls_cid_cipher(server.transport) == &ptls_fusion_quiclb) ==
+  CHECK((transport_tls_cid_cipher(server.base.transport) ==
+         &ptls_fusion_quiclb) ==
         (server_cipher->aead == &ptls_fusion_aes256gcm));
 #endif
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_RELIABLE,
-                          .name = "mixed-backend-key-update"};
-  CHECK(transport_subscribe_conn(server.transport, server.conn, track));
-  CHECK(transport_subscribe_conn(client.transport, client.conn, track));
-  for (size_t attempt = 0;
-       attempt < 2000 && (!server.subscribed || !client.subscribed);
-       attempt++) {
-    mixed_tick(&server, &client);
-    CHECK(!server.failed && !client.failed);
-  }
-  CHECK(server.subscribed && client.subscribed);
-  /* The wrapper observes actual key replacement and delegates packet crypto
-   * unchanged. Keep traffic active through QUIC's key-update delay. */
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "mixed-backend-key-update");
+  CHECK(
+      transport_subscribe_conn(server.base.transport, server.base.conn, track));
+  CHECK(
+      transport_subscribe_conn(client.base.transport, client.base.conn, track));
+  TRANSPORT_TICK_PAIR_UNTIL(
+      server.base.transport, client.base.transport,
+      (server.base.subscriptions && client.base.subscriptions) ||
+          server.base.failed || client.base.failed,
+      2000, 1000);
+  CHECK(!server.base.failed && !client.base.failed &&
+        server.base.subscriptions && client.base.subscriptions);
   for (size_t attempt = 0;
        attempt < 3000 && (server.offered < 32 || client.offered < 32 ||
                           server.crypto.encrypt_updates == 0 ||
@@ -612,29 +564,30 @@ static int check_mixed_peers_and_key_updates(void) {
        attempt++) {
     mixed_publish(&server, track);
     mixed_publish(&client, track);
-    mixed_tick(&server, &client);
-    CHECK(!server.failed && !client.failed);
+    transport_test_tick_pair(server.base.transport, client.base.transport,
+                             1000);
+    CHECK(!server.base.failed && !client.base.failed);
   }
-  for (size_t attempt = 0;
-       attempt < 2000 && (server.received != client.offered ||
-                          client.received != server.offered ||
-                          server.crypto.decrypt_updates == 0 ||
-                          client.crypto.decrypt_updates == 0);
-       attempt++) {
-    mixed_tick(&server, &client);
-    CHECK(!server.failed && !client.failed);
-  }
+  TRANSPORT_TICK_PAIR_UNTIL(server.base.transport, client.base.transport,
+                            (server.base.objects == client.offered &&
+                             client.base.objects == server.offered &&
+                             server.crypto.decrypt_updates &&
+                             client.crypto.decrypt_updates) ||
+                                server.base.failed || client.base.failed,
+                            2000, 1000);
+  CHECK(!server.base.failed && !client.base.failed);
   CHECK(server.offered >= 32 && client.offered >= 32);
-  CHECK(server.received == client.offered && client.received == server.offered);
+  CHECK(server.base.objects == client.offered &&
+        client.base.objects == server.offered);
   CHECK(server.crypto.encrypt_updates && server.crypto.decrypt_updates &&
         client.crypto.encrypt_updates && client.crypto.decrypt_updates);
   printf("mixed peers delivered %zu/%zu records; key updates send=%zu/%zu "
          "receive=%zu/%zu\n",
-         server.received, client.received, server.crypto.encrypt_updates,
-         client.crypto.encrypt_updates, server.crypto.decrypt_updates,
-         client.crypto.decrypt_updates);
-  transport_destroy(client.transport);
-  transport_destroy(server.transport);
+         server.base.objects, client.base.objects,
+         server.crypto.encrypt_updates, client.crypto.encrypt_updates,
+         server.crypto.decrypt_updates, client.crypto.decrypt_updates);
+  transport_destroy(client.base.transport);
+  transport_destroy(server.base.transport);
   CHECK(unsetenv("QLINQ_CRYPTO_BACKEND") == 0);
   return 0;
 }

@@ -1,8 +1,6 @@
 #include "portable_sockets.h"
-#include "transport.h"
-#include "transport_internal.h"
+#include "transport_fixture.h"
 
-#include <assert.h>
 #ifdef __linux__
 #include <ifaddrs.h>
 #endif
@@ -10,8 +8,6 @@
 #include <net/if.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 
 typedef struct {
   transport_t *transport;
@@ -135,39 +131,31 @@ static void test_mixed_group_retry(transport_t *server,
          memcmp(unicast->payload + 2, payload, sizeof(payload)) == 0);
 }
 
+static transport_config_t fc_config(bool server, bool ipv6, uint16_t port,
+                                    const char *group, uint16_t group_port,
+                                    const char *iface,
+                                    flexicast_test_state_t *state) {
+  const char *host = ipv6 ? "::1" : "127.0.0.1";
+  transport_config_t cfg = transport_test_multipath_config(
+      server, port, host, NULL, server ? NULL : host, NULL,
+      server ? on_server : on_client, state);
+  cfg.enable_flexicast = true;
+  cfg.flexicast_interface = iface ? iface : host;
+  if (server && group) {
+    cfg.flexicast_group = group;
+    cfg.flexicast_group_port = group_port;
+  }
+  return cfg;
+}
+
 static int run_unsubscribe_lifecycle(bool ipv6) {
   flexicast_test_state_t server_state = {0}, client_a_state = {0},
                          client_b_state = {0};
-  transport_config_t server_config = {.bind_hosts = {"127.0.0.1"},
-                                      .num_bind_hosts = 1,
-                                      .port = 10041,
-                                      .cert_file = "t/assets/server.crt",
-                                      .key_file = "t/assets/server.key",
-                                      .allow_insecure_peer = true,
-                                      .enable_flexicast = true,
-                                      .flexicast_group = "232.42.42.41",
-                                      .flexicast_group_port = 10042,
-                                      .flexicast_interface = "127.0.0.1",
-                                      .callback = on_server,
-                                      .user_data = &server_state};
-  transport_config_t client_config = {.bind_hosts = {"127.0.0.1"},
-                                      .num_bind_hosts = 1,
-                                      .remote_hosts = {"127.0.0.1"},
-                                      .num_remote_hosts = 1,
-                                      .port = 10041,
-                                      .allow_insecure_peer = true,
-                                      .enable_flexicast = true,
-                                      .flexicast_interface = "127.0.0.1",
-                                      .callback = on_client,
-                                      .user_data = &client_a_state};
-  if (ipv6) {
-    server_config.bind_hosts[0] = "::1";
-    server_config.flexicast_group = "ff32::8000:41";
-    server_config.flexicast_interface = "::1";
-    client_config.bind_hosts[0] = "::1";
-    client_config.remote_hosts[0] = "::1";
-    client_config.flexicast_interface = "::1";
-  }
+  transport_config_t server_config =
+      fc_config(true, ipv6, 10041, ipv6 ? "ff32::8000:41" : "232.42.42.41",
+                10042, NULL, &server_state);
+  transport_config_t client_config =
+      fc_config(false, ipv6, 10041, NULL, 0, NULL, &client_a_state);
   transport_config_t client_b_config = client_config;
   client_b_config.user_data = &client_b_state;
 
@@ -398,39 +386,14 @@ Fail:
 
 static int run_membership_lifecycle(bool ipv6) {
   flexicast_test_state_t server_state = {0}, client_state = {0};
-  transport_config_t server_config = {.bind_hosts = {"127.0.0.1"},
-                                      .num_bind_hosts = 1,
-                                      .port = 10031,
-                                      .cert_file = "t/assets/server.crt",
-                                      .key_file = "t/assets/server.key",
-                                      .allow_insecure_peer = true,
-                                      .enable_flexicast = true,
-                                      .flexicast_group = "232.42.42.31",
-                                      .flexicast_group_port = 10032,
-                                      .flexicast_interface = "127.0.0.1",
-                                      /* keep feedback deadline short */
-                                      .flexicast_cc_minimum_rate = 64000,
-                                      .flexicast_cc_feedback_timeout_ms = 100,
-                                      .callback = on_server,
-                                      .user_data = &server_state};
-  transport_config_t client_config = {.bind_hosts = {"127.0.0.1"},
-                                      .num_bind_hosts = 1,
-                                      .remote_hosts = {"127.0.0.1"},
-                                      .num_remote_hosts = 1,
-                                      .port = 10031,
-                                      .allow_insecure_peer = true,
-                                      .enable_flexicast = true,
-                                      .flexicast_interface = "127.0.0.1",
-                                      .callback = on_client,
-                                      .user_data = &client_state};
-  if (ipv6) {
-    server_config.bind_hosts[0] = "::1";
-    server_config.flexicast_group = "ff32::8000:31";
-    server_config.flexicast_interface = "::1";
-    client_config.bind_hosts[0] = "::1";
-    client_config.remote_hosts[0] = "::1";
-    client_config.flexicast_interface = "::1";
-  }
+  transport_config_t server_config =
+      fc_config(true, ipv6, 10031, ipv6 ? "ff32::8000:31" : "232.42.42.31",
+                10032, NULL, &server_state);
+  /* keep feedback deadline short */
+  server_config.flexicast_cc_minimum_rate = 64000;
+  server_config.flexicast_cc_feedback_timeout_ms = 100;
+  transport_config_t client_config =
+      fc_config(false, ipv6, 10031, NULL, 0, NULL, &client_state);
   transport_t *server = transport_create(&server_config);
   transport_t *client = transport_create(&client_config);
   if (!server || !client) {
@@ -763,39 +726,21 @@ int main(int argc, char **argv) {
     }
   }
 
-  flexicast_test_state_t server_state = {0};
-  flexicast_test_state_t client_a_state = {0};
-  flexicast_test_state_t client_b_state = {0};
-  transport_config_t server_config = {.bind_hosts = {"127.0.0.1"},
-                                      .num_bind_hosts = 1,
-                                      .port = 10001,
-                                      .cert_file = "t/assets/server.crt",
-                                      .key_file = "t/assets/server.key",
-                                      .allow_insecure_peer = true,
-                                      .enable_flexicast = true,
-                                      .callback = on_server,
-                                      .user_data = &server_state};
-  transport_config_t client_a_config = {.bind_hosts = {"127.0.0.1"},
-                                        .num_bind_hosts = 1,
-                                        .remote_hosts = {"127.0.0.1"},
-                                        .num_remote_hosts = 1,
-                                        .port = 10001,
-                                        .allow_insecure_peer = true,
-                                        .enable_flexicast = true,
-                                        .callback = on_client,
-                                        .user_data = &client_a_state};
-  if (ipv6) {
-    server_config.bind_hosts[0] = ipv6_address;
-    client_a_config.bind_hosts[0] = ipv6_address;
-    client_a_config.remote_hosts[0] = ipv6_address;
-  }
+  flexicast_test_state_t server_state = {0}, client_a_state = {0},
+                         client_b_state = {0};
+  const char *host = ipv6 ? ipv6_address : "127.0.0.1";
+  transport_config_t server_config = transport_test_multipath_config(
+      true, 10001, host, NULL, NULL, NULL, on_server, &server_state);
+  server_config.enable_flexicast = true;
+  transport_config_t client_a_config = transport_test_multipath_config(
+      false, 10001, host, NULL, host, NULL, on_client, &client_a_state);
+  client_a_config.enable_flexicast = true;
   if (native_multicast) {
     server_config.flexicast_group = ipv6 ? ipv6_group : "232.42.42.1";
     server_config.flexicast_group_port = 10002;
-    server_config.flexicast_interface = ipv6 ? ipv6_address : "127.0.0.1";
-    client_a_config.flexicast_interface = ipv6            ? ipv6_address
-                                          : join_fallback ? "192.0.2.99"
-                                                          : "127.0.0.1";
+    server_config.flexicast_interface = host;
+    client_a_config.flexicast_interface =
+        ipv6 ? ipv6_address : (join_fallback ? "192.0.2.99" : "127.0.0.1");
   }
   if (mixed_retry) {
     server_config.limits.max_udp_payload_bytes = 1452;

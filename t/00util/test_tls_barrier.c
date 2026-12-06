@@ -1,16 +1,12 @@
 /* Verified real handshakes plus explicit synthetic callback/barrier faults.
  * Link wrappers affect only this test, never production provider/TLS policy. */
-#include "transport_internal.h"
+#include "transport_fixture.h"
 #include "transport_tls.h"
-#include "transport_internal.h"
 #include "transport_stream.h"
 #include "transport_wire.h"
 #include "quicly/defaults.h"
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 
 static ptls_t *fake_tls;
 static int fake_complete, fake_psk;
@@ -152,27 +148,21 @@ static void event(void *data, const transport_event_t *ev) {
 }
 static transport_t *create(state_t *s, unsigned policy, uint16_t port,
                            const char *identity, bool reconnect) {
-  transport_config_t c = {.bind_hosts = {"127.0.0.1"},
-                          .num_bind_hosts = 1,
-                          .port = port,
-                          .limits.max_udp_payload_bytes = 1200,
-                          .tls_group_policy = policy,
-                          .cert_file = identity ? "t/assets/untrusted.crt"
-                                                : "t/assets/verified.crt",
-                          .key_file = identity ? "t/assets/untrusted.key"
-                                               : "t/assets/verified.key",
-                          .ca_file = "t/assets/verified.crt",
-                          .verify_peer = true,
-                          .callback = event,
-                          .user_data = s,
-                          .log_callback = log_event,
-                          .reconnect_enabled = reconnect,
-                          .reconnect_initial_delay_ms = 10,
-                          .reconnect_max_delay_ms = 20};
-  if (!s->server) {
-    c.remote_hosts[0] = "127.0.0.1";
-    c.num_remote_hosts = 1;
-  }
+  transport_config_t c =
+      transport_test_loopback_config(s->server, port, event, s);
+  c.limits.max_udp_payload_bytes = 1200;
+  c.tls_group_policy = policy;
+  c.cert_file =
+      identity ? TRANSPORT_TEST_UNTRUSTED_CERT : TRANSPORT_TEST_VERIFIED_CERT;
+  c.key_file =
+      identity ? TRANSPORT_TEST_UNTRUSTED_KEY : TRANSPORT_TEST_VERIFIED_KEY;
+  c.ca_file = TRANSPORT_TEST_VERIFIED_CERT;
+  c.verify_peer = true;
+  c.allow_insecure_peer = false;
+  c.log_callback = log_event;
+  c.reconnect_enabled = reconnect;
+  c.reconnect_initial_delay_ms = 10;
+  c.reconnect_max_delay_ms = 20;
   s->t = transport_create(&c);
   if (s->t) {
     assert(s->t->quic_ctx.pre_validation_amplification_limit ==
@@ -190,11 +180,8 @@ static transport_t *create(state_t *s, unsigned policy, uint16_t port,
   return s->t;
 }
 static void tick_pair(state_t *server, state_t *client, unsigned count) {
-  while (count--) {
-    transport_tick(client->t);
-    transport_tick(server->t);
-    usleep(1000);
-  }
+  while (count--)
+    transport_test_tick_pair(client->t, server->t, 1000);
 }
 static void real_pair(unsigned cp, unsigned sp, const char *bad_server,
                       const char *bad_client, bool reject_auth,

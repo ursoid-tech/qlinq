@@ -1,13 +1,11 @@
 #include "fec.h"
-#include "transport_internal.h"
-#include "transport_internal.h"
+#include "transport_fixture.h"
 #include "transport_recovery.h"
 #include "transport_subscriptions.h"
 #include "transport_wire.h"
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 static bool fail_receive_allocation;
 static size_t receive_allocation_attempts;
@@ -47,14 +45,8 @@ static void receive_symbol(transport_conn_t *conn, uint8_t alias, uint64_t id,
 
 static int check_lazy_receive_state(void) {
   unsigned records = 0;
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .remote_hosts = {"127.0.0.1"},
-                               .num_remote_hosts = 1,
-                               .port = 19867,
-                               .allow_insecure_peer = true,
-                               .callback = count_record,
-                               .user_data = &records};
+  transport_config_t config =
+      transport_test_loopback_config(false, 19867, count_record, &records);
   transport_t *t = transport_create(&config);
   if (!t)
     return 1;

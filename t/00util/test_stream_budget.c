@@ -1,12 +1,10 @@
 #include "quicly/streambuf.h"
-#include "transport_internal.h"
+#include "transport_fixture.h"
 #include "transport_recovery.h"
 #include "transport_stream.h"
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
 
 #define CHECK(test)                                                            \
   do {                                                                         \
@@ -17,33 +15,16 @@
     }                                                                          \
   } while (0)
 
-static void ignore_event(void *data, const transport_event_t *event) {
-  (void)data;
-  (void)event;
-}
-
 static transport_t *fixture(void) {
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .remote_hosts = {"127.0.0.1"},
-                               .num_remote_hosts = 1,
-                               .port = 19869,
-                               .allow_insecure_peer = true,
-                               .callback = ignore_event};
+  transport_config_t config = transport_test_loopback_config(
+      false, 19869, transport_test_ignore_event, NULL);
   return transport_create(&config);
 }
 
-/* Repair queues now enforce native DATAGRAM negotiation and its path MTU.
- * Establish real application keys for these tests, then stop all socket
- * service while inspecting queue occupancy and encoding/accounting outcomes. */
+/* establish real application keys, then stop socket service while inspecting */
 static transport_t *repair_fixture(transport_t **server) {
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .port = 19869,
-                               .cert_file = "t/assets/server.crt",
-                               .key_file = "t/assets/server.key",
-                               .allow_insecure_peer = true,
-                               .callback = ignore_event};
+  transport_config_t config = transport_test_loopback_config(
+      true, 19869, transport_test_ignore_event, NULL);
   *server = transport_create(&config);
   if (!*server)
     return NULL;
@@ -51,8 +32,7 @@ static transport_t *repair_fixture(transport_t **server) {
   if (!client)
     return NULL;
   for (size_t i = 0; i < 2000; i++) {
-    transport_tick(client);
-    transport_tick(*server);
+    transport_test_tick_pair(client, *server, 0);
     transport_conn_t *conn = client->client_conn;
     if (conn && conn->hello_received &&
         quicly_get_datagram_payload_limit(conn->quic, 0) >=
@@ -375,14 +355,9 @@ static int configurable_limits(void) {
   requested.max_total_stream_egress_bytes--;
   CHECK(!transport_limits_resolve(&requested, &resolved, error, sizeof(error)));
   requested.max_total_stream_egress_bytes++;
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .remote_hosts = {"127.0.0.1"},
-                               .num_remote_hosts = 1,
-                               .port = 19869,
-                               .allow_insecure_peer = true,
-                               .callback = ignore_event,
-                               .limits = requested};
+  transport_config_t config = transport_test_loopback_config(
+      false, 19869, transport_test_ignore_event, NULL);
+  config.limits = requested;
   t = transport_create(&config);
   CHECK(t && t->client_conn && t->client_conn->stream);
   quicly_stream_t *stream;
@@ -411,16 +386,10 @@ cleanup:
  * either the retained-byte or endpoint-vector budget is exhausted. */
 static int configured_frame_capacity(size_t stream_bytes, size_t expected) {
   int failed = 0;
-  transport_config_t config = {
-      .bind_hosts = {"127.0.0.1"},
-      .num_bind_hosts = 1,
-      .remote_hosts = {"127.0.0.1"},
-      .num_remote_hosts = 1,
-      .port = 19869,
-      .allow_insecure_peer = true,
-      .callback = ignore_event,
-      .limits = {.max_reliable_record_bytes = 1024,
-                 .max_stream_egress_bytes = stream_bytes}};
+  transport_config_t config = transport_test_loopback_config(
+      false, 19869, transport_test_ignore_event, NULL);
+  config.limits = (qlinq_limits_t){.max_reliable_record_bytes = 1024,
+                                   .max_stream_egress_bytes = stream_bytes};
   transport_t *t = transport_create(&config);
   CHECK(t && t->client_conn);
   quicly_stream_t *stream;
