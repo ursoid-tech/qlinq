@@ -91,6 +91,11 @@ bool tf_reserve_queue_slots(transport_flexicast_flow_t *flow, size_t count,
   return true;
 }
 
+static bool
+member_may_hold_current_key(const transport_flexicast_member_t *member) {
+  return member->listening || (member->joined && member->ready_deadline_ms > 0);
+}
+
 /* Snapshot the original recipients by tag. An earlier entry can be removed
  * while this one is still waiting for a retry or a new key. */
 static void snapshot_recipients(transport_t *t,
@@ -105,7 +110,7 @@ static void snapshot_recipients(transport_t *t,
       queued->recipient_count++;
     } else {
       fc_tag_clear(member->pending_queue_tags, queued->queue_tag);
-      if (member->joined)
+      if (member_may_hold_current_key(member))
         queued->replicated = true;
     }
   }
@@ -640,7 +645,7 @@ recheck_queued_recipients(transport_t *t, transport_flexicast_flow_t *flow,
     transport_flexicast_member_t *member = &flow->members[i];
     if (!member_payload_pending(member, queued)) {
       /* A joiner may already hold the key before LISTEN arrives. */
-      if (member->joined)
+      if (member_may_hold_current_key(member))
         queued->replicated = true;
       continue;
     }
