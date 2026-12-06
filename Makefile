@@ -449,6 +449,7 @@ release-check: check-submodules
 	$(MAKE) check-sanitize
 	$(MAKE) clean
 	$(MAKE) all check-examples gencerts
+	$(MAKE) check-transit-smoke
 	@echo "=== RELEASE CHECK OK ==="
 
 t/00util/policy_scheduler_reference.o: t/00util/policy_scheduler_reference.c .build-config

@@ -374,7 +374,8 @@ static uint64_t counter(const tj_doc *d, const char *name) {
 static void drain_worker_output(int *output, char *pending, size_t *used,
                                 size_t capacity, char *snapshot,
                                 size_t snapshot_size, uint64_t *updated,
-                                const char *runtime, const char *token) {
+                                const char *runtime, const char *token,
+                                tj_doc *doc) {
   while (*output >= 0) {
     ssize_t n = read(*output, pending + *used, capacity - 1 - *used);
     if (n < 0) {
@@ -400,8 +401,8 @@ static void drain_worker_output(int *output, char *pending, size_t *used,
       if (!strncmp(line, "QLINQ_STATUS ", 13)) {
         const char *text = line + 13;
         size_t len = (size_t)(end - text);
-        if (len >= 2 && len < snapshot_size && text[0] == '{' &&
-            text[len - 1] == '}') {
+        if (len < snapshot_size && tj_parse(doc, text) && doc->count > 0 &&
+            doc->nodes[0].type == TJ_OBJECT) {
           *updated = tc_now_ms();
           memcpy(snapshot, text, len + 1);
         }
@@ -421,6 +422,7 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
   int lock = -1, server = -1, output = -1, child_status = 0, result = 1;
   pid_t child = -1;
   bool bound = false, reaped = false;
+  tj_doc *doc = NULL;
   char runtime[PATH_MAX], path[PATH_MAX];
   struct sockaddr_un address;
   if (!tc_path(runtime, dir, "run") || !tc_secure_dir(runtime, true) ||
@@ -485,6 +487,9 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
            "{\"state\":\"starting\",\"tls_group_policy\":\"%s\","
            "\"tx_mbps\":0.000,\"rx_mbps\":0.000,\"paths\":[]}",
            qlinq_tls_group_policy_name(c->tls_group_policy));
+  doc = malloc(sizeof(*doc));
+  if (!doc)
+    goto done;
   char pending[65536];
   size_t used = 0;
   for (;;) {
@@ -492,7 +497,7 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
     if (waited == child) {
       reaped = true;
       drain_worker_output(&output, pending, &used, sizeof(pending), snapshot,
-                          sizeof(snapshot), &updated, runtime, c->token);
+                          sizeof(snapshot), &updated, runtime, c->token, doc);
       break;
     }
     if (waited < 0 && errno != EINTR)
@@ -513,7 +518,7 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
       continue;
     if (output >= 0 && (fds[1].revents & (POLLIN | POLLHUP))) {
       drain_worker_output(&output, pending, &used, sizeof(pending), snapshot,
-                          sizeof(snapshot), &updated, runtime, c->token);
+                          sizeof(snapshot), &updated, runtime, c->token, doc);
     }
     if (fds[0].revents & POLLIN) {
 #ifdef __linux__
@@ -591,6 +596,7 @@ done:
     unlink(address.sun_path);
   if (lock >= 0)
     close(lock);
+  free(doc);
   return result;
 }
 
