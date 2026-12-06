@@ -589,7 +589,7 @@ indent:
 .PHONY: install-tun check-tun-tool check-tun-real package-tun
 
 -include $(shell find src t examples -name "*.d" -print 2>/dev/null) \
-         $(QUICLY_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
+         $(QUICLY_OBJS:.o=.d) $(FLEXICAST_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
 
 # Compile the real policy code without hybrid references, even on modern hosts.
 t/00util/transport_tls_groups_legacy.o: src/common/transport_tls_groups.c t/00util/tls_groups_legacy.h .build-config

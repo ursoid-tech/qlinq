@@ -674,10 +674,9 @@ static void failover_single_publisher(qlinq_endpoint_t *endpoint,
     return;
   stream->active_sub_conn = NULL;
   for (qlinq_peer_state_t *peer = endpoint->peers; peer; peer = peer->next) {
-    if (peer->ready && conn_is_open(peer->connection)) {
-      (void)activate_stream_for_peer(endpoint, stream, peer->connection);
+    if (peer->ready && conn_is_open(peer->connection) &&
+        activate_stream_for_peer(endpoint, stream, peer->connection))
       return;
-    }
   }
 }
 
@@ -766,12 +765,12 @@ static void on_transport_event(void *user_data,
                                  source->disconnect.info.reason[0] != '\0'
                              ? source->disconnect.info.reason
                              : "unspecified";
-    (void)queue_event(endpoint->context, &event, NULL, 0, reason);
     for (qlinq_stream_t *stream = endpoint->streams; stream;
          stream = stream->next) {
       if (stream->ordered)
         remove_stream_reorder(stream, source->conn, true);
     }
+    (void)queue_event(endpoint->context, &event, NULL, 0, reason);
     remove_peer(endpoint, source->conn);
     for (qlinq_stream_t *stream = endpoint->streams; stream;
          stream = stream->next) {
@@ -816,10 +815,12 @@ static void on_transport_event(void *user_data,
       stream->objects_lost++;
       if (stream->ordered && source->loss_terminal) {
         qlinq_stream_reorder_t *entry =
-            find_stream_reorder(stream, source->conn);
-        if (entry)
-          (void)qlinq_reorder_object_lost(&entry->reorder, endpoint->transport,
-                                          entry->conn, &stream->track, source);
+            get_or_create_stream_reorder(stream, source->conn);
+        if (!entry ||
+            !qlinq_reorder_object_lost(&entry->reorder, endpoint->transport,
+                                       entry->conn, &stream->track, source))
+          reject_stream_record(endpoint, source->conn, &stream->track,
+                               "unable to deliver reordered record");
       }
     }
     (void)queue_event(endpoint->context, &event, NULL, 0, NULL);
@@ -830,9 +831,10 @@ static void on_transport_event(void *user_data,
         find_stream(endpoint, &source->track_id, QLINQ_STREAM_SUBSCRIBE);
     if (stream && stream->ordered) {
       qlinq_stream_reorder_t *entry = find_stream_reorder(stream, source->conn);
-      if (entry)
-        (void)qlinq_reorder_sync_baseline(&entry->reorder, entry->conn,
-                                          &stream->track);
+      if (entry && !qlinq_reorder_sync_baseline(&entry->reorder, entry->conn,
+                                                &stream->track))
+        reject_stream_record(endpoint, source->conn, &stream->track,
+                             "unable to deliver reordered record");
     }
     break;
   }

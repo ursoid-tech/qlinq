@@ -137,7 +137,6 @@ typedef struct {
   qlinq_stream_t *sub_stream;
   app_xfer_t *xfer;
   uint32_t xfer_peer_id;
-  uint32_t receive_peer_id;
   int64_t transfer_progress_at;
   int64_t transfer_notify_at;
   int64_t transfer_failure_at;
@@ -270,11 +269,6 @@ static bool on_record(void *user_data, const qlinq_event_t *event) {
     } else if (event->peer_id != app->xfer_peer_id) {
       return true;
     }
-  } else if (app_wants_receive(app->options)) {
-    if (app->receive_peer_id == 0)
-      app->receive_peer_id = event->peer_id;
-    else if (event->peer_id != app->receive_peer_id)
-      return true;
   }
 
   const uint8_t *data = event->record.data;
@@ -326,8 +320,6 @@ static void handle_app_events(app_t *app) {
           app->xfer_peer_id = event.peer_id;
           app_xfer_link(app->xfer, true);
         }
-      } else if (app_wants_receive(options) && app->receive_peer_id == 0) {
-        app->receive_peer_id = event.peer_id;
       }
       break;
     }
@@ -348,16 +340,15 @@ static void handle_app_events(app_t *app) {
         app->subscriptions = 0;
         app->xfer_peer_id = 0;
         app_xfer_link(app->xfer, false);
-      } else if (!app->xfer && event.peer_id == app->receive_peer_id) {
-        app->receive_peer_id = 0;
       }
       if (options->verbose)
         fprintf(stderr,
                 "qlinq-app: peer disconnected origin=%s class=%s code=%" PRIu64
                 " raw=%" PRId64 " reason=%s\n",
                 event.disconnect.remote ? "remote" : "local",
-                event.disconnect.application_error ? "application"
-                                                   : "transport",
+                event.disconnect.application_error
+                    ? "application"
+                    : (event.disconnect.quic_error ? "transport" : "internal"),
                 event.disconnect.error_code, event.disconnect.raw_error,
                 event.disconnect.reason && event.disconnect.reason[0]
                     ? event.disconnect.reason
@@ -379,12 +370,6 @@ static void handle_app_events(app_t *app) {
       break;
     }
     qlinq_event_release(&event);
-  }
-  if (!app->xfer && app->receive_peer_id != 0) {
-    qlinq_peer_info_t info;
-    if (!qlinq_endpoint_get_peer(app->endpoint, app->receive_peer_id, &info) ||
-        info.closing)
-      app->receive_peer_id = 0;
   }
 }
 

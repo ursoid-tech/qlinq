@@ -272,9 +272,9 @@ restart, live interface removal, and multipath behavior.
 `./examples/multipath_transit_demo` in an isolated Linux network namespace
 (set `QLINQ_SKIP_PRIVILEGED=1` to skip when unprivileged). The public-API
 transit benchmark (`examples/transit_benchmark.c`) and qualification runner
-(`examples/multipath_reliable_qualification`) exercise all four public delivery
-modes (`QLINQ_DELIVERY_DATAGRAM`, `QLINQ_DELIVERY_FIXEDRATE`,
-`QLINQ_DELIVERY_RATELESS`, and `QLINQ_DELIVERY_RELIABLE`) and record kernel
+(`examples/multipath_reliable_qualification`) exercise the three recovery-capable
+delivery modes (`QLINQ_DELIVERY_FIXEDRATE`, `QLINQ_DELIVERY_RATELESS`, and
+`QLINQ_DELIVERY_RELIABLE`) and record kernel
 queue occupancy, UDP send shares, goodput, delivery, and completion latency.
 Run the report-validator tests with `make check-transit-reports` (or
 `python3 examples/test_multipath_transit_demo.py`).

@@ -8,6 +8,7 @@
  * retaining low-latency multi-client capabilities.
  */
 
+/* Internal transport engine interface. External callers should use qlinq.h. */
 #ifndef TRANSPORT_H
 #define TRANSPORT_H
 

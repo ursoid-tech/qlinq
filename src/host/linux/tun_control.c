@@ -402,7 +402,8 @@ static void drain_worker_output(int *output, char *pending, size_t *used,
         const char *text = line + 13;
         size_t len = (size_t)(end - text);
         if (len < snapshot_size && tj_parse(doc, text) && doc->count > 0 &&
-            doc->nodes[0].type == TJ_OBJECT) {
+            doc->nodes[0].type == TJ_OBJECT &&
+            tj_string(doc, &doc->nodes[0], "state") != NULL) {
           *updated = tc_now_ms();
           memcpy(snapshot, text, len + 1);
         }

@@ -360,6 +360,7 @@ typedef struct {
   uint64_t error_code;
   int64_t raw_error;
   bool application_error;
+  bool quic_error;
   uint64_t offending_frame_type;
   bool remote;
   /* Connection state captured before teardown. was_ready means authenticated
