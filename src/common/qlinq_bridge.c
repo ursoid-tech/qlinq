@@ -310,8 +310,10 @@ static bool unpack_and_enqueue(qlinq_bridge_t *bridge, uint64_t group_id,
 }
 
 static bool bridge_emit_reordered(void *ctx, uint64_t group_id,
-                                  const uint8_t *data, size_t size,
-                                  bool keyframe, uint8_t priority) {
+                                  uint64_t object_id, const uint8_t *data,
+                                  size_t size, bool keyframe,
+                                  uint8_t priority) {
+  (void)object_id;
   return unpack_and_enqueue(ctx, group_id, data, size, keyframe, priority);
 }
 

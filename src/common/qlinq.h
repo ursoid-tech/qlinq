@@ -523,6 +523,7 @@ typedef struct {
   uint32_t peer_id;
   bool outgoing;
   bool ready;
+  bool closing;
   /* Setup observations; ready remains the authenticated application barrier. */
   bool quic_ready;
   bool protocol_ready;

@@ -41,6 +41,13 @@ typedef struct qlinq_peer_state {
   bool ready;
 } qlinq_peer_state_t;
 
+typedef struct qlinq_stream_reorder {
+  struct qlinq_stream_reorder *next;
+  qlinq_stream_t *stream;
+  transport_conn_t *conn;
+  qlinq_reorder_t reorder;
+} qlinq_stream_reorder_t;
+
 struct qlinq_stream {
   struct qlinq_stream *next;
   qlinq_endpoint_t *endpoint;
@@ -53,8 +60,8 @@ struct qlinq_stream {
   uint64_t objects_lost;
   bool writable_announced;
   bool ordered;
-  qlinq_reorder_t reorder;
-  transport_conn_t *reorder_conn;
+  bool ordered_checkpoint_recovery;
+  qlinq_stream_reorder_t *reorders;
 };
 
 struct qlinq_endpoint {
@@ -528,18 +535,77 @@ static bool deliver_grouped_payload(qlinq_endpoint_t *endpoint,
 }
 
 static bool on_stream_reordered(void *ctx, uint64_t group_id,
-                                const uint8_t *data, size_t size, bool keyframe,
-                                uint8_t priority) {
-  qlinq_stream_t *stream = ctx;
+                                uint64_t object_id, const uint8_t *data,
+                                size_t size, bool keyframe, uint8_t priority) {
+  qlinq_stream_reorder_t *entry = ctx;
+  qlinq_stream_t *stream = entry->stream;
   moq_object_t object = {.track_id = stream->track,
                          .group_id = group_id,
-                         .object_id = 0,
+                         .object_id = object_id,
                          .data = data,
                          .size = size,
                          .is_keyframe = keyframe,
                          .priority = priority};
-  return deliver_grouped_payload(stream->endpoint, stream->reorder_conn,
-                                 &stream->track, &object, data, size, NULL);
+  return deliver_grouped_payload(stream->endpoint, entry->conn, &stream->track,
+                                 &object, data, size, NULL);
+}
+
+static qlinq_stream_reorder_t *find_stream_reorder(qlinq_stream_t *stream,
+                                                   transport_conn_t *conn) {
+  for (qlinq_stream_reorder_t *entry = stream->reorders; entry;
+       entry = entry->next) {
+    if (entry->conn == conn)
+      return entry;
+  }
+  return NULL;
+}
+
+static qlinq_stream_reorder_t *
+get_or_create_stream_reorder(qlinq_stream_t *stream, transport_conn_t *conn) {
+  qlinq_stream_reorder_t *entry = find_stream_reorder(stream, conn);
+  if (entry)
+    return entry;
+  entry = calloc(1, sizeof(*entry));
+  if (!entry)
+    return NULL;
+  entry->stream = stream;
+  entry->conn = conn;
+  if (!qlinq_reorder_init(&entry->reorder, 4096U, 64U * 1024U * 1024U,
+                          stream->ordered_checkpoint_recovery,
+                          !stream->ordered_checkpoint_recovery, false,
+                          on_stream_reordered, entry, NULL)) {
+    free(entry);
+    return NULL;
+  }
+  entry->next = stream->reorders;
+  stream->reorders = entry;
+  return entry;
+}
+
+static void remove_stream_reorder(qlinq_stream_t *stream,
+                                  transport_conn_t *conn, bool flush) {
+  qlinq_stream_reorder_t **cursor = &stream->reorders;
+  while (*cursor) {
+    qlinq_stream_reorder_t *entry = *cursor;
+    if (entry->conn == conn) {
+      *cursor = entry->next;
+      if (flush)
+        (void)qlinq_reorder_flush(&entry->reorder);
+      qlinq_reorder_destroy(&entry->reorder);
+      free(entry);
+      return;
+    }
+    cursor = &entry->next;
+  }
+}
+
+static void destroy_stream_reorders(qlinq_stream_t *stream) {
+  while (stream->reorders) {
+    qlinq_stream_reorder_t *entry = stream->reorders;
+    stream->reorders = entry->next;
+    qlinq_reorder_destroy(&entry->reorder);
+    free(entry);
+  }
 }
 
 static void queue_received_object(qlinq_endpoint_t *endpoint,
@@ -561,20 +627,16 @@ static void queue_received_object(qlinq_endpoint_t *endpoint,
   qlinq_stream_t *stream =
       find_stream(endpoint, &source->track_id, QLINQ_STREAM_SUBSCRIBE);
   if (stream && stream->ordered) {
-    if (stream->reorder_conn && stream->reorder_conn != source->conn &&
-        (!stream->reorder_conn->quic ||
-         quicly_get_state(stream->reorder_conn->quic) >=
-             QUICLY_STATE_CLOSING)) {
-      (void)qlinq_reorder_flush(&stream->reorder);
-      stream->reorder_conn = NULL;
-    }
-    if (!stream->reorder_conn)
-      stream->reorder_conn = source->conn;
-    if (source->conn != stream->reorder_conn)
+    qlinq_stream_reorder_t *entry =
+        get_or_create_stream_reorder(stream, source->conn);
+    if (!entry) {
+      reject_received_record(endpoint, source,
+                             "unable to allocate ordered receive buffer");
       return;
+    }
     qlinq_reorder_result_t rc =
-        qlinq_reorder_receive(&stream->reorder, endpoint->transport,
-                              stream->reorder_conn, &stream->track, source);
+        qlinq_reorder_receive(&entry->reorder, endpoint->transport, entry->conn,
+                              &stream->track, source);
     if (rc != QLINQ_REORDER_OK)
       reject_received_record(endpoint, source,
                              rc == QLINQ_REORDER_LIMIT
@@ -686,10 +748,8 @@ static void on_transport_event(void *user_data,
     (void)queue_event(endpoint->context, &event, NULL, 0, reason);
     for (qlinq_stream_t *stream = endpoint->streams; stream;
          stream = stream->next) {
-      if (stream->ordered && stream->reorder_conn == source->conn) {
-        (void)qlinq_reorder_flush(&stream->reorder);
-        stream->reorder_conn = NULL;
-      }
+      if (stream->ordered)
+        remove_stream_reorder(stream, source->conn, true);
     }
     remove_peer(endpoint, source->conn);
     break;
@@ -726,11 +786,13 @@ static void on_transport_event(void *user_data,
     fill_event_stream(&event, &source->track_id, stream);
     if (stream) {
       stream->objects_lost++;
-      if (stream->ordered && source->loss_terminal &&
-          stream->reorder_conn == source->conn)
-        (void)qlinq_reorder_object_lost(&stream->reorder, endpoint->transport,
-                                        stream->reorder_conn, &stream->track,
-                                        source);
+      if (stream->ordered && source->loss_terminal) {
+        qlinq_stream_reorder_t *entry =
+            find_stream_reorder(stream, source->conn);
+        if (entry)
+          (void)qlinq_reorder_object_lost(&entry->reorder, endpoint->transport,
+                                          entry->conn, &stream->track, source);
+      }
     }
     (void)queue_event(endpoint->context, &event, NULL, 0, NULL);
     break;
@@ -738,9 +800,12 @@ static void on_transport_event(void *user_data,
   case TRANSPORT_EVENT_TRACK_END: {
     qlinq_stream_t *stream =
         find_stream(endpoint, &source->track_id, QLINQ_STREAM_SUBSCRIBE);
-    if (stream && stream->ordered && stream->reorder_conn == source->conn)
-      (void)qlinq_reorder_sync_baseline(&stream->reorder, stream->reorder_conn,
-                                        &stream->track);
+    if (stream && stream->ordered) {
+      qlinq_stream_reorder_t *entry = find_stream_reorder(stream, source->conn);
+      if (entry)
+        (void)qlinq_reorder_sync_baseline(&entry->reorder, entry->conn,
+                                          &stream->track);
+    }
     break;
   }
   }
@@ -944,13 +1009,13 @@ static void free_endpoint(qlinq_endpoint_t *endpoint) {
   while (endpoint->streams) {
     qlinq_stream_t *stream = endpoint->streams;
     endpoint->streams = stream->next;
-    qlinq_reorder_destroy(&stream->reorder);
+    destroy_stream_reorders(stream);
     free(stream);
   }
   while (endpoint->closed_streams) {
     qlinq_stream_t *stream = endpoint->closed_streams;
     endpoint->closed_streams = stream->next;
-    qlinq_reorder_destroy(&stream->reorder);
+    destroy_stream_reorders(stream);
     free(stream);
   }
   while (endpoint->peers) {
@@ -1015,6 +1080,9 @@ bool qlinq_endpoint_get_peer(qlinq_endpoint_t *endpoint, uint32_t id,
         .peer_id = id,
         .outgoing = !endpoint->listener,
         .ready = peer->ready,
+        .closing =
+            !peer->connection->quic ||
+            quicly_get_state(peer->connection->quic) >= QUICLY_STATE_CLOSING,
         .quic_ready = stats.quic_ready,
         .protocol_ready = stats.protocol_ready,
         .authenticated = stats.authenticated,
@@ -1143,6 +1211,7 @@ void qlinq_endpoint_close(qlinq_endpoint_t *endpoint) {
   while (endpoint->streams) {
     qlinq_stream_t *stream = endpoint->streams;
     endpoint->streams = stream->next;
+    destroy_stream_reorders(stream);
     stream->state = QLINQ_STREAM_CLOSED;
     stream->next = endpoint->closed_streams;
     endpoint->closed_streams = stream;
@@ -1240,15 +1309,8 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   if (direction == QLINQ_STREAM_SUBSCRIBE && config->ordered_delivery) {
     transport_track_profile_t prof = transport_track_profile(&track);
     if (prof.grouped_records) {
-      if (!qlinq_reorder_init(&stream->reorder, 4096U, 64U * 1024U * 1024U,
-                              prof.checkpoint_recovery,
-                              !prof.checkpoint_recovery, false,
-                              on_stream_reordered, stream, NULL)) {
-        free(stream);
-        set_status(endpoint->context, QLINQ_STATUS_NO_MEMORY);
-        return NULL;
-      }
       stream->ordered = true;
+      stream->ordered_checkpoint_recovery = prof.checkpoint_recovery;
     }
   }
   stream->next = endpoint->streams;
@@ -1300,6 +1362,7 @@ void qlinq_stream_close(qlinq_stream_t *stream) {
         stream->direction == QLINQ_STREAM_PUBLISH ? TRANSPORT_TRACK_SEND
                                                   : TRANSPORT_TRACK_RECEIVE);
   }
+  destroy_stream_reorders(stream);
   stream->state = QLINQ_STREAM_CLOSED;
   qlinq_stream_t **cursor = &stream->endpoint->streams;
   while (*cursor) {
@@ -1424,13 +1487,16 @@ static void service_endpoint(qlinq_endpoint_t *endpoint,
   int64_t now = transport_now_ms(endpoint->transport);
   for (qlinq_stream_t *stream = endpoint->streams; stream;
        stream = stream->next) {
-    if (!stream->ordered || !stream->reorder_conn)
+    if (!stream->ordered)
       continue;
-    (void)qlinq_reorder_sync_baseline(&stream->reorder, stream->reorder_conn,
-                                      &stream->track);
-    (void)qlinq_reorder_advance_fixedrate(&stream->reorder, endpoint->transport,
-                                          stream->reorder_conn, &stream->track,
-                                          now, false);
+    for (qlinq_stream_reorder_t *entry = stream->reorders; entry;
+         entry = entry->next) {
+      (void)qlinq_reorder_sync_baseline(&entry->reorder, entry->conn,
+                                        &stream->track);
+      (void)qlinq_reorder_advance_fixedrate(&entry->reorder,
+                                            endpoint->transport, entry->conn,
+                                            &stream->track, now, false);
+    }
   }
 }
 
@@ -1497,13 +1563,14 @@ static qlinq_status_t poll_endpoints(qlinq_context_t *context,
     int64_t deadline = transport_get_first_timeout(endpoint->transport);
     for (qlinq_stream_t *stream = endpoint->streams; stream;
          stream = stream->next) {
-      if (!stream->ordered || !stream->reorder_conn)
+      if (!stream->ordered)
         continue;
-      int64_t rdead =
-          qlinq_reorder_deadline_ms(&stream->reorder, endpoint->transport,
-                                    stream->reorder_conn, &stream->track);
-      if (rdead >= 0 && (deadline < 0 || rdead < deadline))
-        deadline = rdead;
+      for (qlinq_stream_reorder_t *r = stream->reorders; r; r = r->next) {
+        int64_t rdead = qlinq_reorder_deadline_ms(
+            &r->reorder, endpoint->transport, r->conn, &stream->track);
+        if (rdead >= 0 && (deadline < 0 || rdead < deadline))
+          deadline = rdead;
+      }
     }
     entry->deadline = deadline;
     if (deadline >= 0) {

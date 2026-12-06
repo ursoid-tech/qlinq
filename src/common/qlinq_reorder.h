@@ -18,8 +18,9 @@ typedef struct qlinq_reorder_slot {
 } qlinq_reorder_slot_t;
 
 typedef bool (*qlinq_reorder_emit_fn)(void *ctx, uint64_t group_id,
-                                      const uint8_t *data, size_t size,
-                                      bool keyframe, uint8_t priority);
+                                      uint64_t object_id, const uint8_t *data,
+                                      size_t size, bool keyframe,
+                                      uint8_t priority);
 
 typedef enum {
   QLINQ_REORDER_OK = 0,
