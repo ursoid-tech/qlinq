@@ -544,7 +544,7 @@ clean:
 	rm -f examples/transit_benchmark examples/transit_udp_calibration
 	find src deps t examples -name "*.o" -delete
 	find src t examples -name "*.d" -delete
-	rm -f $(QUICLY_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
+	rm -f $(QUICLY_OBJS:.o=.d) deps/quicly/lib/flexicast.d deps/quicly/lib/flexicast_cc_multicast.d $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
 
 # Check certificate lifetime on every invocation, including existing fixtures.
 # Grouped targets keep each certificate/key pair together under parallel make.

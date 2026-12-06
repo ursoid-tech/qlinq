@@ -39,9 +39,10 @@ This produces the following tools and an embeddable transport library:
   up/down, status, diagnostics, optional TX GSO / RX GRO offloads, and
   Prometheus text metrics. No Python runtime or companion engine is required.
   Existing `--peer ...` and `--listen ...` invocations remain supported.
-- `libqlinq.a`: The in-process `transport.h` API used by `qlinq-app`, plus the
+- `libqlinq.a` (and unicast-only `libqlinq_unicast.a`): The
   [native application API](docs/application-api.md) in `qlinq.h` for named
-  streams, owned events and endpoint management.
+  streams, owned events, and endpoint management (used by `qlinq-app` and
+  `qlinq-tun`). `transport.h` is now internal to the engine.
 
 For example, send one 512-byte rateless-protected record:
 

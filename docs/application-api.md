@@ -1,9 +1,11 @@
 # Native application API
 
-Include `qlinq.h` from `src/common` and link `libqlinq.a` with the same system
-libraries as `qlinq-app`. The header exposes no Quicly or internal transport
-types and is usable from C and C++. The existing `transport.h` API remains
-available, and the two APIs exchange the same wire records.
+Include `qlinq.h` from `src/common` and link `libqlinq.a` (or unicast-only
+`libqlinq_unicast.a`) with the same system libraries as `qlinq-app`. The header
+exposes no Quicly or internal transport types and is usable from C and C++.
+`qlinq.h` is the public library API; `transport.h` is now internal to the
+engine (callers migrating from `transport.h` should use `qlinq_context_create`,
+`qlinq_listen`/`qlinq_connect`, and `qlinq_endpoint_config_t`).
 
 ## Contexts, endpoints and streams
 

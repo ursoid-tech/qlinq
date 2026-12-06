@@ -1,18 +1,19 @@
 # Transport architecture
 
-The low-level public transport API remains in `transport.h`. The application
-wrapper in `qlinq.h` adds owned events and named streams; see
-[Native application API](application-api.md). The Quicly implementation is
-split into internal modules for connection lifecycle, publication, receive
-recovery, path scheduling, and bounded storage.
+The public library API is in `qlinq.h`, which provides owned events, named
+streams, and endpoint management; see [Native application API](application-api.md).
+`transport.h` is an internal engine interface used by `qlinq.c`,
+`qlinq_bridge.c`, and engine unit tests (with endpoint configuration nested
+under `transport_config_t.ep`). The Quicly implementation is split into
+internal modules for connection lifecycle, publication, receive recovery, path
+scheduling, and bounded storage.
 
 | Module | Responsibility |
 | --- | --- |
 | `qlinq.c` | Application contexts, endpoints, named streams and owned event queues |
 | `transport_quicly.c` | Protocol engine, logical local paths, connection lifecycle, and control/query API |
 | `transport_poll_host.c` | Default socket host, UDP receive/GRO, interface watching and readiness integration |
-| `transport_drive.c` | Explicit host input, time and engine turn boundary |
-| `transport_time.c` | Standalone platform clock helpers for compatibility APIs |
+| `transport_drive.c` | Explicit host input, platform clock, and engine turn boundary |
 | `transport_internal.h` | Private shared transport and connection state |
 | `transport_fp.h` | Internal Q46.17 fixed-point arithmetic helpers |
 | `cli_parse.c` | Shared bounded numeric and endpoint parsing for CLI tools |
@@ -78,7 +79,7 @@ connections, sockets, and caches.
 
 ## Timing and connection control
 
-`transport_config_t.fec_assembler_timeout_ms` sets the inactivity timeout for
+`qlinq_endpoint_config_t.fec_assembler_timeout_ms` sets the inactivity timeout for
 partial FEC objects; zero preserves the 2000 ms default. Expiration releases
 assembler memory and reports `TRANSPORT_EVENT_OBJECT_LOST`, including while
 outbound NACKs are rate limited. Poll deadlines include assembler expiration
