@@ -148,16 +148,17 @@ ifeq ($(WITH_FLEXICAST),1)
 FLEXICAST_OBJS = src/common/transport_flexicast.o \
                  src/common/transport_flexicast_dispatch.o \
                  src/common/transport_flexicast_host.o \
+                 src/common/transport_group_cc.o \
                  deps/quicly/lib/flexicast.o \
                  deps/quicly/lib/flexicast_cc_multicast.o
 FC_STUB_OBJS = src/common/qlinq_fc_stub.o
-FLEXICAST_CHECK_BINARIES = t/00util/test_flexicast_transport
+FLEXICAST_CHECK_BINARIES = t/00util/test_group_cc t/00util/test_flexicast_transport
 CHECK_TESTS = $(wildcard t/*.t)
 else
 FLEXICAST_OBJS =
 FC_STUB_OBJS =
 FLEXICAST_CHECK_BINARIES =
-CHECK_TESTS = $(filter-out t/21flexicast.t,$(wildcard t/*.t))
+CHECK_TESTS = $(filter-out t/21flexicast.t t/67group_cc.t,$(wildcard t/*.t))
 endif
 
 ENGINE_OBJS = $(ENGINE_CORE_OBJS) $(FC_STUB_OBJS)
@@ -600,6 +601,9 @@ t/00util/test_tls_groups: t/00util/test_tls_groups.o t/00util/transport_tls_grou
 t/00util/test_tls_barrier: t/00util/test_tls_barrier.o $(COMMON_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=ptls_handshake_is_complete,--wrap=ptls_get_negotiated_group,--wrap=ptls_is_psk_handshake,--wrap=transport_stream_write_frame,--wrap=quicly_receive
 .PHONY: check-tun-offloads
+
+t/00util/test_group_cc: t/00util/test_group_cc.o t/00util/test_group_cc_fifo.o src/common/transport_group_cc.o
+	$(CC) -o $@ $^ $(LDFLAGS)
 
 t/00util/test_flexicast_transport: t/00util/test_flexicast_transport.o libqlinq.a
 	$(CC) -o $@ $< libqlinq.a $(LDFLAGS)

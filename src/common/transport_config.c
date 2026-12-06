@@ -33,6 +33,8 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
       (unsigned)ep->pacing > QLINQ_PACING_ENABLED ||
       (ep->congestion_control == QLINQ_CC_BBR &&
        ep->pacing == QLINQ_PACING_DISABLED) ||
+      (ep->group_delivery.congestion_control != QLINQ_GROUP_CC_CONSERVATIVE &&
+       ep->group_delivery.congestion_control != QLINQ_GROUP_CC_MCBBR) ||
       (ep->repair_mode != QLINQ_REPAIR_AUTO &&
        ep->repair_mode != QLINQ_REPAIR_INDEXED &&
        ep->repair_mode != QLINQ_REPAIR_RATELESS))

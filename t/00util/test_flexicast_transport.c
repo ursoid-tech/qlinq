@@ -1,5 +1,6 @@
 #include "portable_sockets.h"
 #include "transport_fixture.h"
+#include "transport_group_cc.h"
 
 #ifdef __linux__
 #include <ifaddrs.h>
@@ -675,6 +676,152 @@ static ssize_t fail_ipv6_multicast_send(
                                  max_gso_segments, datagrams, count);
 }
 
+static bool check_closing_recipient(transport_t *server,
+                                    transport_flexicast_flow_t *flow,
+                                    moq_object_t object) {
+  if (flow->data_queue.count || flow->listening_count != 2 ||
+      server->socket_count != 1 || server->sockets[0].egress.count != 0)
+    return false;
+  size_t cost = quicly_flexicast_datagram_size(
+      flow->crypto, QLINQ_WIRE_FEC_HEADER_SIZE + object.size);
+  flow->pacing_tokens = cost;
+  flow->pacing_last_refill_ms = INT64_MAX;
+  server->flexicast.pacing_tokens = server->flexicast.pacing_burst;
+  uint64_t native_before = server->stats.ep.group_native_packets_sent;
+  /* busy egress retains first ciphertext and queues second record as
+   * plaintext; closing connection stays in LISTEN member table */
+  server->sockets[0].egress.count = 1;
+  bool ok = false;
+  object.object_id += 2000;
+  if (!transport_publish(server, &object))
+    goto Exit;
+  object.object_id++;
+  if (!transport_publish(server, &object) || flow->data_queue.count != 2)
+    goto Exit;
+  transport_flexicast_queued_payload_t *head =
+      &flow->data_queue.entries[flow->data_queue.head];
+  size_t pending = 0;
+  if (!head->packet_ready ||
+      quicly_flexicast_get_pending_members(flow->crypto, head->packet_number,
+                                           &pending) ||
+      pending != 2 ||
+      quicly_close(flow->members[0].conn->quic, 0, "closing recipient test"))
+    goto Exit;
+  for (size_t i = 0; i < 2; ++i) {
+    head = &flow->data_queue.entries[flow->data_queue.head];
+    flow->pacing_tokens = cost;
+    flow->dispatch_retry_at_ms = 0;
+    server->sockets[0].egress.count = 1;
+    tf_drain_paced_payloads(server, flow);
+    if (!head->packet_ready || !head->replicated ||
+        !(head->cc_sample_flags & QUICLY_FLEXICAST_SAMPLE_MIXED) ||
+        quicly_flexicast_get_pending_members(flow->crypto, head->packet_number,
+                                             &pending) ||
+        pending != 1)
+      goto Exit;
+    flow->dispatch_retry_at_ms = 0;
+    server->sockets[0].egress.count = 0;
+    tf_drain_paced_payloads(server, flow);
+    if (flow->data_queue.count != 1 - i || flow->pacing_tokens != 0)
+      goto Exit;
+  }
+  ok = server->stats.ep.group_native_packets_sent == native_before;
+Exit:
+  server->sockets[0].egress.count = 0;
+  return ok;
+}
+
+static bool check_joiner_native_multicast(transport_t *server,
+                                          transport_flexicast_flow_t *flow,
+                                          moq_object_t object) {
+  if (!flow->native_multicast || flow->data_queue.count != 0 ||
+      flow->listening_count != 2 || flow->member_count < 2)
+    return false;
+  size_t cost = quicly_flexicast_datagram_size(
+      flow->crypto, QLINQ_WIRE_FEC_HEADER_SIZE + object.size);
+  flow->pacing_tokens = cost * 4;
+  flow->pacing_last_refill_ms = INT64_MAX;
+  server->flexicast.pacing_tokens = server->flexicast.pacing_burst;
+
+  /* pre-rekey joiner has no current key; keep native multicast active */
+  flow->members[1].listening = false;
+  flow->members[1].joined = true;
+  flow->members[1].ready_deadline_ms = 0;
+  flow->listening_count = 1;
+  uint64_t native_before = server->stats.ep.group_native_packets_sent;
+  object.object_id += 2100;
+  bool ok = transport_publish(server, &object) &&
+            server->stats.ep.group_native_packets_sent == native_before + 1;
+
+  /* post-rekey joiner may hold current key before LISTEN; replicate instead */
+  if (ok) {
+    flow->members[1].ready_deadline_ms = transport_now_ms(server) + 1000;
+    object.object_id++;
+    ok = transport_publish(server, &object) &&
+         server->stats.ep.group_native_packets_sent == native_before + 1;
+  }
+
+  flow->members[1].ready_deadline_ms = 0;
+  flow->members[1].listening = true;
+  flow->listening_count = 2;
+  return ok;
+}
+
+static bool check_shared_credit(transport_t *server, transport_t *a,
+                                transport_t *b,
+                                transport_flexicast_flow_t *flow,
+                                moq_object_t object) {
+  moq_object_t sibling = object;
+  strcpy(sibling.track_id.name, "other-paced-track");
+  if (!transport_subscribe(a, sibling.track_id))
+    return false;
+  transport_stats_t stats = {0};
+  for (size_t i = 0; i < 300; i++) {
+    drive(server, a, b);
+    (void)transport_get_stats(server, &stats);
+    if (stats.ep.active_group_flows == 2 && stats.ep.active_group_members == 3)
+      break;
+    usleep(5000);
+  }
+  if (stats.ep.active_group_flows != 2 || stats.ep.active_group_members != 3)
+    return false;
+
+  object.object_id += 1000;
+  for (int starved = 0; starved <= 1; starved++) {
+    /* establish an idle interval with enough private and shared credit */
+    flow->pacing_tokens = flow->pacing_burst_bytes;
+    server->flexicast.pacing_tokens = server->flexicast.pacing_burst;
+    if (!transport_publish(server, &object) || flow->data_queue.count != 0)
+      return false;
+    ++object.object_id;
+    usleep(5000);
+    if (starved) {
+      /* enough for sibling's small record, too little for a full packet */
+      server->flexicast.pacing_tokens =
+          server->limits.max_udp_payload_bytes / 2;
+      server->flexicast.pacing_last_refill_ms = INT64_MAX;
+    }
+    if (!transport_publish(server, &sibling))
+      return false;
+    ++sibling.object_id;
+
+    /* keep next record queued so we can inspect packet's sample flag */
+    flow->dispatch_retry_at_ms = INT64_MAX;
+    if (!transport_publish(server, &object) || flow->data_queue.count != 1)
+      return false;
+    const transport_flexicast_queued_payload_t *queued =
+        &flow->data_queue.entries[flow->data_queue.head];
+    bool app_limited =
+        (queued->cc_sample_flags & QUICLY_FLEXICAST_SAMPLE_APP_LIMITED) != 0;
+    if (app_limited == (starved != 0))
+      return false;
+    flow->dispatch_retry_at_ms = 0;
+    transport_flexicast_tick(server);
+    ++object.object_id;
+  }
+  return true;
+}
+
 int main(int argc, char **argv) {
   const char *mode = argc == 2 ? argv[1] : NULL;
   if (argc == 2 && strcmp(mode, "--membership") == 0)
@@ -685,13 +832,16 @@ int main(int argc, char **argv) {
     return run_unsubscribe_lifecycle(false);
   if (argc == 2 && strcmp(mode, "--unsubscribe6") == 0)
     return run_unsubscribe_lifecycle(true);
+  bool mcbbr_native = argc == 2 && strcmp(mode, "--mcbbr") == 0;
+  bool mcbbr_replicated = argc == 2 && strcmp(mode, "--mcbbr-replicated") == 0;
+  bool mcbbr = mcbbr_native || mcbbr_replicated;
   bool native6 = argc == 2 && strcmp(mode, "--native6") == 0;
   bool native6_fallback = argc == 2 && strcmp(mode, "--native6-fallback") == 0;
   bool mixed_retry = argc == 2 && strcmp(mode, "--mixed-retry") == 0;
   bool native_multicast =
       argc == 2 &&
-      (strcmp(mode, "--native") == 0 || native6 || native6_fallback ||
-       strcmp(mode, "--join-fallback") == 0 ||
+      (mcbbr_native || strcmp(mode, "--native") == 0 || native6 ||
+       native6_fallback || strcmp(mode, "--join-fallback") == 0 ||
        strcmp(mode, "--ack-fallback") == 0 || strcmp(mode, "--pacing") == 0);
   bool join_fallback = argc == 2 && strcmp(mode, "--join-fallback") == 0;
   bool ack_fallback = argc == 2 && strcmp(mode, "--ack-fallback") == 0;
@@ -699,15 +849,15 @@ int main(int argc, char **argv) {
   bool control_flood = argc == 2 && strcmp(mode, "--control-flood") == 0;
   bool base = argc == 1 || (argc == 2 && strcmp(mode, "--base") == 0);
   bool ipv6 = native6 || native6_fallback;
-  if (argc > 2 ||
-      (!base && !native_multicast && !control_flood && !mixed_retry)) {
-    fprintf(
-        stderr,
-        "usage: %s "
-        "[--base|--native|--native6|--native6-fallback|--join-fallback|"
-        "--ack-fallback|--pacing|--control-flood|--membership|--membership6|"
-        "--unsubscribe|--unsubscribe6|--mixed-retry]\n",
-        argv[0]);
+  if (argc > 2 || (!base && !mcbbr && !native_multicast && !control_flood &&
+                   !mixed_retry)) {
+    fprintf(stderr,
+            "usage: %s "
+            "[--base|--mcbbr|--mcbbr-replicated|--native|--native6|"
+            "--native6-fallback|--join-fallback|--ack-fallback|--pacing|"
+            "--control-flood|--membership|--membership6|--unsubscribe|"
+            "--unsubscribe6|--mixed-retry]\n",
+            argv[0]);
     return 1;
   }
   const char *ipv6_address = "::1";
@@ -732,6 +882,13 @@ int main(int argc, char **argv) {
   transport_config_t server_config = transport_test_multipath_config(
       true, 10001, host, NULL, NULL, NULL, on_server, &server_state);
   server_config.ep.group_delivery.enabled = true;
+  if (mcbbr) {
+    server_config.ep.group_delivery.congestion_control = QLINQ_GROUP_CC_MCBBR;
+    server_config.ep.limits.max_connections =
+        QUICLY_FLEXICAST_CC_DEFAULT_MAX_MEMBERS + 1;
+  }
+  if (mcbbr_replicated)
+    server_config.ep.group_delivery.aggregate_rate_bytes_per_second = 32000;
   transport_config_t client_a_config = transport_test_multipath_config(
       false, 10001, host, NULL, host, NULL, on_client, &client_a_state);
   client_a_config.ep.group_delivery.enabled = true;
@@ -817,7 +974,8 @@ int main(int argc, char **argv) {
 
   moq_track_id_t track = {
       .type = mixed_retry ? MOQ_TRACK_DATA : MOQ_TRACK_VIDEO,
-      .flags = ((ack_fallback || pacing) ? 0 : MOQ_TRACK_FLAG_FEC_ENABLED)};
+      .flags =
+          ((ack_fallback || pacing || mcbbr) ? 0 : MOQ_TRACK_FLAG_FEC_ENABLED)};
   strcpy(track.name, mixed_retry ? "mixed-retry" : "shared-video");
   if (!transport_subscribe(client_a, track) ||
       !transport_subscribe(client_b, track)) {
@@ -857,15 +1015,32 @@ int main(int argc, char **argv) {
                          .size = sizeof(payload),
                          .is_keyframe = true,
                          .priority = 2};
-  if (!transport_publish(server, &object)) {
-    fprintf(stderr, "shared publication failed\n");
-    goto Fail;
-  }
-  retries = 300;
-  while (retries-- > 0 &&
-         (!client_a_state.received || !client_b_state.received)) {
-    drive(server, client_a, client_b);
-    usleep(5000);
+  /* Three distinct ACK rounds open and then publish a delivery-rate sample. */
+  size_t publications = mcbbr ? 3 : 1;
+  for (size_t n = 1; n <= publications; n++, object.object_id++) {
+    if (!transport_publish(server, &object)) {
+      fprintf(stderr, "shared publication failed\n");
+      goto Fail;
+    }
+    retries = 300;
+    while (retries-- > 0) {
+      drive(server, client_a, client_b);
+      usleep(5000);
+      if (mcbbr)
+        (void)transport_get_stats(server, &source_stats);
+      if (client_a_state.objects_received >= n &&
+          client_b_state.objects_received >= n &&
+          (!mcbbr || source_stats.flexicast_acks_received >= 2 * n))
+        break;
+    }
+    if (retries < 0) {
+      fprintf(
+          stderr,
+          "shared publication %zu timed out (a=%zu, b=%zu, acks=%" PRIu64 ")\n",
+          n, client_a_state.objects_received, client_b_state.objects_received,
+          source_stats.flexicast_acks_received);
+      goto Fail;
+    }
   }
   for (int i = 0; i < 10; i++)
     drive(server, client_a, client_b);
@@ -909,29 +1084,53 @@ int main(int argc, char **argv) {
     goto Fail;
   }
 
-  if (base) {
-    transport_flexicast_flow_t *flow = NULL;
-    for (size_t i = 0; i < server->flexicast.capacity; i++) {
-      if (server->flexicast.flows[i].active &&
-          server->flexicast.flows[i].source &&
-          transport_track_id_equal(&server->flexicast.flows[i].track_id,
-                                   &track)) {
-        flow = &server->flexicast.flows[i];
-        break;
+  transport_flexicast_flow_t *flow = NULL;
+  for (size_t i = 0; i < server->flexicast.capacity; i++) {
+    transport_flexicast_flow_t *candidate = &server->flexicast.flows[i];
+    if (candidate->active && candidate->source &&
+        transport_track_id_equal(&candidate->track_id, &track)) {
+      flow = candidate;
+      break;
+    }
+  }
+  if (!flow || !flow->cc || transport_group_cc_mcbbr_is(flow->cc) != mcbbr) {
+    fprintf(stderr, "shared flow did not select the configured controller\n");
+    goto Fail;
+  }
+  if (mcbbr) {
+    if (flow->member_count != 2) {
+      fprintf(stderr, "MCBBR flow lost a subscriber\n");
+      goto Fail;
+    }
+    for (size_t i = 0; i < flow->member_count; i++) {
+      transport_group_cc_trace_state_t state = {0};
+      uint64_t id = flow->members[i].conn->id;
+      if (!transport_group_cc_mcbbr_get_trace_state(flow->cc, id, &state) ||
+          !state.member_present || !state.last_rtt_sample_epoch ||
+          !state.last_delivery_sample_epoch) {
+        fprintf(
+            stderr,
+            "MCBBR member %" PRIu64 " missing feedback samples (rtt=%" PRIu64
+            ", delivery=%" PRIu64 ")\n",
+            id, state.last_rtt_sample_epoch, state.last_delivery_sample_epoch);
+        goto Fail;
       }
     }
-    if (!flow || flow->listening_count != 2) {
+  }
+
+  if (base || mcbbr_replicated) {
+    if (flow->listening_count != 2) {
       fprintf(stderr, "replicated flow missing two active listeners\n");
       goto Fail;
     }
-    /* verify 1x logical pacing deduction across 2-member replicated unicast */
-    flow->pacing_tokens = flow->pacing_burst_bytes;
-    flow->pacing_last_refill_ms = transport_now_ms(server);
-    uint64_t tokens_before = flow->pacing_tokens;
     static const uint8_t holdoff_payload[] = "nonblocking holdoff check";
     size_t wire_len = QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(holdoff_payload);
     size_t expected_cost =
         quicly_flexicast_datagram_size(flow->crypto, wire_len);
+    /* Give the pacer one datagram and control the refill for the second copy.
+     */
+    flow->pacing_tokens = expected_cost;
+    flow->pacing_last_refill_ms = INT64_MAX;
     /* verify rekey holdoff does not stall active listening subscribers */
     flow->rekey_pending = true;
     flow->rekey_ready_at_ms = transport_now_ms(server) + 60000;
@@ -939,24 +1138,145 @@ int main(int argc, char **argv) {
     client_b_state.received = false;
     moq_object_t holdoff_obj = {.track_id = track,
                                 .group_id = 7,
-                                .object_id = 12,
+                                .object_id = object.object_id,
                                 .data = holdoff_payload,
                                 .size = sizeof(holdoff_payload),
                                 .is_keyframe = false,
                                 .priority = 1};
+    size_t previous_a = client_a_state.objects_received;
+    size_t previous_b = client_b_state.objects_received;
+    if (mcbbr_replicated && (flow->feedback_outstanding_count != 0 ||
+                             flow->cc->output.next_timeout != INT64_MAX)) {
+      fprintf(stderr, "idle MCBBR source still has a feedback deadline\n");
+      goto Fail;
+    }
+    if (mcbbr_replicated) {
+      /* A finite controller deadline (e.g. drain expiry) must be polled
+       * and serviced independently of the transport's ACK debt. */
+      int64_t deadline = transport_now_ms(server);
+      flow->cc->output.next_timeout = deadline;
+      if (transport_flexicast_get_first_timeout(server) != deadline) {
+        fprintf(stderr, "idle controller deadline was absent from polling\n");
+        goto Fail;
+      }
+      transport_flexicast_tick(server);
+      if (flow->cc->output.next_timeout != INT64_MAX) {
+        fprintf(stderr, "idle controller deadline was not serviced\n");
+        goto Fail;
+      }
+    }
+    int64_t first_send = transport_now_ms(server);
     if (!transport_publish(server, &holdoff_obj)) {
       fprintf(stderr, "holdoff publication failed\n");
       goto Fail;
     }
-    uint64_t spent = tokens_before >= flow->pacing_tokens
-                         ? tokens_before - flow->pacing_tokens
-                         : UINT64_MAX;
-    if (expected_cost == 0 || spent != expected_cost) {
+    if (expected_cost == 0 || flow->pacing_tokens != 0 ||
+        flow->data_queue.count != (mcbbr_replicated ? 1U : 0U)) {
       fprintf(stderr,
-              "replicated pacing charged %" PRIu64 " bytes instead of %zu\n",
-              spent, expected_cost);
+              "replicated pacing used the wrong first debit "
+              "(credit=%" PRIu64 ", queued=%zu)\n",
+              flow->pacing_tokens, flow->data_queue.count);
       goto Fail;
     }
+    if (mcbbr_replicated) {
+      if (flow->feedback_outstanding_count != 1 ||
+          flow->cc->output.next_timeout == INT64_MAX ||
+          flow->cc->output.next_timeout <
+              first_send + (int64_t)flow->cc_config.feedback_timeout_msec) {
+        fprintf(
+            stderr,
+            "first physical replica did not start a fresh feedback window\n");
+        goto Fail;
+      }
+      /* Accept another publication before rekey. Its first replica has not
+       * been sent; both publications retain their original recipients. */
+      static const uint8_t followup_payload[] = "queued before rotation";
+      holdoff_obj.object_id++;
+      holdoff_obj.data = followup_payload;
+      holdoff_obj.size = sizeof(followup_payload);
+      if (!transport_publish(server, &holdoff_obj) ||
+          flow->data_queue.count != 2)
+        goto Fail;
+      retries = 100;
+      while (retries-- > 0 && !client_a_state.received &&
+             !client_b_state.received) {
+        drive(server, client_a, client_b);
+        usleep(2000);
+      }
+      if (client_a_state.received == client_b_state.received ||
+          !tf_rotate_source_flow(server, flow))
+        goto Fail;
+      transport_t *first = client_a_state.received ? client_a : client_b;
+      size_t followup_cost = quicly_flexicast_datagram_size(
+          flow->crypto, QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(followup_payload));
+      flow->pacing_tokens = expected_cost + 2 * followup_cost;
+      retries = 100;
+      while (retries-- > 0 && !flow->listening_count) {
+        drive(server, first, NULL);
+        usleep(2000);
+      }
+      if (flow->listening_count != 1 || flow->data_queue.count != 2) {
+        fprintf(stderr,
+                "rekey discarded a publication owed to a slow rejoiner\n");
+        goto Fail;
+      }
+      transport_flexicast_member_t *slow =
+          flow->members[0].listening ? &flow->members[1] : &flow->members[0];
+      int64_t ready_deadline = slow->ready_deadline_ms;
+      if (ready_deadline == 0 || !tf_rotate_source_flow(server, flow) ||
+          slow->ready_deadline_ms != ready_deadline) {
+        fprintf(stderr,
+                "a second rotation extended the slow rejoin deadline\n");
+        goto Fail;
+      }
+      retries = 100;
+      while (retries-- > 0 && flow->listening_count == 0) {
+        drive(server, first, NULL);
+        usleep(2000);
+      }
+      if (flow->listening_count != 1 ||
+          !flow->data_queue.entries[flow->data_queue.head].waiting_for_members)
+        goto Fail;
+      /* model another flow consuming shared bucket while delayed LISTEN is
+       * in flight; its arrival must expose our refill deadline */
+      server->flexicast.pacing_tokens = 0;
+      server->flexicast.pacing_last_refill_ms = INT64_MAX;
+      retries = 100;
+      while (retries-- > 0 && flow->listening_count < 2) {
+        drive(server, client_a, client_b);
+        usleep(2000);
+      }
+      int64_t refill = transport_flexicast_get_first_timeout(server);
+      if (flow->listening_count != 2 || flow->data_queue.count != 2 ||
+          refill > transport_now_ms(server) + 100) {
+        fprintf(stderr,
+                "last LISTEN did not expose the shared pacing refill\n");
+        goto Fail;
+      }
+      server->flexicast.pacing_last_refill_ms = transport_now_ms(server);
+      retries = 300;
+      while (retries-- > 0 &&
+             (client_a_state.objects_received < previous_a + 2 ||
+              client_b_state.objects_received < previous_b + 2)) {
+        drive(server, client_a, client_b);
+        usleep(2000);
+      }
+      if (flow->data_queue.count || flow->pacing_tokens ||
+          client_a_state.objects_received != previous_a + 2 ||
+          client_b_state.objects_received != previous_b + 2 ||
+          client_a_state.payload_size != sizeof(followup_payload) ||
+          client_b_state.payload_size != sizeof(followup_payload) ||
+          memcmp(client_a_state.payload, followup_payload,
+                 sizeof(followup_payload)) ||
+          memcmp(client_b_state.payload, followup_payload,
+                 sizeof(followup_payload))) {
+        fprintf(
+            stderr,
+            "rekey failed to complete the original replica set exactly once\n");
+        goto Fail;
+      }
+    }
+    flow->pacing_last_refill_ms = transport_now_ms(server);
     retries = 100;
     while (retries-- > 0 &&
            (!client_a_state.received || !client_b_state.received)) {
@@ -1116,18 +1436,26 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (mcbbr_replicated &&
+      !check_shared_credit(server, client_a, client_b, flow, object)) {
+    fprintf(stderr, "sibling traffic misclassified unused pacing credit\n");
+    goto Fail;
+  }
+  if (native_multicast && !join_fallback && !native6_fallback &&
+      !ack_fallback && !check_joiner_native_multicast(server, flow, object)) {
+    fprintf(stderr,
+            "pre-rekey joiner suppressed native multicast or post-rekey "
+            "joiner bypassed replication\n");
+    goto Fail;
+  }
+  if (mcbbr && !check_closing_recipient(server, flow, object)) {
+    fprintf(stderr,
+            "closing subscriber retained a pending delivery or sample\n");
+    goto Fail;
+  }
   if (control_flood) {
-    transport_flexicast_flow_t *flow = NULL;
-    for (size_t i = 0; i < server->flexicast.capacity; i++) {
-      transport_flexicast_flow_t *candidate = &server->flexicast.flows[i];
-      if (candidate->active && candidate->source &&
-          transport_track_id_equal(&candidate->track_id, &track) &&
-          transport_flexicast_listening_members(candidate) != 0) {
-        flow = candidate;
-        break;
-      }
-    }
-    if (!flow || flow->member_count < 2) {
+    if (flow->member_count < 2 ||
+        !transport_flexicast_listening_members(flow)) {
       fprintf(stderr, "control-throttle flow was not established\n");
       goto Fail;
     }
@@ -1165,6 +1493,8 @@ int main(int argc, char **argv) {
 
   printf(native6            ? "===FLEXICAST IPV6 MULTICAST OK===\n"
          : native6_fallback ? "===FLEXICAST IPV6 SEND FALLBACK OK===\n"
+         : mcbbr_replicated ? "===FLEXICAST REPLICATED MCBBR OK===\n"
+         : mcbbr_native     ? "===FLEXICAST MCBBR OK===\n"
          : pacing           ? "===FLEXICAST PACING OK===\n"
          : control_flood    ? "===FLEXICAST CONTROL THROTTLE OK===\n"
          : ack_fallback     ? "===FLEXICAST ACK FALLBACK OK===\n"
