@@ -38,18 +38,18 @@ transport_test_track(moq_track_type_t type, uint8_t flags, const char *name) {
 static inline transport_config_t
 transport_test_loopback_config(bool listen, uint16_t port,
                                transport_callback_t cb, void *user_data) {
-  transport_config_t cfg = {.bind_hosts = {"127.0.0.1"},
-                            .num_bind_hosts = 1,
-                            .port = port,
-                            .allow_insecure_peer = true,
+  transport_config_t cfg = {.ep = {.bind_addresses = {"127.0.0.1"},
+                                   .bind_address_count = 1,
+                                   .port = port,
+                                   .security = {.allow_insecure_peer = true}},
                             .callback = cb,
                             .user_data = user_data};
   if (listen) {
-    cfg.cert_file = TRANSPORT_TEST_CERT;
-    cfg.key_file = TRANSPORT_TEST_KEY;
+    cfg.ep.security.certificate_file = TRANSPORT_TEST_CERT;
+    cfg.ep.security.private_key_file = TRANSPORT_TEST_KEY;
   } else {
-    cfg.remote_hosts[0] = "127.0.0.1";
-    cfg.num_remote_hosts = 1;
+    cfg.ep.remote_addresses[0] = "127.0.0.1";
+    cfg.ep.remote_address_count = 1;
   }
   return cfg;
 }
@@ -59,22 +59,22 @@ transport_test_multipath_config(bool listen, uint16_t port, const char *bind0,
                                 const char *bind1, const char *rem0,
                                 const char *rem1, transport_callback_t cb,
                                 void *user_data) {
-  transport_config_t cfg = {.port = port,
-                            .allow_insecure_peer = true,
-                            .callback = cb,
-                            .user_data = user_data};
+  transport_config_t cfg = {
+      .ep = {.port = port, .security = {.allow_insecure_peer = true}},
+      .callback = cb,
+      .user_data = user_data};
   if (bind0)
-    cfg.bind_hosts[cfg.num_bind_hosts++] = bind0;
+    cfg.ep.bind_addresses[cfg.ep.bind_address_count++] = bind0;
   if (bind1)
-    cfg.bind_hosts[cfg.num_bind_hosts++] = bind1;
+    cfg.ep.bind_addresses[cfg.ep.bind_address_count++] = bind1;
   if (listen) {
-    cfg.cert_file = TRANSPORT_TEST_CERT;
-    cfg.key_file = TRANSPORT_TEST_KEY;
+    cfg.ep.security.certificate_file = TRANSPORT_TEST_CERT;
+    cfg.ep.security.private_key_file = TRANSPORT_TEST_KEY;
   } else {
     if (rem0)
-      cfg.remote_hosts[cfg.num_remote_hosts++] = rem0;
+      cfg.ep.remote_addresses[cfg.ep.remote_address_count++] = rem0;
     if (rem1)
-      cfg.remote_hosts[cfg.num_remote_hosts++] = rem1;
+      cfg.ep.remote_addresses[cfg.ep.remote_address_count++] = rem1;
   }
   return cfg;
 }
@@ -235,12 +235,12 @@ static inline void fixture_create(transport_fixture_t *fixture, uint16_t port,
   transport_config_t server_cfg = transport_test_loopback_config(
       true, port, fixture_event, &fixture->server);
   if (server_limits)
-    server_cfg.limits = *server_limits;
+    server_cfg.ep.limits = *server_limits;
   transport_config_t client_cfg = transport_test_loopback_config(
       false, port, fixture_event, &fixture->client);
-  client_cfg.cert_file = TRANSPORT_TEST_CERT;
-  client_cfg.key_file = TRANSPORT_TEST_KEY;
-  client_cfg.limits = client_limits ? *client_limits : (qlinq_limits_t){0};
+  client_cfg.ep.security.certificate_file = TRANSPORT_TEST_CERT;
+  client_cfg.ep.security.private_key_file = TRANSPORT_TEST_KEY;
+  client_cfg.ep.limits = client_limits ? *client_limits : (qlinq_limits_t){0};
   fixture_create_configs(fixture, &server_cfg, &client_cfg);
 }
 

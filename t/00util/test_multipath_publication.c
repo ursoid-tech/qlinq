@@ -364,7 +364,7 @@ static void check_striped_local_sockets(const char *client_bind,
   transport_config_t ccfg = transport_test_multipath_config(
       false, port, client_bind, client_bind, "127.84.6.1", NULL, fixture_event,
       &f.client);
-  ccfg.bind_hosts[ccfg.num_bind_hosts++] = client_bind;
+  ccfg.ep.bind_addresses[ccfg.ep.bind_address_count++] = client_bind;
   fixture_create_configs(&f, &scfg, &ccfg);
 
   transport_publication_path_t collected[TRANSPORT_POLICY_PATHS];

@@ -139,11 +139,11 @@ static transport_config_t fc_config(bool server, bool ipv6, uint16_t port,
   transport_config_t cfg = transport_test_multipath_config(
       server, port, host, NULL, server ? NULL : host, NULL,
       server ? on_server : on_client, state);
-  cfg.enable_flexicast = true;
-  cfg.flexicast_interface = iface ? iface : host;
+  cfg.ep.group_delivery.enabled = true;
+  cfg.ep.group_delivery.interface_address = iface ? iface : host;
   if (server && group) {
-    cfg.flexicast_group = group;
-    cfg.flexicast_group_port = group_port;
+    cfg.ep.group_delivery.group_address = group;
+    cfg.ep.group_delivery.port = group_port;
   }
   return cfg;
 }
@@ -390,8 +390,8 @@ static int run_membership_lifecycle(bool ipv6) {
       fc_config(true, ipv6, 10031, ipv6 ? "ff32::8000:31" : "232.42.42.31",
                 10032, NULL, &server_state);
   /* keep feedback deadline short */
-  server_config.flexicast_cc_minimum_rate = 64000;
-  server_config.flexicast_cc_feedback_timeout_ms = 100;
+  server_config.ep.group_delivery.minimum_rate_bytes_per_second = 64000;
+  server_config.ep.group_delivery.feedback_timeout_ms = 100;
   transport_config_t client_config =
       fc_config(false, ipv6, 10031, NULL, 0, NULL, &client_state);
   transport_t *server = transport_create(&server_config);
@@ -731,29 +731,30 @@ int main(int argc, char **argv) {
   const char *host = ipv6 ? ipv6_address : "127.0.0.1";
   transport_config_t server_config = transport_test_multipath_config(
       true, 10001, host, NULL, NULL, NULL, on_server, &server_state);
-  server_config.enable_flexicast = true;
+  server_config.ep.group_delivery.enabled = true;
   transport_config_t client_a_config = transport_test_multipath_config(
       false, 10001, host, NULL, host, NULL, on_client, &client_a_state);
-  client_a_config.enable_flexicast = true;
+  client_a_config.ep.group_delivery.enabled = true;
   if (native_multicast) {
-    server_config.flexicast_group = ipv6 ? ipv6_group : "232.42.42.1";
-    server_config.flexicast_group_port = 10002;
-    server_config.flexicast_interface = host;
-    client_a_config.flexicast_interface =
+    server_config.ep.group_delivery.group_address =
+        ipv6 ? ipv6_group : "232.42.42.1";
+    server_config.ep.group_delivery.port = 10002;
+    server_config.ep.group_delivery.interface_address = host;
+    client_a_config.ep.group_delivery.interface_address =
         ipv6 ? ipv6_address : (join_fallback ? "192.0.2.99" : "127.0.0.1");
   }
   if (mixed_retry) {
-    server_config.limits.max_udp_payload_bytes = 1452;
-    client_a_config.limits.max_udp_payload_bytes = 1200;
+    server_config.ep.limits.max_udp_payload_bytes = 1452;
+    client_a_config.ep.limits.max_udp_payload_bytes = 1200;
   }
   transport_config_t client_b_config = client_a_config;
   if (mixed_retry)
-    client_b_config.enable_flexicast = false;
+    client_b_config.ep.group_delivery.enabled = false;
   client_b_config.user_data = &client_b_state;
   if (ack_fallback) {
     client_b_config.simulated_flexicast_feedback_loss_rate = 100;
     /* keep deterministic fallback test short */
-    server_config.flexicast_cc_minimum_rate = 12000;
+    server_config.ep.group_delivery.minimum_rate_bytes_per_second = 12000;
   }
 
   transport_t *server = transport_create(&server_config);

@@ -357,7 +357,7 @@ static int configurable_limits(void) {
   requested.max_total_stream_egress_bytes++;
   transport_config_t config = transport_test_loopback_config(
       false, 19869, transport_test_ignore_event, NULL);
-  config.limits = requested;
+  config.ep.limits = requested;
   t = transport_create(&config);
   CHECK(t && t->client_conn && t->client_conn->stream);
   quicly_stream_t *stream;
@@ -388,8 +388,8 @@ static int configured_frame_capacity(size_t stream_bytes, size_t expected) {
   int failed = 0;
   transport_config_t config = transport_test_loopback_config(
       false, 19869, transport_test_ignore_event, NULL);
-  config.limits = (qlinq_limits_t){.max_reliable_record_bytes = 1024,
-                                   .max_stream_egress_bytes = stream_bytes};
+  config.ep.limits = (qlinq_limits_t){.max_reliable_record_bytes = 1024,
+                                      .max_stream_egress_bytes = stream_bytes};
   transport_t *t = transport_create(&config);
   CHECK(t && t->client_conn);
   quicly_stream_t *stream;

@@ -38,12 +38,12 @@ static int run_family(const char *host, int family) {
   transport_config_t config = transport_test_multipath_config(
       true, 19865, host, NULL, NULL, NULL, transport_test_ignore_event, NULL);
   config.log_callback = ignore_log;
-  config.limits.max_connections = CLIENTS;
+  config.ep.limits.max_connections = CLIENTS;
   transport_t *listener = NULL, *duplicate = NULL, *clients[CLIENTS] = {0};
   unsigned ports[CLIENTS] = {0};
   int result = 1;
   listener = transport_create(&config);
-  if (!listener || exclusive_port(listener, family) != config.port)
+  if (!listener || exclusive_port(listener, family) != config.ep.port)
     goto Exit;
   duplicate = transport_create(&config);
   if (duplicate)
@@ -57,17 +57,17 @@ static int run_family(const char *host, int family) {
         goto Exit;
       transport_mock_iface_add(listener, host);
       transport_tick(listener);
-      if (exclusive_port(listener, family) != config.port)
+      if (exclusive_port(listener, family) != config.ep.port)
         goto Exit;
     }
   }
-  config.remote_hosts[0] = host;
-  config.num_remote_hosts = 1;
-  config.limits.max_connections = 1;
+  config.ep.remote_addresses[0] = host;
+  config.ep.remote_address_count = 1;
+  config.ep.limits.max_connections = 1;
   for (size_t i = 0; i < CLIENTS; i++) {
     clients[i] = transport_create(&config);
     if (!clients[i] || !(ports[i] = exclusive_port(clients[i], family)) ||
-        ports[i] == config.port)
+        ports[i] == config.ep.port)
       goto Exit;
     for (size_t j = 0; j < i; j++)
       if (ports[j] == ports[i])
@@ -131,14 +131,14 @@ static int run_last_interface_recovery(void) {
   transport_config_t config =
       transport_test_loopback_config(true, 19869, recovery_event, &server);
   config.log_callback = ignore_log;
-  config.limits.max_connections = 4;
+  config.ep.limits.max_connections = 4;
   int result = 1;
   server.transport = transport_create(&config);
-  config.remote_hosts[0] = "127.0.0.1";
-  config.num_remote_hosts = 1;
-  config.reconnect_enabled = true;
-  config.reconnect_initial_delay_ms = 10;
-  config.reconnect_max_delay_ms = 50;
+  config.ep.remote_addresses[0] = "127.0.0.1";
+  config.ep.remote_address_count = 1;
+  config.ep.reconnect_enabled = true;
+  config.ep.reconnect_initial_delay_ms = 10;
+  config.ep.reconnect_max_delay_ms = 50;
   config.user_data = &client;
   client.transport = transport_create(&config);
   if (!server.transport || !client.transport)
@@ -193,8 +193,8 @@ static int run_dual_wildcard(void) {
     transport_t *listener = transport_create(&config);
     if (!listener)
       return 1;
-    bool valid = exclusive_port(listener, AF_INET) == config.port &&
-                 exclusive_port(listener, AF_INET6) == config.port;
+    bool valid = exclusive_port(listener, AF_INET) == config.ep.port &&
+                 exclusive_port(listener, AF_INET6) == config.ep.port;
     transport_destroy(listener);
     if (!valid)
       return 1;
@@ -215,9 +215,10 @@ static int run_partial_bind_failure(const char *host, int family) {
       return 1;
     }
     /* A parse or bind failure on the second socket must release the first. */
-    config.num_bind_hosts = 1;
+    config.ep.bind_address_count = 1;
     transport = transport_create(&config);
-    bool valid = transport && exclusive_port(transport, family) == config.port;
+    bool valid =
+        transport && exclusive_port(transport, family) == config.ep.port;
     transport_destroy(transport);
     if (!valid)
       return 1;
@@ -231,11 +232,12 @@ static int run_wildcard_stripes(const char *wildcard, const char *peer) {
                                       transport_test_ignore_event, NULL);
   config.log_callback = ignore_log;
   transport_t *listener = transport_create(&config);
-  config.cert_file = config.key_file = NULL;
-  config.remote_hosts[0] = peer;
-  config.num_remote_hosts = 1;
-  config.bind_hosts[1] = config.bind_hosts[2] = wildcard;
-  config.num_bind_hosts = 3;
+  config.ep.security.certificate_file = config.ep.security.private_key_file =
+      NULL;
+  config.ep.remote_addresses[0] = peer;
+  config.ep.remote_address_count = 1;
+  config.ep.bind_addresses[1] = config.ep.bind_addresses[2] = wildcard;
+  config.ep.bind_address_count = 3;
   transport_t *client = transport_create(&config);
   bool all_active = false;
   if (listener && client) {

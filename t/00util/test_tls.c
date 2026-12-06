@@ -32,12 +32,12 @@ static transport_t *create_endpoint(fixture_endpoint_t *state, uint16_t port,
   transport_config_t config = transport_test_multipath_config(
       state->server, port, host, NULL, state->server ? NULL : host, NULL,
       fixture_event, state);
-  config.cert_file = identity_file;
-  config.key_file = key_file;
-  config.ca_file = trust_file;
-  config.verify_peer = true;
-  config.allow_insecure_peer = false;
-  config.quic_idle_timeout_ms = 500;
+  config.ep.security.certificate_file = identity_file;
+  config.ep.security.private_key_file = key_file;
+  config.ep.security.trust_store_file = trust_file;
+  config.ep.security.verify_peer = true;
+  config.ep.security.allow_insecure_peer = false;
+  config.ep.idle_timeout_ms = 500;
   state->transport = transport_create(&config);
   return state->transport;
 }
@@ -304,14 +304,14 @@ static void test_pem_handshake(enum pin_case scenario) {
             qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID);
     }
     (void)setlocale(LC_CTYPE, "C");
-    transport_config_t ok_253 = {.bind_hosts = {"127.0.0.1"},
-                                 .num_bind_hosts = 1,
-                                 .remote_hosts = {"127.0.0.1"},
-                                 .num_remote_hosts = 1,
-                                 .port = srv_cfg.port,
-                                 .verify_peer = true,
-                                 .tls_server_name = dns_253};
-    CHECK(transport_tls_credentials_valid(&ok_253));
+    transport_config_t ok_253 = {.ep.bind_addresses = {"127.0.0.1"},
+                                 .ep.bind_address_count = 1,
+                                 .ep.remote_addresses = {"127.0.0.1"},
+                                 .ep.remote_address_count = 1,
+                                 .ep.port = srv_cfg.port,
+                                 .ep.security.verify_peer = true,
+                                 .ep.security.tls_server_name = dns_253};
+    CHECK(transport_tls_credentials_valid(&ok_253.ep));
   }
 
   if (scenario == BAD_SERVER_PIN)
@@ -405,13 +405,13 @@ static void test_peer_alert_close_diagnostics(void) {
                         TRANSPORT_TEST_VERIFIED_CERT) != NULL);
   transport_config_t cn_cli_cfg =
       transport_test_loopback_config(false, 10941, fixture_event, &cn_cli);
-  cn_cli_cfg.cert_file = TRANSPORT_TEST_VERIFIED_CERT;
-  cn_cli_cfg.key_file = TRANSPORT_TEST_VERIFIED_KEY;
-  cn_cli_cfg.ca_file = TRANSPORT_TEST_CERT;
-  cn_cli_cfg.tls_server_name = "localhost";
-  cn_cli_cfg.verify_peer = true;
-  cn_cli_cfg.allow_insecure_peer = false;
-  cn_cli_cfg.quic_idle_timeout_ms = 500;
+  cn_cli_cfg.ep.security.certificate_file = TRANSPORT_TEST_VERIFIED_CERT;
+  cn_cli_cfg.ep.security.private_key_file = TRANSPORT_TEST_VERIFIED_KEY;
+  cn_cli_cfg.ep.security.trust_store_file = TRANSPORT_TEST_CERT;
+  cn_cli_cfg.ep.security.tls_server_name = "localhost";
+  cn_cli_cfg.ep.security.verify_peer = true;
+  cn_cli_cfg.ep.security.allow_insecure_peer = false;
+  cn_cli_cfg.ep.idle_timeout_ms = 500;
   cn_cli.transport = transport_create(&cn_cli_cfg);
   CHECK(cn_cli.transport != NULL);
   close = (transport_disconnect_t){0};
@@ -507,12 +507,12 @@ int main(void) {
                                         .auth_token = "tls-test"};
   transport_config_t srv_cfg = transport_test_loopback_config(
       true, 10005, fixture_event, &insecure_server);
-  srv_cfg.cert_file = TRANSPORT_TEST_UNTRUSTED_CERT;
-  srv_cfg.key_file = TRANSPORT_TEST_UNTRUSTED_KEY;
-  srv_cfg.quic_idle_timeout_ms = 500;
+  srv_cfg.ep.security.certificate_file = TRANSPORT_TEST_UNTRUSTED_CERT;
+  srv_cfg.ep.security.private_key_file = TRANSPORT_TEST_UNTRUSTED_KEY;
+  srv_cfg.ep.idle_timeout_ms = 500;
   transport_config_t cli_cfg = transport_test_loopback_config(
       false, 10005, fixture_event, &insecure_client);
-  cli_cfg.quic_idle_timeout_ms = 500;
+  cli_cfg.ep.idle_timeout_ms = 500;
   insecure_server.transport = transport_create(&srv_cfg);
   insecure_client.transport = transport_create(&cli_cfg);
   CHECK(insecure_server.transport && insecure_client.transport &&

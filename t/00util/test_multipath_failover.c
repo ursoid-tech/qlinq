@@ -131,15 +131,15 @@ static bool run_startup(bool delay_primary) {
   uint16_t port = (uint16_t)(19873 + delay_primary);
   transport_config_t scfg = transport_test_multipath_config(
       true, port, "127.85.1.1", NULL, NULL, NULL, fixture_event, &f.server);
-  scfg.congestion_control = TRANSPORT_CC_CUBIC;
-  scfg.pacing = TRANSPORT_PACING_ENABLED;
+  scfg.ep.congestion_control = TRANSPORT_CC_CUBIC;
+  scfg.ep.pacing = TRANSPORT_PACING_ENABLED;
   f.server.transport = transport_create(&scfg);
   assert(f.server.transport);
   transport_config_t ccfg = transport_test_multipath_config(
       false, port, "127.85.1.2", "127.85.2.2", "127.85.1.1", NULL,
       fixture_event, &f.client);
-  ccfg.congestion_control = TRANSPORT_CC_CUBIC;
-  ccfg.pacing = TRANSPORT_PACING_ENABLED;
+  ccfg.ep.congestion_control = TRANSPORT_CC_CUBIC;
+  ccfg.ep.pacing = TRANSPORT_PACING_ENABLED;
   f.client.transport = transport_create(&ccfg);
   assert(f.client.transport);
   f.client.conn = f.client.transport->client_conn;

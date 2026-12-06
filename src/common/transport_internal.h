@@ -513,6 +513,8 @@ bool transport_reload_credentials_pair(
     transport_t *first, const char *first_cert, const char *first_key,
     transport_t *second, const char *second_cert, const char *second_key);
 
+bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
+                                     bool allow_raw_cuback);
 bool transport_limits_resolve(const qlinq_limits_t *configured,
                               qlinq_limits_t *resolved, char *error,
                               size_t error_capacity);

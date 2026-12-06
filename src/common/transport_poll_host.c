@@ -438,9 +438,9 @@ transport_t *transport_create(const transport_config_t *config) {
     return NULL;
   host->ifmon_pipe[0] = host->ifmon_pipe[1] = -1;
   atomic_init(&host->interface_updates, NULL);
-  host->multihome = config->multihome;
-  host->custom_iface_filter = config->interface_callback != NULL ||
-                              config->num_path_interface_names > 0;
+  host->multihome = config->ep.multihome;
+  host->custom_iface_filter =
+      config->interface_callback != NULL || config->ep.path_interface_count > 0;
   host->log_callback = config->log_callback;
   host->log_user_data = config->log_user_data;
   /* capture interface changes during TLS and path construction */

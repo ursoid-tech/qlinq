@@ -191,7 +191,7 @@ static void test_native_probes(bool enabled, bool multipath) {
   transport_config_t config =
       transport_test_multipath_config(true, 19846, "127.90.1.1", NULL, NULL,
                                       NULL, fixture_event, &f->endpoints[0]);
-  config.quic_idle_timeout_ms = enabled ? 300 : 30000;
+  config.ep.idle_timeout_ms = enabled ? 300 : 30000;
   config.drive_host = &hosts[0];
   f->hosts[0].transport = f->endpoints[0].transport =
       transport_drive_create(&config);
@@ -199,9 +199,9 @@ static void test_native_probes(bool enabled, bool multipath) {
   config = transport_test_multipath_config(
       false, 19846, "127.90.1.2", multipath ? "127.90.2.2" : NULL, "127.90.1.1",
       NULL, fixture_event, &f->endpoints[1]);
-  config.quic_idle_timeout_ms = enabled ? 300 : 30000;
+  config.ep.idle_timeout_ms = enabled ? 300 : 30000;
   config.drive_host = &hosts[1];
-  config.path_probe_interval_ms = enabled ? 100 : 0;
+  config.ep.path_probe_interval_ms = enabled ? 100 : 0;
   f->hosts[1].transport = f->endpoints[1].transport =
       transport_drive_create(&config);
   assert(f->hosts[1].transport);

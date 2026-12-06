@@ -219,31 +219,31 @@ int main(void) {
   test_state_t client_state = {0};
 
   transport_config_t rejected_cfg = {0};
-  rejected_cfg.bind_hosts[0] = "127.0.0.1";
-  rejected_cfg.num_bind_hosts = 1;
-  rejected_cfg.port = 9998;
-  rejected_cfg.cert_file = "t/assets/server.crt";
-  rejected_cfg.key_file = "t/assets/server.key";
+  rejected_cfg.ep.bind_addresses[0] = "127.0.0.1";
+  rejected_cfg.ep.bind_address_count = 1;
+  rejected_cfg.ep.port = 9998;
+  rejected_cfg.ep.security.certificate_file = "t/assets/server.crt";
+  rejected_cfg.ep.security.private_key_file = "t/assets/server.key";
   rejected_cfg.callback = on_server_event;
   if (transport_create(&rejected_cfg) != NULL) {
     fprintf(stderr,
             "insecure transport was accepted without explicit opt-in\n");
     return 1;
   }
-  rejected_cfg.allow_insecure_peer = true;
-  rejected_cfg.remote_hosts[0] = "127.0.0.1";
-  rejected_cfg.num_remote_hosts = 1;
-  rejected_cfg.reconnect_enabled = true;
-  rejected_cfg.reconnect_initial_delay_ms =
+  rejected_cfg.ep.security.allow_insecure_peer = true;
+  rejected_cfg.ep.remote_addresses[0] = "127.0.0.1";
+  rejected_cfg.ep.remote_address_count = 1;
+  rejected_cfg.ep.reconnect_enabled = true;
+  rejected_cfg.ep.reconnect_initial_delay_ms =
       TRANSPORT_DEFAULT_RECONNECT_MAX_DELAY_MS + 1U;
   if (transport_create(&rejected_cfg) != NULL) {
     fprintf(stderr, "invalid reconnect backoff configuration was accepted\n");
     return 1;
   }
-  rejected_cfg.num_remote_hosts = 0;
-  rejected_cfg.reconnect_enabled = false;
-  rejected_cfg.reconnect_initial_delay_ms = 0;
-  rejected_cfg.num_bind_hosts = TRANSPORT_MAX_PATHS + 1;
+  rejected_cfg.ep.remote_address_count = 0;
+  rejected_cfg.ep.reconnect_enabled = false;
+  rejected_cfg.ep.reconnect_initial_delay_ms = 0;
+  rejected_cfg.ep.bind_address_count = TRANSPORT_MAX_PATHS + 1;
   if (transport_create(&rejected_cfg) != NULL) {
     fprintf(stderr, "oversized path configuration was accepted\n");
     return 1;

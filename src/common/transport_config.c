@@ -17,6 +17,43 @@ static bool fail(char *error, size_t capacity, const char *message) {
   return false;
 }
 
+bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
+                                     bool allow_raw_cuback) {
+  if (!ep || ep->port == 0 || ep->bind_address_count == 0 ||
+      ep->bind_address_count > TRANSPORT_MAX_PATHS ||
+      ep->remote_address_count > TRANSPORT_MAX_PATHS ||
+      ep->path_interface_count > TRANSPORT_MAX_PATHS ||
+      ep->simulated_loss_rate > 100 ||
+      ep->initial_cwnd_packets > TRANSPORT_MAX_INITIAL_CWND_PACKETS ||
+      !qlinq_tls_group_policy_name(ep->security.tls_group_policy) ||
+      (unsigned)ep->congestion_control > TRANSPORT_CC_BBR ||
+      (!allow_raw_cuback &&
+       (unsigned)ep->congestion_control == TRANSPORT_CC_CUBACK) ||
+      (ep->experimental_cuback && ep->congestion_control != QLINQ_CC_DEFAULT) ||
+      (unsigned)ep->pacing > QLINQ_PACING_ENABLED ||
+      (ep->congestion_control == QLINQ_CC_BBR &&
+       ep->pacing == QLINQ_PACING_DISABLED) ||
+      (ep->repair_mode != QLINQ_REPAIR_AUTO &&
+       ep->repair_mode != QLINQ_REPAIR_INDEXED &&
+       ep->repair_mode != QLINQ_REPAIR_RATELESS))
+    return false;
+  for (size_t i = 0; i < ep->bind_address_count; i++) {
+    if (!ep->bind_addresses[i])
+      return false;
+  }
+  for (size_t i = 0; i < ep->remote_address_count; i++) {
+    if (!ep->remote_addresses[i])
+      return false;
+  }
+  for (size_t i = 0; i < ep->path_interface_count; i++) {
+    if (!ep->path_interface_names[i] ||
+        strlen(ep->path_interface_names[i]) >=
+            sizeof(((transport_t *)0)->path_interface_names[0]))
+      return false;
+  }
+  return true;
+}
+
 bool transport_limits_resolve(const qlinq_limits_t *configured,
                               qlinq_limits_t *resolved, char *error,
                               size_t error_capacity) {

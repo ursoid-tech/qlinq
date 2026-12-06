@@ -469,26 +469,26 @@ static bool valid_tls_server_name(const char *name) {
   return label_len != 0 && name[len - 1] != '-';
 }
 
-bool transport_tls_credentials_valid(const transport_config_t *config) {
-  if (!valid_span(config->certificate_pem) ||
-      !valid_span(config->private_key_pem) ||
-      !valid_span(config->trust_store_pem) ||
-      !valid_span(config->peer_spki_sha256))
+bool transport_tls_credentials_valid(const qlinq_endpoint_config_t *ep) {
+  const qlinq_security_config_t *sec = &ep->security;
+  if (!valid_span(sec->certificate_pem) || !valid_span(sec->private_key_pem) ||
+      !valid_span(sec->trust_store_pem) || !valid_span(sec->peer_spki_sha256))
     return false;
-  bool pem_identity = config->certificate_pem.data != NULL;
-  if (pem_identity != (config->private_key_pem.data != NULL) ||
-      (pem_identity && (config->cert_file || config->key_file)) ||
-      ((config->cert_file != NULL) != (config->key_file != NULL)) ||
-      (config->num_remote_hosts == 0 && !pem_identity && !config->cert_file))
+  bool pem_identity = sec->certificate_pem.data != NULL;
+  if (pem_identity != (sec->private_key_pem.data != NULL) ||
+      (pem_identity && (sec->certificate_file || sec->private_key_file)) ||
+      ((sec->certificate_file != NULL) != (sec->private_key_file != NULL)) ||
+      (ep->remote_address_count == 0 && !pem_identity &&
+       !sec->certificate_file))
     return false;
-  if (config->trust_store_pem.data && (config->ca_file || !config->verify_peer))
+  if (sec->trust_store_pem.data && (sec->trust_store_file || !sec->verify_peer))
     return false;
-  if (config->peer_spki_sha256.data &&
-      (config->peer_spki_sha256.size != 32 || !config->verify_peer))
+  if (sec->peer_spki_sha256.data &&
+      (sec->peer_spki_sha256.size != 32 || !sec->verify_peer))
     return false;
-  return !config->tls_server_name ||
-         (config->num_remote_hosts && config->verify_peer &&
-          valid_tls_server_name(config->tls_server_name));
+  return !sec->tls_server_name ||
+         (ep->remote_address_count && sec->verify_peer &&
+          valid_tls_server_name(sec->tls_server_name));
 }
 
 static int reject_password(char *buf, int size, int rwflag, void *data) {

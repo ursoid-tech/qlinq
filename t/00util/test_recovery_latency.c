@@ -137,15 +137,15 @@ static latency_fixture_t *create(uint8_t flags, bool ipv6, bool client_source) {
       transport_test_multipath_config(true, 19929, ipv6 ? "::1" : "127.0.0.1",
                                       NULL, NULL, NULL, event, &f->endpoint[0]);
   cfg.drive_host = &adapters[0];
-  cfg.reconnect_enabled = true;
-  cfg.reconnect_initial_delay_ms = 20;
-  cfg.reconnect_max_delay_ms = 80;
+  cfg.ep.reconnect_enabled = true;
+  cfg.ep.reconnect_initial_delay_ms = 20;
+  cfg.ep.reconnect_max_delay_ms = 80;
   f->host[0].transport = f->endpoint[0].base.transport =
       transport_drive_create(&cfg);
   assert(f->host[0].transport);
-  cfg.bind_hosts[0] = ipv6 ? "::2" : "127.0.0.2";
-  cfg.remote_hosts[0] = ipv6 ? "::1" : "127.0.0.1";
-  cfg.num_remote_hosts = 1;
+  cfg.ep.bind_addresses[0] = ipv6 ? "::2" : "127.0.0.2";
+  cfg.ep.remote_addresses[0] = ipv6 ? "::1" : "127.0.0.1";
+  cfg.ep.remote_address_count = 1;
   cfg.user_data = &f->endpoint[1];
   cfg.drive_host = &adapters[1];
   f->host[1].transport = f->endpoint[1].base.transport =

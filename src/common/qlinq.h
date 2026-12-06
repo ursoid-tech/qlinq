@@ -658,6 +658,8 @@ bool qlinq_endpoint_get_stats(qlinq_endpoint_t *endpoint,
                               qlinq_endpoint_stats_t *stats);
 bool qlinq_stream_get_stats(qlinq_stream_t *stream,
                             qlinq_stream_stats_t *stats);
+/* current CLOCK_MONOTONIC time in milliseconds */
+int64_t qlinq_monotonic_ms(void);
 
 #ifdef __cplusplus
 }

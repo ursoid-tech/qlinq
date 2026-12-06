@@ -38,7 +38,7 @@ static void run_benchmark(uint8_t loss_rate, moq_track_type_t track_type,
       transport_test_loopback_config(true, port, fixture_event, &server.base);
   transport_config_t ccfg =
       transport_test_loopback_config(false, port, fixture_event, &client.base);
-  scfg.simulated_loss_rate = ccfg.simulated_loss_rate = loss_rate;
+  scfg.ep.simulated_loss_rate = ccfg.ep.simulated_loss_rate = loss_rate;
   server.base.transport = transport_create(&scfg);
   client.base.transport = transport_create(&ccfg);
   assert(server.base.transport && client.base.transport);

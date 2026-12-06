@@ -151,28 +151,29 @@ int main(void) {
   free(t);
 
   /* Real endpoint creation, independent arrays, config ownership and reload. */
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .port = 19949,
-                               .cert_file = "t/assets/verified.crt",
-                               .key_file = "t/assets/verified.key",
-                               .ca_file = "t/assets/verified.crt",
-                               .verify_peer = true,
-                               .callback = ignore,
-                               .log_callback = capture};
+  transport_config_t config = {
+      .ep.bind_addresses = {"127.0.0.1"},
+      .ep.bind_address_count = 1,
+      .ep.port = 19949,
+      .ep.security.certificate_file = "t/assets/verified.crt",
+      .ep.security.private_key_file = "t/assets/verified.key",
+      .ep.security.trust_store_file = "t/assets/verified.crt",
+      .ep.security.verify_peer = true,
+      .callback = ignore,
+      .log_callback = capture};
   transport_t *classical = transport_create(&config);
   assert(classical);
-  config.port++;
-  config.tls_group_policy = QLINQ_TLS_GROUP_PREFER_HYBRID;
+  config.ep.port++;
+  config.ep.security.tls_group_policy = QLINQ_TLS_GROUP_PREFER_HYBRID;
   transport_t *preferred = transport_create(&config);
   assert(preferred);
-  config.port++;
-  config.tls_group_policy = QLINQ_TLS_GROUP_REQUIRE_HYBRID;
+  config.ep.port++;
+  config.ep.security.tls_group_policy = QLINQ_TLS_GROUP_REQUIRE_HYBRID;
   transport_t *required = transport_create(&config);
   assert((required != NULL) == available);
-  config.tls_group_policy = -1;
+  config.ep.security.tls_group_policy = -1;
   assert(!transport_create(&config));
-  config.tls_group_policy = 3;
+  config.ep.security.tls_group_policy = 3;
   assert(!transport_create(&config));
   assert(classical->tls_group_policy == QLINQ_TLS_GROUP_CLASSICAL);
   assert(preferred->tls_group_policy == QLINQ_TLS_GROUP_PREFER_HYBRID);

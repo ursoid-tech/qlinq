@@ -1,6 +1,5 @@
 #include "cli_parse.h"
 #include "qlinq.h"
-#include "transport.h"
 #include "tun_control.h"
 #include "tun_device.h"
 #include "tun_packet.h"
@@ -80,7 +79,7 @@ static void stop_on_signal(int signal_number) {
 }
 
 static uint64_t monotonic_ms(void) {
-  return (uint64_t)transport_get_time_ms();
+  return (uint64_t)qlinq_monotonic_ms();
 }
 
 static void usage(FILE *out, const char *program) {

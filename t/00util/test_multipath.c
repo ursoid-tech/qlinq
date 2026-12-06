@@ -77,7 +77,8 @@ static bool test_single_remote_fanout(void) {
   transport_config_t client_cfg = transport_test_multipath_config(
       false, 9877, "127.71.1.2", "127.72.2.23", "127.70.1.1", NULL,
       fixture_event, &f.client);
-  client_cfg.bind_hosts[client_cfg.num_bind_hosts++] = "127.73.3.34";
+  client_cfg.ep.bind_addresses[client_cfg.ep.bind_address_count++] =
+      "127.73.3.34";
 
   f.server.transport = transport_create(&server_cfg);
   if (!f.server.transport)
@@ -261,15 +262,19 @@ int main(void) {
   transport_config_t server_cfg =
       transport_test_multipath_config(true, 9876, "127.0.1.1", "127.10.2.41",
                                       NULL, NULL, fixture_event, &f.server);
-  server_cfg.bind_hosts[server_cfg.num_bind_hosts++] = "127.20.3.77";
-  server_cfg.bind_hosts[server_cfg.num_bind_hosts++] = "127.30.4.99";
+  server_cfg.ep.bind_addresses[server_cfg.ep.bind_address_count++] =
+      "127.20.3.77";
+  server_cfg.ep.bind_addresses[server_cfg.ep.bind_address_count++] =
+      "127.30.4.99";
 
   /* start with two configured local paths; add the other two at runtime */
   transport_config_t client_cfg = transport_test_multipath_config(
       false, 9876, "127.0.1.2", "127.40.9.12", "127.0.1.1", "127.10.2.41",
       fixture_event, &f.client);
-  client_cfg.remote_hosts[client_cfg.num_remote_hosts++] = "127.20.3.77";
-  client_cfg.remote_hosts[client_cfg.num_remote_hosts++] = "127.30.4.99";
+  client_cfg.ep.remote_addresses[client_cfg.ep.remote_address_count++] =
+      "127.20.3.77";
+  client_cfg.ep.remote_addresses[client_cfg.ep.remote_address_count++] =
+      "127.30.4.99";
 
   printf("creating transports...\n");
   f.server.transport = transport_create(&server_cfg);

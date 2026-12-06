@@ -147,16 +147,16 @@ cleanup:
 static int check_interleaved_records(void) {
   unsigned records = 0;
   transport_config_t config = {
-      .bind_hosts = {"127.0.0.1"},
-      .num_bind_hosts = 1,
-      .remote_hosts = {"127.0.0.1"},
-      .num_remote_hosts = 1,
-      .port = 19867,
-      .allow_insecure_peer = true,
+      .ep.bind_addresses = {"127.0.0.1"},
+      .ep.bind_address_count = 1,
+      .ep.remote_addresses = {"127.0.0.1"},
+      .ep.remote_address_count = 1,
+      .ep.port = 19867,
+      .ep.security.allow_insecure_peer = true,
       .callback = count_record,
       .user_data = &records,
-      .limits = {.max_active_receive_objects_per_peer = 8,
-                 .max_receive_memory_bytes = 1024 * 1024}};
+      .ep.limits = {.max_active_receive_objects_per_peer = 8,
+                    .max_receive_memory_bytes = 1024 * 1024}};
   transport_t *t = transport_create(&config);
   if (!t)
     return 1;
@@ -198,15 +198,15 @@ static int check_interleaved_records(void) {
 static int check_stalled_object_eviction(void) {
   unsigned records = 0;
   transport_config_t config = {
-      .bind_hosts = {"127.0.0.1"},
-      .num_bind_hosts = 1,
-      .remote_hosts = {"127.0.0.1"},
-      .num_remote_hosts = 1,
-      .port = 19867,
-      .allow_insecure_peer = true,
+      .ep.bind_addresses = {"127.0.0.1"},
+      .ep.bind_address_count = 1,
+      .ep.remote_addresses = {"127.0.0.1"},
+      .ep.remote_address_count = 1,
+      .ep.port = 19867,
+      .ep.security.allow_insecure_peer = true,
       .callback = count_record,
       .user_data = &records,
-      .limits = {.max_active_receive_objects_per_peer = 2}};
+      .ep.limits = {.max_active_receive_objects_per_peer = 2}};
   transport_t *t = transport_create(&config);
   if (!t)
     return 1;
@@ -288,12 +288,12 @@ static void check_recovered_record(void *data, const transport_event_t *event) {
  * source symbol bypasses fec_decode and cannot detect a codec mismatch. */
 static int check_fec_loss_recovery(void) {
   recovered_record_t record = {0};
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .remote_hosts = {"127.0.0.1"},
-                               .num_remote_hosts = 1,
-                               .port = 19867,
-                               .allow_insecure_peer = true,
+  transport_config_t config = {.ep.bind_addresses = {"127.0.0.1"},
+                               .ep.bind_address_count = 1,
+                               .ep.remote_addresses = {"127.0.0.1"},
+                               .ep.remote_address_count = 1,
+                               .ep.port = 19867,
+                               .ep.security.allow_insecure_peer = true,
                                .callback = check_recovered_record,
                                .user_data = &record};
   transport_t *t = transport_create(&config);
@@ -408,15 +408,15 @@ static int check_callback_and_completion_lifetimes(void) {
     callback_state_t state = {.unsubscribe = mode < 2 || mode >= 4,
                               .resubscribe = mode == 1 || mode == 5};
     transport_config_t config = {
-        .bind_hosts = {"127.0.0.1"},
-        .num_bind_hosts = 1,
-        .remote_hosts = {"127.0.0.1"},
-        .num_remote_hosts = 1,
-        .port = 19867,
-        .allow_insecure_peer = true,
+        .ep.bind_addresses = {"127.0.0.1"},
+        .ep.bind_address_count = 1,
+        .ep.remote_addresses = {"127.0.0.1"},
+        .ep.remote_address_count = 1,
+        .ep.port = 19867,
+        .ep.security.allow_insecure_peer = true,
         .callback = mutate_subscription,
         .user_data = &state,
-        .limits = {.max_active_receive_objects_per_peer = 1}};
+        .ep.limits = {.max_active_receive_objects_per_peer = 1}};
     state.transport = transport_create(&config);
     if (!state.transport)
       return 1;

@@ -490,11 +490,11 @@ static int create_mixed_peer(crypto_peer_t *peer, const char *backend) {
   peer->base.on_event = check_mixed_object;
   transport_config_t config = transport_test_loopback_config(
       peer->base.server, 19867, fixture_event, &peer->base);
-  config.cert_file = TRANSPORT_TEST_VERIFIED_CERT;
-  config.key_file = TRANSPORT_TEST_VERIFIED_KEY;
-  config.ca_file = TRANSPORT_TEST_VERIFIED_CERT;
-  config.verify_peer = true;
-  config.allow_insecure_peer = false;
+  config.ep.security.certificate_file = TRANSPORT_TEST_VERIFIED_CERT;
+  config.ep.security.private_key_file = TRANSPORT_TEST_VERIFIED_KEY;
+  config.ep.security.trust_store_file = TRANSPORT_TEST_VERIFIED_CERT;
+  config.ep.security.verify_peer = true;
+  config.ep.security.allow_insecure_peer = false;
   peer->base.transport = transport_create(&config);
   CHECK(peer->base.transport);
   peer->crypto.super =

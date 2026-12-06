@@ -187,8 +187,8 @@ static void open_raw_rx(raw_rx_t *rx, uint16_t port, bool flexicast) {
   memset(rx, 0, sizeof(*rx));
   transport_config_t cfg = make_raw_tp_cfg(false, port, on_raw_rx, rx);
   if (flexicast) {
-    cfg.enable_flexicast = true;
-    cfg.flexicast_interface = "127.0.0.1";
+    cfg.ep.group_delivery.enabled = true;
+    cfg.ep.group_delivery.interface_address = "127.0.0.1";
   }
   rx->tp = transport_create(&cfg);
   assert(rx->tp != NULL);
@@ -674,7 +674,7 @@ static void test_lossy_track_end_propagation(void) {
   lossy_src_t src_state = {0};
   transport_config_t src_cfg =
       make_raw_tp_cfg(true, 19840, on_lossy_src, &src_state);
-  src_cfg.simulated_loss_rate = 12;
+  src_cfg.ep.simulated_loss_rate = 12;
   src_state.tp = transport_create(&src_cfg);
   assert(src_state.tp != NULL);
 
@@ -1303,11 +1303,11 @@ static transport_config_t make_verified_raw_client(uint16_t port,
                                                    transport_callback_t cb,
                                                    void *user_data) {
   transport_config_t cfg = make_raw_tp_cfg(false, port, cb, user_data);
-  cfg.ca_file = QLINQ_TEST_VERIFIED_CERT;
-  cfg.cert_file = QLINQ_TEST_VERIFIED_CERT;
-  cfg.key_file = QLINQ_TEST_VERIFIED_KEY;
-  cfg.verify_peer = true;
-  cfg.allow_insecure_peer = false;
+  cfg.ep.security.trust_store_file = QLINQ_TEST_VERIFIED_CERT;
+  cfg.ep.security.certificate_file = QLINQ_TEST_VERIFIED_CERT;
+  cfg.ep.security.private_key_file = QLINQ_TEST_VERIFIED_KEY;
+  cfg.ep.security.verify_peer = true;
+  cfg.ep.security.allow_insecure_peer = false;
   return cfg;
 }
 
@@ -1860,7 +1860,7 @@ static void test_fixedrate_byte_pressure_incoming_bound(void) {
   lossy_src_t src_state = {0};
   transport_config_t src_cfg =
       make_raw_tp_cfg(true, 19898, on_lossy_src, &src_state);
-  src_cfg.limits.max_udp_payload_bytes = 1500;
+  src_cfg.ep.limits.max_udp_payload_bytes = 1500;
   src_state.tp = transport_create(&src_cfg);
   assert(src_state.tp != NULL);
 

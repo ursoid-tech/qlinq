@@ -131,7 +131,7 @@ static mtu_fixture_t *create_topology(size_t paths, size_t first_mtu,
         i && !shared_socket && paths >= 2 ? "127.85.2.1" : NULL, fixture_event,
         &f->endpoints[i].base);
     config.drive_host = &host;
-    config.limits.max_udp_payload_bytes = i ? client_limit : server_limit;
+    config.ep.limits.max_udp_payload_bytes = i ? client_limit : server_limit;
     transport_t *t = transport_drive_create(&config);
     assert(t && t->quic_ctx.egress[0].enable_pmtud);
     /* Older QLINQ advertised its default native receive size independently

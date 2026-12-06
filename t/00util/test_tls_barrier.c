@@ -150,19 +150,19 @@ static transport_t *create(state_t *s, unsigned policy, uint16_t port,
                            const char *identity, bool reconnect) {
   transport_config_t c =
       transport_test_loopback_config(s->server, port, event, s);
-  c.limits.max_udp_payload_bytes = 1200;
-  c.tls_group_policy = policy;
-  c.cert_file =
+  c.ep.limits.max_udp_payload_bytes = 1200;
+  c.ep.security.tls_group_policy = policy;
+  c.ep.security.certificate_file =
       identity ? TRANSPORT_TEST_UNTRUSTED_CERT : TRANSPORT_TEST_VERIFIED_CERT;
-  c.key_file =
+  c.ep.security.private_key_file =
       identity ? TRANSPORT_TEST_UNTRUSTED_KEY : TRANSPORT_TEST_VERIFIED_KEY;
-  c.ca_file = TRANSPORT_TEST_VERIFIED_CERT;
-  c.verify_peer = true;
-  c.allow_insecure_peer = false;
+  c.ep.security.trust_store_file = TRANSPORT_TEST_VERIFIED_CERT;
+  c.ep.security.verify_peer = true;
+  c.ep.security.allow_insecure_peer = false;
   c.log_callback = log_event;
-  c.reconnect_enabled = reconnect;
-  c.reconnect_initial_delay_ms = 10;
-  c.reconnect_max_delay_ms = 20;
+  c.ep.reconnect_enabled = reconnect;
+  c.ep.reconnect_initial_delay_ms = 10;
+  c.ep.reconnect_max_delay_ms = 20;
   s->t = transport_create(&c);
   if (s->t) {
     assert(s->t->quic_ctx.pre_validation_amplification_limit ==

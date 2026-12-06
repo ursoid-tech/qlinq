@@ -660,10 +660,10 @@ static transport_t *create_leg_transport(qlinq_bridge_t *bridge,
 
   transport_config_t tc;
   qlinq_populate_transport_config(ep, &tc);
-  tc.reconnect_enabled = !leg->listen && ep->reconnect_enabled;
+  tc.ep.reconnect_enabled = !leg->listen && ep->reconnect_enabled;
   /* default upstream listener to one publisher to avoid sequence collisions */
-  if (ctx->is_upstream && leg->listen && tc.limits.max_connections == 0)
-    tc.limits.max_connections = 1;
+  if (ctx->is_upstream && leg->listen && tc.ep.limits.max_connections == 0)
+    tc.ep.limits.max_connections = 1;
 
   tc.callback = on_transport_event;
   tc.user_data = ctx;

@@ -1,5 +1,5 @@
 #include "cli_parse.h"
-#include "transport.h"
+#include "qlinq.h"
 #include "tun_control.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -33,7 +33,7 @@ bool tc_error(const char *format, ...) {
 }
 
 uint64_t tc_now_ms(void) {
-  return (uint64_t)transport_get_time_ms();
+  return (uint64_t)qlinq_monotonic_ms();
 }
 
 bool tc_path(char out[PATH_MAX], const char *dir, const char *name) {

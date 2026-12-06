@@ -16,7 +16,7 @@ int main(void) {
   transport_config_t server_cfg =
       transport_test_multipath_config(true, 9910, "127.0.1.1", "127.0.2.1",
                                       NULL, NULL, fixture_event, &f.server);
-  server_cfg.simulated_loss_rate = 20; /* 20% loss on primary link */
+  server_cfg.ep.simulated_loss_rate = 20; /* 20% loss on primary link */
   transport_config_t client_cfg = transport_test_multipath_config(
       false, 9910, "127.0.1.2", "127.0.2.2", "127.0.1.1", "127.0.2.1",
       fixture_event, &f.client);

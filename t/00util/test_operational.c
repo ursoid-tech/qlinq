@@ -46,9 +46,9 @@ static transport_t *create_endpoint(lifecycle_state_t *state, bool server) {
   config.log_callback = on_log;
   config.log_user_data = state;
   if (!server) {
-    config.reconnect_enabled = true;
-    config.reconnect_initial_delay_ms = 25;
-    config.reconnect_max_delay_ms = 100;
+    config.ep.reconnect_enabled = true;
+    config.ep.reconnect_initial_delay_ms = 25;
+    config.ep.reconnect_max_delay_ms = 100;
   }
   state->base.transport = transport_create(&config);
   return state->base.transport;

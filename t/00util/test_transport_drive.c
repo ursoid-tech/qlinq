@@ -105,16 +105,16 @@ static void create_family(driven_fixture_t *f, bool loss, bool driven,
     client.random_bytes = entropy;
   }
   transport_config_t config = {
-      .bind_hosts = {family == AF_INET6 ? "::1" : "127.0.0.1"},
-      .num_bind_hosts = 1,
-      .port = 19928,
+      .ep.bind_addresses = {family == AF_INET6 ? "::1" : "127.0.0.1"},
+      .ep.bind_address_count = 1,
+      .ep.port = 19928,
       .callback = driven_event,
       .user_data = &f->server,
-      .allow_insecure_peer = true,
-      .cert_file = "t/assets/server.crt",
-      .key_file = "t/assets/server.key",
+      .ep.security.allow_insecure_peer = true,
+      .ep.security.certificate_file = "t/assets/server.crt",
+      .ep.security.private_key_file = "t/assets/server.key",
       .drive_host = driven ? &server : NULL,
-      .reconnect_enabled = driven};
+      .ep.reconnect_enabled = driven};
 #ifdef TRANSPORT_ENGINE_ONLY
   assert(driven);
 #define test_create transport_drive_create
@@ -124,10 +124,10 @@ static void create_family(driven_fixture_t *f, bool loss, bool driven,
   f->server.base.transport = test_create(&config);
   assert(f->server.base.transport);
   f->server_host.transport = f->server.base.transport;
-  config.bind_hosts[0] =
+  config.ep.bind_addresses[0] =
       family == AF_INET6 ? (driven ? "::2" : "::1") : "127.0.0.2";
-  config.remote_hosts[0] = family == AF_INET6 ? "::1" : "127.0.0.1";
-  config.num_remote_hosts = 1;
+  config.ep.remote_addresses[0] = family == AF_INET6 ? "::1" : "127.0.0.1";
+  config.ep.remote_address_count = 1;
   config.user_data = &f->client;
   config.drive_host = driven ? &client : NULL;
   f->client.base.transport = test_create(&config);
@@ -464,11 +464,11 @@ int main(int argc, char **argv) {
   (void)argv;
   transport_drive_host_t invalid_host = {
       .open = sim_open, .close = sim_close, .send = sim_send};
-  transport_config_t invalid_config = {.bind_hosts = {"127.0.0.1"},
-                                       .num_bind_hosts = 1,
-                                       .port = 19928,
+  transport_config_t invalid_config = {.ep.bind_addresses = {"127.0.0.1"},
+                                       .ep.bind_address_count = 1,
+                                       .ep.port = 19928,
                                        .callback = fixture_event,
-                                       .allow_insecure_peer = true,
+                                       .ep.security.allow_insecure_peer = true,
                                        .drive_host = &invalid_host};
   assert(!test_create(&invalid_config));
   driven_fixture_t *zero = calloc(1, sizeof(*zero));

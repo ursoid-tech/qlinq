@@ -254,12 +254,12 @@ int main(void) {
   config.max_jumpstart_packets = 0;
 
   /* Internal callers bypass the public bridge and require the same bound. */
-  transport_config_t native_config = {.bind_hosts = {"127.0.0.1"},
-                                      .num_bind_hosts = 1,
-                                      .remote_hosts = {"127.0.0.1"},
-                                      .num_remote_hosts = 1,
-                                      .port = 19939,
-                                      .allow_insecure_peer = true,
+  transport_config_t native_config = {.ep.bind_addresses = {"127.0.0.1"},
+                                      .ep.bind_address_count = 1,
+                                      .ep.remote_addresses = {"127.0.0.1"},
+                                      .ep.remote_address_count = 1,
+                                      .ep.port = 19939,
+                                      .ep.security.allow_insecure_peer = true,
                                       .callback = ignore_transport_event};
   transport_t *native = transport_create(&native_config);
   assert(native);
@@ -267,11 +267,11 @@ int main(void) {
   transport_destroy(native);
   for (size_t i = 0; i < sizeof(invalid_windows) / sizeof(invalid_windows[0]);
        i++) {
-    native_config.initial_cwnd_packets = invalid_windows[i];
+    native_config.ep.initial_cwnd_packets = invalid_windows[i];
     assert(!transport_create(&native_config));
   }
-  native_config.initial_cwnd_packets = 0;
-  native_config.congestion_control = TRANSPORT_CC_BBR;
+  native_config.ep.initial_cwnd_packets = 0;
+  native_config.ep.congestion_control = TRANSPORT_CC_BBR;
   native = transport_create(&native_config);
   assert(native && native->client_conn);
   quicly_stats_t native_stats;
@@ -279,8 +279,8 @@ int main(void) {
   assert(native_stats.cc.type == &quicly_cc_type_bbr);
   assert(native->quic_ctx.egress[0].pacing == 1);
   transport_destroy(native);
-  native_config.pacing = TRANSPORT_PACING_DISABLED;
-  native_config.default_jumpstart_packets = 256;
+  native_config.ep.pacing = TRANSPORT_PACING_DISABLED;
+  native_config.ep.default_jumpstart_packets = 256;
   assert(!transport_create(&native_config));
   config.congestion_control = (qlinq_congestion_control_t)-1;
   assert(!qlinq_connect(context, &config));

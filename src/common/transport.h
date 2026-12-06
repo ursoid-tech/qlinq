@@ -208,89 +208,21 @@ enum {
   QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x102U)
 
 typedef struct {
-  /* For clients, bind_hosts[i] uses remote_hosts[i]. When exactly one remote
-   * host is supplied, every local address uses that endpoint. Hot-added local
-   * addresses take the next compatible, unused remote endpoint. */
-  const char *bind_hosts[TRANSPORT_MAX_PATHS];
-  size_t num_bind_hosts;
-  /* optional exact-name allowlist for interfaces discovered after startup.
-   * zero entries impose no extra restriction on the discovery policy.
-   * explicit bind addresses are restored independently of this allowlist. */
-  const char *path_interface_names[TRANSPORT_MAX_PATHS];
-  size_t num_path_interface_names;
-  const char *remote_hosts[TRANSPORT_MAX_PATHS];
-  size_t num_remote_hosts;
-  uint16_t port;
-  /* QUIC control-session idle timeout in milliseconds. Zero keeps Quicly's
-   * default. */
-  uint64_t quic_idle_timeout_ms;
-  /* Optional ACK-eliciting probes on idle usable paths; zero disables. */
-  uint32_t path_probe_interval_ms;
-  /* FEC assembler inactivity timeout. Zero selects 2000 ms. */
-  uint32_t fec_assembler_timeout_ms;
-  /* Zero keeps the corresponding Quicly default. */
-  uint32_t initial_rtt_ms;
-  uint32_t handshake_timeout_rtt_multiplier;
-  const char *cert_file; /* file-backed identity */
-  const char *key_file;
-  const char *ca_file; /* CA bundle path for validating peer certificates */
-  bool verify_peer;    /* require and verify peer certificate (mTLS) */
-  bool allow_insecure_peer; /* explicit opt-in for tests; never use in
-                               production */
-  qlinq_tls_group_policy_t tls_group_policy;
+  qlinq_endpoint_config_t ep;
   transport_callback_t callback;
   void *user_data;
-  /* Optional structured diagnostics. When omitted, WARNING and ERROR records
-   * are written to stderr. The event and message are callback-borrowed. */
+  /* optional structured diagnostics; when omitted, WARNING and ERROR records
+   * are written to stderr; event and message are callback-borrowed */
   qlinq_log_callback_t log_callback;
   void *log_user_data;
-  uint8_t simulated_loss_rate; /* 0 to 100 representing percentage of packets to
-                                  drop */
-  /* Recreate a client QUIC session after an unexpected disconnect. Servers
-   * ignore these fields. Zero delay fields select 250 ms and 30 seconds. */
-  bool reconnect_enabled;
-  uint32_t reconnect_initial_delay_ms;
-  uint32_t reconnect_max_delay_ms;
-  /* percentage of flexicast PATH_ACK attempts to drop in tests */
-  uint8_t simulated_flexicast_feedback_loss_rate;
-  /* enable experimental flexicast datagram path */
-  bool enable_flexicast;
-  /* optional IPv4/IPv6 SSM group, UDP port, and local interface address */
-  const char *flexicast_group;
-  uint16_t flexicast_group_port;
-  const char *flexicast_interface;
-  /* multicast congestion controller rate bounds in bytes/s (0 = default) */
-  uint64_t flexicast_cc_startup_rate;
-  uint64_t flexicast_cc_minimum_rate;
-  uint64_t flexicast_cc_maximum_rate;
-  uint64_t flexicast_cc_aggregate_rate_limit;
-  uint32_t flexicast_cc_feedback_timeout_ms;
-  qlinq_repair_mode_t repair_mode;
-  qlinq_repair_policy_t repair_policy;
-  unsigned congestion_control;
-  unsigned pacing;
-  qlinq_limits_t limits; /* zero fields select documented defaults */
-  /* Zero selects 100 packets per QUIC path; explicit range 1..65535.
-   * Quicly floors the effective window at two packets and reuses this value
-   * as the temporary flight cap during path recovery. */
-  uint32_t initial_cwnd_packets;
-  /* number of packets to jumpstart CWND upon first RTT measurement */
-  uint32_t default_jumpstart_packets;
-  /* maximum jumpstart packets permitted for resumed sessions */
-  uint32_t max_jumpstart_packets;
-  /* discover existing interfaces at startup using the configured filters */
-  bool multihome;
   /* optional filter callback for candidate interfaces; overrides default
    * virtual/loopback exclusion when set */
   transport_interface_callback_t interface_callback;
   void *interface_user_data;
   /* optional externally driven internal host; NULL keeps the polling host */
   const struct transport_drive_host *drive_host;
-  /* creation-time TLS inputs and peer verification rules matching
-   * qlinq_security_config_t; server requires file or PEM identity */
-  qlinq_bytes_t certificate_pem, private_key_pem, trust_store_pem;
-  qlinq_bytes_t peer_spki_sha256;
-  const char *tls_server_name;
+  /* percentage of flexicast PATH_ACK attempts to drop in tests */
+  uint8_t simulated_flexicast_feedback_loss_rate;
 } transport_config_t;
 
 /* create and destroy transport instances */

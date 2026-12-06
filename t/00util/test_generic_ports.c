@@ -171,7 +171,7 @@ static void receive_fairness(void) {
   transport_config_t config = transport_test_multipath_config(
       true, 19934, "127.0.0.1", "127.0.0.2", NULL, NULL,
       transport_test_ignore_event, NULL);
-  config.limits.max_packets_per_service = 2;
+  config.ep.limits.max_packets_per_service = 2;
   transport_t *t = transport_create(&config);
   assert(t && t->socket_count == 2);
   int sender = socket(AF_INET, SOCK_DGRAM, 0);
@@ -204,10 +204,10 @@ static void transport_regressions(void) {
                               {.allow_disconnect = true, .auth_token = "x"}};
   transport_config_t config =
       transport_test_loopback_config(true, 19933, fixture_event, &ep[0]);
-  config.fec_assembler_timeout_ms = 10000;
-  config.initial_rtt_ms = 125;
-  config.handshake_timeout_rtt_multiplier = 40;
-  config.limits.max_aggregate_nack_requests_per_second = 1;
+  config.ep.receive_object_timeout_ms = 10000;
+  config.ep.initial_rtt_ms = 125;
+  config.ep.handshake_timeout_rtt_multiplier = 40;
+  config.ep.limits.max_aggregate_nack_requests_per_second = 1;
   for (size_t i = 0; i < 3; i++) {
     config.user_data = &ep[i];
     ep[i].transport = transport_create(&config);
@@ -215,8 +215,8 @@ static void transport_regressions(void) {
     assert(ep[i].transport->fec_assembler_timeout_ms == 10000);
     assert(ep[i].transport->quic_ctx.egress[0].loss.default_initial_rtt == 125);
     assert(ep[i].transport->quic_ctx.handshake_timeout_rtt_multiplier == 40);
-    config.remote_hosts[0] = "127.0.0.1";
-    config.num_remote_hosts = 1;
+    config.ep.remote_addresses[0] = "127.0.0.1";
+    config.ep.remote_address_count = 1;
   }
   for (size_t n = 0; n < 2000 && (!ep[1].authenticated || !ep[2].authenticated);
        n++)

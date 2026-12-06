@@ -136,12 +136,12 @@ static void test_partial_group_retry(void) {
   transport_fixture_t f;
   fixture_create(&f, 19933, NULL, NULL);
   fixture_endpoint_t second = {0};
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .remote_hosts = {"127.0.0.1"},
-                               .num_remote_hosts = 1,
-                               .port = 19933,
-                               .allow_insecure_peer = true,
+  transport_config_t config = {.ep.bind_addresses = {"127.0.0.1"},
+                               .ep.bind_address_count = 1,
+                               .ep.remote_addresses = {"127.0.0.1"},
+                               .ep.remote_address_count = 1,
+                               .ep.port = 19933,
+                               .ep.security.allow_insecure_peer = true,
                                .callback = fixture_event,
                                .user_data = &second};
   second.transport = transport_create(&config);
@@ -496,12 +496,12 @@ static void test_rateless_late_join_tail(void) {
       fixture_receive(&f, &f.client, i + 1);
     }
     fixture_endpoint_t second = {0};
-    transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                                 .num_bind_hosts = 1,
-                                 .remote_hosts = {"127.0.0.1"},
-                                 .num_remote_hosts = 1,
-                                 .port = 19947,
-                                 .allow_insecure_peer = true,
+    transport_config_t config = {.ep.bind_addresses = {"127.0.0.1"},
+                                 .ep.bind_address_count = 1,
+                                 .ep.remote_addresses = {"127.0.0.1"},
+                                 .ep.remote_address_count = 1,
+                                 .ep.port = 19947,
+                                 .ep.security.allow_insecure_peer = true,
                                  .callback = fixture_event,
                                  .user_data = &second};
     second.transport = transport_create(&config);
@@ -556,12 +556,12 @@ static void test_mixed_mode_recovery(uint8_t other_flags, bool legacy) {
   fixture_subscribe(&f, &f.client, track);
   transport_conn_t *matching = f.server.conn;
   fixture_endpoint_t second = {0};
-  transport_config_t config = {.bind_hosts = {"127.0.0.1"},
-                               .num_bind_hosts = 1,
-                               .remote_hosts = {"127.0.0.1"},
-                               .num_remote_hosts = 1,
-                               .port = 19956,
-                               .allow_insecure_peer = true,
+  transport_config_t config = {.ep.bind_addresses = {"127.0.0.1"},
+                               .ep.bind_address_count = 1,
+                               .ep.remote_addresses = {"127.0.0.1"},
+                               .ep.remote_address_count = 1,
+                               .ep.port = 19956,
+                               .ep.security.allow_insecure_peer = true,
                                .callback = fixture_event,
                                .user_data = &second};
   second.transport = transport_create(&config);

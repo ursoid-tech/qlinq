@@ -806,41 +806,15 @@ static void on_transport_event(void *user_data,
 
 bool qlinq_validate_endpoint_config(const qlinq_endpoint_config_t *config,
                                     bool listener) {
-  if (!config || config->port == 0 || config->bind_address_count == 0 ||
-      config->bind_address_count > QLINQ_MAX_PATHS ||
-      config->remote_address_count > QLINQ_MAX_PATHS ||
-      config->path_interface_count > QLINQ_MAX_PATHS ||
+  if (!transport_endpoint_config_valid(config, false) ||
       (listener && config->remote_address_count != 0) ||
       (!listener && config->remote_address_count == 0) ||
       (config->security.shared_secret_size != 0 &&
        !config->security.shared_secret) ||
-      config->security.shared_secret_size > UINT16_MAX ||
-      !qlinq_tls_group_policy_name(config->security.tls_group_policy) ||
-      ((unsigned)config->congestion_control > QLINQ_CC_CUBIC &&
-       config->congestion_control != QLINQ_CC_BBR) ||
-      config->simulated_loss_rate > 100 ||
-      (config->experimental_cuback &&
-       config->congestion_control != QLINQ_CC_DEFAULT) ||
-      (unsigned)config->pacing > QLINQ_PACING_ENABLED ||
-      (config->congestion_control == QLINQ_CC_BBR &&
-       config->pacing == QLINQ_PACING_DISABLED) ||
-      config->initial_cwnd_packets > QLINQ_MAX_INITIAL_CWND_PACKETS ||
-      (config->repair_mode != QLINQ_REPAIR_AUTO &&
-       config->repair_mode != QLINQ_REPAIR_INDEXED &&
-       config->repair_mode != QLINQ_REPAIR_RATELESS))
+      config->security.shared_secret_size > UINT16_MAX)
     return false;
-  for (size_t i = 0; i < config->bind_address_count; i++) {
-    if (!config->bind_addresses[i])
-      return false;
-  }
-  for (size_t i = 0; i < config->remote_address_count; i++) {
-    if (!config->remote_addresses[i])
-      return false;
-  }
   for (size_t i = 0; i < config->path_interface_count; i++) {
-    if (!config->path_interface_names[i] ||
-        !config->path_interface_names[i][0] ||
-        strlen(config->path_interface_names[i]) >= 64)
+    if (!config->path_interface_names[i][0])
       return false;
   }
   return true;
@@ -848,62 +822,9 @@ bool qlinq_validate_endpoint_config(const qlinq_endpoint_config_t *config,
 
 void qlinq_populate_transport_config(const qlinq_endpoint_config_t *config,
                                      transport_config_t *out) {
-  memset(out, 0, sizeof(*out));
-  for (size_t i = 0; i < config->bind_address_count; i++)
-    out->bind_hosts[out->num_bind_hosts++] = config->bind_addresses[i];
-  for (size_t i = 0; i < config->remote_address_count; i++)
-    out->remote_hosts[out->num_remote_hosts++] = config->remote_addresses[i];
-  out->port = config->port;
-  for (size_t i = 0; i < config->path_interface_count; i++)
-    out->path_interface_names[out->num_path_interface_names++] =
-        config->path_interface_names[i];
-  out->quic_idle_timeout_ms = config->idle_timeout_ms;
-  out->path_probe_interval_ms = config->path_probe_interval_ms;
-  out->fec_assembler_timeout_ms = config->receive_object_timeout_ms;
-  out->handshake_timeout_rtt_multiplier =
-      config->handshake_timeout_rtt_multiplier;
-  out->initial_rtt_ms = config->initial_rtt_ms;
-  out->reconnect_enabled = config->reconnect_enabled;
-  out->reconnect_initial_delay_ms = config->reconnect_initial_delay_ms;
-  out->reconnect_max_delay_ms = config->reconnect_max_delay_ms;
-  out->tls_group_policy = config->security.tls_group_policy;
-  out->cert_file = config->security.certificate_file;
-  out->key_file = config->security.private_key_file;
-  out->ca_file = config->security.trust_store_file;
-  out->allow_insecure_peer = config->security.allow_insecure_peer;
-  out->verify_peer =
+  *out = (transport_config_t){.ep = *config};
+  out->ep.security.verify_peer =
       config->security.verify_peer || !config->security.allow_insecure_peer;
-  out->certificate_pem = config->security.certificate_pem;
-  out->private_key_pem = config->security.private_key_pem;
-  out->trust_store_pem = config->security.trust_store_pem;
-  out->peer_spki_sha256 = config->security.peer_spki_sha256;
-  out->tls_server_name = config->security.tls_server_name;
-  out->enable_flexicast = config->group_delivery.enabled;
-  out->flexicast_group = config->group_delivery.group_address;
-  out->flexicast_group_port = config->group_delivery.port;
-  out->flexicast_interface = config->group_delivery.interface_address;
-  out->flexicast_cc_startup_rate =
-      config->group_delivery.startup_rate_bytes_per_second;
-  out->flexicast_cc_minimum_rate =
-      config->group_delivery.minimum_rate_bytes_per_second;
-  out->flexicast_cc_maximum_rate =
-      config->group_delivery.maximum_rate_bytes_per_second;
-  out->flexicast_cc_aggregate_rate_limit =
-      config->group_delivery.aggregate_rate_bytes_per_second;
-  out->flexicast_cc_feedback_timeout_ms =
-      config->group_delivery.feedback_timeout_ms;
-  out->repair_mode = config->repair_mode;
-  out->repair_policy = config->repair_policy;
-  out->congestion_control = config->experimental_cuback
-                                ? TRANSPORT_CC_CUBACK
-                                : config->congestion_control;
-  out->simulated_loss_rate = config->simulated_loss_rate;
-  out->pacing = config->pacing;
-  out->initial_cwnd_packets = config->initial_cwnd_packets;
-  out->default_jumpstart_packets = config->default_jumpstart_packets;
-  out->max_jumpstart_packets = config->max_jumpstart_packets;
-  out->multihome = config->multihome;
-  out->limits = config->limits;
 }
 
 static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
@@ -922,7 +843,7 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
 
   transport_config_t transport_config;
   qlinq_populate_transport_config(config, &transport_config);
-  if (!transport_tls_credentials_valid(&transport_config)) {
+  if (!transport_tls_credentials_valid(&transport_config.ep)) {
     set_status(context, QLINQ_STATUS_INVALID);
     return NULL;
   }
@@ -1765,4 +1686,8 @@ bool qlinq_stream_get_repair_policy(
     *configured = stream->repair_policy;
   set_status(stream->endpoint->context, QLINQ_STATUS_OK);
   return true;
+}
+
+int64_t qlinq_monotonic_ms(void) {
+  return transport_get_time_ms();
 }

@@ -60,9 +60,9 @@ static transport_config_t config(bool server) {
   transport_config_t c =
       transport_test_loopback_config(server, 19946, event, NULL);
   if (!server) {
-    c.reconnect_enabled = true;
-    c.reconnect_initial_delay_ms = 10;
-    c.reconnect_max_delay_ms = 100;
+    c.ep.reconnect_enabled = true;
+    c.ep.reconnect_initial_delay_ms = 10;
+    c.ep.reconnect_max_delay_ms = 100;
   }
   return c;
 }

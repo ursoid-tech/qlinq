@@ -584,50 +584,52 @@ int main(int argc, char **argv) {
 
   /* create server transport config */
   transport_config_t server_cfg = {
-      .port = 9999,
-      .cert_file = "t/assets/server.crt",
-      .key_file = "t/assets/server.key",
+      .ep = {.port = 9999,
+             .security = {.certificate_file = "t/assets/server.crt",
+                          .private_key_file = "t/assets/server.key",
+                          .allow_insecure_peer = true},
+             .limits = {.max_stream_egress_bytes =
+                            BENCHMARK_STREAM_EGRESS_BYTES,
+                        .max_total_stream_egress_bytes =
+                            BENCHMARK_TOTAL_STREAM_EGRESS_BYTES,
+                        .max_udp_payload_bytes = udp_payload_size,
+                        .max_recovery_cache_bytes = recovery_cache_bytes},
+             .congestion_control =
+                 (qlinq_congestion_control_t)congestion_control,
+             .pacing = (qlinq_pacing_t)pacing},
       .callback = on_server_event,
-      .limits = {.max_stream_egress_bytes = BENCHMARK_STREAM_EGRESS_BYTES,
-                 .max_total_stream_egress_bytes =
-                     BENCHMARK_TOTAL_STREAM_EGRESS_BYTES,
-                 .max_udp_payload_bytes = udp_payload_size,
-                 .max_recovery_cache_bytes = recovery_cache_bytes},
-      .allow_insecure_peer = true,
-      .congestion_control = (unsigned)congestion_control,
-      .pacing = (unsigned)pacing,
       .user_data = &server_state};
-  server_cfg.num_bind_hosts = num_server_bind;
+  server_cfg.ep.bind_address_count = num_server_bind;
   for (int i = 0; i < num_server_bind; i++)
-    server_cfg.bind_hosts[i] = server_bind_hosts[i];
-  server_cfg.num_path_interface_names = num_server_path_interfaces;
+    server_cfg.ep.bind_addresses[i] = server_bind_hosts[i];
+  server_cfg.ep.path_interface_count = num_server_path_interfaces;
   for (int i = 0; i < num_server_path_interfaces; i++)
-    server_cfg.path_interface_names[i] = server_path_interfaces[i];
+    server_cfg.ep.path_interface_names[i] = server_path_interfaces[i];
 
   /* create client transport config */
   transport_config_t client_cfg = {
-      .port = 9999,
-      .cert_file = NULL,
-      .key_file = NULL,
+      .ep = {.port = 9999,
+             .security = {.allow_insecure_peer = true},
+             .limits = {.max_stream_egress_bytes =
+                            BENCHMARK_STREAM_EGRESS_BYTES,
+                        .max_total_stream_egress_bytes =
+                            BENCHMARK_TOTAL_STREAM_EGRESS_BYTES,
+                        .max_udp_payload_bytes = udp_payload_size,
+                        .max_recovery_cache_bytes = recovery_cache_bytes},
+             .congestion_control =
+                 (qlinq_congestion_control_t)congestion_control,
+             .pacing = (qlinq_pacing_t)pacing},
       .callback = on_client_event,
-      .limits = {.max_stream_egress_bytes = BENCHMARK_STREAM_EGRESS_BYTES,
-                 .max_total_stream_egress_bytes =
-                     BENCHMARK_TOTAL_STREAM_EGRESS_BYTES,
-                 .max_udp_payload_bytes = udp_payload_size,
-                 .max_recovery_cache_bytes = recovery_cache_bytes},
-      .allow_insecure_peer = true,
-      .congestion_control = (unsigned)congestion_control,
-      .pacing = (unsigned)pacing,
       .user_data = &client_state};
-  client_cfg.num_bind_hosts = num_client_bind;
+  client_cfg.ep.bind_address_count = num_client_bind;
   for (int i = 0; i < num_client_bind; i++)
-    client_cfg.bind_hosts[i] = client_bind_hosts[i];
-  client_cfg.num_path_interface_names = num_client_path_interfaces;
+    client_cfg.ep.bind_addresses[i] = client_bind_hosts[i];
+  client_cfg.ep.path_interface_count = num_client_path_interfaces;
   for (int i = 0; i < num_client_path_interfaces; i++)
-    client_cfg.path_interface_names[i] = client_path_interfaces[i];
-  client_cfg.num_remote_hosts = num_client_remote;
+    client_cfg.ep.path_interface_names[i] = client_path_interfaces[i];
+  client_cfg.ep.remote_address_count = num_client_remote;
   for (int i = 0; i < num_client_remote; i++)
-    client_cfg.remote_hosts[i] = client_remote_hosts[i];
+    client_cfg.ep.remote_addresses[i] = client_remote_hosts[i];
 
   transport_t *server = transport_create(&server_cfg);
   if (!server) {
