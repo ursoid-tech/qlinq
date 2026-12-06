@@ -704,7 +704,10 @@ static void activate_subscriptions(qlinq_endpoint_t *endpoint,
     if (stream->state != QLINQ_STREAM_OPEN ||
         stream->direction != QLINQ_STREAM_SUBSCRIBE)
       continue;
-    (void)activate_stream_for_peer(endpoint, stream, connection, true);
+    if (stream->single_publisher)
+      failover_single_publisher(endpoint, stream, true);
+    else
+      (void)activate_stream_for_peer(endpoint, stream, connection, true);
   }
 }
 

@@ -79,7 +79,7 @@ connections, sockets, and caches.
 
 ## Timing and connection control
 
-`qlinq_endpoint_config_t.fec_assembler_timeout_ms` sets the inactivity timeout for
+`qlinq_endpoint_config_t.receive_object_timeout_ms` sets the inactivity timeout for
 partial FEC objects; zero preserves the 2000 ms default. Expiration releases
 assembler memory and reports `TRANSPORT_EVENT_OBJECT_LOST`, including while
 outbound NACKs are rate limited. Poll deadlines include assembler expiration
