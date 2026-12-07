@@ -102,6 +102,7 @@ typedef struct {
     bool active;
     uint64_t group_id;
     uint64_t frame_id;
+    uint64_t cohort_id;
     size_t frame_size;
     size_t symbol_size;
     uint8_t subblock_count;
@@ -319,6 +320,7 @@ struct transport_t {
   size_t recovery_conn_cursor;
   uint32_t fec_assembler_timeout_ms;
   uint16_t subblock_max_source_symbols;
+  uint64_t next_subblock_cohort_id;
   uint8_t simulated_loss_rate;
   uint8_t simulated_flexicast_feedback_loss_rate;
   arena_t arena;

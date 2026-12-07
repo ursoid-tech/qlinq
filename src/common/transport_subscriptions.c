@@ -140,6 +140,7 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
         memset(table->states[alias], 0, sizeof(*table->states[alias]));
         table->states[alias]->generation = ++table->next_generation;
         entry->sub_seq = ++table->next_cmd_seq;
+        entry->subblock_cohort_id = 0;
       }
       table->alias_entry[entry->alias] = 0;
       table->alias_entry[alias] = (uint16_t)(i + 1U);

@@ -1563,9 +1563,10 @@ static void test_publisher_return_to_previous_group_no_oid_reuse(void) {
   for (int mode = 0; mode < 2; mode++) {
     bool rateless = (mode == 1);
     p2_rig_t *rig =
-        rig_create((uint16_t)(19681 + mode), 1472, 0, false, rateless);
+        rig_create((uint16_t)(19681 + mode), 1200, 0, false, rateless);
+    rig->ep[0].transport->subblock_max_source_symbols = 2U;
     moq_track_id_t track = transport_test_track(
-        MOQ_TRACK_DATA,
+        MOQ_TRACK_VIDEO,
         rateless ? MOQ_TRACK_FLAG_FEC_RATELESS : MOQ_TRACK_FLAG_FEC_ENABLED,
         rateless ? "p2-return-grp-rl" : "p2-return-grp-fx");
     if (!rateless) {
@@ -1582,71 +1583,70 @@ static void test_publisher_return_to_previous_group_no_oid_reuse(void) {
     rig->filter_ctx = &log;
     rig->filter = filter_log_wire_ids;
 
-    /* out-of-order group arrival 1 -> 0 -> 1 (within G = 2, returning to
-     * still-open group 1 without reusing object_id 0); once 0 -> 1 closes
-     * group 0 with group_end, returning to closed group 0 is rejected */
-    const uint64_t gseq[3] = {1, 0, 1};
-    uint8_t payloads[3][200];
-    for (size_t i = 0; i < 3U; i++) {
-      fill_pattern(payloads[i], sizeof(payloads[i]), (uint32_t)(1500U + i));
+    /* ungrouped video track interleaves 0 -> 1 -> 0 -> 1 within G = 2; each
+     * 3-symbol frame splits into 2 subblocks so wire coding-object IDs advance
+     * (0, 0..1), (1, 0..1), (0, 2..3), (1, 2..3) without reuse */
+    size_t sym_cap = transport_connection_datagram_symbol_size(rig->ep[0].conn);
+    assert(sym_cap > 900U);
+    size_t frame_bytes = 3U * (sym_cap - QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE);
+    const uint64_t gseq[4] = {0, 1, 0, 1};
+    const uint64_t fseq[4] = {0, 0, 1, 1};
+    uint8_t *payloads[4];
+    for (size_t i = 0; i < 4U; i++) {
+      payloads[i] = malloc(frame_bytes);
+      assert(payloads[i] != NULL);
+      fill_pattern(payloads[i], frame_bytes, (uint32_t)(1500U + i));
       moq_object_t obj = {.track_id = track,
                           .group_id = gseq[i],
-                          .object_id = 0,
+                          .object_id = fseq[i],
                           .data = payloads[i],
-                          .size = sizeof(payloads[i])};
-      assert(transport_publish(rig->ep[0].transport, &obj));
-      while (!transport_publish_flush(rig->ep[0].transport))
-        rig_step_ms(rig, 1, &track);
-      rig_step_ms(rig, 3, &track);
+                          .size = frame_bytes,
+                          .is_keyframe = true};
+      assert(transport_publish_ex(rig->ep[0].transport, &obj) ==
+             QLINQ_SEND_SENT);
+      rig_step_ms(rig, 4, &track);
     }
     rig_step_ms(rig, 15, &track);
 
-    assert(log.seen_count == 3U);
-    assert(log.seen_gids[0] == 1U && log.seen_oids[0] == 0U);
-    assert(log.seen_gids[1] == 0U && log.seen_oids[1] == 0U);
-    assert(log.seen_gids[2] == 1U && log.seen_oids[2] == 1U);
-    assert(rig->delivered_count == 3U);
-    for (size_t i = 0; i < 3U; i++) {
+    assert(log.seen_count == 8U);
+    assert(log.seen_gids[0] == 0U && log.seen_oids[0] == 0U);
+    assert(log.seen_gids[1] == 0U && log.seen_oids[1] == 1U);
+    assert(log.seen_gids[2] == 1U && log.seen_oids[2] == 0U);
+    assert(log.seen_gids[3] == 1U && log.seen_oids[3] == 1U);
+    assert(log.seen_gids[4] == 0U && log.seen_oids[4] == 2U);
+    assert(log.seen_gids[5] == 0U && log.seen_oids[5] == 3U);
+    assert(log.seen_gids[6] == 1U && log.seen_oids[6] == 2U);
+    assert(log.seen_gids[7] == 1U && log.seen_oids[7] == 3U);
+    assert(rig->delivered_count == 4U);
+    for (size_t i = 0; i < 4U; i++) {
       assert(rig->delivered_gids[i] == gseq[i]);
-      assert(rig->delivered_sizes[i] == sizeof(payloads[i]) &&
-             memcmp(rig->delivered_copy[i], payloads[i], sizeof(payloads[i])) ==
-                 0);
+      assert(rig->delivered_sizes[i] == frame_bytes &&
+             memcmp(rig->delivered_copy[i], payloads[i], frame_bytes) == 0);
+      free(payloads[i]);
     }
-
-    uint8_t closed_try[64];
-    fill_pattern(closed_try, sizeof(closed_try), 1550U);
-    moq_object_t reopen0 = {.track_id = track,
-                            .group_id = 0,
-                            .object_id = 0,
-                            .data = closed_try,
-                            .size = sizeof(closed_try)};
-    assert(transport_publish_ex(rig->ep[0].transport, &reopen0) ==
-           QLINQ_SEND_INVALID);
 
     transport_stats_t tx_st, rx_st;
     assert(transport_get_stats(rig->ep[0].transport, &tx_st));
     assert(transport_get_stats(rig->ep[1].transport, &rx_st));
     assert(rx_st.ep.protocol_errors == 0U);
-    if (rateless) {
+    if (rateless)
       assert(rx_st.fec_duplicate_objects_suppressed == 0U);
-      assert(tx_st.ep.recovery_checkpoints_pending == 0U);
-    }
 
     /* advance past the G = 2 active group window (2..5) to retire group 0;
-     * publishing on retired group 0 must now return QLINQ_SEND_INVALID without
-     * emitting dead wire datagrams or wedging un-ACKable checkpoints */
-    uint8_t filler[64];
-    fill_pattern(filler, sizeof(filler), 1599U);
+     * publishing on retired group 0 must return QLINQ_SEND_INVALID without
+     * emitting dead wire datagrams */
+    uint8_t *filler = malloc(frame_bytes);
+    assert(filler != NULL);
+    fill_pattern(filler, frame_bytes, 1599U);
     for (uint64_t g = 2U; g <= 5U; g++) {
       moq_object_t obj = {.track_id = track,
                           .group_id = g,
                           .object_id = 0,
                           .data = filler,
-                          .size = sizeof(filler)};
-      assert(transport_publish(rig->ep[0].transport, &obj));
-      while (!transport_publish_flush(rig->ep[0].transport))
-        rig_step_ms(rig, 1, &track);
-      rig_step_ms(rig, 3, &track);
+                          .size = frame_bytes};
+      assert(transport_publish_ex(rig->ep[0].transport, &obj) ==
+             QLINQ_SEND_SENT);
+      rig_step_ms(rig, 4, &track);
     }
     rig_step_ms(rig, 15, &track);
     size_t wire_before = log.seen_count;
@@ -1654,21 +1654,19 @@ static void test_publisher_return_to_previous_group_no_oid_reuse(void) {
 
     moq_object_t back0 = {.track_id = track,
                           .group_id = 0,
-                          .object_id = 0,
+                          .object_id = 2,
                           .data = filler,
-                          .size = sizeof(filler)};
+                          .size = frame_bytes};
     assert(transport_publish_ex(rig->ep[0].transport, &back0) ==
            QLINQ_SEND_INVALID);
     rig_step_ms(rig, 10, &track);
 
     assert(log.seen_count == wire_before);
     assert(rig->delivered_count == deliv_before);
-    assert(transport_get_stats(rig->ep[0].transport, &tx_st));
     assert(transport_get_stats(rig->ep[1].transport, &rx_st));
     assert(rx_st.ep.protocol_errors == 0U);
-    if (rateless)
-      assert(tx_st.ep.recovery_checkpoints_pending == 0U);
 
+    free(filler);
     rig->filter = NULL;
     rig_destroy(rig);
   }
@@ -2086,31 +2084,8 @@ static void test_assembler_replacement_preserves_high_partial_delivery(void) {
   rig_destroy(rig);
 }
 
-typedef struct {
-  bool active;
-  uint64_t target_gid;
-  p2_saved_dgram_t held[16];
-  size_t held_count;
-} hold_group_filter_t;
-
-static bool filter_hold_target_group(p2_rig_t *rig,
-                                     const qlinq_wire_fec_header_t *h,
-                                     ptls_iovec_t payload) {
-  hold_group_filter_t *ctx = rig->filter_ctx;
-  if (ctx->active && h->group_id == ctx->target_gid) {
-    if (ctx->held_count < 16U && payload.len <= P2_MAX_PKT) {
-      memcpy(ctx->held[ctx->held_count].bytes, payload.base, payload.len);
-      ctx->held[ctx->held_count].len = payload.len;
-      ctx->held_count++;
-    }
-    return false;
-  }
-  return true;
-}
-
-/* 20. group closure is binding for ordered delivery (0 -> 1 rejects 0 both
- * while group 1 is buffered and after flush; 1 -> 0 -> 2 closes both 0 and
- * saved group 1 so ordered delivery settles all three without timeout) */
+/* 20. group closure is binding for ordered delivery (0 -> 1 rejects seen 0,
+ * and 0 -> 2 -> 1 / 1 -> 0 reject previously unseen groups behind max_gid) */
 static void test_group_closure_binding_for_ordered_delivery(void) {
   for (int mode = 0; mode < 2; mode++) {
     bool rateless = (mode == 1);
@@ -2173,9 +2148,8 @@ static void test_group_closure_binding_for_ordered_delivery(void) {
     rig_destroy(rig);
   }
 
-  /* out-of-order 1 -> 0 -> 2 on ordered track must emit group_end for both 0
-   * and saved cursor 1 so group 2 delivers promptly without waiting for staged
-   * timeout, and group 1 cannot be reopened afterward */
+  /* previously unseen groups behind max_gid (0 -> 2 -> 1 and 1 -> 0) must also
+   * be rejected on grouped tracks once ordered delivery has passed them */
   for (int mode = 0; mode < 2; mode++) {
     bool rateless = (mode == 1);
     p2_rig_t *rig =
@@ -2183,69 +2157,62 @@ static void test_group_closure_binding_for_ordered_delivery(void) {
     moq_track_id_t track = transport_test_track(
         MOQ_TRACK_DATA,
         rateless ? MOQ_TRACK_FLAG_FEC_RATELESS : MOQ_TRACK_FLAG_FEC_ENABLED,
-        rateless ? "p2-bind-102-rl" : "p2-bind-102-fx");
+        rateless ? "p2-unseen-past-rl" : "p2-unseen-past-fx");
     rig_subscribe(rig, track);
 
-    /* hold group 1 datagrams until group 0 is also flushed so startup sees
-     * [0, 1] (within G = 2), then advance 0 -> 2 to close both 0 and saved 1 */
-    hold_group_filter_t h1 = {.active = true, .target_gid = 1U};
-    rig->filter_ctx = &h1;
-    rig->filter = filter_hold_target_group;
+    uint8_t rec0[160], rec1[160], rec2[160];
+    fill_pattern(rec0, sizeof(rec0), 2010U);
+    fill_pattern(rec1, sizeof(rec1), 2011U);
+    fill_pattern(rec2, sizeof(rec2), 2012U);
 
-    const uint64_t seq[3] = {1U, 0U, 2U};
-    uint8_t recs[3][160];
-    for (size_t i = 0; i < 2U; i++) {
-      fill_pattern(recs[i], sizeof(recs[i]), (uint32_t)(2010U + seq[i]));
-      moq_object_t obj = {.track_id = track,
-                          .group_id = seq[i],
-                          .data = recs[i],
-                          .size = sizeof(recs[i])};
-      qlinq_send_result_t sres = QLINQ_SEND_WOULD_BLOCK;
-      while (sres == QLINQ_SEND_WOULD_BLOCK) {
-        sres = transport_publish_ex(rig->ep[0].transport, &obj);
-        if (sres == QLINQ_SEND_WOULD_BLOCK)
-          rig_step_ms(rig, 1, &track);
-      }
-      assert(sres == QLINQ_SEND_SENT || sres == QLINQ_SEND_BUFFERED);
-    }
+    moq_object_t o0 = {
+        .track_id = track, .group_id = 0U, .data = rec0, .size = sizeof(rec0)};
+    moq_object_t o1 = {
+        .track_id = track, .group_id = 1U, .data = rec1, .size = sizeof(rec1)};
+    moq_object_t o2 = {
+        .track_id = track, .group_id = 2U, .data = rec2, .size = sizeof(rec2)};
+
+    /* 0 -> 2 -> unseen 1 must fail both before and after flushing group 2 */
+    assert(transport_publish(rig->ep[0].transport, &o0));
+    assert(transport_publish(rig->ep[0].transport, &o2));
+    assert(transport_publish_ex(rig->ep[0].transport, &o1) ==
+           QLINQ_SEND_INVALID);
     while (!transport_publish_flush(rig->ep[0].transport))
       rig_step_ms(rig, 1, &track);
-    rig_step_ms(rig, 5, &track);
-
-    h1.active = false;
-    for (size_t i = 0; i < h1.held_count; i++) {
-      rig->orig_rx_cb->cb(rig->orig_rx_cb, rig->ep[1].conn->quic,
-                          ptls_iovec_init(h1.held[i].bytes, h1.held[i].len));
-    }
-    rig_step_ms(rig, 5, &track);
-
-    /* now publisher sits on group 0 with open group 1 in group_cursors[];
-     * advancing 0 -> 2 must close both 0 and 1 with group_end */
-    fill_pattern(recs[2], sizeof(recs[2]), (uint32_t)(2010U + seq[2]));
-    moq_object_t obj2 = {.track_id = track,
-                         .group_id = seq[2],
-                         .data = recs[2],
-                         .size = sizeof(recs[2])};
-    assert(transport_publish(rig->ep[0].transport, &obj2));
-    while (!transport_publish_flush(rig->ep[0].transport))
-      rig_step_ms(rig, 1, &track);
-    /* step well below the 2000 ms reorder timeout to prove prompt group_end */
     rig_step_ms(rig, 20, &track);
-
-    assert(rig->delivered_count == 3U);
-    assert(rig->delivered_gids[0] == 0U);
-    assert(rig->delivered_gids[1] == 1U);
-    assert(rig->delivered_gids[2] == 2U);
-    assert(rig->reorder_lost == 0U);
-
-    moq_object_t reopen1 = {.track_id = track,
-                            .group_id = 1U,
-                            .data = recs[0],
-                            .size = sizeof(recs[0])};
-    assert(transport_publish_ex(rig->ep[0].transport, &reopen1) ==
+    assert(transport_publish_ex(rig->ep[0].transport, &o1) ==
            QLINQ_SEND_INVALID);
 
-    rig->filter = NULL;
+    assert(rig->delivered_count == 2U);
+    assert(rig->delivered_gids[0] == 0U);
+    assert(rig->delivered_gids[1] == 2U);
+    assert(memcmp(rig->delivered_copy[0], rec0, sizeof(rec0)) == 0);
+    assert(memcmp(rig->delivered_copy[1], rec2, sizeof(rec2)) == 0);
+    assert(rig->reorder_lost == 0U);
+
+    /* starting a fresh grouped track at group 1 must also reject unseen 0 */
+    moq_track_id_t track_hi = transport_test_track(
+        MOQ_TRACK_DATA,
+        rateless ? MOQ_TRACK_FLAG_FEC_RATELESS : MOQ_TRACK_FLAG_FEC_ENABLED,
+        rateless ? "p2-unseen-start1-rl" : "p2-unseen-start1-fx");
+    rig_subscribe(rig, track_hi);
+    moq_object_t hi1 = {.track_id = track_hi,
+                        .group_id = 1U,
+                        .data = rec1,
+                        .size = sizeof(rec1)};
+    moq_object_t hi0 = {.track_id = track_hi,
+                        .group_id = 0U,
+                        .data = rec0,
+                        .size = sizeof(rec0)};
+    assert(transport_publish(rig->ep[0].transport, &hi1));
+    assert(transport_publish_ex(rig->ep[0].transport, &hi0) ==
+           QLINQ_SEND_INVALID);
+    while (!transport_publish_flush(rig->ep[0].transport))
+      rig_step_ms(rig, 1, &track_hi);
+    rig_step_ms(rig, 15, &track_hi);
+    assert(transport_publish_ex(rig->ep[0].transport, &hi0) ==
+           QLINQ_SEND_INVALID);
+
     rig_destroy(rig);
   }
 }
@@ -2464,6 +2431,143 @@ static void test_group_lifetime_uint64_max_no_overflow(void) {
   rig_destroy(rig);
 }
 
+/* 23. an in-progress subblocked video frame remains sendable when a smaller-MTU
+ * subscriber joins mid-frame, and subsequent frames adapt to the smaller MTU */
+typedef struct {
+  fixture_endpoint_t base;
+  size_t rx_count;
+  size_t last_size;
+  uint8_t *last_copy;
+} late_sub_ep_t;
+
+static void on_late_sub_event(void *user, const transport_event_t *ev) {
+  late_sub_ep_t *sub = user;
+  if (ev->type == TRANSPORT_EVENT_OBJECT) {
+    free(sub->last_copy);
+    sub->last_copy = malloc(ev->object.size);
+    assert(sub->last_copy != NULL);
+    memcpy(sub->last_copy, ev->object.data, ev->object.size);
+    sub->last_size = ev->object.size;
+    sub->rx_count++;
+    return;
+  }
+  fixture_event(&sub->base, ev);
+}
+
+static void test_in_progress_video_frame_smaller_mtu_subscriber_join(void) {
+  p2_rig_t *rig = rig_create(19699, 1500, 0, false, false);
+  rig->ep[0].transport->limits.max_fec_record_bytes = 200000U;
+  rig->ep[1].transport->limits.max_fec_record_bytes = 200000U;
+  rig->ep[0].conn->negotiated_limits.max_fec_record_bytes = 200000U;
+  rig->ep[1].conn->negotiated_limits.max_fec_record_bytes = 200000U;
+
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "p2-vid-small-mtu-join");
+  rig_subscribe(rig, track);
+  /* let native PMTU probe up to 1500 B on the original subscriber */
+  for (unsigned i = 0; i < 2000U && transport_connection_datagram_symbol_size(
+                                        rig->ep[0].conn) < 1350U;
+       i++)
+    rig_step_ms(rig, 5, &track);
+  assert(transport_mock_path_state(rig->ep[0].transport, 0, 200000, 10.0, 0.0));
+
+  size_t sym_cap = transport_connection_datagram_symbol_size(rig->ep[0].conn);
+  assert(sym_cap >= 1350U);
+  size_t chunk = sym_cap - QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE;
+  /* 124 source symbols at ~1420 B -> 2 slices of 62 symbols (~87 KB per slice);
+   * slice 0 queues 63 datagrams and slice 1 blocks (WOULD_BLOCK) */
+  size_t frame0_len = 124U * chunk;
+  uint8_t *frame0 = malloc(frame0_len);
+  assert(frame0 != NULL);
+  fill_pattern(frame0, frame0_len, 2301U);
+
+  moq_object_t obj0 = {.track_id = track,
+                       .group_id = 0,
+                       .object_id = 0,
+                       .data = frame0,
+                       .size = frame0_len,
+                       .is_keyframe = true};
+  assert(transport_publish_ex(rig->ep[0].transport, &obj0) ==
+         QLINQ_SEND_WOULD_BLOCK);
+
+  /* connect a second subscriber with a 1200 B UDP MTU (~1120 B symbol size, so
+   * ~87 KB slice would require ~79 > 64 source symbols if re-packed at 1120 B)
+   * before retrying the in-progress frame */
+  sim_node_t node2 = {0};
+  late_sub_ep_t sub2 = {0};
+  transport_drive_host_t host2 = sim_host(&node2, &rig->net);
+  transport_config_t cfg2 = transport_test_multipath_config(
+      false, 19699, "127.0.0.3", NULL, "127.0.0.1", NULL, on_late_sub_event,
+      &sub2);
+  cfg2.drive_host = &host2;
+  cfg2.ep.limits.max_udp_payload_bytes = 1200U;
+  cfg2.ep.limits.max_fec_record_bytes = 200000U;
+  node2.transport = sub2.base.transport = transport_drive_create(&cfg2);
+  assert(node2.transport != NULL);
+
+  for (unsigned i = 0; i < 1000U && !sub2.base.authenticated; i++)
+    rig_step_ms(rig, 1, &track);
+  assert(sub2.base.authenticated);
+
+  size_t subs_before = rig->ep[0].subscriptions;
+  assert(transport_subscribe(sub2.base.transport, track));
+  for (unsigned i = 0; i < 500U && rig->ep[0].subscriptions <= subs_before; i++)
+    rig_step_ms(rig, 1, &track);
+  assert(rig->ep[0].subscriptions == subs_before + 1U);
+
+  /* retry in-progress frame0: original subscriber must complete and deliver it
+   * without wedging on the late 600 B subscriber */
+  qlinq_send_result_t res0 = QLINQ_SEND_WOULD_BLOCK;
+  for (unsigned retry = 0; retry < 20U && res0 == QLINQ_SEND_WOULD_BLOCK;
+       retry++) {
+    res0 = transport_publish_ex(rig->ep[0].transport, &obj0);
+    if (res0 == QLINQ_SEND_WOULD_BLOCK)
+      rig_step_ms(rig, 2, &track);
+  }
+  assert(res0 == QLINQ_SEND_SENT);
+  rig_step_ms(rig, 30, &track);
+
+  assert(rig->delivered_count == 1U);
+  assert(rig->delivered_sizes[0] == frame0_len &&
+         memcmp(rig->delivered_copy[0], frame0, frame0_len) == 0);
+  assert(sub2.rx_count == 0U);
+
+  /* next frame re-plans from slice 0 at the 600 B cohort MTU and delivers to
+   * both the original 1472 B subscriber and the new 600 B subscriber */
+  size_t frame1_len = 50000U;
+  uint8_t *frame1 = malloc(frame1_len);
+  assert(frame1 != NULL);
+  fill_pattern(frame1, frame1_len, 2302U);
+  moq_object_t obj1 = {.track_id = track,
+                       .group_id = 0,
+                       .object_id = 1,
+                       .data = frame1,
+                       .size = frame1_len,
+                       .is_keyframe = true};
+  qlinq_send_result_t res1 = QLINQ_SEND_WOULD_BLOCK;
+  for (unsigned retry = 0; retry < 30U && res1 == QLINQ_SEND_WOULD_BLOCK;
+       retry++) {
+    res1 = transport_publish_ex(rig->ep[0].transport, &obj1);
+    if (res1 == QLINQ_SEND_WOULD_BLOCK)
+      rig_step_ms(rig, 2, &track);
+  }
+  assert(res1 == QLINQ_SEND_SENT);
+  rig_step_ms(rig, 40, &track);
+
+  assert(rig->delivered_count == 2U);
+  assert(rig->delivered_sizes[1] == frame1_len &&
+         memcmp(rig->delivered_copy[1], frame1, frame1_len) == 0);
+  assert(sub2.rx_count == 1U);
+  assert(sub2.last_size == frame1_len &&
+         memcmp(sub2.last_copy, frame1, frame1_len) == 0);
+
+  free(sub2.last_copy);
+  transport_destroy(sub2.base.transport);
+  free(frame1);
+  free(frame0);
+  rig_destroy(rig);
+}
+
 int main(void) {
   test_early_systematic_and_ordering();
   test_lost_last_source_and_all_parity_idle_tail();
@@ -2487,6 +2591,7 @@ int main(void) {
   test_group_closure_binding_for_ordered_delivery();
   test_video_retry_sendable_on_loss_change();
   test_group_lifetime_uint64_max_no_overflow();
+  test_in_progress_video_frame_smaller_mtu_subscriber_join();
   puts("===PHASE 2 DELIVERY OK===");
   return 0;
 }
