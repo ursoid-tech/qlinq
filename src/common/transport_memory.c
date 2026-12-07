@@ -98,8 +98,15 @@ bool transport_assembler_grow(frame_assembler_t *assembler, uint16_t symbols,
         memcpy(buffers[i], assembler->buffers[i], assembler->symbol_size);
         received[i] = true;
       }
-      if (assembler->delivered_mask && assembler->delivered_mask[i])
-        delivered[i] = true;
+    }
+    if (assembler->delivered_mask) {
+      size_t copy_cap = assembler->capacity_symbols < new_symbols
+                            ? assembler->capacity_symbols
+                            : new_symbols;
+      for (size_t i = 0; i < copy_cap; i++) {
+        if (assembler->delivered_mask[i])
+          delivered[i] = true;
+      }
     }
   }
 

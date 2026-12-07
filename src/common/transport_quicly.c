@@ -37,7 +37,6 @@
 #define QLINQ_STREAM_MULTIPATH_GSO_SEGMENTS 6U
 #define QLINQ_STREAM_GSO_SEGMENTS 32U
 #define QLINQ_PATHFLOW_UPDATE_MS 25U
-#define QLINQ_GROUP_FLUSH_MS 3U
 #define QLINQ_GROUP_FLUSH_RETRY_MS 1U
 
 /* Exact identities share hash buckets; collisions never replace live objects.
@@ -2544,10 +2543,11 @@ static void service_connections(transport_t *t, uint64_t now) {
 }
 
 static int64_t group_flush_deadline(const transport_t *t) {
+  int64_t idle_frontier = transport_publish_idle_frontier_deadline(t);
   const transport_pending_group_t *group = &t->pending_group;
   if (group->size == 0 ||
       group->started_at_ms > INT64_MAX - QLINQ_GROUP_FLUSH_MS)
-    return INT64_MAX;
+    return idle_frontier;
   int64_t deadline = (int64_t)group->started_at_ms + QLINQ_GROUP_FLUSH_MS;
   /* a checkpoint ACK can make room before the retry timer; only actual cache
    * releases bypass backoff, not repeated readiness or timeout queries */
@@ -2555,14 +2555,21 @@ static int64_t group_flush_deadline(const transport_t *t) {
           t->stats.ep.recovery_cache_releases &&
       group->flush_retry_at_ms > deadline)
     deadline = group->flush_retry_at_ms;
-  return deadline;
+  return idle_frontier < deadline ? idle_frontier : deadline;
 }
 
 static void flush_group_on_timer(transport_t *t) {
-  int64_t deadline = group_flush_deadline(t);
-  if (deadline == INT64_MAX)
-    return;
   int64_t now = transport_now_ms(t);
+  transport_publish_flush_idle_frontiers(t, now);
+  const transport_pending_group_t *group = &t->pending_group;
+  if (group->size == 0 ||
+      group->started_at_ms > INT64_MAX - QLINQ_GROUP_FLUSH_MS)
+    return;
+  int64_t deadline = (int64_t)group->started_at_ms + QLINQ_GROUP_FLUSH_MS;
+  if (group->flush_retry_cache_releases ==
+          t->stats.ep.recovery_cache_releases &&
+      group->flush_retry_at_ms > deadline)
+    deadline = group->flush_retry_at_ms;
   if (now < deadline || transport_publish_flush_grouped(t))
     return;
   /* preserve the group's original age and frozen identity after failure;

@@ -1612,17 +1612,21 @@ static void test_publisher_return_to_previous_group_no_oid_reuse(void) {
                  0);
     }
 
-    transport_stats_t rx_st;
+    transport_stats_t tx_st, rx_st;
+    assert(transport_get_stats(rig->ep[0].transport, &tx_st));
     assert(transport_get_stats(rig->ep[1].transport, &rx_st));
     assert(rx_st.ep.protocol_errors == 0U);
-    if (rateless)
+    if (rateless) {
       assert(rx_st.fec_duplicate_objects_suppressed == 0U);
+      assert(tx_st.ep.recovery_checkpoints_pending == 0U);
+    }
 
-    /* now publish > QLINQ_TRACK_GROUP_HISTORY groups (2..21) to evict group 0,
-     * then return to group 0 and confirm its wire object_id is >= 2 */
+    /* advance past the G = 2 active group window (2..5) to retire group 0;
+     * publishing on retired group 0 must now return QLINQ_SEND_INVALID without
+     * emitting dead wire datagrams or wedging un-ACKable checkpoints */
     uint8_t filler[64];
     fill_pattern(filler, sizeof(filler), 1599U);
-    for (uint64_t g = 2U; g <= 21U; g++) {
+    for (uint64_t g = 2U; g <= 5U; g++) {
       moq_object_t obj = {.track_id = track,
                           .group_id = g,
                           .object_id = 0,
@@ -1631,26 +1635,444 @@ static void test_publisher_return_to_previous_group_no_oid_reuse(void) {
       assert(transport_publish(rig->ep[0].transport, &obj));
       while (!transport_publish_flush(rig->ep[0].transport))
         rig_step_ms(rig, 1, &track);
-      rig_step_ms(rig, 2, &track);
+      rig_step_ms(rig, 3, &track);
     }
+    rig_step_ms(rig, 15, &track);
+    size_t wire_before = log.seen_count;
+    size_t deliv_before = rig->delivered_count;
+
     moq_object_t back0 = {.track_id = track,
                           .group_id = 0,
                           .object_id = 0,
                           .data = filler,
                           .size = sizeof(filler)};
-    assert(transport_publish(rig->ep[0].transport, &back0));
-    while (!transport_publish_flush(rig->ep[0].transport))
-      rig_step_ms(rig, 1, &track);
-    rig_step_ms(rig, 5, &track);
+    assert(transport_publish_ex(rig->ep[0].transport, &back0) ==
+           QLINQ_SEND_INVALID);
+    rig_step_ms(rig, 10, &track);
 
-    assert(log.seen_count == 25U);
-    assert(log.seen_gids[24] == 0U && log.seen_oids[24] >= 2U);
+    assert(log.seen_count == wire_before);
+    assert(rig->delivered_count == deliv_before);
+    assert(transport_get_stats(rig->ep[0].transport, &tx_st));
     assert(transport_get_stats(rig->ep[1].transport, &rx_st));
     assert(rx_st.ep.protocol_errors == 0U);
+    if (rateless)
+      assert(tx_st.ep.recovery_checkpoints_pending == 0U);
 
     rig->filter = NULL;
     rig_destroy(rig);
   }
+}
+
+/* 16. idle frontier is emitted even when the 2 ms timer runs first before any
+ * open-block systematic emission */
+typedef struct {
+  size_t dropped;
+  bool drop_first_wave;
+} timer_first_drop_t;
+
+static bool filter_drop_initial_wave(p2_rig_t *rig,
+                                     const qlinq_wire_fec_header_t *h,
+                                     ptls_iovec_t payload) {
+  (void)h;
+  (void)payload;
+  timer_first_drop_t *ctx = rig->filter_ctx;
+  if (ctx->drop_first_wave) {
+    ctx->dropped++;
+    return false;
+  }
+  return true;
+}
+
+static void test_timer_first_idle_block_frontier(void) {
+  p2_rig_t *rig = rig_create(19683, 1472, 0, false, false);
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "p2-timer-first-frontier");
+  qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_REACTIVE,
+                               .reactive_repair = true};
+  assert(transport_set_track_repair_policy(rig->ep[0].transport, &track, &pol));
+  assert(transport_set_track_repair_policy(rig->ep[1].transport, &track, &pol));
+  rig_subscribe(rig, track);
+
+  timer_first_drop_t dctx = {.drop_first_wave = true};
+  rig->filter_ctx = &dctx;
+  rig->filter = filter_drop_initial_wave;
+
+  /* 120 B coalescible record stays unsealed (open_emitted == false) */
+  uint8_t rec[120];
+  fill_pattern(rec, sizeof(rec), 1601U);
+  moq_object_t obj = {
+      .track_id = track, .group_id = 0, .data = rec, .size = sizeof(rec)};
+  assert(transport_publish_ex(rig->ep[0].transport, &obj) ==
+         QLINQ_SEND_BUFFERED);
+  assert(!rig->ep[0].transport->pending_group.open_emitted);
+
+  /* jump clock 3 ms in one step so transport_engine_begin_turn runs
+   * flush_group_on_timer BEFORE transport_publish_service_open_blocks */
+  sim_advance(&rig->net, 3ULL * P2_MS);
+  sim_advance(&rig->net, 2ULL * P2_MS);
+  assert(dctx.dropped >= 1U);
+  assert(rig->delivered_count == 0U);
+
+  /* allow NACK repair elicited by BLOCK_FRONTIER to deliver the record */
+  dctx.drop_first_wave = false;
+  rig_step_ms(rig, 40, &track);
+
+  assert(rig->delivered_count == 1U);
+  assert(rig->delivered_sizes[0] == sizeof(rec) &&
+         memcmp(rig->delivered_copy[0], rec, sizeof(rec)) == 0);
+
+  rig->filter = NULL;
+  rig_destroy(rig);
+}
+
+/* 17. first ordered group is preserved in order when its data arrives after
+ * group 1 (both after control frames and even before control frames arrive),
+ * while a track starting at group > 0 still settles cleanly */
+typedef struct {
+  bool hold_group0;
+  p2_saved_dgram_t held[32];
+  size_t held_count;
+} late_g0_filter_t;
+
+static bool filter_hold_group0(p2_rig_t *rig, const qlinq_wire_fec_header_t *h,
+                               ptls_iovec_t payload) {
+  late_g0_filter_t *ctx = rig->filter_ctx;
+  if (ctx->hold_group0 && h->group_id == 0U) {
+    if (ctx->held_count < 32U && payload.len <= P2_MAX_PKT) {
+      memcpy(ctx->held[ctx->held_count].bytes, payload.base, payload.len);
+      ctx->held[ctx->held_count].len = payload.len;
+      ctx->held_count++;
+    }
+    return false;
+  }
+  return true;
+}
+
+static void test_late_first_ordered_group_preserved(void) {
+  for (unsigned mode = 0; mode < 2U; mode++) {
+    bool rateless = (mode == 1U);
+    p2_rig_t *rig =
+        rig_create((uint16_t)(19684 + mode), 1472, 0, true, rateless);
+    moq_track_id_t track = transport_test_track(
+        MOQ_TRACK_DATA,
+        rateless ? MOQ_TRACK_FLAG_FEC_RATELESS : MOQ_TRACK_FLAG_FEC_ENABLED,
+        rateless ? "p2-late-g0-rl" : "p2-late-g0-fx");
+    rig_subscribe(rig, track);
+
+    late_g0_filter_t fctx = {.hold_group0 = true};
+    rig->filter_ctx = &fctx;
+    rig->filter = filter_hold_group0;
+
+    uint8_t recs[3][220];
+    const uint64_t gids[3] = {0U, 0U, 1U};
+    for (size_t i = 0; i < 3U; i++) {
+      fill_pattern(recs[i], sizeof(recs[i]), (uint32_t)(1700U + i));
+      moq_object_t obj = {.track_id = track,
+                          .group_id = gids[i],
+                          .data = recs[i],
+                          .size = sizeof(recs[i])};
+      assert(transport_publish(rig->ep[0].transport, &obj));
+      while (!transport_publish_flush_grouped(rig->ep[0].transport))
+        rig_step_ms(rig, 1, &track);
+    }
+
+    /* group 1 arrives first while all group 0 datagrams are held; group 1 must
+     * stay staged without emitting ahead of group 0 */
+    rig_step_ms(rig, 4, &track);
+    assert(fctx.held_count >= 2U);
+    assert(rig->delivered_count == 0U);
+
+    /* deliver late group 0 datagrams and verify strict (0, 0, 1) order */
+    fctx.hold_group0 = false;
+    for (size_t i = 0; i < fctx.held_count; i++) {
+      transport_protocol_receive_datagram(
+          rig->ep[1].conn,
+          ptls_iovec_init(fctx.held[i].bytes, fctx.held[i].len), false);
+    }
+    rig_step_ms(rig, 15, &track);
+
+    assert(rig->delivered_count == 3U);
+    assert(rig->reorder_lost == 0U);
+    for (size_t i = 0; i < 3U; i++) {
+      assert(rig->delivered_gids[i] == gids[i]);
+      assert(rig->delivered_sizes[i] == sizeof(recs[i]) &&
+             memcmp(rig->delivered_copy[i], recs[i], sizeof(recs[i])) == 0);
+    }
+
+    rig->filter = NULL;
+    rig_destroy(rig);
+  }
+
+  /* also test when group 1's datagram arrives BEFORE any group 0 packet OR
+   * control frame reaches the receiver */
+  for (unsigned mode = 0; mode < 2U; mode++) {
+    bool rateless = (mode == 1U);
+    p2_rig_t *rig =
+        rig_create((uint16_t)(19692 + mode), 1472, 0, true, rateless);
+    moq_track_id_t track = transport_test_track(
+        MOQ_TRACK_DATA,
+        rateless ? MOQ_TRACK_FLAG_FEC_RATELESS : MOQ_TRACK_FLAG_FEC_ENABLED,
+        rateless ? "p2-prectrl-g0-rl" : "p2-prectrl-g0-fx");
+    rig_subscribe(rig, track);
+
+    uint8_t alias = 0;
+    assert(transport_subscriptions_find_alias(
+               &rig->ep[1].conn->receive_subscriptions, &track, &alias) == 0);
+    uint8_t rec0[140], rec1[140];
+    fill_pattern(rec0, sizeof(rec0), 1750U);
+    fill_pattern(rec1, sizeof(rec1), 1751U);
+
+    /* craft and deliver (1, 0) directly before (0, 0) or any control frame */
+    uint8_t row1[256] = {0}, pkt1[512] = {0};
+    size_t hlen1 = 0;
+    qlinq_wire_symbol_frame_t sf1 = {.kind = QLINQ_WIRE_SYM_WHOLE,
+                                     .content_len = sizeof(rec1)};
+    assert(qlinq_wire_encode_symbol_frame(row1, sizeof(row1), &sf1, &hlen1) ==
+           QLINQ_WIRE_OK);
+    memcpy(row1 + hlen1, rec1, sizeof(rec1));
+    uint16_t wlen1 = (uint16_t)(hlen1 + sizeof(rec1));
+    qlinq_wire_fec_header_t fh1 = {.alias = alias,
+                                   .flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |
+                                            QLINQ_WIRE_FEC_FLAG_EOB,
+                                   .group_id = 1U,
+                                   .object_id = 0U,
+                                   .symbol_index = 0U,
+                                   .total_symbols = 1U,
+                                   .data_symbols = 1U,
+                                   .symbol_size = wlen1,
+                                   .original_size = wlen1,
+                                   .wire_payload_size = wlen1};
+    assert(qlinq_wire_encode_fec_header(pkt1, sizeof(pkt1), &fh1) ==
+           QLINQ_WIRE_OK);
+    memcpy(pkt1 + QLINQ_WIRE_FEC_HEADER_SIZE, row1, wlen1);
+    transport_protocol_receive_datagram(
+        rig->ep[1].conn,
+        ptls_iovec_init(pkt1, QLINQ_WIRE_FEC_HEADER_SIZE + wlen1), false);
+    assert(rig->delivered_count == 0U);
+
+    /* now publish real (0, 0) and finish group 0 -> roll to group 1 */
+    moq_object_t obj0 = {
+        .track_id = track, .group_id = 0U, .data = rec0, .size = sizeof(rec0)};
+    assert(transport_publish(rig->ep[0].transport, &obj0));
+    while (!transport_publish_flush(rig->ep[0].transport))
+      rig_step_ms(rig, 1, &track);
+    moq_object_t obj1 = {
+        .track_id = track, .group_id = 1U, .data = rec1, .size = sizeof(rec1)};
+    assert(transport_publish(rig->ep[0].transport, &obj1));
+    while (!transport_publish_flush(rig->ep[0].transport))
+      rig_step_ms(rig, 1, &track);
+    rig_step_ms(rig, 20, &track);
+
+    assert(rig->delivered_count == 2U);
+    assert(rig->reorder_lost == 0U);
+    assert(rig->delivered_gids[0] == 0U &&
+           memcmp(rig->delivered_copy[0], rec0, sizeof(rec0)) == 0);
+    assert(rig->delivered_gids[1] == 1U &&
+           memcmp(rig->delivered_copy[1], rec1, sizeof(rec1)) == 0);
+
+    rig_destroy(rig);
+  }
+
+  /* also verify an ordered track whose very first publication has group_id > 0
+   * settles via BLOCK_FRONTIER without counting synthetic lost objects */
+  for (unsigned mode = 0; mode < 2U; mode++) {
+    bool rateless = (mode == 1U);
+    p2_rig_t *rig =
+        rig_create((uint16_t)(19686 + mode), 1472, 0, true, rateless);
+    moq_track_id_t track = transport_test_track(
+        MOQ_TRACK_DATA,
+        rateless ? MOQ_TRACK_FLAG_FEC_RATELESS : MOQ_TRACK_FLAG_FEC_ENABLED,
+        rateless ? "p2-start-g17-rl" : "p2-start-g17-fx");
+    rig_subscribe(rig, track);
+
+    uint8_t rec[180];
+    fill_pattern(rec, sizeof(rec), 1799U);
+    moq_object_t obj = {
+        .track_id = track, .group_id = 17U, .data = rec, .size = sizeof(rec)};
+    assert(transport_publish(rig->ep[0].transport, &obj));
+    rig_step_ms(rig, 20, &track);
+
+    assert(rig->delivered_count == 1U);
+    assert(rig->delivered_gids[0] == 17U);
+    assert(rig->reorder_lost == 0U);
+    assert(rig->delivered_sizes[0] == sizeof(rec) &&
+           memcmp(rig->delivered_copy[0], rec, sizeof(rec)) == 0);
+
+    rig_destroy(rig);
+  }
+}
+
+/* 18. video subblock sizing reserves room for proactive parity in 64-slot path
+ * datagram queues (both when data_symbols == 64 with configured 64-symbol limit
+ * at 0% loss and under 20% loss where 48 source symbols + parity > 64) */
+static void test_video_subblock_parity_headroom(void) {
+  for (unsigned lossy = 0; lossy < 2U; lossy++) {
+    /* 1200 B single-path UDP payload -> ~1122 B datagram symbol */
+    p2_rig_t *rig =
+        rig_create((uint16_t)(19688 + lossy), 1200, 0, false, false);
+    rig->ep[0].transport->subblock_max_source_symbols =
+        lossy ? QLINQ_DEFAULT_SUBBLOCK_MAX_SYMBOLS : 64U;
+    rig->ep[0].transport->limits.max_fec_record_bytes = 90000U;
+    rig->ep[1].transport->limits.max_fec_record_bytes = 90000U;
+    rig->ep[0].conn->negotiated_limits.max_fec_record_bytes = 90000U;
+    rig->ep[1].conn->negotiated_limits.max_fec_record_bytes = 90000U;
+    assert(transport_mock_path_state(rig->ep[0].transport, 0, 200000, 10.0,
+                                     lossy ? 0.20 : 0.0));
+
+    moq_track_id_t track =
+        transport_test_track(MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                             lossy ? "p2-vid-parity-20" : "p2-vid-parity-0");
+    rig_subscribe(rig, track);
+
+    /* at 0% loss, pick exact 64 * symbol_size so un-trimmed subblock_max = 64
+     * would skip subblocking and deadlock at 64 + 1 parity = 65 > 64; at 20%
+     * loss, 62000 B (~56 symbols) exceeds 64 once parity is added */
+    size_t sym_cap = transport_connection_datagram_symbol_size(rig->ep[0].conn);
+    assert(sym_cap > 900U);
+    size_t frame_len = lossy ? 62000U : 64U * sym_cap;
+    uint8_t *frame = malloc(frame_len);
+    assert(frame != NULL);
+    fill_pattern(frame, frame_len, 1800U + lossy);
+    moq_object_t obj = {.track_id = track,
+                        .group_id = 0,
+                        .object_id = 0,
+                        .data = frame,
+                        .size = frame_len,
+                        .is_keyframe = true};
+    qlinq_send_result_t res = QLINQ_SEND_WOULD_BLOCK;
+    for (unsigned attempt = 0; attempt < 10U; attempt++) {
+      res = transport_publish_ex(rig->ep[0].transport, &obj);
+      if (res != QLINQ_SEND_WOULD_BLOCK)
+        break;
+      rig_step_ms(rig, 2, &track);
+    }
+    assert(res == QLINQ_SEND_SENT);
+    rig_step_ms(rig, 30, &track);
+
+    assert(rig->delivered_count == 1U);
+    assert(rig->delivered_sizes[0] == frame_len &&
+           memcmp(rig->delivered_copy[0], frame, frame_len) == 0);
+
+    free(frame);
+    rig_destroy(rig);
+  }
+}
+
+/* 19. assembler replacement preserves partial delivery history across high
+ * symbol indices (>= 8), remembered frontiers, and subsequent growth */
+typedef struct {
+  bool drop_obj0_sym0;
+  bool hold_evictors;
+  p2_saved_dgram_t saved_obj0_sym0;
+  bool has_saved_sym0;
+} replace_hist_ctx_t;
+
+static bool filter_replace_history(p2_rig_t *rig,
+                                   const qlinq_wire_fec_header_t *h,
+                                   ptls_iovec_t payload) {
+  replace_hist_ctx_t *ctx = rig->filter_ctx;
+  if (h->group_id == 0U && h->object_id == 0U && ctx->drop_obj0_sym0) {
+    bool is_parity = (h->flags & QLINQ_WIRE_FEC_FLAG_PARITY) != 0 ||
+                     (!(h->flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK) &&
+                      h->symbol_index >= h->data_symbols);
+    if (is_parity)
+      return false;
+    if (h->symbol_index == 0U) {
+      if (!ctx->has_saved_sym0 && payload.len <= P2_MAX_PKT) {
+        memcpy(ctx->saved_obj0_sym0.bytes, payload.base, payload.len);
+        ctx->saved_obj0_sym0.len = payload.len;
+        ctx->has_saved_sym0 = true;
+      }
+      return false;
+    }
+  }
+  if (ctx->hold_evictors && h->group_id == 0U &&
+      (h->object_id == 1U || h->object_id == 2U) && h->symbol_index == 0U)
+    return false;
+  return true;
+}
+
+static void test_assembler_replacement_preserves_high_partial_delivery(void) {
+  p2_rig_t *rig = rig_create(19690, 1320, 2U, false, true);
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "p2-replace-partial-hist");
+  rig_subscribe(rig, track);
+
+  replace_hist_ctx_t rctx = {.drop_obj0_sym0 = true, .hold_evictors = true};
+  rig->filter_ctx = &rctx;
+  rig->filter = filter_replace_history;
+
+  /* publish 4 x 4200 B records into block (0, 0) over 1320 B MTU (~1215 B
+   * symbol -> 4 symbols per record, K = 16 > 8 initial open capacity); drop
+   * symbol 0 so record 0 (symbols 0..3) stays incomplete while records 1..3
+   * (symbols 4..15, including high indices 8..15) deliver early */
+  uint8_t recs[4][4200];
+  for (size_t i = 0; i < 4U; i++) {
+    fill_pattern(recs[i], sizeof(recs[i]), (uint32_t)(1900U + i));
+    moq_object_t obj = {.track_id = track,
+                        .group_id = 0,
+                        .data = recs[i],
+                        .size = sizeof(recs[i])};
+    assert(transport_publish(rig->ep[0].transport, &obj));
+  }
+  /* 4th record reaches QLINQ_MAX_PENDING_GROUP_RECORDS and flushes (0, 0) */
+  rig_step_ms(rig, 4, &track);
+  assert(rctx.has_saved_sym0);
+  assert(rig->delivered_count == 3U);
+
+  /* evict (0, 0) by sending incomplete 2-symbol blocks (0, 1) and (0, 2) with
+   * max_assemblers = 2; remember BLOCK_FRONTIER(0, 0, final_k = 16) too */
+  for (uint64_t e = 0; e < 2U; e++) {
+    uint8_t ev_rec[2000];
+    fill_pattern(ev_rec, sizeof(ev_rec), (uint32_t)(1950U + e));
+    moq_object_t obj = {.track_id = track,
+                        .group_id = 0,
+                        .data = ev_rec,
+                        .size = sizeof(ev_rec)};
+    assert(transport_publish(rig->ep[0].transport, &obj));
+    while (!transport_publish_flush(rig->ep[0].transport))
+      rig_step_ms(rig, 1, &track);
+    rig_step_ms(rig, 2, &track);
+  }
+  assert(rig->lost_events >= 1U);
+
+  /* saved_obj0_sym0 was emitted early as an OPEN_BLOCK datagram (data_symbols
+   * == 0) while BLOCK_FRONTIER(0, 0, final_k = 16) is already remembered in
+   * sub_st->dedup; replaying saved_obj0_sym0 exercises replacement allocation
+   * with remembered_k >= 12 + whole-object repair without re-emitting 1..3 */
+  qlinq_wire_fec_header_t shdr;
+  assert(qlinq_wire_decode_fec_header(rctx.saved_obj0_sym0.bytes,
+                                      rctx.saved_obj0_sym0.len,
+                                      &shdr) == QLINQ_WIRE_OK);
+  assert((shdr.flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK) != 0);
+  transport_subscription_state_t *sub_st = transport_subscriptions_get_state(
+      &rig->ep[1].conn->receive_subscriptions, shdr.alias);
+  assert(sub_st != NULL);
+  assert(transport_dedup_lookup_frontier(&sub_st->dedup, 0U, 0U) >= 12U);
+  assert(transport_dedup_partial_span(&sub_st->dedup, 0U, 0U) >= 12U);
+
+  rctx.drop_obj0_sym0 = false;
+  rctx.hold_evictors = false;
+  rig->orig_rx_cb->cb(
+      rig->orig_rx_cb, rig->ep[1].conn->quic,
+      ptls_iovec_init(rctx.saved_obj0_sym0.bytes, rctx.saved_obj0_sym0.len));
+  rig_step_ms(rig, 50, &track);
+
+  /* count how many times each of the 4 records of (0, 0) was delivered */
+  size_t seen_obj0[4] = {0};
+  for (size_t d = 0; d < rig->delivered_count; d++) {
+    if (rig->delivered_sizes[d] != sizeof(recs[0]))
+      continue;
+    for (size_t i = 0; i < 4U; i++) {
+      if (memcmp(rig->delivered_copy[d], recs[i], sizeof(recs[i])) == 0)
+        seen_obj0[i]++;
+    }
+  }
+  for (size_t i = 0; i < 4U; i++)
+    assert(seen_obj0[i] == 1U);
+
+  rig->filter = NULL;
+  rig_destroy(rig);
 }
 
 int main(void) {
@@ -1669,6 +2091,10 @@ int main(void) {
   test_prearrival_block_frontier();
   test_unsubscribe_inflight_frontier_isolation();
   test_publisher_return_to_previous_group_no_oid_reuse();
+  test_timer_first_idle_block_frontier();
+  test_late_first_ordered_group_preserved();
+  test_video_subblock_parity_headroom();
+  test_assembler_replacement_preserves_high_partial_delivery();
   puts("===PHASE 2 DELIVERY OK===");
   return 0;
 }

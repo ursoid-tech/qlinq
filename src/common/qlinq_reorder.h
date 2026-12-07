@@ -65,6 +65,9 @@ typedef struct qlinq_reorder {
   bool initialized;
   bool awaiting_baseline;
   bool startup;
+  bool speculative_head;
+  bool head_emitted;
+  bool past_first_group;
   bool checkpoint_recovery;
   bool allow_fixedrate_heuristics;
   bool flush_on_group_change;

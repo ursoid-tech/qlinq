@@ -21,7 +21,7 @@ typedef struct {
   int64_t last_request_ms;
 } transport_recovery_window_t;
 
-#define QLINQ_CHECKPOINT_GROUP_HISTORY 16U
+#define QLINQ_CHECKPOINT_GROUP_HISTORY 2U
 
 typedef struct {
   bool active;

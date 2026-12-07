@@ -48,14 +48,16 @@ typedef struct {
 #define QLINQ_MAX_SUBBLOCKS_PER_FRAME 64U
 #define QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES 8U
 #define QLINQ_DEFAULT_SUBBLOCK_MAX_SYMBOLS 64U
-#define QLINQ_PENDING_FRONTIER_SLOTS 16U
-#define QLINQ_TRACK_GROUP_HISTORY 16U
+#define QLINQ_PENDING_FRONTIER_SLOTS 64U
+#define QLINQ_TRACK_GROUP_HISTORY 2U
+#define QLINQ_GROUP_FLUSH_MS 3U
 
 typedef struct {
   uint64_t group_id;
   uint64_t object_id;
   uint16_t final_k;
   bool group_end;
+  bool open_block;
 } transport_pending_frontier_t;
 
 typedef struct {
@@ -86,9 +88,10 @@ typedef struct {
   uint8_t pending_frontier_count;
   transport_track_group_cursor_t group_cursors[QLINQ_TRACK_GROUP_HISTORY];
   uint64_t group_cursor_seq;
-  uint64_t evicted_min_next_oid;
   uint64_t max_seen_group_id;
   bool max_group_initialized;
+  bool idle_frontier_pending;
+  int64_t idle_frontier_due_ms;
   bool subblocked_group;
   struct {
     bool active;

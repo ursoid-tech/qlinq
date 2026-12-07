@@ -407,6 +407,29 @@ bool transport_dedup_load_partial(const transport_dedup_horizon_t *horizon,
   return false;
 }
 
+uint16_t transport_dedup_partial_span(const transport_dedup_horizon_t *horizon,
+                                      uint64_t group_id, uint64_t object_id) {
+  if (!horizon)
+    return 0;
+  for (size_t i = 0; i < QLINQ_DEDUP_PARTIAL_SLOTS; i++) {
+    if (!horizon->partial[i].active ||
+        horizon->partial[i].group_id != group_id ||
+        horizon->partial[i].object_id != object_id)
+      continue;
+    for (size_t w = QLINQ_DEDUP_PARTIAL_WORDS; w-- > 0;) {
+      uint64_t word = horizon->partial[i].delivered_mask[w];
+      if (word == 0)
+        continue;
+      for (unsigned b = 64U; b-- > 0;) {
+        if ((word & (UINT64_C(1) << b)) != 0)
+          return (uint16_t)(w * 64U + b + 1U);
+      }
+    }
+    return 0;
+  }
+  return 0;
+}
+
 void transport_dedup_note_control_group(transport_dedup_horizon_t *horizon,
                                         uint64_t group_id,
                                         uint64_t max_object_id,
@@ -419,7 +442,7 @@ void transport_dedup_note_control_group(transport_dedup_horizon_t *horizon,
     if (horizon->control_group_initialized) {
       for (size_t i = 0; i < QLINQ_DEDUP_GROUP_SLOTS; i++) {
         transport_group_horizon_t *g = &horizon->groups[i];
-        if (g->active && g->group_id < group_id && !g->group_closed) {
+        if (g->active && g->group_id + 1U < group_id && !g->group_closed) {
           g->group_closed = true;
           g->final_object_id = g->object_initialized ? g->max_object_id : 0;
         }
@@ -437,7 +460,7 @@ void transport_dedup_note_control_group(transport_dedup_horizon_t *horizon,
       gh->group_closed = true;
     }
   } else if (horizon->control_group_initialized &&
-             group_id < horizon->max_control_group_id) {
+             group_id + 1U < horizon->max_control_group_id) {
     transport_group_horizon_t *gh =
         get_or_open_group_horizon(horizon, group_id);
     if (gh) {

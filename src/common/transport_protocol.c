@@ -1866,6 +1866,9 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
                                       asm_slot->symbol_size))
           return true;
         asm_slot->total_symbols = frontier.final_k;
+        (void)transport_dedup_load_partial(
+            &sub_state->dedup, frontier.group_id, frontier.object_id,
+            asm_slot->delivered_mask, asm_slot->capacity_symbols);
       }
       asm_slot->k_known = true;
       asm_slot->data_symbols = frontier.final_k;
@@ -2179,6 +2182,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   if (!asm_slot) {
     uint16_t remembered_k = transport_dedup_lookup_frontier(
         &subscription_state->dedup, group_id, object_id);
+    uint16_t partial_span = transport_dedup_partial_span(
+        &subscription_state->dedup, group_id, object_id);
     if (remembered_k > 0) {
       if (!symbol_framed)
         goto malformed_datagram;
@@ -2188,11 +2193,17 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
           (data_symbols != remembered_k || total_symbols < remembered_k))
         goto malformed_datagram;
     }
+    if (partial_span > 0 && !open_block && partial_span > data_symbols)
+      goto malformed_datagram;
     uint16_t init_total =
         open_block
             ? (remembered_k > 0 ? remembered_k : (uint16_t)(symbol_index + 1U))
             : total_symbols;
+    if (open_block && remembered_k == 0 && partial_span > init_total)
+      init_total = partial_span;
     uint16_t alloc_total = open_block && init_total < 8U ? 8U : init_total;
+    if (partial_span > alloc_total)
+      alloc_total = partial_span;
     size_t assembler_limit =
         transport_assembler_window(tconn, alloc_total, symbol_size);
     size_t selected = tconn->receive->assembler_index % assembler_limit;
@@ -2218,6 +2229,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       uint64_t evicted_group = asm_slot->group_id;
       uint64_t evicted_object = asm_slot->object_id;
       uint16_t evicted_total = asm_slot->total_symbols;
+      uint16_t evicted_mask_len = asm_slot->capacity_symbols > evicted_total
+                                      ? asm_slot->capacity_symbols
+                                      : evicted_total;
       asm_slot->total_symbols = 0;
       moq_track_id_t evicted_track;
       if (transport_subscriptions_find_by_alias(&tconn->receive_subscriptions,
@@ -2247,15 +2261,22 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
           } else {
             displaced = transport_dedup_save_partial(
                 &evicted_sub->dedup, evicted_group, evicted_object,
-                asm_slot->delivered_mask, evicted_total, &disp_group,
+                asm_slot->delivered_mask, evicted_mask_len, &disp_group,
                 &disp_object);
           }
         }
-        if (displaced && evicted_profile.checkpoint_recovery) {
+        if (displaced) {
           completed_remember(tconn, evicted_alias, evicted_gen, disp_group,
                              disp_object);
-          (void)transport_recovery_retire(tconn, evicted_alias, disp_group,
-                                          disp_object);
+          if (evicted_profile.checkpoint_recovery) {
+            (void)transport_recovery_retire(tconn, evicted_alias, disp_group,
+                                            disp_object);
+          } else {
+            frame_assembler_t *disp_asm = transport_find_assembler(
+                tconn, evicted_alias, disp_group, disp_object);
+            if (disp_asm)
+              transport_reset_assembler(t, disp_asm);
+          }
         }
         transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT_LOST,
                                 .conn = tconn,
@@ -2277,8 +2298,31 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
           return;
         }
         object_state = &subscription_state->object_gap;
+        if (completed_contains(tconn, track_id, generation, group_id,
+                               object_id) ||
+            transport_dedup_should_drop(&subscription_state->dedup, group_id,
+                                        object_id) ||
+            (rateless_data && transport_recovery_is_terminal(
+                                  object_state, group_id, object_id))) {
+          transport_release_assembler(t, asm_slot);
+          t->stats.fec_duplicate_objects_suppressed++;
+          return;
+        }
       }
     }
+
+    remembered_k = transport_dedup_lookup_frontier(&subscription_state->dedup,
+                                                   group_id, object_id);
+    partial_span = transport_dedup_partial_span(&subscription_state->dedup,
+                                                group_id, object_id);
+    if (open_block && remembered_k > init_total)
+      init_total = remembered_k;
+    if (open_block && remembered_k == 0 && partial_span > init_total)
+      init_total = partial_span;
+    if (init_total > alloc_total)
+      alloc_total = init_total;
+    if (partial_span > alloc_total)
+      alloc_total = partial_span;
 
     if (!asm_slot->buffers || asm_slot->capacity_symbols < alloc_total ||
         asm_slot->capacity_symbol_size < symbol_size)
@@ -2292,18 +2336,6 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
            asm_slot->capacity_symbols * sizeof(bool));
     memset(asm_slot->delivered_mask, 0,
            asm_slot->capacity_symbols * sizeof(bool));
-    (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
-                                       object_id, asm_slot->delivered_mask,
-                                       asm_slot->capacity_symbols);
-    remembered_k = transport_dedup_lookup_frontier(&subscription_state->dedup,
-                                                   group_id, object_id);
-    if (open_block && remembered_k > init_total) {
-      if (!transport_grow_assembler(t, asm_slot, remembered_k, symbol_size)) {
-        transport_release_assembler(t, asm_slot);
-        return;
-      }
-      init_total = remembered_k;
-    }
     asm_slot->track_id = track_id;
     asm_slot->group_id = group_id;
     asm_slot->object_id = object_id;
@@ -2321,6 +2353,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     asm_slot->nack_sent = false;
     asm_slot->first_symbol_time_ms = transport_now_ms(t);
     asm_slot->last_activity_time_ms = asm_slot->first_symbol_time_ms;
+    (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
+                                       object_id, asm_slot->delivered_mask,
+                                       asm_slot->capacity_symbols);
     transport_index_assembler(tconn, asm_slot);
   } else {
     if (is_keyframe != 0)
@@ -2331,6 +2366,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
         if (!transport_grow_assembler(t, asm_slot, needed_syms, symbol_size))
           return;
         asm_slot->total_symbols = needed_syms;
+        (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
+                                           object_id, asm_slot->delivered_mask,
+                                           asm_slot->capacity_symbols);
       }
     } else if (!asm_slot->total_known) {
       if (total_symbols > asm_slot->capacity_symbols &&
@@ -2341,10 +2379,16 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       asm_slot->data_symbols = data_symbols;
       asm_slot->total_symbols = total_symbols;
       asm_slot->original_size = original_size;
+      (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
+                                         object_id, asm_slot->delivered_mask,
+                                         asm_slot->capacity_symbols);
     } else if (rateless && total_symbols > asm_slot->total_symbols) {
       if (!transport_grow_assembler(t, asm_slot, total_symbols, symbol_size))
         return;
       asm_slot->total_symbols = total_symbols;
+      (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
+                                         object_id, asm_slot->delivered_mask,
+                                         asm_slot->capacity_symbols);
     }
   }
 

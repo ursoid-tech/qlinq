@@ -40,6 +40,8 @@ bool transport_dedup_save_partial(transport_dedup_horizon_t *horizon,
 bool transport_dedup_load_partial(const transport_dedup_horizon_t *horizon,
                                   uint64_t group_id, uint64_t object_id,
                                   bool *delivered_mask, uint16_t capacity);
+uint16_t transport_dedup_partial_span(const transport_dedup_horizon_t *horizon,
+                                      uint64_t group_id, uint64_t object_id);
 bool transport_dedup_remember_frontier(transport_dedup_horizon_t *horizon,
                                        uint64_t group_id, uint64_t object_id,
                                        uint16_t final_k, bool group_end);
