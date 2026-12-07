@@ -16,6 +16,26 @@ static bool has_assembler(transport_conn_t *conn, const moq_track_id_t *track,
          NULL;
 }
 
+static bool has_group_assembler(const transport_t *t, transport_conn_t *conn,
+                                const moq_track_id_t *track,
+                                uint64_t group_id) {
+  if (!t || !conn || !conn->receive || !track)
+    return false;
+  const track_subscription_t *sub =
+      transport_subscriptions_find_const(&conn->receive_subscriptions, track);
+  if (!sub)
+    return false;
+  for (size_t i = transport_next_assembler(conn, 0);
+       i < t->limits.max_active_receive_objects_per_peer;
+       i = transport_next_assembler(conn, i + 1U)) {
+    const frame_assembler_t *a = &conn->receive->assemblers[i];
+    if (a->total_symbols != 0 && a->track_id == sub->alias &&
+        a->group_id == group_id)
+      return true;
+  }
+  return false;
+}
+
 static bool object_is_terminal(transport_conn_t *conn,
                                const moq_track_id_t *track, uint64_t group_id,
                                uint64_t object_id) {
@@ -34,6 +54,8 @@ static bool object_is_terminal(transport_conn_t *conn,
 
 static int64_t fixedrate_gap_timeout_ms(const transport_t *t,
                                         const moq_track_id_t *track) {
+  if (!t || !track)
+    return 1;
   int64_t timeout = (int64_t)t->fec_assembler_timeout_ms;
   transport_track_profile_t profile =
       transport_get_receive_track_profile(t, track);
@@ -43,7 +65,8 @@ static int64_t fixedrate_gap_timeout_ms(const transport_t *t,
   return timeout > 0 ? timeout : 1;
 }
 
-static void release_slot(qlinq_reorder_t *r, qlinq_reorder_slot_t *slot) {
+static void release_group_slot(qlinq_reorder_t *r, size_t *active_count,
+                               qlinq_reorder_slot_t *slot) {
   if (!slot->active)
     return;
   qlinq_reorder_record_t *node = slot->records;
@@ -54,9 +77,27 @@ static void release_slot(qlinq_reorder_t *r, qlinq_reorder_slot_t *slot) {
   }
   if (slot->record_count > 0) {
     r->bytes -= slot->bytes;
-    r->active_count--;
+    (*active_count)--;
   }
   memset(slot, 0, sizeof(*slot));
+}
+
+static void release_slot(qlinq_reorder_t *r, qlinq_reorder_slot_t *slot) {
+  release_group_slot(r, &r->active_count, slot);
+}
+
+static void clear_staged_group(qlinq_reorder_t *r) {
+  if (r->staged.slots) {
+    for (size_t i = 0; i < r->capacity; i++)
+      release_group_slot(r, &r->staged.active_count, &r->staged.slots[i]);
+  }
+  r->staged.active_count = 0;
+  r->staged.group_id = 0;
+  r->staged.next_object_id = 0;
+  r->staged.startup_at_ms = 0;
+  r->staged.staged_at_ms = 0;
+  r->staged.initialized = false;
+  r->staged.startup = false;
 }
 
 static bool slot_has_ready_record(const qlinq_reorder_slot_t *slot) {
@@ -116,7 +157,7 @@ static uint64_t earliest_observed_id(const qlinq_reorder_t *r,
         slot->object_id < best)
       best = slot->object_id;
   }
-  if (include_assemblers && t && conn && track) {
+  if (include_assemblers && t && conn && conn->receive && track) {
     const track_subscription_t *sub =
         transport_subscriptions_find_const(&conn->receive_subscriptions, track);
     if (sub) {
@@ -134,8 +175,99 @@ static uint64_t earliest_observed_id(const qlinq_reorder_t *r,
   return best;
 }
 
-static bool drain_reorder(qlinq_reorder_t *r, transport_conn_t *conn,
-                          const moq_track_id_t *track) {
+static bool head_group_settled(const qlinq_reorder_t *r, const transport_t *t,
+                               transport_conn_t *conn,
+                               const moq_track_id_t *track) {
+  if (!r->initialized)
+    return true;
+  if (r->awaiting_baseline || r->startup || r->active_count != 0)
+    return false;
+  const qlinq_reorder_slot_t *head = &r->slots[r->next_object_id % r->capacity];
+  if (head->active && head->object_id == r->next_object_id && !head->retired)
+    return false;
+  if (!conn || !track)
+    return true;
+  if (has_group_assembler(t, conn, track, r->group_id))
+    return false;
+
+  const track_subscription_t *sub =
+      transport_subscriptions_find_const(&conn->receive_subscriptions, track);
+  if (!sub)
+    return true;
+  const transport_subscription_state_t *st = transport_subscriptions_get_state(
+      &conn->receive_subscriptions, sub->alias);
+  if (!st)
+    return true;
+
+  bool has_max_obj = false;
+  uint64_t max_obj = 0;
+  bool group_closed = false;
+  uint64_t final_obj = 0;
+  (void)transport_dedup_group_status(&st->dedup, r->group_id, &has_max_obj,
+                                     &max_obj, &group_closed, &final_obj);
+  if (has_max_obj && r->next_object_id <= max_obj)
+    return false;
+  if (group_closed && r->next_object_id <= final_obj)
+    return false;
+
+  if (r->checkpoint_recovery) {
+    if (st->object_gap.group_id == r->group_id &&
+        st->object_gap.pending_mask != 0)
+      return false;
+    for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
+      const transport_recovery_window_t *w =
+          &st->object_gap.recovery_windows[i];
+      if (w->active && w->group_id == r->group_id && w->missing_mask != 0)
+        return false;
+    }
+    if (!group_closed) {
+      if ((conn->peer_capabilities & QLINQ_WIRE_CAP_BLOCK_FRONTIER) == 0 &&
+          st->object_gap.checkpoint_initialized &&
+          (st->object_gap.checkpoint_group_id > r->group_id ||
+           (st->object_gap.checkpoint_group_id == r->group_id &&
+            r->next_object_id > st->object_gap.last_checkpoint_object_id)))
+        return true;
+      return false;
+    }
+    return true;
+  }
+
+  if ((conn->peer_capabilities & QLINQ_WIRE_CAP_BLOCK_FRONTIER) != 0 &&
+      !group_closed)
+    return false;
+  return true;
+}
+
+static void promote_staged_group(qlinq_reorder_t *r) {
+  if (!r->staged.initialized)
+    return;
+  for (size_t i = 0; i < r->capacity; i++) {
+    if (r->slots[i].active)
+      release_slot(r, &r->slots[i]);
+  }
+  qlinq_reorder_slot_t *tmp = r->slots;
+  r->slots = r->staged.slots;
+  r->staged.slots = tmp;
+
+  r->active_count = r->staged.active_count;
+  r->group_id = r->staged.group_id;
+  r->next_object_id = r->staged.next_object_id;
+  r->startup_at_ms = r->staged.startup_at_ms;
+  r->initialized = true;
+  r->awaiting_baseline = false;
+  r->startup = r->staged.startup;
+
+  r->staged.active_count = 0;
+  r->staged.group_id = 0;
+  r->staged.next_object_id = 0;
+  r->staged.startup_at_ms = 0;
+  r->staged.staged_at_ms = 0;
+  r->staged.initialized = false;
+  r->staged.startup = false;
+}
+
+static bool drain_head_only(qlinq_reorder_t *r, transport_conn_t *conn,
+                            const moq_track_id_t *track) {
   if (r->awaiting_baseline || r->startup)
     return true;
   while (r->initialized) {
@@ -198,6 +330,105 @@ static bool drain_reorder(qlinq_reorder_t *r, transport_conn_t *conn,
   return true;
 }
 
+static bool drain_reorder(qlinq_reorder_t *r, const transport_t *t,
+                          transport_conn_t *conn, const moq_track_id_t *track) {
+  if (!drain_head_only(r, conn, track))
+    return false;
+  if (r->staged.initialized && head_group_settled(r, t, conn, track)) {
+    promote_staged_group(r);
+    if (!drain_head_only(r, conn, track))
+      return false;
+  }
+  return true;
+}
+
+static bool flush_head_group(qlinq_reorder_t *r, transport_conn_t *conn,
+                             const moq_track_id_t *track) {
+  if (!r || !r->slots || !r->initialized)
+    return true;
+  if (r->startup || r->awaiting_baseline) {
+    uint64_t first_id = earliest_observed_id(r, NULL, NULL, NULL, false);
+    r->startup = false;
+    r->awaiting_baseline = false;
+    if (first_id != UINT64_MAX)
+      r->next_object_id = first_id;
+  }
+  while (r->active_count != 0) {
+    if (!drain_head_only(r, NULL, NULL))
+      return false;
+    if (r->active_count == 0)
+      break;
+    const qlinq_reorder_slot_t *next = earliest_pending_slot(r);
+    if (!next)
+      break;
+    if (next->object_id == r->next_object_id) {
+      size_t hidx = (size_t)(r->next_object_id % r->capacity);
+      qlinq_reorder_slot_t *hslot = &r->slots[hidx];
+      if (!hslot->retired && r->objects_lost)
+        (*r->objects_lost)++;
+      hslot->retired = true;
+      continue;
+    }
+    while (r->next_object_id < next->object_id) {
+      size_t idx = (size_t)(r->next_object_id % r->capacity);
+      qlinq_reorder_slot_t *slot = &r->slots[idx];
+      if (slot->active && slot->object_id == r->next_object_id) {
+        if (!slot->retired && r->objects_lost)
+          (*r->objects_lost)++;
+        slot->retired = true;
+        if (!drain_head_only(r, NULL, NULL))
+          return false;
+        continue;
+      }
+      if (r->objects_lost)
+        (*r->objects_lost)++;
+      r->next_object_id++;
+    }
+  }
+
+  /* account for unreceived tail objects known from the group frontier */
+  if (conn && track && r->objects_lost) {
+    const track_subscription_t *sub =
+        transport_subscriptions_find_const(&conn->receive_subscriptions, track);
+    const transport_subscription_state_t *st =
+        sub ? transport_subscriptions_get_state(&conn->receive_subscriptions,
+                                                sub->alias)
+            : NULL;
+    bool has_max = false, closed = false;
+    uint64_t max_oid = 0, final_oid = 0;
+    if (st && transport_dedup_group_status(&st->dedup, r->group_id, &has_max,
+                                           &max_oid, &closed, &final_oid)) {
+      uint64_t bound = closed ? final_oid : (has_max ? max_oid : 0);
+      if ((closed || has_max) && bound >= r->next_object_id) {
+        while (r->next_object_id <= bound) {
+          size_t idx = (size_t)(r->next_object_id % r->capacity);
+          qlinq_reorder_slot_t *s = &r->slots[idx];
+          bool already_counted =
+              s->active && s->object_id == r->next_object_id && s->retired;
+          if (!already_counted)
+            (*r->objects_lost)++;
+          if (s->active && s->object_id == r->next_object_id)
+            release_slot(r, s);
+          r->next_object_id++;
+        }
+      }
+    }
+  }
+
+  for (size_t i = 0; i < r->capacity; i++) {
+    if (r->slots[i].active)
+      release_slot(r, &r->slots[i]);
+  }
+  r->active_count = 0;
+  r->group_id = 0;
+  r->next_object_id = 0;
+  r->startup_at_ms = 0;
+  r->initialized = false;
+  r->awaiting_baseline = false;
+  r->startup = false;
+  return true;
+}
+
 static void init_fixedrate_group(qlinq_reorder_t *r, const transport_t *t,
                                  const moq_track_id_t *track,
                                  transport_conn_t *conn, uint64_t group_id,
@@ -244,6 +475,8 @@ static void init_group(qlinq_reorder_t *r, const transport_t *t,
   }
   r->initialized = true;
   r->group_id = group_id;
+  r->startup = false;
+  r->startup_at_ms = 0;
   if (first_group && r->checkpoint_recovery && object_id >= r->capacity) {
     /* hold high-numbered arrivals until in-flight baseline frame lands */
     r->next_object_id = object_id - QLINQ_RECOVERY_WINDOW_OBJECTS;
@@ -254,6 +487,130 @@ static void init_group(qlinq_reorder_t *r, const transport_t *t,
   }
 }
 
+static bool open_staged_group(qlinq_reorder_t *r, const transport_t *t,
+                              const moq_track_id_t *track,
+                              transport_conn_t *conn, uint64_t group_id,
+                              uint64_t object_id, int64_t now_ms) {
+  if (!r->staged.slots) {
+    r->staged.slots = calloc(r->capacity, sizeof(*r->staged.slots));
+    if (!r->staged.slots)
+      return false;
+  } else {
+    clear_staged_group(r);
+  }
+  r->staged.initialized = true;
+  r->staged.group_id = group_id;
+  r->staged.staged_at_ms = now_ms;
+  if (r->allow_fixedrate_heuristics && object_id != 0) {
+    uint64_t span = r->capacity / 2U;
+    uint64_t floor_id = object_id > span ? object_id - span : 0;
+    const track_subscription_t *sub =
+        conn ? transport_subscriptions_find_const(&conn->receive_subscriptions,
+                                                  track)
+             : NULL;
+    if (sub && t && conn->receive) {
+      for (size_t i = transport_next_assembler(conn, 0);
+           i < t->limits.max_active_receive_objects_per_peer;
+           i = transport_next_assembler(conn, i + 1U)) {
+        const frame_assembler_t *a = &conn->receive->assemblers[i];
+        if (a->total_symbols != 0 && a->track_id == sub->alias &&
+            a->group_id == group_id && a->object_id < floor_id &&
+            object_id - a->object_id < r->capacity)
+          floor_id = a->object_id;
+      }
+    }
+    r->staged.next_object_id = floor_id;
+    r->staged.startup = true;
+    r->staged.startup_at_ms = now_ms;
+  } else {
+    r->staged.next_object_id = 0;
+    r->staged.startup = false;
+    r->staged.startup_at_ms = 0;
+  }
+  return true;
+}
+
+static qlinq_reorder_result_t buffer_into_staged(qlinq_reorder_t *r,
+                                                 const transport_event_t *ev,
+                                                 int64_t now_ms) {
+  if (r->staged.startup && ev->object.object_id == 0) {
+    r->staged.startup = false;
+    r->staged.next_object_id = 0;
+  }
+  if (ev->object.object_id < r->staged.next_object_id)
+    return QLINQ_REORDER_OK;
+
+  bool symbol_framed = ev->block_symbol_framed;
+  uint16_t sym_idx = symbol_framed ? ev->block_symbol_index : 0U;
+  uint16_t sym_span = symbol_framed ? ev->block_symbol_span : 1U;
+  uint16_t data_syms = symbol_framed ? ev->block_data_symbols : 1U;
+  size_t charge =
+      ev->object.size <= SIZE_MAX - 2U ? ev->object.size + 2U : SIZE_MAX;
+
+  uint64_t distance = ev->object.object_id - r->staged.next_object_id;
+  if (distance >= r->capacity)
+    return QLINQ_REORDER_LIMIT;
+
+  size_t idx = (size_t)(ev->object.object_id % r->capacity);
+  qlinq_reorder_slot_t *entry = &r->staged.slots[idx];
+  if (entry->active && entry->object_id < r->staged.next_object_id)
+    release_group_slot(r, &r->staged.active_count, entry);
+  if (entry->active && entry->object_id != ev->object.object_id)
+    return QLINQ_REORDER_LIMIT;
+  if (entry->active) {
+    if (entry->retired)
+      return QLINQ_REORDER_OK;
+    if (!symbol_framed && (entry->next_symbol > 0 || entry->records != NULL))
+      return QLINQ_REORDER_OK;
+    if (symbol_framed && (sym_idx < entry->next_symbol ||
+                          slot_has_complete_symbol(entry, sym_idx)))
+      return QLINQ_REORDER_OK;
+  }
+
+  if (charge > r->max_bytes - r->bytes ||
+      ev->object.size > SIZE_MAX - sizeof(qlinq_reorder_record_t))
+    return QLINQ_REORDER_LIMIT;
+
+  qlinq_reorder_record_t *rec =
+      malloc(sizeof(qlinq_reorder_record_t) + ev->object.size);
+  if (!rec)
+    return QLINQ_REORDER_NO_MEMORY;
+  rec->next = NULL;
+  rec->size = ev->object.size;
+  rec->charge = charge;
+  rec->symbol_index = sym_idx;
+  rec->symbol_span = sym_span;
+  rec->keyframe = ev->object.is_keyframe;
+  rec->priority = ev->object.priority;
+  if (ev->object.size != 0)
+    memcpy(rec->data, ev->object.data, ev->object.size);
+
+  if (!entry->active) {
+    entry->object_id = ev->object.object_id;
+    entry->received_at_ms = now_ms;
+    entry->next_symbol = 0;
+    entry->data_symbols = 0;
+    entry->active = true;
+    entry->retired = false;
+    entry->symbol_framed = symbol_framed;
+  }
+  if (data_syms > 0)
+    entry->data_symbols = data_syms;
+
+  qlinq_reorder_record_t **cur = &entry->records;
+  while (*cur && (*cur)->symbol_index <= sym_idx)
+    cur = &(*cur)->next;
+  rec->next = *cur;
+  *cur = rec;
+
+  if (entry->record_count == 0)
+    r->staged.active_count++;
+  entry->record_count++;
+  entry->bytes += charge;
+  r->bytes += charge;
+  return QLINQ_REORDER_OK;
+}
+
 static bool advance_fixedrate_bounded(qlinq_reorder_t *r, const transport_t *t,
                                       transport_conn_t *conn,
                                       const moq_track_id_t *track,
@@ -261,7 +618,7 @@ static bool advance_fixedrate_bounded(qlinq_reorder_t *r, const transport_t *t,
                                       uint64_t max_object_id) {
   if (!r->slots || !r->allow_fixedrate_heuristics || !r->initialized)
     return true;
-  if (!drain_reorder(r, conn, track))
+  if (!drain_reorder(r, t, conn, track))
     return false;
   if (!r->startup && r->active_count == 0)
     return true;
@@ -277,7 +634,7 @@ static bool advance_fixedrate_bounded(qlinq_reorder_t *r, const transport_t *t,
     r->startup = false;
     if (first_id > r->next_object_id)
       r->next_object_id = first_id;
-    if (!drain_reorder(r, conn, track))
+    if (!drain_reorder(r, t, conn, track))
       return false;
     if (force_step &&
         (r->next_object_id > prev_next || r->next_object_id >= max_object_id))
@@ -285,7 +642,7 @@ static bool advance_fixedrate_bounded(qlinq_reorder_t *r, const transport_t *t,
   }
 
   while (r->active_count != 0 && r->next_object_id < max_object_id) {
-    if (!drain_reorder(r, conn, track))
+    if (!drain_reorder(r, t, conn, track))
       return false;
     if (r->active_count == 0 || r->next_object_id >= max_object_id)
       break;
@@ -305,7 +662,7 @@ static bool advance_fixedrate_bounded(qlinq_reorder_t *r, const transport_t *t,
       if (!hslot->retired && r->objects_lost)
         (*r->objects_lost)++;
       hslot->retired = true;
-      if (!drain_reorder(r, conn, track))
+      if (!drain_reorder(r, t, conn, track))
         return false;
       if (force_step)
         break;
@@ -325,7 +682,7 @@ static bool advance_fixedrate_bounded(qlinq_reorder_t *r, const transport_t *t,
         if (!slot->retired && r->objects_lost)
           (*r->objects_lost)++;
         slot->retired = true;
-        if (!drain_reorder(r, conn, track))
+        if (!drain_reorder(r, t, conn, track))
           return false;
         progressed = true;
         if (force_step)
@@ -344,7 +701,7 @@ static bool advance_fixedrate_bounded(qlinq_reorder_t *r, const transport_t *t,
     }
     if (!progressed)
       break;
-    if (!drain_reorder(r, conn, track))
+    if (!drain_reorder(r, t, conn, track))
       return false;
     if (force_step)
       break;
@@ -377,6 +734,7 @@ bool qlinq_reorder_init(qlinq_reorder_t *r, size_t capacity, size_t max_bytes,
 void qlinq_reorder_reset(qlinq_reorder_t *r) {
   if (!r)
     return;
+  clear_staged_group(r);
   if (r->slots) {
     for (size_t i = 0; i < r->capacity; i++)
       release_slot(r, &r->slots[i]);
@@ -396,21 +754,43 @@ void qlinq_reorder_destroy(qlinq_reorder_t *r) {
   if (!r)
     return;
   qlinq_reorder_reset(r);
+  free(r->staged.slots);
+  r->staged.slots = NULL;
   free(r->slots);
   r->slots = NULL;
   r->capacity = 0;
 }
 
 bool qlinq_reorder_has_pending(const qlinq_reorder_t *r) {
-  return r && r->active_count != 0;
+  return r && (r->active_count != 0 || r->staged.active_count != 0);
+}
+
+size_t qlinq_reorder_pending_records(const qlinq_reorder_t *r) {
+  if (!r)
+    return 0;
+  size_t total = 0;
+  if (r->slots && r->initialized) {
+    for (size_t i = 0; i < r->capacity; i++) {
+      if (r->slots[i].active)
+        total += r->slots[i].record_count;
+    }
+  }
+  if (r->staged.slots && r->staged.initialized) {
+    for (size_t i = 0; i < r->capacity; i++) {
+      if (r->staged.slots[i].active)
+        total += r->staged.slots[i].record_count;
+    }
+  }
+  return total;
 }
 
 bool qlinq_reorder_sync_baseline(qlinq_reorder_t *r, transport_conn_t *conn,
                                  const moq_track_id_t *track) {
   if (!r || !r->slots || !conn || !track)
     return true;
+  const transport_t *t = conn->transport;
   if (!r->checkpoint_recovery)
-    return r->initialized ? drain_reorder(r, conn, track) : true;
+    return r->initialized ? drain_reorder(r, t, conn, track) : true;
 
   const track_subscription_t *sub =
       transport_subscriptions_find_const(&conn->receive_subscriptions, track);
@@ -420,7 +800,7 @@ bool qlinq_reorder_sync_baseline(qlinq_reorder_t *r, transport_conn_t *conn,
       &conn->receive_subscriptions, sub->alias);
   if (!st || !st->object_gap.baseline_initialized ||
       st->object_gap.baseline_object_id == UINT64_MAX)
-    return r->initialized ? drain_reorder(r, conn, track) : true;
+    return r->initialized ? drain_reorder(r, t, conn, track) : true;
 
   uint64_t start_id = st->object_gap.baseline_object_id + 1U;
   uint64_t group_id = st->object_gap.baseline_group_id;
@@ -442,19 +822,35 @@ bool qlinq_reorder_sync_baseline(qlinq_reorder_t *r, transport_conn_t *conn,
       r->next_object_id = start_id;
     r->awaiting_baseline = false;
   }
-  return drain_reorder(r, conn, track);
+  return drain_reorder(r, t, conn, track);
 }
 
 int64_t qlinq_reorder_deadline_ms(const qlinq_reorder_t *r,
                                   const transport_t *t, transport_conn_t *conn,
                                   const moq_track_id_t *track) {
-  if (!r || !r->slots || !r->allow_fixedrate_heuristics || !r->initialized ||
-      (!r->startup && r->active_count == 0) || !t || !track)
+  if (!r || !r->slots || !r->initialized || !t || !track)
     return INT64_MAX;
+  if (r->staged.initialized && head_group_settled(r, t, conn, track))
+    return 0;
+  if (!r->allow_fixedrate_heuristics)
+    return INT64_MAX;
+
   int64_t timeout = fixedrate_gap_timeout_ms(t, track);
+  int64_t staged_dl = INT64_MAX;
+  if (r->staged.initialized) {
+    staged_dl = r->staged.staged_at_ms > INT64_MAX - timeout
+                    ? INT64_MAX
+                    : r->staged.staged_at_ms + timeout;
+  }
+
+  if (!r->startup && r->active_count == 0)
+    return staged_dl;
+
   if (r->startup) {
-    return r->startup_at_ms > INT64_MAX - timeout ? INT64_MAX
-                                                  : r->startup_at_ms + timeout;
+    int64_t start_dl = r->startup_at_ms > INT64_MAX - timeout
+                           ? INT64_MAX
+                           : r->startup_at_ms + timeout;
+    return start_dl < staged_dl ? start_dl : staged_dl;
   }
   size_t head_idx = (size_t)(r->next_object_id % r->capacity);
   const qlinq_reorder_slot_t *head = &r->slots[head_idx];
@@ -465,66 +861,78 @@ int64_t qlinq_reorder_deadline_ms(const qlinq_reorder_t *r,
          object_is_terminal(conn, track, r->group_id, head->object_id)))))
     return 0;
   if (has_assembler(conn, track, r->group_id, r->next_object_id))
-    return INT64_MAX;
+    return staged_dl;
   const qlinq_reorder_slot_t *next = earliest_pending_slot(r);
   if (!next)
-    return INT64_MAX;
-  return next->received_at_ms > INT64_MAX - timeout
-             ? INT64_MAX
-             : next->received_at_ms + timeout;
+    return staged_dl;
+  int64_t head_dl = next->received_at_ms > INT64_MAX - timeout
+                        ? INT64_MAX
+                        : next->received_at_ms + timeout;
+  return head_dl < staged_dl ? head_dl : staged_dl;
 }
 
 bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, const transport_t *t,
                                      transport_conn_t *conn,
                                      const moq_track_id_t *track,
                                      int64_t now_ms, bool force_step) {
-  return advance_fixedrate_bounded(r, t, conn, track, now_ms, force_step,
-                                   UINT64_MAX);
+  if (!r || !r->slots || !r->initialized)
+    return true;
+  if (!drain_reorder(r, t, conn, track))
+    return false;
+  if (!advance_fixedrate_bounded(r, t, conn, track, now_ms, force_step,
+                                 UINT64_MAX))
+    return false;
+  if (r->staged.initialized) {
+    if (head_group_settled(r, t, conn, track)) {
+      promote_staged_group(r);
+      return advance_fixedrate_bounded(r, t, conn, track, now_ms, force_step,
+                                       UINT64_MAX);
+    }
+    if (r->allow_fixedrate_heuristics) {
+      int64_t timeout = fixedrate_gap_timeout_ms(t, track);
+      if (force_step || now_ms - r->staged.staged_at_ms >= timeout) {
+        if (!flush_head_group(r, conn, track))
+          return false;
+        promote_staged_group(r);
+        if (!drain_head_only(r, conn, track))
+          return false;
+        return advance_fixedrate_bounded(r, t, conn, track, now_ms, force_step,
+                                         UINT64_MAX);
+      }
+    }
+  }
+  return true;
 }
 
 bool qlinq_reorder_flush(qlinq_reorder_t *r) {
   if (!r || !r->slots || !r->initialized)
     return true;
-  if (r->startup || r->awaiting_baseline) {
-    uint64_t first_id = earliest_observed_id(r, NULL, NULL, NULL, false);
-    r->startup = false;
-    r->awaiting_baseline = false;
-    if (first_id != UINT64_MAX)
-      r->next_object_id = first_id;
-  }
-  while (r->active_count != 0) {
-    if (!drain_reorder(r, NULL, NULL))
+  if (!flush_head_group(r, NULL, NULL))
+    return false;
+  if (r->staged.initialized) {
+    promote_staged_group(r);
+    if (!flush_head_group(r, NULL, NULL))
       return false;
-    if (r->active_count == 0)
-      break;
-    const qlinq_reorder_slot_t *next = earliest_pending_slot(r);
-    if (!next)
-      break;
-    if (next->object_id == r->next_object_id) {
-      size_t hidx = (size_t)(r->next_object_id % r->capacity);
-      qlinq_reorder_slot_t *hslot = &r->slots[hidx];
-      if (!hslot->retired && r->objects_lost)
-        (*r->objects_lost)++;
-      hslot->retired = true;
-      continue;
-    }
-    while (r->next_object_id < next->object_id) {
-      size_t idx = (size_t)(r->next_object_id % r->capacity);
-      qlinq_reorder_slot_t *slot = &r->slots[idx];
-      if (slot->active && slot->object_id == r->next_object_id) {
-        if (!slot->retired && r->objects_lost)
-          (*r->objects_lost)++;
-        slot->retired = true;
-        if (!drain_reorder(r, NULL, NULL))
-          return false;
-        continue;
-      }
-      if (r->objects_lost)
-        (*r->objects_lost)++;
-      r->next_object_id++;
-    }
   }
   qlinq_reorder_reset(r);
+  return true;
+}
+
+static bool leave_head_group(qlinq_reorder_t *r, transport_conn_t *conn,
+                             const moq_track_id_t *track) {
+  if (r->flush_on_group_change)
+    return flush_head_group(r, conn, track);
+  for (size_t i = 0; i < r->capacity; i++) {
+    if (r->slots[i].active)
+      release_slot(r, &r->slots[i]);
+  }
+  r->active_count = 0;
+  r->group_id = 0;
+  r->next_object_id = 0;
+  r->startup_at_ms = 0;
+  r->initialized = false;
+  r->awaiting_baseline = false;
+  r->startup = false;
   return true;
 }
 
@@ -540,19 +948,60 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
   if (!r->initialized) {
     init_group(r, t, track, ev->conn, ev->object.group_id, ev->object.object_id,
                now_ms, true);
-  } else if (ev->object.group_id > r->group_id) {
-    if (r->flush_on_group_change) {
-      if (!qlinq_reorder_flush(r))
-        return QLINQ_REORDER_EMIT_FAILED;
-    } else {
-      qlinq_reorder_reset(r);
-    }
-    init_group(r, t, track, ev->conn, ev->object.group_id, ev->object.object_id,
-               now_ms, false);
-  } else if (ev->object.group_id < r->group_id ||
-             ev->object.object_id < r->next_object_id) {
+  } else if (ev->object.group_id < r->group_id) {
     return QLINQ_REORDER_OK;
+  } else if (ev->object.group_id > r->group_id) {
+    if (!r->staged.initialized && head_group_settled(r, t, conn, track)) {
+      if (!leave_head_group(r, conn, track))
+        return QLINQ_REORDER_EMIT_FAILED;
+      init_group(r, t, track, ev->conn, ev->object.group_id,
+                 ev->object.object_id, now_ms, false);
+    } else if (!r->staged.initialized) {
+      if (!open_staged_group(r, t, track, ev->conn, ev->object.group_id,
+                             ev->object.object_id, now_ms))
+        return QLINQ_REORDER_NO_MEMORY;
+      return buffer_into_staged(r, ev, now_ms);
+    } else if (ev->object.group_id == r->staged.group_id) {
+      qlinq_reorder_result_t sr = buffer_into_staged(r, ev, now_ms);
+      if (sr == QLINQ_REORDER_LIMIT && r->allow_fixedrate_heuristics) {
+        if (!leave_head_group(r, conn, track))
+          return QLINQ_REORDER_EMIT_FAILED;
+        promote_staged_group(r);
+        if (!drain_head_only(r, conn, track))
+          return QLINQ_REORDER_EMIT_FAILED;
+        /* fall through to insert ev into the promoted head group */
+      } else {
+        return sr;
+      }
+    } else if (ev->object.group_id > r->staged.group_id) {
+      /* third group arrived: drain oldest group so 2-group window slides */
+      if (!leave_head_group(r, conn, track))
+        return QLINQ_REORDER_EMIT_FAILED;
+      promote_staged_group(r);
+      if (!drain_head_only(r, conn, track))
+        return QLINQ_REORDER_EMIT_FAILED;
+      if (head_group_settled(r, t, conn, track)) {
+        if (!leave_head_group(r, conn, track))
+          return QLINQ_REORDER_EMIT_FAILED;
+        init_group(r, t, track, ev->conn, ev->object.group_id,
+                   ev->object.object_id, now_ms, false);
+      } else {
+        if (!open_staged_group(r, t, track, ev->conn, ev->object.group_id,
+                               ev->object.object_id, now_ms))
+          return QLINQ_REORDER_NO_MEMORY;
+        return buffer_into_staged(r, ev, now_ms);
+      }
+    } else {
+      /* intermediate group between head and staged: drain head and re-seat */
+      if (!leave_head_group(r, conn, track))
+        return QLINQ_REORDER_EMIT_FAILED;
+      init_group(r, t, track, ev->conn, ev->object.group_id,
+                 ev->object.object_id, now_ms, false);
+    }
   }
+
+  if (ev->object.object_id < r->next_object_id)
+    return QLINQ_REORDER_OK;
 
   if (r->startup && ev->object.object_id == 0) {
     r->startup = false;
@@ -616,8 +1065,8 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
                    ev->object.data, ev->object.size, ev->object.is_keyframe,
                    ev->object.priority))
         return QLINQ_REORDER_EMIT_FAILED;
-      return drain_reorder(r, conn, track) ? QLINQ_REORDER_OK
-                                           : QLINQ_REORDER_EMIT_FAILED;
+      return drain_reorder(r, t, conn, track) ? QLINQ_REORDER_OK
+                                              : QLINQ_REORDER_EMIT_FAILED;
     }
   }
 
@@ -696,8 +1145,8 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
                    ev->object.data, ev->object.size, ev->object.is_keyframe,
                    ev->object.priority))
         return QLINQ_REORDER_EMIT_FAILED;
-      return drain_reorder(r, conn, track) ? QLINQ_REORDER_OK
-                                           : QLINQ_REORDER_EMIT_FAILED;
+      return drain_reorder(r, t, conn, track) ? QLINQ_REORDER_OK
+                                              : QLINQ_REORDER_EMIT_FAILED;
     }
   }
 
@@ -744,8 +1193,8 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
   entry->bytes += charge;
   r->bytes += charge;
 
-  return drain_reorder(r, conn, track) ? QLINQ_REORDER_OK
-                                       : QLINQ_REORDER_EMIT_FAILED;
+  return drain_reorder(r, t, conn, track) ? QLINQ_REORDER_OK
+                                          : QLINQ_REORDER_EMIT_FAILED;
 }
 
 bool qlinq_reorder_object_lost(qlinq_reorder_t *r, const transport_t *t,
@@ -759,26 +1208,63 @@ bool qlinq_reorder_object_lost(qlinq_reorder_t *r, const transport_t *t,
   if (!r->initialized) {
     init_group(r, t, track, ev->conn, ev->object.group_id, ev->object.object_id,
                now_ms, true);
+  } else if (ev->object.group_id < r->group_id) {
+    return true;
   } else if (ev->object.group_id > r->group_id) {
-    if (r->flush_on_group_change) {
-      if (!qlinq_reorder_flush(r))
+    if (!r->staged.initialized && head_group_settled(r, t, conn, track)) {
+      if (!leave_head_group(r, conn, track))
         return false;
+      init_group(r, t, track, ev->conn, ev->object.group_id,
+                 ev->object.object_id, now_ms, false);
     } else {
-      qlinq_reorder_reset(r);
+      if (!r->staged.initialized) {
+        if (!open_staged_group(r, t, track, ev->conn, ev->object.group_id,
+                               ev->object.object_id, now_ms))
+          return false;
+      } else if (ev->object.group_id > r->staged.group_id) {
+        if (!leave_head_group(r, conn, track))
+          return false;
+        promote_staged_group(r);
+        if (!drain_head_only(r, conn, track))
+          return false;
+        if (!open_staged_group(r, t, track, ev->conn, ev->object.group_id,
+                               ev->object.object_id, now_ms))
+          return false;
+      }
+      if (ev->object.group_id == r->staged.group_id &&
+          ev->object.object_id >= r->staged.next_object_id) {
+        if (r->staged.startup && ev->object.object_id == 0) {
+          r->staged.startup = false;
+          r->staged.next_object_id = 0;
+        }
+        if (ev->object.object_id - r->staged.next_object_id < r->capacity) {
+          size_t sidx = (size_t)(ev->object.object_id % r->capacity);
+          qlinq_reorder_slot_t *sentry = &r->staged.slots[sidx];
+          if (sentry->active && sentry->object_id < r->staged.next_object_id)
+            release_group_slot(r, &r->staged.active_count, sentry);
+          if (!sentry->active) {
+            sentry->object_id = ev->object.object_id;
+            sentry->received_at_ms = now_ms;
+            sentry->active = true;
+            sentry->retired = true;
+          } else if (sentry->object_id == ev->object.object_id) {
+            sentry->retired = true;
+          }
+        }
+      }
+      return drain_reorder(r, t, conn, track);
     }
-    init_group(r, t, track, ev->conn, ev->object.group_id, ev->object.object_id,
-               now_ms, false);
   }
 
   if (ev->object.group_id != r->group_id ||
       ev->object.object_id < r->next_object_id)
-    return true;
+    return drain_reorder(r, t, conn, track);
   if (r->startup && ev->object.object_id == 0) {
     r->startup = false;
     r->next_object_id = 0;
   }
   if (ev->object.object_id - r->next_object_id >= r->capacity)
-    return true;
+    return drain_reorder(r, t, conn, track);
 
   size_t idx = (size_t)(ev->object.object_id % r->capacity);
   qlinq_reorder_slot_t *entry = &r->slots[idx];
@@ -792,5 +1278,5 @@ bool qlinq_reorder_object_lost(qlinq_reorder_t *r, const transport_t *t,
   } else if (entry->object_id == ev->object.object_id) {
     entry->retired = true;
   }
-  return drain_reorder(r, conn, track);
+  return drain_reorder(r, t, conn, track);
 }

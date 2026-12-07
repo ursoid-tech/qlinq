@@ -753,6 +753,12 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     if (from_sender) {
       transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
                                                 retire.alias);
+      transport_subscription_state_t *sub_st =
+          transport_subscriptions_get_state(&conn->receive_subscriptions,
+                                            retire.alias);
+      if (sub_st)
+        transport_dedup_note_control_group(&sub_st->dedup, retire.group_id,
+                                           retire.object_id, false);
       (void)transport_recovery_retire(conn, retire.alias, retire.group_id,
                                       retire.object_id);
     }
@@ -1796,7 +1802,9 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
   if (transport_subscriptions_find_by_alias(
           &conn->receive_subscriptions, frontier.alias, &resolved_track) != 0) {
     if (transport_subscriptions_find_retired_by_alias(
-            &conn->receive_subscriptions, frontier.alias, &resolved_track) == 0)
+            &conn->receive_subscriptions, frontier.alias, &resolved_track) ==
+            0 &&
+        (resolved_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0)
       return true;
     return close_protocol_error(conn, "protocol error: unknown frontier alias");
   }
@@ -1823,6 +1831,14 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
   bool rateless = profile.fec_rateless;
   bool rateless_data = profile.checkpoint_recovery;
 
+  if (!transport_dedup_remember_frontier(&sub_state->dedup, frontier.group_id,
+                                         frontier.object_id, frontier.final_k,
+                                         frontier.group_end))
+    return close_protocol_error(conn,
+                                "protocol error: conflicting block frontier");
+  transport_dedup_note_control_group(&sub_state->dedup, frontier.group_id,
+                                     frontier.object_id, frontier.group_end);
+
   if (completed_contains(conn, frontier.alias, generation, frontier.group_id,
                          frontier.object_id) ||
       transport_dedup_should_drop(&sub_state->dedup, frontier.group_id,
@@ -1832,8 +1848,6 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
                                       frontier.object_id)))
     return true;
 
-  transport_dedup_observe(&sub_state->dedup, frontier.group_id,
-                          frontier.object_id);
   frame_assembler_t *asm_slot = transport_find_assembler(
       conn, frontier.alias, frontier.group_id, frontier.object_id);
   if (asm_slot) {
@@ -2122,6 +2136,10 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
           object_state = &subscription_state->object_gap;
         }
       }
+    } else if (!prev_asm) {
+      (void)transport_dedup_remember_frontier(&subscription_state->dedup,
+                                              group_id, object_id - 1U,
+                                              hdr.prev_block_k, false);
     }
   }
 
@@ -2159,8 +2177,21 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   }
 
   if (!asm_slot) {
+    uint16_t remembered_k = transport_dedup_lookup_frontier(
+        &subscription_state->dedup, group_id, object_id);
+    if (remembered_k > 0) {
+      if (!symbol_framed)
+        goto malformed_datagram;
+      if (open_block && symbol_index >= remembered_k)
+        goto malformed_datagram;
+      if (!open_block &&
+          (data_symbols != remembered_k || total_symbols < remembered_k))
+        goto malformed_datagram;
+    }
     uint16_t init_total =
-        open_block ? (uint16_t)(symbol_index + 1U) : total_symbols;
+        open_block
+            ? (remembered_k > 0 ? remembered_k : (uint16_t)(symbol_index + 1U))
+            : total_symbols;
     uint16_t alloc_total = open_block && init_total < 8U ? 8U : init_total;
     size_t assembler_limit =
         transport_assembler_window(tconn, alloc_total, symbol_size);
@@ -2204,6 +2235,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
         transport_subscription_state_t *evicted_sub =
             transport_subscriptions_get_state(&tconn->receive_subscriptions,
                                               evicted_alias);
+        uint64_t disp_group = 0, disp_object = 0;
+        bool displaced = false;
+        uint64_t evicted_gen = evicted_sub ? evicted_sub->generation : 0;
         if (evicted_sub) {
           if (terminal) {
             completed_remember(tconn, evicted_alias, evicted_sub->generation,
@@ -2211,10 +2245,17 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
             transport_dedup_mark_terminal(&evicted_sub->dedup, evicted_group,
                                           evicted_object);
           } else {
-            transport_dedup_save_partial(
+            displaced = transport_dedup_save_partial(
                 &evicted_sub->dedup, evicted_group, evicted_object,
-                asm_slot->delivered_mask, evicted_total);
+                asm_slot->delivered_mask, evicted_total, &disp_group,
+                &disp_object);
           }
+        }
+        if (displaced && evicted_profile.checkpoint_recovery) {
+          completed_remember(tconn, evicted_alias, evicted_gen, disp_group,
+                             disp_object);
+          (void)transport_recovery_retire(tconn, evicted_alias, disp_group,
+                                          disp_object);
         }
         transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT_LOST,
                                 .conn = tconn,
@@ -2251,22 +2292,25 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
            asm_slot->capacity_symbols * sizeof(bool));
     memset(asm_slot->delivered_mask, 0,
            asm_slot->capacity_symbols * sizeof(bool));
-    uint64_t partial_bits = transport_dedup_load_partial(
-        &subscription_state->dedup, group_id, object_id);
-    if (partial_bits != 0) {
-      uint16_t restore_lim =
-          asm_slot->capacity_symbols < 64U ? asm_slot->capacity_symbols : 64U;
-      for (uint16_t b = 0; b < restore_lim; b++) {
-        if ((partial_bits & (UINT64_C(1) << b)) != 0)
-          asm_slot->delivered_mask[b] = true;
+    (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
+                                       object_id, asm_slot->delivered_mask,
+                                       asm_slot->capacity_symbols);
+    remembered_k = transport_dedup_lookup_frontier(&subscription_state->dedup,
+                                                   group_id, object_id);
+    if (open_block && remembered_k > init_total) {
+      if (!transport_grow_assembler(t, asm_slot, remembered_k, symbol_size)) {
+        transport_release_assembler(t, asm_slot);
+        return;
       }
+      init_total = remembered_k;
     }
     asm_slot->track_id = track_id;
     asm_slot->group_id = group_id;
     asm_slot->object_id = object_id;
     asm_slot->total_symbols = init_total;
-    asm_slot->data_symbols = open_block ? 0 : data_symbols;
-    asm_slot->k_known = !open_block;
+    asm_slot->data_symbols =
+        open_block ? (remembered_k > 0 ? remembered_k : 0) : data_symbols;
+    asm_slot->k_known = !open_block || remembered_k > 0;
     asm_slot->total_known = !open_block;
     asm_slot->symbol_framed = symbol_framed;
     asm_slot->symbol_size = symbol_size;

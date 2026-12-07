@@ -1823,10 +1823,11 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
          u_stats.ep.repair_requests_sent == 0);
   assert(transport_unsubscribe(u_rx.tp, utrack));
 
-  /* 300 ordinary fixed-rate subscribe/unsubscribe cycles must never exhaust
-   * dynamic aliases 8..255 even without peer control-stream frames */
-  moq_track_id_t ord_track =
-      make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "ordinary/cycle");
+  /* 300 ordinary fixed-rate media subscribe/unsubscribe cycles must never
+   * exhaust dynamic aliases 8..255 even without peer control-stream frames */
+  moq_track_id_t ord_track = {.type = MOQ_TRACK_VIDEO,
+                              .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                              .name = "ordinary/cycle"};
   for (int c = 0; c < 300; c++) {
     assert(transport_subscribe(u_rx.tp, ord_track));
     assert(transport_unsubscribe(u_rx.tp, ord_track));

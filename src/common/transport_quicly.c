@@ -2749,11 +2749,14 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
     }
   }
   /* only subscriptions that can elicit peer control frames need alias
-   * retirement; ordinary reliable, datagram, and non-flexicast media/fixedrate
-   * aliases can be reused immediately without exhausting the alias pool */
+   * retirement; ordinary reliable and non-flexicast media aliases can be
+   * reused immediately without exhausting the alias pool */
+  transport_track_profile_t rx_profile =
+      transport_get_receive_track_profile(t, &subscribed_track);
   bool needs_control_retire =
-      transport_get_receive_track_profile(t, &subscribed_track)
-          .checkpoint_recovery ||
+      rx_profile.checkpoint_recovery ||
+      (rx_profile.grouped_records &&
+       (conn->peer_capabilities & QLINQ_WIRE_CAP_BLOCK_FRONTIER) != 0) ||
       (t->flexicast_enabled && !t->is_server &&
        (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM) != 0 &&
        (subscribed_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0);
@@ -3422,6 +3425,22 @@ int64_t transport_get_first_timeout(transport_t *t) {
                               : INT64_MAX;
   size_t active_conns = transport_connection_count(t);
   bool needs_measurement_tick = t->pending_group.size != 0;
+  for (size_t f = 0; f < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; f++) {
+    if (!t->fec_tracks[f].active ||
+        t->fec_tracks[f].pending_frontier_count == 0)
+      continue;
+    needs_measurement_tick = true;
+    for (size_t c = 0; c < active_conns; c++) {
+      transport_conn_t *conn = transport_connection_at(t, c);
+      if (conn && conn->stream &&
+          quicly_sendstate_is_open(&conn->stream->sendstate) &&
+          transport_stream_can_accept(conn->stream,
+                                      QLINQ_WIRE_FRAME_HEADER_SIZE +
+                                          QLINQ_WIRE_BLOCK_FRONTIER_SIZE,
+                                      false))
+        return 0;
+    }
+  }
   for (size_t p = 0; !needs_measurement_tick && p < t->socket_count; p++) {
     if (t->sockets[p].egress.count != 0)
       needs_measurement_tick = true;

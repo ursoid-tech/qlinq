@@ -21,6 +21,17 @@ typedef struct {
   int64_t last_request_ms;
 } transport_recovery_window_t;
 
+#define QLINQ_CHECKPOINT_GROUP_HISTORY 16U
+
+typedef struct {
+  bool active;
+  uint64_t group_id;
+  uint64_t last_object_id;
+  bool acked_initialized;
+  uint64_t acked_object_id;
+  uint64_t seq;
+} transport_group_checkpoint_t;
+
 typedef struct {
   uint64_t last_seen;
   bool seen_initialized;
@@ -39,6 +50,10 @@ typedef struct {
   bool checkpoint_initialized;
   uint64_t checkpoint_group_id;
   uint64_t last_checkpoint_object_id;
+  transport_group_checkpoint_t
+      group_checkpoints[QLINQ_CHECKPOINT_GROUP_HISTORY];
+  uint64_t group_checkpoint_seq;
+  bool group_checkpoint_evicted;
   bool baseline_initialized;
   uint64_t baseline_group_id;
   uint64_t baseline_object_id;
@@ -66,18 +81,23 @@ typedef struct {
   uint64_t pending_window_ends[QLINQ_RECOVERY_MAX_WINDOWS];
   size_t pending_window_head, pending_window_count;
   bool frontier_sent_initialized;
+  bool frontier_group_end_sent;
   uint64_t frontier_group_id;
   uint64_t frontier_object_id;
 } transport_checkpoint_ack_state_t;
 
 #define QLINQ_DEDUP_GROUP_SLOTS 2U
 #define QLINQ_DEDUP_PARTIAL_SLOTS 64U
+#define QLINQ_DEDUP_FRONTIER_SLOTS 64U
+#define QLINQ_DEDUP_PARTIAL_WORDS 4U
 
 typedef struct {
   bool active;
   uint64_t group_id;
   bool object_initialized;
   uint64_t max_object_id;
+  bool group_closed;
+  uint64_t final_object_id;
   uint64_t terminal_mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U];
 } transport_group_horizon_t;
 
@@ -85,16 +105,27 @@ typedef struct {
   bool active;
   uint64_t group_id;
   uint64_t object_id;
-  uint64_t delivered_mask;
+  uint64_t delivered_mask[QLINQ_DEDUP_PARTIAL_WORDS];
 } transport_partial_delivery_t;
+
+typedef struct {
+  bool active;
+  uint64_t group_id;
+  uint64_t object_id;
+  uint16_t final_k;
+} transport_known_frontier_t;
 
 typedef struct {
   bool initialized;
   uint64_t min_active_group_id;
   uint64_t max_group_id;
+  uint64_t max_control_group_id;
+  bool control_group_initialized;
   transport_group_horizon_t groups[QLINQ_DEDUP_GROUP_SLOTS];
   transport_partial_delivery_t partial[QLINQ_DEDUP_PARTIAL_SLOTS];
   size_t partial_cursor;
+  transport_known_frontier_t frontiers[QLINQ_DEDUP_FRONTIER_SLOTS];
+  size_t frontier_cursor;
 } transport_dedup_horizon_t;
 
 typedef struct {

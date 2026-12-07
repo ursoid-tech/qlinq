@@ -552,7 +552,7 @@ get_or_create_stream_reorder(qlinq_stream_t *stream, transport_conn_t *conn) {
   entry->conn = conn;
   if (!qlinq_reorder_init(&entry->reorder, 4096U, 64U * 1024U * 1024U,
                           stream->ordered_checkpoint_recovery,
-                          !stream->ordered_checkpoint_recovery, false,
+                          !stream->ordered_checkpoint_recovery, true,
                           on_stream_reordered, entry, NULL)) {
     free(entry);
     return NULL;

@@ -706,10 +706,13 @@ qlinq_wire_encode_block_frontier(uint8_t *dst, size_t capacity,
     return QLINQ_WIRE_INVALID;
   if (capacity < QLINQ_WIRE_BLOCK_FRONTIER_SIZE)
     return QLINQ_WIRE_TOO_LARGE;
+  uint16_t raw_k = frontier->final_k;
+  if (frontier->group_end)
+    raw_k |= QLINQ_WIRE_FRONTIER_GROUP_END;
   dst[0] = frontier->alias;
   write_u64(dst + 1, frontier->group_id);
   write_u64(dst + 9, frontier->object_id);
-  write_u16(dst + 17, frontier->final_k);
+  write_u16(dst + 17, raw_k);
   return QLINQ_WIRE_OK;
 }
 
@@ -718,12 +721,15 @@ qlinq_wire_decode_block_frontier(const uint8_t *src, size_t len,
                                  qlinq_wire_block_frontier_t *frontier) {
   if (!src || !frontier || len != QLINQ_WIRE_BLOCK_FRONTIER_SIZE)
     return QLINQ_WIRE_INVALID;
-  uint16_t final_k = read_u16(src + 17);
+  uint16_t raw_k = read_u16(src + 17);
+  bool group_end = (raw_k & QLINQ_WIRE_FRONTIER_GROUP_END) != 0;
+  uint16_t final_k = (uint16_t)(raw_k & ~QLINQ_WIRE_FRONTIER_GROUP_END);
   if (final_k == 0 || final_k > QLINQ_WIRE_MAX_NACK_SYMBOLS)
     return QLINQ_WIRE_INVALID;
   frontier->alias = src[0];
   frontier->group_id = read_u64(src + 1);
   frontier->object_id = read_u64(src + 9);
   frontier->final_k = final_k;
+  frontier->group_end = group_end;
   return QLINQ_WIRE_OK;
 }

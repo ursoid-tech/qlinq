@@ -235,11 +235,14 @@ qlinq_wire_result_t
 qlinq_wire_decode_object_retire(const uint8_t *src, size_t len,
                                 qlinq_wire_object_retire_t *retire);
 
+#define QLINQ_WIRE_FRONTIER_GROUP_END 0x8000U
+
 typedef struct {
   uint8_t alias;
   uint64_t group_id;
   uint64_t object_id;
   uint16_t final_k;
+  bool group_end;
 } qlinq_wire_block_frontier_t;
 
 qlinq_wire_result_t

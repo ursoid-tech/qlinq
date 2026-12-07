@@ -167,11 +167,7 @@ static void clear_queue(qlinq_bridge_t *bridge) {
 static void fail_upstream_resource_limit(qlinq_bridge_t *bridge,
                                          transport_conn_t *conn) {
   if (bridge->reorder.slots && bridge->reorder.initialized) {
-    for (size_t i = 0; i < bridge->reorder.capacity; i++) {
-      const qlinq_reorder_slot_t *slot = &bridge->reorder.slots[i];
-      if (slot->active && slot->record_count != 0)
-        bridge->records_dropped += slot->record_count;
-    }
+    bridge->records_dropped += qlinq_reorder_pending_records(&bridge->reorder);
     qlinq_reorder_reset(&bridge->reorder);
   }
   bridge->failed = true;
@@ -656,8 +652,9 @@ static bool upstream_recovery_settled(const qlinq_bridge_t *bridge) {
     return false;
   if (bridge->ordered_fec_data && bridge->upstream_grouped_data &&
       bridge->reorder.initialized &&
-      bridge->reorder.group_id == bridge->upstream_end_group_id &&
-      bridge->reorder.next_object_id <= bridge->upstream_end_object_id)
+      (bridge->reorder.group_id < bridge->upstream_end_group_id ||
+       (bridge->reorder.group_id == bridge->upstream_end_group_id &&
+        bridge->reorder.next_object_id <= bridge->upstream_end_object_id)))
     return false;
 
   if (!bridge->upstream_end_conn)

@@ -32,11 +32,28 @@ void transport_dedup_observe(transport_dedup_horizon_t *horizon,
                              uint64_t group_id, uint64_t object_id);
 void transport_dedup_mark_terminal(transport_dedup_horizon_t *horizon,
                                    uint64_t group_id, uint64_t object_id);
-void transport_dedup_save_partial(transport_dedup_horizon_t *horizon,
+bool transport_dedup_save_partial(transport_dedup_horizon_t *horizon,
                                   uint64_t group_id, uint64_t object_id,
-                                  const bool *delivered_mask, uint16_t count);
-uint64_t transport_dedup_load_partial(const transport_dedup_horizon_t *horizon,
-                                      uint64_t group_id, uint64_t object_id);
+                                  const bool *delivered_mask, uint16_t count,
+                                  uint64_t *displaced_group_id,
+                                  uint64_t *displaced_object_id);
+bool transport_dedup_load_partial(const transport_dedup_horizon_t *horizon,
+                                  uint64_t group_id, uint64_t object_id,
+                                  bool *delivered_mask, uint16_t capacity);
+bool transport_dedup_remember_frontier(transport_dedup_horizon_t *horizon,
+                                       uint64_t group_id, uint64_t object_id,
+                                       uint16_t final_k, bool group_end);
+uint16_t
+transport_dedup_lookup_frontier(const transport_dedup_horizon_t *horizon,
+                                uint64_t group_id, uint64_t object_id);
+void transport_dedup_note_control_group(transport_dedup_horizon_t *horizon,
+                                        uint64_t group_id,
+                                        uint64_t max_object_id,
+                                        bool group_closed);
+bool transport_dedup_group_status(const transport_dedup_horizon_t *horizon,
+                                  uint64_t group_id, bool *has_max_object,
+                                  uint64_t *max_object_id, bool *group_closed,
+                                  uint64_t *final_object_id);
 /* NULL means success; failures retain their protocol close reason. */
 const char *
 transport_recovery_checkpoint(transport_conn_t *conn,

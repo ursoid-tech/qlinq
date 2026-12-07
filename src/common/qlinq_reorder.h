@@ -42,6 +42,17 @@ typedef enum {
   QLINQ_REORDER_NO_MEMORY,
 } qlinq_reorder_result_t;
 
+typedef struct qlinq_reorder_staged {
+  qlinq_reorder_slot_t *slots;
+  size_t active_count;
+  uint64_t group_id;
+  uint64_t next_object_id;
+  int64_t startup_at_ms;
+  int64_t staged_at_ms;
+  bool initialized;
+  bool startup;
+} qlinq_reorder_staged_t;
+
 typedef struct qlinq_reorder {
   qlinq_reorder_slot_t *slots;
   size_t capacity;
@@ -57,6 +68,7 @@ typedef struct qlinq_reorder {
   bool checkpoint_recovery;
   bool allow_fixedrate_heuristics;
   bool flush_on_group_change;
+  qlinq_reorder_staged_t staged;
   qlinq_reorder_emit_fn emit;
   void *emit_ctx;
   uint64_t *objects_lost;
@@ -71,6 +83,7 @@ bool qlinq_reorder_init(qlinq_reorder_t *r, size_t capacity, size_t max_bytes,
 void qlinq_reorder_reset(qlinq_reorder_t *r);
 void qlinq_reorder_destroy(qlinq_reorder_t *r);
 bool qlinq_reorder_has_pending(const qlinq_reorder_t *r);
+size_t qlinq_reorder_pending_records(const qlinq_reorder_t *r);
 
 bool qlinq_reorder_sync_baseline(qlinq_reorder_t *r, transport_conn_t *conn,
                                  const moq_track_id_t *track);

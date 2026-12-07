@@ -48,6 +48,25 @@ typedef struct {
 #define QLINQ_MAX_SUBBLOCKS_PER_FRAME 64U
 #define QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES 8U
 #define QLINQ_DEFAULT_SUBBLOCK_MAX_SYMBOLS 64U
+#define QLINQ_PENDING_FRONTIER_SLOTS 16U
+#define QLINQ_TRACK_GROUP_HISTORY 16U
+
+typedef struct {
+  uint64_t group_id;
+  uint64_t object_id;
+  uint16_t final_k;
+  bool group_end;
+} transport_pending_frontier_t;
+
+typedef struct {
+  bool active;
+  uint64_t group_id;
+  uint64_t next_object_id;
+  bool checkpoint_initialized;
+  uint64_t last_checkpoint_object_id;
+  bool subblocked_group;
+  uint64_t last_used_seq;
+} transport_track_group_cursor_t;
 
 typedef struct {
   moq_track_id_t track_id;
@@ -62,8 +81,25 @@ typedef struct {
   uint64_t last_closed_group_id;
   uint64_t last_closed_object_id;
   uint16_t last_closed_k;
-  bool frontier_pending;
+  transport_pending_frontier_t pending_frontiers[QLINQ_PENDING_FRONTIER_SLOTS];
+  uint8_t pending_frontier_head;
+  uint8_t pending_frontier_count;
+  transport_track_group_cursor_t group_cursors[QLINQ_TRACK_GROUP_HISTORY];
+  uint64_t group_cursor_seq;
+  uint64_t evicted_min_next_oid;
+  uint64_t max_seen_group_id;
+  bool max_group_initialized;
   bool subblocked_group;
+  struct {
+    bool active;
+    uint64_t group_id;
+    uint64_t frame_id;
+    size_t frame_size;
+    size_t symbol_size;
+    uint8_t subblock_count;
+    uint8_t next_subblock;
+    bool had_partial;
+  } subblock_resume;
 } transport_fec_track_state_t;
 
 typedef struct {
