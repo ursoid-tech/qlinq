@@ -1474,6 +1474,7 @@ static void test_partial_downstream_publication(void) {
         .group_id = f, .sequence = 0, .data = frame, .size = sizeof(frame)};
     (void)qlinq_stream_send(pub, &rec);
     (void)qlinq_service(ctx, 1);
+    drain_other_events(ctx);
     udp_proxy_pump(&stall_proxy);
     assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
     udp_proxy_pump(&stall_proxy);

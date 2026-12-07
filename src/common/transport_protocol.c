@@ -269,7 +269,9 @@ static void collect_repair_paths(transport_conn_t *conn, size_t packet_len,
     plan->capacity[native->quic] =
         horizon == FP_MAX
             ? TRANSPORT_REPAIR_MAX_SYMBOLS
-            : transport_publish_path_capacity(conn, native, admission_ns);
+            : (plan->count > 1U
+                   ? transport_publish_path_capacity(conn, native, admission_ns)
+                   : native->available);
   }
 }
 
@@ -340,11 +342,14 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
             conn, path, plan->native[slot].payload_limit,
             ptls_iovec_init(packet, wire_len)))
       break;
+    conn->transport->stats.ep.reactive_repair_bytes_sent += payload_size;
+    conn->transport->stats.ep.datagram_framing_bytes_sent +=
+        QLINQ_WIRE_FEC_HEADER_SIZE;
     plan->paths[slot].x++;
     plan->queued[path]++;
     transport_conn_path_t *target =
         transport_conn_slot_for_native(conn, plan->native[slot].physical, path);
-    if (horizon != FP_MAX && !target->state_overridden)
+    if (plan->count > 1U && horizon != FP_MAX && !target->state_overridden)
       transport_path_budget_charge(&target->budget);
     queued++;
   }

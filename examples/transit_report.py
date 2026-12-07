@@ -257,6 +257,23 @@ def recovery_checks(sender, receiver, phase_rates, args, faults, checks):
     return recovery_result
 
 
+def interpolate_cumulative(rows, value_fn, target_time):
+    for idx, row in enumerate(rows):
+        t = row['time']
+        if math.isclose(t, target_time, rel_tol=0, abs_tol=1e-9):
+            return float(value_fn(row))
+        if t > target_time:
+            if idx == 0:
+                return None
+            prev = rows[idx - 1]
+            dt = t - prev['time']
+            if dt <= 0:
+                return None
+            v0, v1 = float(value_fn(prev)), float(value_fn(row))
+            return v0 + ((target_time - prev['time']) / dt) * (v1 - v0)
+    return None
+
+
 def analyze(sender, receiver, samples, args, exits, faults=()):
     tx = next((e for e in reversed(sender) if e.get('event') == 'summary'), {})
     rx = next((e for e in reversed(receiver) if e.get('event') == 'summary'), {})
@@ -267,13 +284,36 @@ def analyze(sender, receiver, samples, args, exits, faults=()):
     steady = [s for s in samples if args.warmup <= s['time'] <= args.seconds]
     measured = len(active) >= 2 and len(steady) >= 2 and bool(tx) and bool(rx)
     goodput = wire = 0
+    matched_wire_bytes = matched_received_bytes = matched_on_time_bytes = 0.0
     steady_target = args.mbps
     if measured:
         elapsed = active[-1]['time'] - active[0]['time']
-        goodput = (active[-1]['received_bytes'] - active[0]['received_bytes']) * 8 / elapsed / 1e6
+        steady_received_bytes = active[-1]['received_bytes'] - active[0]['received_bytes']
+        goodput = steady_received_bytes * 8 / elapsed / 1e6
         steady_target = offered_megabits(args, active[0]['time'], active[-1]['time']) / elapsed
         elapsed = steady[-1]['time'] - steady[0]['time']
-        wire = sum(b['bytes'] - a['bytes'] for a, b in zip(steady[0]['forward'], steady[-1]['forward'])) * 8 / elapsed / 1e6
+        steady_wire_bytes = sum(b['bytes'] - a['bytes'] for a, b in zip(steady[0]['forward'], steady[-1]['forward']))
+        wire = steady_wire_bytes * 8 / elapsed / 1e6
+        w_start = max(active[0]['time'], steady[0]['time'])
+        w_end = min(active[-1]['time'], steady[-1]['time'])
+        if w_end > w_start:
+            def on_time_bytes(row):
+                if 'received_on_time' in row:
+                    return row['received_on_time'] * args.record_bytes
+                return max(0, row.get('received', 0) - row.get('received_late', 0)) * args.record_bytes
+            def sent_wire_bytes(sample):
+                series = sample.get('sent') or sample.get('forward', [])
+                return sum(p['bytes'] for p in series)
+            w0 = interpolate_cumulative(steady, sent_wire_bytes, w_start)
+            w1 = interpolate_cumulative(steady, sent_wire_bytes, w_end)
+            p0 = interpolate_cumulative(active, lambda r: r['received_bytes'], w_start)
+            p1 = interpolate_cumulative(active, lambda r: r['received_bytes'], w_end)
+            o0 = interpolate_cumulative(active, on_time_bytes, w_start)
+            o1 = interpolate_cumulative(active, on_time_bytes, w_end)
+            if None not in (w0, w1, p0, p1, o0, o1):
+                matched_wire_bytes = max(0.0, w1 - w0)
+                matched_received_bytes = max(0.0, p1 - p0)
+                matched_on_time_bytes = max(0.0, o1 - o0)
     offered, admitted = tx.get('offered', 0), tx.get('admitted', 0)
     mode = getattr(args, 'mode', 'fixedrate')
     receive_delivery = getattr(args, 'receive_delivery', 'queue')
@@ -296,9 +336,30 @@ def analyze(sender, receiver, samples, args, exits, faults=()):
     if mode in ('reliable', 'rateless'):
         delivery_requirement = 'all_admitted_within_bounded_drain'
         checks['all_admitted_delivered'] = admitted > 0 and rx.get('received', 0) == admitted
-    elif mode == 'fixedrate' and fault:
-        # Fixed-rate FEC intentionally does not repair loss beyond its parity budget.
-        # Keep the deficit visible without imposing reliable-delivery semantics.
+    elif mode == 'auto':
+        tx_lanes = {l['lane']: l for l in tx.get('lanes', [])
+                    if isinstance(l, dict) and isinstance(l.get('lane'), str)}
+        rx_lanes = {l['lane']: l for l in rx.get('lanes', [])
+                    if isinstance(l, dict) and isinstance(l.get('lane'), str)}
+        tx_stream = tx_lanes.get('stream', {})
+        rx_stream = rx_lanes.get('stream', {})
+        tx_dgram = tx_lanes.get('datagram', {})
+        rx_dgram = rx_lanes.get('datagram', {})
+        s_admitted = tx_stream.get('admitted', 0)
+        d_admitted = tx_dgram.get('admitted', 0)
+        checks['reliable_lane_all_admitted_delivered'] = (
+            s_admitted > 0 and rx_stream.get('received', 0) == s_admitted)
+        checks['datagram_lane_active'] = d_admitted > 0
+        if fault:
+            delivery_requirement = 'auto_reliable_exact_datagram_best_effort'
+        else:
+            delivery_requirement = 'auto_reliable_exact_datagram_99_9pct'
+            checks['datagram_lane_admitted_delivery_99_9pct'] = (
+                d_admitted > 0 and rx_dgram.get('received', 0) >= d_admitted * .999)
+            checks['offered_delivery_99_9pct'] = (
+                offered > 0 and rx.get('received', 0) >= offered * .999)
+    elif mode in ('fixedrate', 'datagram') and fault:
+        # Best-effort datagram and fixed-rate FEC lanes report loss beyond parity budget.
         delivery_requirement = 'best_effort_fault_loss_reported'
     else:
         delivery_requirement = '99_9pct_delivery'
@@ -326,6 +387,50 @@ def analyze(sender, receiver, samples, args, exits, faults=()):
      degraded_sent_wire_fraction, fault_wire_shares) = fault_checks(
          receiver, phase_rates, args, faults, checks)
     recovery_result = recovery_checks(sender, receiver, phase_rates, args, faults, checks)
+    block_reasons = None
+    if 'publish_blocked_path_budget' in tx:
+        block_reasons = {
+            'path_budget': tx.get('publish_blocked_path_budget', 0),
+            'quic_datagram_queue': tx.get('publish_blocked_quic_datagram_queue', 0),
+            'cwnd': tx.get('publish_blocked_cwnd', 0),
+            'sent_cache': tx.get('publish_blocked_sent_cache', 0),
+            'stream_sendbuf': tx.get('publish_blocked_stream_sendbuf', 0),
+            'control_pending': tx.get('publish_blocked_control_pending', 0),
+        }
+    quic_cc = None
+    if 'quic_cc_limited_entries' in tx or 'quic_app_limited_entries' in tx:
+        quic_cc = {
+            'cc_limited_entries': tx.get('quic_cc_limited_entries', 0),
+            'app_limited_entries': tx.get('quic_app_limited_entries', 0),
+        }
+    wire_breakdown = None
+    if 'proactive_source_bytes_sent' in tx or 'reliable_payload_bytes_sent' in tx:
+        wire_breakdown = {
+            'udp_packets_sent': tx.get('udp_packets_sent', 0),
+            'udp_bytes_sent': tx.get('udp_bytes_sent', 0),
+            'proactive_source_symbols': tx.get('proactive_source_symbols_sent', 0),
+            'proactive_source_bytes': tx.get('proactive_source_bytes_sent', 0),
+            'proactive_parity_symbols': tx.get('proactive_parity_symbols_sent', 0),
+            'proactive_parity_bytes': tx.get('proactive_parity_bytes_sent', 0),
+            'reactive_repair_symbols': tx.get('repair_symbols', 0),
+            'reactive_repair_bytes': tx.get('reactive_repair_bytes_sent', 0),
+            'datagram_framing_bytes': tx.get('datagram_framing_bytes_sent', 0),
+            'reliable_payload_bytes': tx.get('reliable_payload_bytes_sent', 0),
+            'reliable_framing_bytes': tx.get('reliable_framing_bytes_sent', 0),
+            'early_records_delivered': rx.get('early_records_delivered', 0),
+        }
+    extra = {}
+    if block_reasons is not None:
+        extra['publication_block_reasons'] = block_reasons
+    if quic_cc is not None:
+        extra['quic_cc_transitions'] = quic_cc
+    if wire_breakdown is not None:
+        extra['wire_breakdown'] = wire_breakdown
+    if 'lanes' in tx or 'lanes' in rx:
+        extra['lanes'] = {'sender': tx.get('lanes', []), 'receiver': rx.get('lanes', [])}
+    if matched_wire_bytes > 0:
+        extra['steady_payload_bytes_per_wire_byte'] = matched_received_bytes / matched_wire_bytes
+        extra['steady_on_time_bytes_per_wire_byte'] = matched_on_time_bytes / matched_wire_bytes
     return {'scenario': args.scenario, 'fault_direction': getattr(args, 'fault_direction', 'forward'),
             'fault_wire_shares': fault_wire_shares, 'qualified': False,
             'note': 'Diagnostic fixture only; full matrix, latency controls, repeats and physical-host qualification remain required.',
@@ -356,7 +461,7 @@ def analyze(sender, receiver, samples, args, exits, faults=()):
             'deadline_delivered_fraction_of_offered': received_in_time / offered if checks.get('source_cohort_accounting') and offered else None,
             'delivery_by_source_second': cohorts,
             'steady_forward_wire_mbps': wire, 'sender': tx, 'receiver': rx,
-            'path_rates': phase_rates}
+            'path_rates': phase_rates, **extra}
 
 
 

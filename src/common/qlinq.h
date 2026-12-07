@@ -494,13 +494,36 @@ typedef struct {
   uint64_t publish_errors;
 
   size_t assembler_memory_bytes;
+  size_t assembler_peak_memory_bytes;
   size_t codec_memory_bytes;
+  size_t codec_peak_memory_bytes;
   uint64_t resource_limit_errors;
   uint64_t malformed_datagrams;
   uint64_t datagrams_received;
   uint64_t stream_frames_received;
   uint64_t track_ends_sent;
   uint64_t track_ends_received;
+  /* wire and framing accounting */
+  uint64_t udp_packets_sent;
+  uint64_t udp_bytes_sent;
+  uint64_t proactive_source_symbols_sent;
+  uint64_t proactive_source_bytes_sent;
+  uint64_t proactive_parity_symbols_sent;
+  uint64_t proactive_parity_bytes_sent;
+  uint64_t reactive_repair_bytes_sent;
+  uint64_t datagram_framing_bytes_sent;
+  uint64_t reliable_payload_bytes_sent;
+  uint64_t reliable_framing_bytes_sent;
+  uint64_t early_records_delivered;
+  /* QUIC congestion and publication block reasons */
+  uint64_t quic_cc_limited_entries;
+  uint64_t quic_app_limited_entries;
+  uint64_t publish_blocked_path_budget;
+  uint64_t publish_blocked_quic_datagram_queue;
+  uint64_t publish_blocked_cwnd;
+  uint64_t publish_blocked_sent_cache;
+  uint64_t publish_blocked_stream_sendbuf;
+  uint64_t publish_blocked_control_pending;
 } qlinq_endpoint_stats_t;
 
 typedef struct {

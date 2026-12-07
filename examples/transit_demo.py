@@ -111,6 +111,10 @@ def run(args):
             common += ['--source-policy', args.source_policy, '--deadline-ms', str(args.deadline_ms)]
             common += ['--congestion-control', args.congestion_control, '--pacing', args.pacing]
             common += ['--service-wait-ms', str(args.service_wait_ms)]
+            if getattr(args, 'workload', 'continuous') != 'continuous':
+                common += ['--workload', args.workload]
+            if getattr(args, 'producer_queue', None) is not None:
+                common += ['--producer-queue', str(args.producer_queue)]
             if args.send_batch is not None:
                 common += ['--send-batch', str(args.send_batch)]
             if args.recovery_mbps is not None:
@@ -243,10 +247,14 @@ def main():
                    help='application record bytes; default 8000, or 1250 UDP payload bytes for raw-udp')
     p.add_argument('--receive-objects', type=int, choices=range(1, 1025), default=1024, metavar='1..1024',
                    help='receive-object limit; default and maximum: 1024; payload memory is separately bounded')
-    p.add_argument('--mode', choices=['fixedrate', 'rateless', 'reliable', 'raw-udp'], default='fixedrate')
+    p.add_argument('--mode', choices=['fixedrate', 'rateless', 'reliable', 'datagram', 'auto', 'raw-udp'], default='fixedrate')
+    p.add_argument('--workload', choices=['continuous', 'audio', 'video'], default='continuous',
+                   help='record production cadence: continuous, 20 ms audio ticks, or 60 fps video bursts')
+    p.add_argument('--producer-queue', type=int, metavar='1..1048576',
+                   help='bounded scheduled producer backlog per lane; benchmark default 16384')
     p.add_argument('--receive-delivery', choices=['queue', 'callback'], default='queue',
                    help='receiver record bridge: queue copies owned events; callback borrows records during service')
-    p.add_argument('--congestion-control', choices=['default', 'reno', 'pico', 'cubic'], default='default')
+    p.add_argument('--congestion-control', choices=['default', 'reno', 'pico', 'cubic', 'bbr'], default='default')
     p.add_argument('--pacing', choices=['default', 'off', 'on'], default='default')
     p.add_argument('--service-wait-ms', type=int, choices=range(0, 1001), default=1,
                    help='maximum qlinq_service poll wait per endpoint loop; default 1 ms')
@@ -277,6 +285,10 @@ def main():
     args = p.parse_args()
     if args.seed is not None and not 1 <= args.seed <= 0xffffffff:
         p.error('seed must be in [1,4294967295]')
+    if args.producer_queue is not None and not 1 <= args.producer_queue <= 1048576:
+        p.error('producer-queue must be in [1,1048576]')
+    if args.mode == 'raw-udp' and (args.workload != 'continuous' or args.producer_queue is not None):
+        p.error('workload and producer-queue require a qlinq delivery mode')
     if args.loss_percent > 100:
         p.error('loss-percent must be in (0,100]')
     repair_options = [getattr(args, option.replace('-', '_'))

@@ -146,6 +146,7 @@ typedef struct {
   size_t path_count;
   transport_schedule_t schedule;
   size_t symbol_size, estimate_symbol_size, data_symbols, total_symbols;
+  bool multipath_budget;
 } publication_plan_t;
 
 typedef struct {
@@ -176,8 +177,8 @@ static size_t collect_publication_paths(
           transport_path_socket_for_source(local_addrs, t->socket_count,
                                            &stats.local.sa) != physical)
         continue;
-      size_t queued = quicly_get_num_datagram_frames_path(conn->quic, native);
-      size_t limit = quicly_get_datagram_payload_limit(conn->quic, native);
+      size_t queued = transport_conn_num_datagrams_path(conn, native);
+      size_t limit = transport_datagram_payload_limit(conn, native);
       if (limit == 0 || limit < payload_bytes)
         continue;
       if (active_paths == TRANSPORT_MAX_SEND_PATHS)
@@ -220,9 +221,12 @@ static size_t collect_publication_paths(
                                 ? FP_SAFE_WHOLE
                                 : candidate->sample.q + in_flight;
       if (!path->state_overridden) {
-        fp_t cap =
-            transport_path_probe_cap(measured ? &path->measurement : NULL,
-                                     &stats, estimate_symbol_size, measure_now);
+        bool use_mp_cap =
+            t->socket_count > 1U || quicly_is_multipath(conn->quic) != 0;
+        fp_t cap = use_mp_cap ? transport_path_probe_cap(
+                                    measured ? &path->measurement : NULL,
+                                    &stats, estimate_symbol_size, measure_now)
+                              : FP_FROM_INT(FP_SAFE_WHOLE);
         if (candidate->sample.b > cap)
           candidate->sample.b = cap;
         /* use current estimate rather than lagging ewma for admission rate */
@@ -233,7 +237,7 @@ static size_t collect_publication_paths(
         rate = transport_path_admission_rate(rate, cap);
         size_t reserved =
             transport_path_budget_update(&path->budget, rate, admission_now);
-        if (reserved > candidate->sample.q)
+        if (use_mp_cap && reserved > candidate->sample.q)
           candidate->sample.q = reserved;
       }
       candidate->rate_known = stats.cwnd > 0 && isfinite(stats.rtt.smoothed) &&
@@ -394,14 +398,63 @@ static fp_t publication_horizon(transport_t *t,
   return transport_policy_horizon_seconds(profile->policy.max_object_age_ms);
 }
 
+static void note_full_datagram_queue_block(transport_t *t,
+                                           transport_conn_t *conn) {
+  if (!t || !conn || !conn->quic)
+    return;
+  bool full_queue = false;
+  bool cwnd_full = false;
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    quicly_path_stats_t qstats;
+    if (!quicly_is_path_available(conn->quic, p) ||
+        quicly_get_path_stats(conn->quic, p, &qstats) != 0)
+      continue;
+    size_t max_frames = quicly_get_max_datagram_frames_path(conn->quic, p);
+    if (max_frames > 0 &&
+        transport_conn_num_datagrams_path(conn, p) >= max_frames) {
+      full_queue = true;
+      if (qstats.cwnd > 0 && qstats.bytes_in_flight >= qstats.cwnd)
+        cwnd_full = true;
+    }
+  }
+  if (full_queue) {
+    t->stats.ep.publish_blocked_quic_datagram_queue++;
+    if (cwnd_full)
+      t->stats.ep.publish_blocked_cwnd++;
+  }
+}
+
 static qlinq_send_result_t
 plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                const transport_track_profile_t *profile,
                publication_plan_t *plan, uint16_t retained_total,
                bool grouped) {
   /* yield new datagram admission until pending control can be emitted */
-  if (transport_stream_control_pending(conn->stream))
+  if (transport_stream_control_pending(conn->stream)) {
+    t->stats.ep.publish_blocked_control_pending++;
     return QLINQ_SEND_WOULD_BLOCK;
+  }
+  /* enforce cross-turn deficit round-robin when reliable streams have work */
+  if (transport_conn_has_stream_work(conn)) {
+    if (!conn->dgram_drr_initialized) {
+      conn->dgram_drr_initialized = true;
+      conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
+    }
+    if (conn->dgram_drr_deficit <= 0 || conn->dgram_stage_count != 0) {
+      conn->dgram_drr_blocked = true;
+      t->send_backlog = true;
+      t->stats.ep.publish_blocked_control_pending++;
+      return QLINQ_SEND_WOULD_BLOCK;
+    }
+  } else {
+    if (conn->dgram_stage_count != 0)
+      transport_flush_staged_datagrams(t, conn);
+    if (conn->dgram_drr_initialized) {
+      conn->dgram_drr_blocked = false;
+      if (!transport_conn_has_datagrams(conn))
+        conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
+    }
+  }
   uint64_t admission_now = transport_now_ns(t);
   size_t symbol_size = plan->symbol_size;
   size_t estimate_symbol_size = plan->estimate_symbol_size;
@@ -411,8 +464,12 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   size_t active_paths = transport_publish_collect_paths(
       t, conn, estimate_symbol_size, QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size,
       admission_now, paths);
-  if (active_paths == 0)
+  if (active_paths == 0) {
+    note_full_datagram_queue_block(t, conn);
     return QLINQ_SEND_WOULD_BLOCK;
+  }
+  const bool multipath_budget = active_paths > 1U;
+  plan->multipath_budget = multipath_budget;
 
   bool use_fec = profile->fec_enabled || profile->fec_rateless;
   const sent_object_cache_t *retained =
@@ -432,7 +489,9 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       states[i] = paths[i].state;
       states[i].l_ewma = publication_deadline_latency(conn, &paths[i], horizon);
       capacities[i] =
-          transport_publish_path_capacity(conn, &paths[i], admission_now);
+          multipath_budget
+              ? transport_publish_path_capacity(conn, &paths[i], admission_now)
+              : paths[i].available;
     }
     size_t next_rr = conn->round_robin_path;
     if (!transport_policy_build_schedule(
@@ -463,6 +522,13 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
         if (burst < symbols)
           burst = symbols;
         note_admission_retry(conn, slot, burst, symbols, admission_now);
+        t->stats.ep.publish_blocked_path_budget++;
+      } else if (symbols > paths[i].available) {
+        t->stats.ep.publish_blocked_quic_datagram_queue++;
+        quicly_path_stats_t qstats;
+        if (quicly_get_path_stats(conn->quic, paths[i].quic, &qstats) == 0 &&
+            qstats.cwnd > 0 && qstats.bytes_in_flight >= qstats.cwnd)
+          t->stats.ep.publish_blocked_cwnd++;
       }
       bool over_deadline =
           horizon != FP_MAX &&
@@ -662,13 +728,54 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
         s < data_symbols ? symbols->data[s] : symbols->parity[s - data_symbols];
     memcpy(pkt_buf + QLINQ_WIRE_FEC_HEADER_SIZE, symbol, payload_size);
     ptls_iovec_t datagram = ptls_iovec_init(pkt_buf, pkt_len);
-    if (!transport_queue_datagram_on_quic_path(
-            conn, mapped, paths[scheduled].payload_limit, datagram))
+    bool stream_work = transport_conn_has_stream_work(conn);
+    if (stream_work && !conn->dgram_drr_initialized) {
+      conn->dgram_drr_initialized = true;
+      conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
+    }
+    bool stage_symbol = stream_work && (conn->dgram_stage_count != 0 ||
+                                        conn->dgram_drr_deficit <= 0);
+    bool accepted =
+        stage_symbol
+            ? transport_stage_datagram_on_quic_path(
+                  conn, mapped, paths[scheduled].payload_limit, datagram)
+            : transport_queue_datagram_on_quic_path(
+                  conn, mapped, paths[scheduled].payload_limit, datagram);
+    if (!accepted) {
+      t->stats.ep.publish_blocked_quic_datagram_queue++;
+      quicly_path_stats_t qstats;
+      if (quicly_get_path_stats(conn->quic, mapped, &qstats) == 0 &&
+          qstats.cwnd > 0 && qstats.bytes_in_flight >= qstats.cwnd)
+        t->stats.ep.publish_blocked_cwnd++;
       return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_WOULD_BLOCK;
+    }
+    if (s < data_symbols) {
+      t->stats.ep.proactive_source_symbols_sent++;
+      t->stats.ep.proactive_source_bytes_sent += payload_size;
+    } else {
+      t->stats.ep.proactive_parity_symbols_sent++;
+      t->stats.ep.proactive_parity_bytes_sent += payload_size;
+    }
+    t->stats.ep.datagram_framing_bytes_sent += QLINQ_WIRE_FEC_HEADER_SIZE;
     transport_conn_path_t *slot =
         transport_conn_slot_for_native(conn, paths[scheduled].physical, mapped);
-    if (!slot->state_overridden)
+    if (plan->multipath_budget && !slot->state_overridden)
       transport_path_budget_charge(&slot->budget);
+    if (stage_symbol) {
+      conn->dgram_drr_blocked = true;
+      t->send_backlog = true;
+    } else {
+      if (!conn->dgram_drr_initialized) {
+        conn->dgram_drr_initialized = true;
+        conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
+      }
+      int64_t next_def =
+          conn->dgram_drr_deficit -
+          (int64_t)(pkt_len + QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES);
+      if (!stream_work && next_def < -QLINQ_MIXED_DRR_QUANTUM_BYTES)
+        next_def = -QLINQ_MIXED_DRR_QUANTUM_BYTES;
+      conn->dgram_drr_deficit = next_def;
+    }
     queued++;
   }
   return QLINQ_SEND_SENT;
@@ -1379,8 +1486,10 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired) {
    * larger than the receiver's bounded recovery history. */
   if (track_state->has_objects &&
       track_state->next_object_id % QLINQ_RECOVERY_WINDOW_OBJECTS == 0 &&
-      !flush_recovery_checkpoint(t, track_state))
+      !flush_recovery_checkpoint(t, track_state)) {
+    t->stats.ep.publish_blocked_sent_cache++;
     return QLINQ_SEND_WOULD_BLOCK;
+  }
   moq_object_t obj = {.track_id = group->track_id,
                       .group_id = 0,
                       .object_id = track_state->next_object_id,
@@ -1581,8 +1690,10 @@ static qlinq_send_result_t publish_reliable(transport_t *t,
       frame_len += QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE;
     }
     if (!transport_stream_can_accept_batch(stream, frame_len, &reserved_bytes,
-                                           &reserved_vectors))
+                                           &reserved_vectors)) {
+      t->stats.ep.publish_blocked_stream_sendbuf++;
       return QLINQ_SEND_WOULD_BLOCK;
+    }
   }
   size_t delivered = 0;
   for (size_t i = 0; i < active_count; i++) {
@@ -1596,6 +1707,10 @@ static qlinq_send_result_t publish_reliable(transport_t *t,
             : transport_send_unicast(t, conn, obj->data, obj->size);
     if (!written) /* Allocation failure after preflight remains explicit. */
       return delivered ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
+    t->stats.ep.reliable_payload_bytes_sent += obj->size;
+    t->stats.ep.reliable_framing_bytes_sent +=
+        QLINQ_WIRE_FRAME_HEADER_SIZE +
+        (sub ? QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE : 0U);
     delivered++;
   }
   return eligible == 0 ? QLINQ_SEND_NO_SUBSCRIBERS : QLINQ_SEND_SENT;
@@ -1627,23 +1742,34 @@ static qlinq_send_result_t publish_object(transport_t *t,
       !transport_sent_cache_can_store(&t->sent_cache, obj,
                                       !protect_repair_cache)) {
     t->stats.ep.recovery_cache_backpressure++;
+    t->stats.ep.publish_blocked_sent_cache++;
     return QLINQ_SEND_WOULD_BLOCK;
   }
   /* Stored rates use full-sized symbols even when a small object shrinks its
    * payload. Resolve the cohort-wide size only once for all recipients. */
   size_t estimate_symbol_size = 0;
   size_t recipients = 0;
+  bool has_pending_recipient = false;
+  bool any_ready = false;
   for (size_t c = 0; c < transport_connection_count(t); c++) {
     transport_conn_t *conn = transport_connection_at(t, c);
     if (!transport_publish_recipient_eligible(t, conn, &obj->track_id))
       continue;
     recipients++;
+    bool pending_recipient = !(grouped && conn->fec_group_delivered);
+    if (pending_recipient)
+      has_pending_recipient = true;
     size_t limit = transport_connection_datagram_symbol_size(conn);
-    if (limit == 0 && !(grouped && conn->fec_group_delivered))
+    if (limit == 0 && grouped && pending_recipient) {
+      note_full_datagram_queue_block(t, conn);
       return QLINQ_SEND_WOULD_BLOCK;
-    if (limit != 0 &&
-        (estimate_symbol_size == 0 || limit < estimate_symbol_size))
-      estimate_symbol_size = limit;
+    }
+    if (limit != 0) {
+      if (pending_recipient)
+        any_ready = true;
+      if (estimate_symbol_size == 0 || limit < estimate_symbol_size)
+        estimate_symbol_size = limit;
+    }
   }
   if (recipients == 0) {
     publish_log_no_recipients(t, &obj->track_id);
@@ -1655,8 +1781,14 @@ static qlinq_send_result_t publish_object(transport_t *t,
     estimate_symbol_size = t->pending_group.symbol_size;
   if (retained)
     estimate_symbol_size = retained->symbol_size;
-  if (estimate_symbol_size == 0)
+  if ((has_pending_recipient && !any_ready) || estimate_symbol_size == 0) {
+    for (size_t c = 0; c < transport_connection_count(t); c++) {
+      transport_conn_t *conn = transport_connection_at(t, c);
+      if (transport_publish_recipient_eligible(t, conn, &obj->track_id))
+        note_full_datagram_queue_block(t, conn);
+    }
     return QLINQ_SEND_WOULD_BLOCK;
+  }
   size_t symbol_size = estimate_symbol_size;
   /* The object envelope and repair cache retain this exact symbol size. */
   if (symbol_size > data_size)

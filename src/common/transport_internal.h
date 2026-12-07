@@ -36,6 +36,9 @@ typedef struct {
 #define QLINQ_CONNECTION_CACHE_SLOTS 256U
 /* Explicit native queue policy; read actual capacity through Quicly's API. */
 #define QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY 64U
+#define QLINQ_MIXED_DRR_QUANTUM_BYTES 1500
+#define QLINQ_MIXED_DRR_MAX_DEFICIT_BYTES (2 * QLINQ_MIXED_DRR_QUANTUM_BYTES)
+#define QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES 36U
 #define QLINQ_COMPLETED_OBJECTS (2U * TRANSPORT_HARD_MAX_ASSEMBLERS)
 #define QLINQ_ASSEMBLER_BUCKETS 2048U
 #define QLINQ_MIN_ASSEMBLER_WINDOW 8U
@@ -233,6 +236,7 @@ struct transport_t {
 
   transport_fec_cache_t fec_cache;
   size_t assembler_memory_bytes;
+  size_t assembler_peak_memory_bytes;
   size_t assembler_pool_bytes;
   uint8_t *delivery_buffer;
   size_t delivery_buffer_capacity;
@@ -259,6 +263,12 @@ struct transport_t {
   uint32_t flexicast_interface_index;
   bool flexicast_interface_set;
 };
+
+typedef struct {
+  uint8_t *data;
+  uint16_t len;
+  uint8_t quic_path;
+} transport_staged_dgram_t;
 
 struct transport_conn_t {
   transport_t *transport;
@@ -303,8 +313,50 @@ struct transport_conn_t {
     uint32_t ifindex;
   } local_ifindex_cache[TRANSPORT_MAX_PATHS];
   transport_repair_limiter_t repair_request_limiter;
+  bool cc_state_initialized;
+  bool was_cc_limited;
+  int64_t dgram_drr_deficit;
+  bool dgram_drr_initialized;
+  bool dgram_drr_blocked;
+  transport_staged_dgram_t *dgram_stage;
+  size_t dgram_stage_head;
+  size_t dgram_stage_count;
+  size_t dgram_stage_capacity;
+  uint16_t dgram_stage_path_counts[TRANSPORT_MAX_QUIC_PATHS];
   transport_repair_limiter_t nack_request_limiter;
 };
+
+static inline size_t
+transport_conn_num_datagrams_path(const transport_conn_t *conn, size_t path) {
+  if (!conn || !conn->quic || path >= TRANSPORT_MAX_QUIC_PATHS)
+    return 0;
+  return quicly_get_num_datagram_frames_path(conn->quic, path) +
+         (size_t)conn->dgram_stage_path_counts[path];
+}
+
+static inline bool transport_conn_has_datagrams(const transport_conn_t *conn) {
+  return conn && conn->quic &&
+         (conn->dgram_stage_count != 0 ||
+          quicly_has_datagram_frames(conn->quic) != 0);
+}
+
+static inline bool
+transport_conn_has_stream_work(const transport_conn_t *conn) {
+  if (!conn || !conn->quic || !conn->authenticated || !conn->protocol_ready ||
+      !quicly_has_pending_stream_data(conn->quic))
+    return false;
+  if (!quicly_is_blocked(conn->quic))
+    return true;
+  /* connection-level MAX_DATA exhausted: only retransmissions can send */
+  if (conn->stream && quicly_stream_can_send(conn->stream, 0))
+    return true;
+  for (size_t i = 0; i < conn->send_subscriptions.capacity; i++) {
+    const track_subscription_t *sub = &conn->send_subscriptions.entries[i];
+    if (sub->active && sub->stream && quicly_stream_can_send(sub->stream, 0))
+      return true;
+  }
+  return false;
+}
 
 _Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,
                "scheduler socket index must fit uint8_t");
@@ -491,6 +543,14 @@ bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
                                            size_t path_index,
                                            size_t payload_limit,
                                            ptls_iovec_t datagram);
+bool transport_stage_datagram_on_quic_path(transport_conn_t *conn,
+                                           size_t path_index,
+                                           size_t payload_limit,
+                                           ptls_iovec_t datagram);
+void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn);
+void transport_discard_staged_datagrams_path(transport_conn_t *conn,
+                                             size_t path_index);
+void transport_discard_all_staged_datagrams(transport_conn_t *conn);
 bool transport_queue_datagram(transport_conn_t *conn, size_t path_index,
                               ptls_iovec_t datagram);
 transport_track_profile_t

@@ -323,12 +323,53 @@ static void test_partial_group_retry(void) {
   assert(t->pending_group.size == 2002 &&
          memcmp(t->pending_group.data + 2, original, 2000) == 0);
   assert(t->fec_tracks[0].next_object_id == pending_object_id);
+  /* when the last undelivered subscriber leaves, the partial group completes */
+  uint8_t blocked_alias;
+  assert(transport_subscriptions_find_alias(&blocked_conn->send_subscriptions,
+                                            &track, &blocked_alias) == 0);
+  transport_subscriptions_remove(&blocked_conn->send_subscriptions, track.type,
+                                 track.name);
+  transport_publish_checkpoint_member_removed(t, blocked_conn, &track,
+                                              blocked_alias);
+  size_t first_before_finish =
+      quicly_get_num_datagram_frames_path(first_conn->quic, 0);
+  assert(transport_publish_flush_grouped(t));
+  assert(t->pending_group.size == 0);
+  assert(t->fec_tracks[0].next_object_id == pending_object_id + 1U);
+  assert(quicly_get_num_datagram_frames_path(first_conn->quic, 0) ==
+         first_before_finish);
+  /* ungrouped media isolates a healthy peer from a full 64-frame peer queue */
+  assert(transport_subscribe_conn(second.transport, second.conn,
+                                  independent_track));
+  for (size_t i = 0; i < 2000 && f.server.subscriptions < 5; i++) {
+    fixture_tick(&f);
+    transport_tick(second.transport);
+  }
+  assert(f.server.subscriptions == 5);
+  fill_queue(blocked_conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
+  assert(quicly_get_datagram_payload_limit(blocked_conn->quic, 0) == 0);
+  uint64_t qblocks_before = t->stats.ep.publish_blocked_quic_datagram_queue;
+  uint8_t media_frame[600];
+  memset(media_frame, 0x4b, sizeof(media_frame));
+  moq_object_t media_obj = {.track_id = independent_track,
+                            .group_id = 7,
+                            .object_id = 0,
+                            .data = media_frame,
+                            .size = sizeof(media_frame)};
+  size_t client_before = f.client.objects;
+  assert(transport_publish_ex(t, &media_obj) == QLINQ_SEND_PARTIAL);
+  assert(t->stats.ep.publish_blocked_quic_datagram_queue > qblocks_before);
+  for (size_t i = 0; i < 500 && f.client.objects == client_before; i++)
+    fixture_tick(&f);
+  assert(f.client.objects == client_before + 1);
+  assert(f.client.payload_size == sizeof(media_frame) &&
+         memcmp(f.client.payload, media_frame, sizeof(media_frame)) == 0);
   transport_destroy(second.transport);
   fixture_destroy(&f);
 }
 
-/* A complete group may exceed the rate's 50 ms burst, but subsequent groups
- * must repay that allocation before sending another burst. */
+/* single-path admission uses the native datagram queue directly without
+ * synthetic budget throttling; queue capacity bounds bursts */
 static void test_slow_group_admission(void) {
   const uint8_t modes[] = {MOQ_TRACK_FLAG_FEC_ENABLED,
                            MOQ_TRACK_FLAG_FEC_RATELESS};
@@ -339,8 +380,6 @@ static void test_slow_group_admission(void) {
         .type = MOQ_TRACK_DATA, .flags = modes[mode], .name = "slow-group"};
     fixture_subscribe(&f, &f.client, track);
     transport_conn_t *conn = f.server.conn;
-    /* Seed a measured rate for this native path. An automatic EWMA without
-     * native ownership must not override a freshly selected path's estimate. */
     quicly_path_stats_t stats;
     size_t mapped = transport_path_get_eligible_by_local(
         conn->quic, &f.server.transport->sockets[0].local_addr, &stats);
@@ -360,23 +399,285 @@ static void test_slow_group_admission(void) {
            QLINQ_SEND_SENT);
     size_t queued = quicly_get_num_datagram_frames_path(conn->quic, 0);
     assert(queued >= 27 && queued <= QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
-    assert(conn->paths[0].budget.debt == FP_FROM_INT(queued));
+    assert(conn->admission_retry_at_ns == 0);
+    /* second group fits the 64-slot queue directly without path-budget wait */
+    for (size_t i = 0; i < 4; i++)
+      assert(transport_publish_ex(f.server.transport, &object) ==
+             (i < 3 ? QLINQ_SEND_BUFFERED : QLINQ_SEND_SENT));
+    assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 2 * queued);
+    assert(f.server.transport->stats.ep.publish_blocked_path_budget == 0);
+    /* third group exceeds 64-slot datagram queue and blocks on queue limit */
     for (size_t i = 0; i < 4; i++)
       assert(transport_publish_ex(f.server.transport, &object) ==
              QLINQ_SEND_BUFFERED);
-    assert(f.server.transport->pending_group.size == 32008);
     assert(!transport_publish_flush_grouped(f.server.transport));
-    assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == queued);
-    assert(conn->admission_retry_at_ns > transport_get_monotonic_ns());
-    /* Advance the budget clock without sleeping or changing the measured
-     * rate. Both groups fit the actual queue once the first debt expires. */
-    conn->paths[0].budget.at_ns -= UINT64_C(1000000000);
-    assert(transport_publish_flush_grouped(f.server.transport));
-    assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 2 * queued);
-    assert(f.server.transport->pending_group.size == 0);
+    assert(f.server.transport->stats.ep.publish_blocked_quic_datagram_queue >
+           0);
     admission_ceiling = 0;
     fixture_destroy(&f);
   }
+}
+
+typedef struct {
+  size_t stream_received;
+  size_t dgram_received;
+  size_t max_stream_gap_turns;
+  size_t max_dgram_gap_turns;
+  size_t turns_since_stream;
+  size_t turns_since_dgram;
+} mixed_fairness_rx_t;
+
+static mixed_fairness_rx_t g_mixed_rx;
+
+static void mixed_fairness_cb(fixture_endpoint_t *ep,
+                              const transport_event_t *ev) {
+  (void)ep;
+  if (ev->type != TRANSPORT_EVENT_OBJECT)
+    return;
+  if ((ev->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) != 0) {
+    g_mixed_rx.stream_received++;
+    g_mixed_rx.turns_since_stream = 0;
+  } else {
+    g_mixed_rx.dgram_received++;
+    g_mixed_rx.turns_since_dgram = 0;
+  }
+}
+
+/* verify 1-packet-per-turn DRR fairness between STREAM and DATAGRAM lanes */
+static void test_mixed_stream_datagram_one_packet_fairness(void) {
+  memset(&g_mixed_rx, 0, sizeof(g_mixed_rx));
+  transport_fixture_t f;
+  fixture_create(&f, 19949, NULL, NULL);
+  f.client.on_event = mixed_fairness_cb;
+  f.server.transport->limits.max_packets_per_service = 1U;
+
+  moq_track_id_t stream_track =
+      transport_test_track(MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "auto-s");
+  moq_track_id_t dgram_track =
+      transport_test_track(MOQ_TRACK_DATA, 0, "auto-d");
+  fixture_subscribe(&f, &f.client, stream_track);
+  fixture_subscribe(&f, &f.client, dgram_track);
+
+  uint8_t payload[1100] = {9};
+  moq_object_t s_obj = {
+      .track_id = stream_track, .data = payload, .size = sizeof(payload)};
+  moq_object_t d_obj = {
+      .track_id = dgram_track, .data = payload, .size = sizeof(payload)};
+  uint64_t s_seq = 0, d_seq = 0;
+
+  for (size_t turn = 0; turn < 80; turn++) {
+    /* keep both STREAM and DATAGRAM continuously backlogged every turn */
+    for (size_t k = 0; k < 4; k++) {
+      s_obj.object_id = s_seq;
+      if (transport_publish_ex(f.server.transport, &s_obj) == QLINQ_SEND_SENT)
+        s_seq++;
+      d_obj.object_id = d_seq;
+      if (transport_publish_ex(f.server.transport, &d_obj) == QLINQ_SEND_SENT)
+        d_seq++;
+    }
+    g_mixed_rx.turns_since_stream++;
+    g_mixed_rx.turns_since_dgram++;
+    fixture_tick(&f);
+    if (g_mixed_rx.stream_received > 0 &&
+        g_mixed_rx.turns_since_stream > g_mixed_rx.max_stream_gap_turns)
+      g_mixed_rx.max_stream_gap_turns = g_mixed_rx.turns_since_stream;
+    if (g_mixed_rx.dgram_received > 0 &&
+        g_mixed_rx.turns_since_dgram > g_mixed_rx.max_dgram_gap_turns)
+      g_mixed_rx.max_dgram_gap_turns = g_mixed_rx.turns_since_dgram;
+  }
+  assert(g_mixed_rx.stream_received >= 20);
+  assert(g_mixed_rx.dgram_received >= 20);
+  assert(g_mixed_rx.max_stream_gap_turns <= 8);
+  assert(g_mixed_rx.max_dgram_gap_turns <= 8);
+  fixture_destroy(&f);
+}
+
+/* verify coalesced mixed-packet DRR credit, MAX_DATA unblock, and BBR counts */
+static void test_mixed_flow_control_and_coalescing(void) {
+  transport_fixture_t f;
+  fixture_create(&f, 19951, NULL, NULL);
+  transport_t *st = f.server.transport;
+  transport_conn_t *sconn = f.server.conn;
+  assert(quicly_set_cc(sconn->quic, &quicly_cc_type_bbr) == 0);
+
+  moq_track_id_t stream_track =
+      transport_test_track(MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "fc-s");
+  moq_track_id_t dgram_track = transport_test_track(MOQ_TRACK_DATA, 0, "fc-d");
+  fixture_subscribe(&f, &f.client, stream_track);
+  fixture_subscribe(&f, &f.client, dgram_track);
+
+  /* part 1: intermittent app-limited BBR sends count transitions, not markers
+   */
+  sconn->cc_state_initialized = false;
+  st->stats.ep.quic_app_limited_entries = 0;
+  st->stats.ep.quic_cc_limited_entries = 0;
+  uint8_t small_dgram[120] = {5};
+  moq_object_t dobj = {.track_id = dgram_track,
+                       .data = small_dgram,
+                       .size = sizeof(small_dgram)};
+  for (uint64_t i = 0; i < 12; i++) {
+    dobj.object_id = i;
+    assert(transport_publish_ex(st, &dobj) == QLINQ_SEND_SENT);
+    fixture_tick(&f);
+  }
+  assert(st->stats.ep.quic_app_limited_entries == 1);
+
+  /* part 2: coalesced small DATAGRAM + STREAM in 1 UDP packet credits STREAM */
+  uint8_t med_stream[1400] = {7};
+  moq_object_t sobj = {
+      .track_id = stream_track, .data = med_stream, .size = sizeof(med_stream)};
+  dobj.object_id = 50;
+  assert(transport_publish_ex(st, &dobj) == QLINQ_SEND_SENT);
+  sobj.object_id = 50;
+  assert(transport_publish_ex(st, &sobj) == QLINQ_SEND_SENT);
+  sconn->dgram_drr_initialized = true;
+  sconn->dgram_drr_deficit = -200;
+  sconn->dgram_drr_blocked = true;
+  uint32_t saved_quantum = st->limits.max_packets_per_service;
+  st->limits.max_packets_per_service = 1U;
+  transport_stats_t sstats = {0};
+  transport_get_stats(st, &sstats);
+  uint64_t udp_before = sstats.ep.udp_packets_sent;
+  transport_tick(st);
+  st->limits.max_packets_per_service = saved_quantum;
+  transport_get_stats(st, &sstats);
+  assert(sstats.ep.udp_packets_sent == udp_before + 1U);
+  assert(transport_conn_has_stream_work(sconn));
+  assert(sconn->dgram_drr_deficit >= 500 &&
+         sconn->dgram_drr_deficit < QLINQ_MIXED_DRR_QUANTUM_BYTES);
+  assert(!sconn->dgram_drr_blocked);
+  for (int i = 0; i < 10; i++)
+    fixture_tick(&f);
+
+  /* part 3: exhausting MAX_DATA on STREAM does not block DATAGRAMs */
+  uint64_t saved_max_data = st->quic_ctx.transport_params.max_data;
+  uint64_t saved_max_uni = st->quic_ctx.transport_params.max_stream_data.uni;
+  uint64_t saved_max_bidi =
+      st->quic_ctx.transport_params.max_stream_data.bidi_remote;
+  st->quic_ctx.transport_params.max_data = 4096;
+  st->quic_ctx.transport_params.max_stream_data.uni = 8192;
+  st->quic_ctx.transport_params.max_stream_data.bidi_remote = 8192;
+  fixture_endpoint_t capped = {0};
+  transport_config_t ccfg = {.ep.bind_addresses = {"127.0.0.1"},
+                             .ep.bind_address_count = 1,
+                             .ep.remote_addresses = {"127.0.0.1"},
+                             .ep.remote_address_count = 1,
+                             .ep.port = 19951,
+                             .ep.security.allow_insecure_peer = true,
+                             .callback = fixture_event,
+                             .user_data = &capped};
+  capped.transport = transport_create(&ccfg);
+  assert(capped.transport != NULL);
+  for (size_t i = 0; i < 2000 && !capped.authenticated; i++) {
+    fixture_tick(&f);
+    transport_tick(capped.transport);
+  }
+  assert(capped.authenticated && st->conn_count == 2);
+  transport_conn_t *capped_sconn = st->conns[1];
+  assert(transport_subscribe_conn(st, capped_sconn, stream_track));
+  assert(transport_subscribe_conn(st, capped_sconn, dgram_track));
+  for (size_t i = 0; i < 2000 && capped.subscriptions < 2; i++) {
+    fixture_tick(&f);
+    transport_tick(capped.transport);
+  }
+  assert(capped.subscriptions == 2);
+
+  /* fill 8 KiB of reliable stream buffer while withholding server ACKs */
+  uint8_t chunk[1000] = {11};
+  sobj.data = chunk;
+  sobj.size = sizeof(chunk);
+  for (uint64_t i = 0; i < 8; i++) {
+    sobj.object_id = 100 + i;
+    assert(transport_publish_ex(capped.transport, &sobj) == QLINQ_SEND_SENT);
+  }
+  for (int i = 0; i < 6; i++)
+    transport_tick(capped.transport);
+  assert(quicly_is_blocked(capped.conn->quic));
+  assert(!transport_conn_has_stream_work(capped.conn));
+
+  /* even with negative DRR deficit, DATAGRAMs keep flowing */
+  capped.conn->dgram_drr_initialized = true;
+  capped.conn->dgram_drr_deficit = -600;
+  capped.conn->dgram_drr_blocked = true;
+  for (uint64_t i = 0; i < 6; i++) {
+    dobj.object_id = 200 + i;
+    assert(transport_publish_ex(capped.transport, &dobj) == QLINQ_SEND_SENT);
+  }
+  assert(!capped.conn->dgram_drr_blocked);
+
+  st->quic_ctx.transport_params.max_data = saved_max_data;
+  st->quic_ctx.transport_params.max_stream_data.uni = saved_max_uni;
+  st->quic_ctx.transport_params.max_stream_data.bidi_remote = saved_max_bidi;
+
+  transport_destroy(capped.transport);
+
+  /* part 4: waiting external DATAGRAM publisher regains control immediately */
+  for (uint64_t i = 0; i < 8; i++) {
+    sobj.object_id = 300 + i;
+    assert(transport_publish_ex(st, &sobj) == QLINQ_SEND_SENT);
+  }
+  sconn->dgram_drr_initialized = true;
+  sconn->dgram_drr_deficit = -400;
+  dobj.object_id = 300;
+  assert(transport_publish_ex(st, &dobj) == QLINQ_SEND_WOULD_BLOCK);
+  assert(sconn->dgram_drr_blocked);
+  assert(!transport_is_track_ready(st, &dgram_track));
+  transport_get_stats(st, &sstats);
+  udp_before = sstats.ep.udp_packets_sent;
+  transport_tick(st);
+  transport_get_stats(st, &sstats);
+  uint64_t yield_sent = sstats.ep.udp_packets_sent - udp_before;
+  assert(yield_sent >= 1U && yield_sent <= 2U);
+  assert(transport_conn_has_stream_work(sconn));
+  assert(st->send_backlog);
+  assert(transport_publish_ex(st, &dobj) == QLINQ_SEND_SENT);
+  for (int i = 0; i < 30; i++)
+    fixture_tick(&f);
+
+  /* part 5: large multi-symbol DATAGRAM publication interleaves with STREAM */
+  moq_track_id_t big_dgram_track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "fc-big-d");
+  fixture_subscribe(&f, &f.client, big_dgram_track);
+  f.client.skip_payload_copy = true;
+  memset(&g_mixed_rx, 0, sizeof(g_mixed_rx));
+  f.client.on_event = mixed_fairness_cb;
+  for (uint64_t i = 0; i < 16; i++) {
+    sobj.object_id = 400 + i;
+    assert(transport_publish_ex(st, &sobj) == QLINQ_SEND_SENT);
+  }
+  sconn->dgram_drr_initialized = true;
+  sconn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
+  uint8_t big_chunk[8000] = {19};
+  moq_object_t big_obj = {.track_id = big_dgram_track,
+                          .data = big_chunk,
+                          .size = sizeof(big_chunk)};
+  for (size_t i = 0; i < 4; i++) {
+    qlinq_send_result_t r = transport_publish_ex(st, &big_obj);
+    assert(r == (i < 3 ? QLINQ_SEND_BUFFERED : QLINQ_SEND_SENT));
+  }
+  /* ~30 total symbols: overflow must be staged rather than jamming quicly */
+  assert(sconn->dgram_stage_count > 20);
+  assert(quicly_get_num_datagram_frames_path(sconn->quic, 0) <= 2);
+  st->limits.max_packets_per_service = 1U;
+  bool stream_arrived_before_big_dgram = false;
+  for (size_t turn = 0; turn < 120 && (g_mixed_rx.stream_received < 16 ||
+                                       g_mixed_rx.dgram_received < 1);
+       turn++) {
+    g_mixed_rx.turns_since_stream++;
+    fixture_tick(&f);
+    if (g_mixed_rx.stream_received > 0 && g_mixed_rx.dgram_received == 0)
+      stream_arrived_before_big_dgram = true;
+    if (g_mixed_rx.stream_received < 16 &&
+        g_mixed_rx.turns_since_stream > g_mixed_rx.max_stream_gap_turns)
+      g_mixed_rx.max_stream_gap_turns = g_mixed_rx.turns_since_stream;
+  }
+  assert(stream_arrived_before_big_dgram);
+  assert(g_mixed_rx.stream_received == 16);
+  assert(g_mixed_rx.dgram_received == 1);
+  assert(g_mixed_rx.max_stream_gap_turns <= 6);
+  assert(sconn->dgram_stage_count == 0);
+
+  fixture_destroy(&f);
 }
 
 static void test_rateless_queue_boundary(void) {
@@ -898,6 +1199,8 @@ int main(void) {
   test_send_service_quantum();
   test_queue_boundary();
   test_slow_group_admission();
+  test_mixed_stream_datagram_one_packet_fairness();
+  test_mixed_flow_control_and_coalescing();
   test_rateless_queue_boundary();
   test_recovery_history_bound();
   test_xfer_recovery_protection();
