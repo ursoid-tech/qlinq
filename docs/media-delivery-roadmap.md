@@ -1,7 +1,7 @@
 # Media delivery exploration roadmap
 
 Status: proposed experiments; no transport changes or performance results yet.
-Branch: `media-delivery`, based on qlinq `46d6ec4b`.
+Branch: `media-delivery`.
 
 Explore whether qlinq can deliver useful records sooner under loss while keeping
 wire overhead, CPU cost, memory, and recovery work bounded. Start with grouped
@@ -42,8 +42,6 @@ Relevant entry points:
 
 - [ ] Extend [transit_benchmark.c](../examples/transit_benchmark.c) and its
   [report](../examples/transit_report.py) with grouped packet and media workloads.
-  Reuse [data_multipath_benchmark.c](../examples/data_multipath_benchmark.c) where
-  scheduled publication and source lateness need separate accounting.
 - [ ] Record offered, admitted, delivered-on-time, delivered-late, expired, and missing
   records; p50/p95/p99 latency from intended production time; goodput; CPU; and
   current/peak queue, assembler, and codec memory. Include sender backpressure
