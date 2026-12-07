@@ -66,6 +66,10 @@ typedef struct {
   uint64_t next_object_id;
   bool checkpoint_initialized;
   uint64_t last_checkpoint_object_id;
+  bool has_closed_block;
+  uint64_t last_closed_object_id;
+  uint16_t last_closed_k;
+  bool group_closed;
   bool subblocked_group;
   uint64_t last_used_seq;
 } transport_track_group_cursor_t;
@@ -77,6 +81,7 @@ typedef struct {
   bool active;
   bool has_objects;
   bool finished;
+  bool current_group_closed;
   bool checkpoint_initialized;
   uint64_t last_checkpoint_object_id;
   bool has_closed_block;

@@ -279,8 +279,6 @@ void transport_dedup_observe(transport_dedup_horizon_t *horizon,
   if (object_id > gh->max_object_id) {
     shift_terminal_bitmap(gh->terminal_mask, object_id - gh->max_object_id);
     gh->max_object_id = object_id;
-    if (gh->group_closed && object_id > gh->final_object_id)
-      gh->group_closed = false;
   }
 }
 
@@ -442,7 +440,8 @@ void transport_dedup_note_control_group(transport_dedup_horizon_t *horizon,
     if (horizon->control_group_initialized) {
       for (size_t i = 0; i < QLINQ_DEDUP_GROUP_SLOTS; i++) {
         transport_group_horizon_t *g = &horizon->groups[i];
-        if (g->active && g->group_id + 1U < group_id && !g->group_closed) {
+        if (g->active && group_id > 1U && g->group_id < group_id - 1U &&
+            !g->group_closed) {
           g->group_closed = true;
           g->final_object_id = g->object_initialized ? g->max_object_id : 0;
         }
@@ -460,7 +459,8 @@ void transport_dedup_note_control_group(transport_dedup_horizon_t *horizon,
       gh->group_closed = true;
     }
   } else if (horizon->control_group_initialized &&
-             group_id + 1U < horizon->max_control_group_id) {
+             horizon->max_control_group_id > 1U &&
+             group_id < horizon->max_control_group_id - 1U) {
     transport_group_horizon_t *gh =
         get_or_open_group_horizon(horizon, group_id);
     if (gh) {
