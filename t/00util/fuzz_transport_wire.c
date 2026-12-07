@@ -39,5 +39,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
   uint8_t datagram_type;
   (void)qlinq_wire_decode_datagram_type(data, size, &datagram_type);
+
+  qlinq_wire_symbol_frame_t sym_frame;
+  const uint8_t *sym_content;
+  size_t sym_hdr_len;
+  (void)qlinq_wire_decode_symbol_frame(data, size, &sym_frame, &sym_content,
+                                       &sym_hdr_len);
+
+  qlinq_wire_block_frontier_t frontier;
+  (void)qlinq_wire_decode_block_frontier(data, size, &frontier);
   return 0;
 }

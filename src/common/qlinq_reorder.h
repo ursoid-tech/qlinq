@@ -6,15 +6,28 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct qlinq_reorder_slot {
-  uint8_t *data;
+typedef struct qlinq_reorder_record {
+  struct qlinq_reorder_record *next;
   size_t size;
-  uint64_t object_id;
-  int64_t received_at_ms;
-  bool active;
-  bool retired;
+  size_t charge;
+  uint16_t symbol_index;
+  uint16_t symbol_span;
   bool keyframe;
   uint8_t priority;
+  uint8_t data[];
+} qlinq_reorder_record_t;
+
+typedef struct qlinq_reorder_slot {
+  qlinq_reorder_record_t *records;
+  size_t bytes;
+  size_t record_count;
+  uint64_t object_id;
+  int64_t received_at_ms;
+  uint16_t next_symbol;
+  uint16_t data_symbols;
+  bool active;
+  bool retired;
+  bool symbol_framed;
 } qlinq_reorder_slot_t;
 
 typedef bool (*qlinq_reorder_emit_fn)(void *ctx, uint64_t group_id,

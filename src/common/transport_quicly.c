@@ -239,6 +239,10 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
   assembler->original_size = 0;
   assembler->received_count = 0;
   assembler->priority = 0;
+  assembler->is_keyframe = false;
+  assembler->k_known = false;
+  assembler->total_known = false;
+  assembler->symbol_framed = false;
   assembler->nack_sent = false;
   assembler->first_symbol_time_ms = 0;
   assembler->last_activity_time_ms = 0;
@@ -1339,6 +1343,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   t->flexicast_cc_aggregate_rate_limit = grp->aggregate_rate_bytes_per_second;
   t->flexicast_cc_feedback_timeout_ms = grp->feedback_timeout_ms;
   t->next_conn_id = 1;
+  t->subblock_max_source_symbols = QLINQ_DEFAULT_SUBBLOCK_MAX_SYMBOLS;
 
   t->conns = calloc(t->limits.max_connections, sizeof(*t->conns));
   if (!t->conns)
@@ -1691,6 +1696,10 @@ static void destroy_connection(transport_conn_t *conn) {
   if (conn->receive) {
     for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
+    for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
+      for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
+        free(conn->receive->subblock_frames[i].slices[j]);
+    }
     free(conn->receive);
   }
   destroy_connection_subscriptions(conn);
@@ -1759,6 +1768,7 @@ void transport_destroy(transport_t *t) {
   if (t->pending_group.data) {
     free(t->pending_group.data);
   }
+  free(t->pending_group.raw_data);
   free(t->delivery_buffer);
 
   if (t->verifier_initialized) {
@@ -2282,6 +2292,7 @@ static void service_connections(transport_t *t, uint64_t now) {
           ? 0
           : t->limits.max_packets_per_service / active_count +
                 (t->limits.max_packets_per_service % active_count != 0);
+  transport_publish_service_open_blocks(t);
   for (size_t i = 0; i < active_count; ++i) {
     transport_conn_t *conn = transport_connection_at(t, i);
     if (!conn)
@@ -2726,6 +2737,17 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
     if (conn->receive->assemblers[i].total_symbols &&
         conn->receive->assemblers[i].track_id == alias)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
+  if (conn->receive) {
+    for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
+      if (conn->receive->subblock_frames[i].active &&
+          conn->receive->subblock_frames[i].alias == alias) {
+        for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
+          free(conn->receive->subblock_frames[i].slices[j]);
+        memset(&conn->receive->subblock_frames[i], 0,
+               sizeof(conn->receive->subblock_frames[i]));
+      }
+    }
+  }
   /* only subscriptions that can elicit peer control frames need alias
    * retirement; ordinary reliable, datagram, and non-flexicast media/fixedrate
    * aliases can be reused immediately without exhausting the alias pool */

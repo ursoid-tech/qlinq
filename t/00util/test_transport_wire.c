@@ -129,7 +129,7 @@ int main(void) {
                                 &frame) == QLINQ_WIRE_INVALID,
         "magic rejection");
   memcpy(corrupted, frame_buf, frame_len);
-  corrupted[3] = QLINQ_WIRE_OBJECT_RETIRE_ACK + 1;
+  corrupted[3] = QLINQ_WIRE_BLOCK_FRONTIER + 1;
   CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
                                 &frame) == QLINQ_WIRE_INVALID,
         "unassigned type rejection");
@@ -289,10 +289,10 @@ int main(void) {
             decoded_fec.original_size == fec.original_size &&
             decoded_fec.send_time_ns == fec.send_time_ns,
         "FEC roundtrip");
-  payload[5] = 2;
+  payload[5] = 0x80;
   CHECK(qlinq_wire_decode_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
                                      &decoded_fec) == QLINQ_WIRE_INVALID,
-        "FEC keyframe validation");
+        "FEC flag validation");
   CHECK(qlinq_wire_fec_payload_size(NULL) == 0 &&
             qlinq_wire_fec_payload_size(&fec) == 1200,
         "FEC full source payload size");
@@ -487,6 +487,87 @@ int main(void) {
               frame.type == retirement_types[i],
           "retirement and acknowledgement frame types");
   }
+
+  /* Phase 2 open-block, EOB, symbol-framed FEC header, and BLOCK_FRONTIER */
+  qlinq_wire_fec_header_t open_fec = {.alias = 9,
+                                      .flags =
+                                          QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |
+                                          QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK,
+                                      .symbol_index = 0,
+                                      .total_symbols = 0,
+                                      .data_symbols = 0,
+                                      .symbol_size = 1348,
+                                      .wire_payload_size = 503,
+                                      .prev_block_k = 4,
+                                      .send_time_ns = UINT64_C(777777)};
+  CHECK(qlinq_wire_encode_fec_header(payload, sizeof(payload), &open_fec) ==
+                QLINQ_WIRE_OK &&
+            qlinq_wire_decode_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
+                                         &decoded_fec) == QLINQ_WIRE_OK &&
+            decoded_fec.flags == open_fec.flags &&
+            decoded_fec.wire_payload_size == 503 &&
+            decoded_fec.prev_block_k == 4 &&
+            qlinq_wire_fec_payload_size(&decoded_fec) == 503,
+        "open-block symbol-framed FEC header roundtrip");
+
+  qlinq_wire_fec_header_t eob_fec = {
+      .alias = 9,
+      .flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED | QLINQ_WIRE_FEC_FLAG_EOB,
+      .symbol_index = 3,
+      .data_symbols = 4,
+      .total_symbols = 6,
+      .symbol_size = 1348,
+      .wire_payload_size = 38};
+  CHECK(qlinq_wire_fec_payload_size(&eob_fec) == 38,
+        "EOB trimmed systematic symbol payload");
+  eob_fec.symbol_index = 2;
+  CHECK(qlinq_wire_fec_payload_size(&eob_fec) == 0,
+        "EOB rejected on non-final source symbol");
+
+  qlinq_wire_symbol_frame_t sym_in = {.kind = QLINQ_WIRE_SYM_FRAG_START,
+                                      .subblock = true,
+                                      .content_len = 1300,
+                                      .frame_id = large_object_id,
+                                      .subblock_index = 1,
+                                      .subblock_count = 3};
+  size_t sym_hdr_len = 0;
+  CHECK(qlinq_wire_encode_symbol_frame(payload, sizeof(payload), &sym_in,
+                                       &sym_hdr_len) == QLINQ_WIRE_OK &&
+            sym_hdr_len == QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE,
+        "symbol frame subblock encode");
+  memset(payload + sym_hdr_len, 0x5a, sym_in.content_len);
+  qlinq_wire_symbol_frame_t sym_out = {0};
+  const uint8_t *sym_content = NULL;
+  size_t decoded_hdr_len = 0;
+  CHECK(qlinq_wire_decode_symbol_frame(payload, 1348, &sym_out, &sym_content,
+                                       &decoded_hdr_len) == QLINQ_WIRE_OK &&
+            decoded_hdr_len == QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE &&
+            sym_out.kind == QLINQ_WIRE_SYM_FRAG_START && sym_out.subblock &&
+            sym_out.content_len == 1300 &&
+            sym_out.frame_id == large_object_id &&
+            sym_out.subblock_index == 1 && sym_out.subblock_count == 3 &&
+            sym_content == payload + QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE,
+        "symbol frame subblock decode");
+
+  qlinq_wire_block_frontier_t frontier = {.alias = 9,
+                                          .group_id = large_group_id,
+                                          .object_id = large_object_id,
+                                          .final_k = 4};
+  qlinq_wire_block_frontier_t decoded_frontier = {0};
+  CHECK(qlinq_wire_encode_block_frontier(payload, sizeof(payload), &frontier) ==
+                QLINQ_WIRE_OK &&
+            qlinq_wire_decode_block_frontier(
+                payload, QLINQ_WIRE_BLOCK_FRONTIER_SIZE, &decoded_frontier) ==
+                QLINQ_WIRE_OK &&
+            decoded_frontier.alias == frontier.alias &&
+            decoded_frontier.group_id == frontier.group_id &&
+            decoded_frontier.object_id == frontier.object_id &&
+            decoded_frontier.final_k == 4,
+        "block frontier roundtrip");
+  frontier.final_k = 0;
+  CHECK(qlinq_wire_encode_block_frontier(payload, sizeof(payload), &frontier) ==
+            QLINQ_WIRE_INVALID,
+        "block frontier rejects zero final_k");
 
   printf("===TRANSPORT WIRE OK===\n");
   return 0;

@@ -168,16 +168,11 @@ static void on_raw_rx(void *user_data, const transport_event_t *ev) {
                             .name = "loss/feed"};
     (void)transport_subscribe_conn(rx->tp, ev->conn, track);
   } else if (ev->type == TRANSPORT_EVENT_OBJECT) {
-    qlinq_wire_cursor_t cur = {ev->object.data, ev->object.size};
-    while (cur.remaining != 0) {
-      const uint8_t *rec;
-      size_t sz;
-      assert(qlinq_wire_next_record(&cur, &rec, &sz) && sz > 0);
-      assert(rx->bytes + sz <= sizeof(rx->buf));
-      memcpy(rx->buf + rx->bytes, rec, sz);
-      rx->bytes += sz;
-      rx->records++;
-    }
+    assert(ev->object.size > 0);
+    assert(rx->bytes + ev->object.size <= sizeof(rx->buf));
+    memcpy(rx->buf + rx->bytes, ev->object.data, ev->object.size);
+    rx->bytes += ev->object.size;
+    rx->records++;
   } else if (ev->type == TRANSPORT_EVENT_TRACK_END) {
     rx->track_ends++;
   }
@@ -1666,22 +1661,22 @@ static void test_fixedrate_startup_eviction_and_outage(void) {
   }
 
   recv_records_loop(src_state.tp, NULL, ctx, bridge, sub, got, sizeof(got),
-                    &off, &cnt, 4, 100, false, 1000);
-  assert(cnt == 4 && off == 20);
-  assert(got[8] == 0x66 && got[14] == 0x67);
+                    &off, &cnt, 3, 100, false, 1000);
+  assert(cnt == 3 && off == 14);
+  assert(got[8] == 0x67);
   assert(qlinq_bridge_get_stats(bridge, &bstats));
   assert(bstats.upstream.fec_objects_lost >= 1);
-  assert(bstats.upstream_objects_lost == 0);
+  assert(bstats.upstream_objects_lost == 1);
 
   /* reorder window is now empty at next=104; jump 5000 objects to 5104 */
   uint8_t grp5104[6] = {0, 4, 0x99, 9, 8, 7};
   send_single_fec_obj(sconn, alias, 5104, grp5104, sizeof(grp5104));
 
   recv_records_loop(src_state.tp, NULL, ctx, bridge, sub, got, sizeof(got),
-                    &off, &cnt, 5, 100, false, 1000);
-  assert(cnt == 5 && off == 24 && got[20] == 0x99);
+                    &off, &cnt, 4, 100, false, 1000);
+  assert(cnt == 4 && off == 18 && got[14] == 0x99);
   assert(qlinq_bridge_get_stats(bridge, &bstats));
-  assert(bstats.upstream_objects_lost == 5000);
+  assert(bstats.upstream_objects_lost == 5001);
 
   qlinq_context_destroy(ctx);
   qlinq_bridge_close(bridge);

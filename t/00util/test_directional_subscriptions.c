@@ -37,12 +37,7 @@ static void run_mode(uint8_t flags) {
           assert(receiver->conn->receive);
         assert(strcmp(receiver->last_track.name, tracks[track].name) == 0);
         assert(receiver->last_track.flags == flags);
-        size_t prefix =
-            flags & (MOQ_TRACK_FLAG_FEC_ENABLED | MOQ_TRACK_FLAG_FEC_RATELESS)
-                ? 2
-                : 0;
-        assert(receiver->payload_size == prefix + 1 &&
-               receiver->payload[prefix] == payload);
+        assert(receiver->payload_size == 1 && receiver->payload[0] == payload);
       }
     }
   }

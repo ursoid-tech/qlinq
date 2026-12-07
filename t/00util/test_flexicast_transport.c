@@ -123,12 +123,11 @@ static void test_mixed_group_retry(transport_t *server,
     drive(server, shared->transport, unicast->transport);
     usleep(5000);
   }
-  const size_t framed_size = 2 + sizeof(payload);
   assert(shared->objects_received == 1 && unicast->objects_received == 1);
-  assert(shared->payload_size == framed_size &&
-         unicast->payload_size == framed_size);
-  assert(memcmp(shared->payload + 2, payload, sizeof(payload)) == 0 &&
-         memcmp(unicast->payload + 2, payload, sizeof(payload)) == 0);
+  assert(shared->payload_size == sizeof(payload) &&
+         unicast->payload_size == sizeof(payload));
+  assert(memcmp(shared->payload, payload, sizeof(payload)) == 0 &&
+         memcmp(unicast->payload, payload, sizeof(payload)) == 0);
 }
 
 static transport_config_t fc_config(bool server, bool ipv6, uint16_t port,

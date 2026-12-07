@@ -441,13 +441,13 @@ int main(void) {
     transport_test_tick_pair(server, client, 0);
     (void)transport_get_stats(server, &cp_src);
     (void)transport_get_stats(client, &cp_rx);
-    if (client_state.checkpoint_objects_received == 65 &&
+    if (client_state.checkpoint_objects_received == 260 &&
         cp_src.ep.recovery_checkpoint_acks_received >= 3 &&
         cp_src.ep.recovery_cache_releases >= 65)
       break;
     usleep(10 * 1000);
   }
-  FAIL_IF(client_state.checkpoint_objects_received != 65 ||
+  FAIL_IF(client_state.checkpoint_objects_received != 260 ||
               cp_src.ep.recovery_checkpoints_sent != 2 ||
               cp_rx.ep.recovery_checkpoints_received != 2 ||
               cp_src.ep.recovery_checkpoint_acks_received < 3 ||

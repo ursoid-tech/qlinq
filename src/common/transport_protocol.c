@@ -19,13 +19,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
+                                   ptls_iovec_t input);
+
 static uint32_t local_capabilities(const transport_t *t) {
   uint32_t capabilities =
       QLINQ_WIRE_CAP_RELIABLE | QLINQ_WIRE_CAP_DATAGRAM |
       QLINQ_WIRE_CAP_FEC_REED_SOLOMON | QLINQ_WIRE_CAP_FEC_RATELESS |
       QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION |
       QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS | QLINQ_WIRE_CAP_RATELESS_REPAIR |
-      QLINQ_WIRE_CAP_RECOVERY_RETIREMENT;
+      QLINQ_WIRE_CAP_RECOVERY_RETIREMENT | QLINQ_WIRE_CAP_BLOCK_FRONTIER;
   if (t->flexicast_enabled)
     capabilities |= QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM;
   return capabilities;
@@ -317,8 +320,30 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
       break;
     size_t path = plan->native[slot].quic;
     uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_FEC_MAX_SYMBOL_SIZE];
+    const uint8_t *sym_bytes = repair->symbols + i * repair->symbol_size;
+    uint8_t flags = 0;
+    uint16_t wire_payload = 0;
+    uint16_t prev_k = 0;
+    if (cached->symbol_framed) {
+      flags |= QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED;
+      prev_k = cached->prev_block_k;
+      if (repair->indices[i] < cached->data_symbols) {
+        qlinq_wire_symbol_frame_t sf;
+        size_t sf_hdr = 0;
+        if (qlinq_wire_decode_symbol_frame(sym_bytes, repair->symbol_size, &sf,
+                                           NULL, &sf_hdr) != QLINQ_WIRE_OK)
+          break;
+        wire_payload = (uint16_t)(sf_hdr + sf.content_len);
+        if (repair->indices[i] + 1U == cached->data_symbols)
+          flags |= QLINQ_WIRE_FEC_FLAG_EOB;
+      } else {
+        flags |= QLINQ_WIRE_FEC_FLAG_PARITY;
+        wire_payload = repair->symbol_size;
+      }
+    }
     qlinq_wire_fec_header_t header = {.alias = alias,
                                       .is_keyframe = cached->is_keyframe,
+                                      .flags = flags,
                                       .priority = cached->priority,
                                       .path_id = (uint8_t)path,
                                       .group_id = cached->group_id,
@@ -329,15 +354,16 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
                                       .symbol_size = repair->symbol_size,
                                       .original_size = (uint32_t)cached->size,
                                       .send_time_ns =
-                                          transport_now_ns(conn->transport)};
+                                          transport_now_ns(conn->transport),
+                                      .wire_payload_size = wire_payload,
+                                      .prev_block_k = prev_k};
     size_t payload_size = qlinq_wire_fec_payload_size(&header);
     size_t wire_len = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
     if (payload_size == 0 || wire_len > sizeof(packet) ||
         qlinq_wire_encode_fec_header(packet, wire_len, &header) !=
             QLINQ_WIRE_OK)
       break;
-    memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE,
-           repair->symbols + i * repair->symbol_size, payload_size);
+    memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, sym_bytes, payload_size);
     if (!transport_queue_datagram_on_quic_path(
             conn, path, plan->native[slot].payload_limit,
             ptls_iovec_init(packet, wire_len)))
@@ -449,6 +475,31 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   repair_placement_t plan;
   collect_repair_paths(conn, packet_len, horizon, &plan);
   bool can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
+  bool mtu_systematic_only = false;
+  if (!can_queue && cached->symbol_framed) {
+    uint16_t max_row_len = 0;
+    bool rows_ok = true;
+    for (uint16_t s = 0; s < cached->data_symbols; s++) {
+      qlinq_wire_symbol_frame_t sf;
+      size_t hlen = 0;
+      if (qlinq_wire_decode_symbol_frame(
+              cached->data + (size_t)s * cached->symbol_size,
+              cached->symbol_size, &sf, NULL, &hlen) != QLINQ_WIRE_OK) {
+        rows_ok = false;
+        break;
+      }
+      if (hlen + sf.content_len > max_row_len)
+        max_row_len = (uint16_t)(hlen + sf.content_len);
+    }
+    if (rows_ok && max_row_len > 0 && max_row_len < cached->symbol_size) {
+      collect_repair_paths(conn, QLINQ_WIRE_FEC_HEADER_SIZE + max_row_len,
+                           horizon, &plan);
+      if (select_repair_path(&plan, horizon) != SIZE_MAX) {
+        can_queue = true;
+        mtu_systematic_only = true;
+      }
+    }
+  }
   if (indices_valid && missing_count != 0 && !can_queue) {
     if (rateless && cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS)
       t->stats.ep.repair_rateless_exhausted++;
@@ -458,12 +509,31 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
 
   transport_repair_batch_t repair;
   bool systematic_fallback = false;
-  bool built = indices_valid &&
-               (rateless ? transport_repair_build_rateless(
-                               &t->fec_cache, cached, missing_count, &repair)
-                         : transport_repair_build_for_recipient(
-                               &t->fec_cache, cached, conn->id, whole_object,
-                               missing, missing_count, &repair));
+  bool built = false;
+  if (indices_valid && mtu_systematic_only && rateless &&
+      cached->data_symbols > 0 &&
+      cached->next_systematic_repair_symbol < cached->data_symbols) {
+    size_t sys_count = cached->data_symbols;
+    if (sys_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
+      sys_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
+    if (sys_count > cached->remaining_repair_symbols)
+      sys_count = cached->remaining_repair_symbols;
+    uint16_t sys_indices[TRANSPORT_REPAIR_MAX_SYMBOLS];
+    for (size_t i = 0; i < sys_count; i++)
+      sys_indices[i] = (uint16_t)((cached->next_systematic_repair_symbol + i) %
+                                  cached->data_symbols);
+    built = sys_count > 0 &&
+            transport_repair_build(&t->fec_cache, cached, false, sys_indices,
+                                   sys_count, &repair);
+    systematic_fallback = built;
+  } else {
+    built = indices_valid &&
+            (rateless ? transport_repair_build_rateless(&t->fec_cache, cached,
+                                                        missing_count, &repair)
+                      : transport_repair_build_for_recipient(
+                            &t->fec_cache, cached, conn->id, whole_object,
+                            missing, missing_count, &repair));
+  }
   if (!built && indices_valid && rateless &&
       cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS) {
     t->stats.ep.repair_rateless_exhausted++;
@@ -739,6 +809,8 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     return receive_track_command(t, conn, frame->type, input);
   case QLINQ_WIRE_NACK:
     return receive_nack(t, conn, input);
+  case QLINQ_WIRE_BLOCK_FRONTIER:
+    return receive_block_frontier(t, conn, input);
   case QLINQ_WIRE_FLEXICAST_BIND: {
     qlinq_wire_flexicast_bind_t bind;
     const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
@@ -1088,6 +1160,735 @@ static void completed_remember(transport_conn_t *conn, uint8_t alias,
   conn->receive->completed_objects[completed].object_id = object_id;
 }
 
+static bool receive_subscription_alive(transport_conn_t *conn, uint8_t alias,
+                                       uint64_t generation) {
+  if (!conn || !conn->quic ||
+      quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+    return false;
+  transport_subscription_state_t *st =
+      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+  return st && st->generation == generation;
+}
+
+static bool ensure_delivery_buffer(transport_t *t, size_t needed) {
+  if (needed <= t->delivery_buffer_capacity)
+    return true;
+  size_t next_cap =
+      t->delivery_buffer_capacity ? t->delivery_buffer_capacity : 4096U;
+  while (next_cap < needed) {
+    if (next_cap > SIZE_MAX / 2U) {
+      next_cap = needed;
+      break;
+    }
+    next_cap *= 2U;
+  }
+  uint8_t *grown = realloc(t->delivery_buffer, next_cap);
+  if (!grown)
+    return false;
+  t->delivery_buffer = grown;
+  t->delivery_buffer_capacity = next_cap;
+  return true;
+}
+
+static bool completed_frame_contains(const transport_conn_t *conn,
+                                     uint8_t alias, uint64_t generation,
+                                     uint64_t group_id, uint64_t frame_id) {
+  if (!conn->receive)
+    return false;
+  for (size_t i = 0; i < 64U; i++) {
+    if (conn->receive->completed_frames[i].active &&
+        conn->receive->completed_frames[i].alias == alias &&
+        conn->receive->completed_frames[i].generation == generation &&
+        conn->receive->completed_frames[i].group_id == group_id &&
+        conn->receive->completed_frames[i].frame_id == frame_id)
+      return true;
+  }
+  return false;
+}
+
+static void completed_frame_remember(transport_conn_t *conn, uint8_t alias,
+                                     uint64_t generation, uint64_t group_id,
+                                     uint64_t frame_id) {
+  if (!conn->receive)
+    return;
+  size_t idx = conn->receive->completed_frame_cursor % 64U;
+  conn->receive->completed_frame_cursor = (idx + 1U) % 64U;
+  conn->receive->completed_frames[idx].active = true;
+  conn->receive->completed_frames[idx].alias = alias;
+  conn->receive->completed_frames[idx].generation = generation;
+  conn->receive->completed_frames[idx].group_id = group_id;
+  conn->receive->completed_frames[idx].frame_id = frame_id;
+}
+
+static void deliver_subblock_slice(transport_t *t, transport_conn_t *tconn,
+                                   const moq_track_id_t *resolved_track,
+                                   uint8_t alias, uint64_t generation,
+                                   uint64_t group_id, uint64_t frame_id,
+                                   uint8_t sub_idx, uint8_t sub_cnt,
+                                   uint8_t *slice_buf, size_t slice_len,
+                                   bool is_keyframe, uint8_t priority) {
+  if (completed_frame_contains(tconn, alias, generation, group_id, frame_id)) {
+    free(slice_buf);
+    t->stats.fec_duplicate_objects_suppressed++;
+    return;
+  }
+  size_t slot = SIZE_MAX;
+  size_t lru = 0;
+  for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
+    if (tconn->receive->subblock_frames[i].active &&
+        tconn->receive->subblock_frames[i].alias == alias &&
+        tconn->receive->subblock_frames[i].generation == generation &&
+        tconn->receive->subblock_frames[i].group_id == group_id &&
+        tconn->receive->subblock_frames[i].frame_id == frame_id) {
+      slot = i;
+      break;
+    }
+    if (slot == SIZE_MAX && !tconn->receive->subblock_frames[i].active)
+      slot = i;
+    if (tconn->receive->subblock_frames[i].active &&
+        tconn->receive->subblock_frames[i].last_activity_ms <
+            tconn->receive->subblock_frames[lru].last_activity_ms)
+      lru = i;
+  }
+  if (slot == SIZE_MAX) {
+    slot = lru;
+    /* terminal eviction of stalled multi-subblock frame prevents duplicates */
+    completed_frame_remember(tconn, tconn->receive->subblock_frames[slot].alias,
+                             tconn->receive->subblock_frames[slot].generation,
+                             tconn->receive->subblock_frames[slot].group_id,
+                             tconn->receive->subblock_frames[slot].frame_id);
+    for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
+      free(tconn->receive->subblock_frames[slot].slices[j]);
+    memset(&tconn->receive->subblock_frames[slot], 0,
+           sizeof(tconn->receive->subblock_frames[slot]));
+  }
+  if (!tconn->receive->subblock_frames[slot].active) {
+    tconn->receive->subblock_frames[slot].active = true;
+    tconn->receive->subblock_frames[slot].alias = alias;
+    tconn->receive->subblock_frames[slot].generation = generation;
+    tconn->receive->subblock_frames[slot].group_id = group_id;
+    tconn->receive->subblock_frames[slot].frame_id = frame_id;
+    tconn->receive->subblock_frames[slot].subblock_count = sub_cnt;
+    tconn->receive->subblock_frames[slot].priority = priority;
+    tconn->receive->subblock_frames[slot].is_keyframe = is_keyframe;
+  } else if (tconn->receive->subblock_frames[slot].subblock_count != sub_cnt) {
+    free(slice_buf);
+    t->stats.ep.malformed_datagrams++;
+    tconn->malformed_datagrams++;
+    return;
+  }
+  if (tconn->receive->subblock_frames[slot].slices[sub_idx] != NULL) {
+    free(slice_buf);
+    t->stats.fec_duplicate_objects_suppressed++;
+    return;
+  }
+  if (slice_len > tconn->negotiated_limits.max_fec_record_bytes -
+                      tconn->receive->subblock_frames[slot].total_bytes) {
+    free(slice_buf);
+    for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
+      free(tconn->receive->subblock_frames[slot].slices[j]);
+    memset(&tconn->receive->subblock_frames[slot], 0,
+           sizeof(tconn->receive->subblock_frames[slot]));
+    t->stats.ep.malformed_datagrams++;
+    tconn->malformed_datagrams++;
+    return;
+  }
+  tconn->receive->subblock_frames[slot].slices[sub_idx] = slice_buf;
+  tconn->receive->subblock_frames[slot].slice_lens[sub_idx] = slice_len;
+  tconn->receive->subblock_frames[slot].total_bytes += slice_len;
+  tconn->receive->subblock_frames[slot].received_subblocks++;
+  tconn->receive->subblock_frames[slot].last_activity_ms = transport_now_ms(t);
+  if (is_keyframe)
+    tconn->receive->subblock_frames[slot].is_keyframe = true;
+
+  if (tconn->receive->subblock_frames[slot].received_subblocks < sub_cnt)
+    return;
+
+  size_t total_len = tconn->receive->subblock_frames[slot].total_bytes;
+  if (total_len == 0 || !ensure_delivery_buffer(t, total_len)) {
+    for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
+      free(tconn->receive->subblock_frames[slot].slices[j]);
+    memset(&tconn->receive->subblock_frames[slot], 0,
+           sizeof(tconn->receive->subblock_frames[slot]));
+    return;
+  }
+  size_t off = 0;
+  for (uint8_t j = 0; j < sub_cnt; j++) {
+    size_t slen = tconn->receive->subblock_frames[slot].slice_lens[j];
+    if (slen > 0)
+      memcpy(t->delivery_buffer + off,
+             tconn->receive->subblock_frames[slot].slices[j], slen);
+    free(tconn->receive->subblock_frames[slot].slices[j]);
+    off += slen;
+  }
+  bool kf = tconn->receive->subblock_frames[slot].is_keyframe;
+  uint8_t prio = tconn->receive->subblock_frames[slot].priority;
+  memset(&tconn->receive->subblock_frames[slot], 0,
+         sizeof(tconn->receive->subblock_frames[slot]));
+  completed_frame_remember(tconn, alias, generation, group_id, frame_id);
+
+  transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT,
+                          .conn = tconn,
+                          .track_id = *resolved_track,
+                          .object = {.track_id = *resolved_track,
+                                     .group_id = group_id,
+                                     .object_id = frame_id,
+                                     .data = t->delivery_buffer,
+                                     .size = total_len,
+                                     .is_keyframe = kf,
+                                     .priority = prio}};
+  transport_emit_event(t, &ev);
+}
+
+/* unpack and emit any ready symbol-framed records; returns false on malformed
+ */
+static bool scan_and_deliver_framed_symbols(
+    transport_t *t, transport_conn_t *tconn, frame_assembler_t *asm_slot,
+    const moq_track_id_t *resolved_track, uint8_t alias, uint64_t generation,
+    bool early_pass) {
+  uint64_t group_id = asm_slot->group_id;
+  uint64_t object_id = asm_slot->object_id;
+  uint16_t scan_limit =
+      asm_slot->k_known ? asm_slot->data_symbols : asm_slot->total_symbols;
+
+  /* check if this block is a sub-block of a multi-subblock frame */
+  for (uint16_t s = 0; s < scan_limit; s++) {
+    if (!asm_slot->received_mask[s])
+      continue;
+    qlinq_wire_symbol_frame_t probe;
+    if (qlinq_wire_decode_symbol_frame(asm_slot->buffers[s],
+                                       asm_slot->symbol_size, &probe, NULL,
+                                       NULL) != QLINQ_WIRE_OK)
+      return false;
+    if (probe.subblock) {
+      if (early_pass || !asm_slot->k_known)
+        return true;
+      size_t total_slice = 0;
+      for (uint16_t j = 0; j < asm_slot->data_symbols; j++) {
+        qlinq_wire_symbol_frame_t sf;
+        if (qlinq_wire_decode_symbol_frame(asm_slot->buffers[j],
+                                           asm_slot->symbol_size, &sf, NULL,
+                                           NULL) != QLINQ_WIRE_OK ||
+            !sf.subblock || sf.frame_id != probe.frame_id ||
+            sf.subblock_index != probe.subblock_index ||
+            sf.subblock_count != probe.subblock_count)
+          return false;
+        total_slice += sf.content_len;
+      }
+      if (total_slice == 0 ||
+          total_slice > tconn->negotiated_limits.max_fec_record_bytes)
+        return false;
+      uint8_t *slice_buf = malloc(total_slice);
+      if (!slice_buf)
+        return true;
+      size_t off = 0;
+      for (uint16_t j = 0; j < asm_slot->data_symbols; j++) {
+        qlinq_wire_symbol_frame_t sf;
+        const uint8_t *content = NULL;
+        (void)qlinq_wire_decode_symbol_frame(
+            asm_slot->buffers[j], asm_slot->symbol_size, &sf, &content, NULL);
+        if (sf.content_len > 0)
+          memcpy(slice_buf + off, content, sf.content_len);
+        off += sf.content_len;
+        asm_slot->delivered_mask[j] = true;
+      }
+      bool kf = asm_slot->is_keyframe;
+      uint8_t prio = asm_slot->priority;
+      transport_reset_assembler(t, asm_slot);
+      deliver_subblock_slice(t, tconn, resolved_track, alias, generation,
+                             group_id, probe.frame_id, probe.subblock_index,
+                             probe.subblock_count, slice_buf, total_slice, kf,
+                             prio);
+      return true;
+    }
+    break;
+  }
+
+  uint16_t s = 0;
+  while (s < scan_limit) {
+    if (!asm_slot->received_mask[s] || asm_slot->delivered_mask[s]) {
+      s++;
+      continue;
+    }
+    qlinq_wire_symbol_frame_t sf;
+    const uint8_t *content = NULL;
+    if (qlinq_wire_decode_symbol_frame(asm_slot->buffers[s],
+                                       asm_slot->symbol_size, &sf, &content,
+                                       NULL) != QLINQ_WIRE_OK ||
+        sf.subblock)
+      return false;
+
+    if (sf.kind == QLINQ_WIRE_SYM_WHOLE) {
+      if (sf.content_len == 0 ||
+          sf.content_len > tconn->negotiated_limits.max_fec_record_bytes)
+        return false;
+      if (!ensure_delivery_buffer(t, sf.content_len))
+        return true;
+      memcpy(t->delivery_buffer, content, sf.content_len);
+      asm_slot->delivered_mask[s] = true;
+      uint16_t known_k = asm_slot->k_known ? asm_slot->data_symbols : 0;
+      bool kf = asm_slot->is_keyframe;
+      uint8_t prio = asm_slot->priority;
+      if (early_pass)
+        t->stats.ep.early_records_delivered++;
+      transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT,
+                              .conn = tconn,
+                              .track_id = *resolved_track,
+                              .block_symbol_index = s,
+                              .block_symbol_span = 1U,
+                              .block_data_symbols = known_k,
+                              .block_symbol_framed = true,
+                              .object = {.track_id = *resolved_track,
+                                         .group_id = group_id,
+                                         .object_id = object_id,
+                                         .data = t->delivery_buffer,
+                                         .size = sf.content_len,
+                                         .is_keyframe = kf,
+                                         .priority = prio}};
+      transport_emit_event(t, &ev);
+      if (!receive_subscription_alive(tconn, alias, generation))
+        return true;
+      if (asm_slot->total_symbols == 0 || asm_slot->track_id != alias ||
+          asm_slot->group_id != group_id || asm_slot->object_id != object_id)
+        return true;
+      scan_limit =
+          asm_slot->k_known ? asm_slot->data_symbols : asm_slot->total_symbols;
+      s++;
+      continue;
+    }
+
+    if (sf.kind == QLINQ_WIRE_SYM_MULTI_RECORD) {
+      if (sf.content_len < 2U || sf.content_len > QLINQ_FEC_MAX_SYMBOL_SIZE)
+        return false;
+      qlinq_wire_cursor_t check = {content, sf.content_len};
+      size_t sub_count = 0;
+      while (check.remaining != 0) {
+        const uint8_t *rec = NULL;
+        size_t rlen = 0;
+        if (!qlinq_wire_next_record(&check, &rec, &rlen) || rlen == 0 ||
+            rlen > tconn->negotiated_limits.max_fec_record_bytes)
+          return false;
+        sub_count++;
+      }
+      if (sub_count == 0)
+        return false;
+      uint8_t multi_copy[QLINQ_FEC_MAX_SYMBOL_SIZE];
+      memcpy(multi_copy, content, sf.content_len);
+      asm_slot->delivered_mask[s] = true;
+      uint16_t known_k = asm_slot->k_known ? asm_slot->data_symbols : 0;
+      bool kf = asm_slot->is_keyframe;
+      uint8_t prio = asm_slot->priority;
+      qlinq_wire_cursor_t cur = {multi_copy, sf.content_len};
+      for (size_t idx = 0; idx < sub_count; idx++) {
+        const uint8_t *rec = NULL;
+        size_t rlen = 0;
+        (void)qlinq_wire_next_record(&cur, &rec, &rlen);
+        if (!ensure_delivery_buffer(t, rlen))
+          return true;
+        memcpy(t->delivery_buffer, rec, rlen);
+        if (early_pass)
+          t->stats.ep.early_records_delivered++;
+        transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT,
+                                .conn = tconn,
+                                .track_id = *resolved_track,
+                                .block_symbol_index = s,
+                                .block_symbol_span =
+                                    (idx + 1U == sub_count) ? 1U : 0U,
+                                .block_data_symbols = known_k,
+                                .block_symbol_framed = true,
+                                .object = {.track_id = *resolved_track,
+                                           .group_id = group_id,
+                                           .object_id = object_id,
+                                           .data = t->delivery_buffer,
+                                           .size = rlen,
+                                           .is_keyframe = kf,
+                                           .priority = prio}};
+        transport_emit_event(t, &ev);
+        if (!receive_subscription_alive(tconn, alias, generation))
+          return true;
+      }
+      if (asm_slot->total_symbols == 0 || asm_slot->track_id != alias ||
+          asm_slot->group_id != group_id || asm_slot->object_id != object_id)
+        return true;
+      scan_limit =
+          asm_slot->k_known ? asm_slot->data_symbols : asm_slot->total_symbols;
+      s++;
+      continue;
+    }
+
+    if (sf.kind == QLINQ_WIRE_SYM_FRAG_START) {
+      if (sf.content_len == 0)
+        return false;
+      size_t total_frag = sf.content_len;
+      uint16_t end_s = 0;
+      bool found_end = false;
+      bool missing_mid = false;
+      for (uint16_t e = (uint16_t)(s + 1U); e < scan_limit; e++) {
+        if (!asm_slot->received_mask[e]) {
+          missing_mid = true;
+          s = (uint16_t)(e + 1U);
+          break;
+        }
+        qlinq_wire_symbol_frame_t sfe;
+        if (qlinq_wire_decode_symbol_frame(asm_slot->buffers[e],
+                                           asm_slot->symbol_size, &sfe, NULL,
+                                           NULL) != QLINQ_WIRE_OK ||
+            sfe.subblock || sfe.content_len == 0 ||
+            (sfe.kind != QLINQ_WIRE_SYM_FRAG_CONT &&
+             sfe.kind != QLINQ_WIRE_SYM_FRAG_END))
+          return false;
+        if (sfe.content_len >
+            tconn->negotiated_limits.max_fec_record_bytes - total_frag)
+          return false;
+        total_frag += sfe.content_len;
+        if (sfe.kind == QLINQ_WIRE_SYM_FRAG_END) {
+          end_s = e;
+          found_end = true;
+          break;
+        }
+      }
+      if (missing_mid)
+        continue;
+      if (!found_end) {
+        if (!early_pass && asm_slot->k_known)
+          return false;
+        break;
+      }
+      if (!ensure_delivery_buffer(t, total_frag))
+        return true;
+      size_t off = 0;
+      for (uint16_t j = s; j <= end_s; j++) {
+        qlinq_wire_symbol_frame_t sfj;
+        const uint8_t *cj = NULL;
+        (void)qlinq_wire_decode_symbol_frame(
+            asm_slot->buffers[j], asm_slot->symbol_size, &sfj, &cj, NULL);
+        memcpy(t->delivery_buffer + off, cj, sfj.content_len);
+        off += sfj.content_len;
+        asm_slot->delivered_mask[j] = true;
+      }
+      uint16_t span = (uint16_t)(end_s - s + 1U);
+      uint16_t known_k = asm_slot->k_known ? asm_slot->data_symbols : 0;
+      bool kf = asm_slot->is_keyframe;
+      uint8_t prio = asm_slot->priority;
+      if (early_pass)
+        t->stats.ep.early_records_delivered++;
+      transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT,
+                              .conn = tconn,
+                              .track_id = *resolved_track,
+                              .block_symbol_index = s,
+                              .block_symbol_span = span,
+                              .block_data_symbols = known_k,
+                              .block_symbol_framed = true,
+                              .object = {.track_id = *resolved_track,
+                                         .group_id = group_id,
+                                         .object_id = object_id,
+                                         .data = t->delivery_buffer,
+                                         .size = total_frag,
+                                         .is_keyframe = kf,
+                                         .priority = prio}};
+      transport_emit_event(t, &ev);
+      if (!receive_subscription_alive(tconn, alias, generation))
+        return true;
+      if (asm_slot->total_symbols == 0 || asm_slot->track_id != alias ||
+          asm_slot->group_id != group_id || asm_slot->object_id != object_id)
+        return true;
+      scan_limit =
+          asm_slot->k_known ? asm_slot->data_symbols : asm_slot->total_symbols;
+      s = (uint16_t)(end_s + 1U);
+      continue;
+    }
+
+    /* FRAG_CONT or FRAG_END waiting for an earlier missing FRAG_START */
+    if (!early_pass && asm_slot->k_known)
+      return false;
+    s++;
+  }
+  return true;
+}
+
+/* attempt block completion once final K is known and >= K symbols exist */
+static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
+                                   frame_assembler_t *asm_slot,
+                                   const moq_track_id_t *resolved_track,
+                                   uint8_t track_id, uint64_t generation,
+                                   bool rateless, bool rateless_data) {
+  if (!asm_slot || asm_slot->total_symbols == 0 || !asm_slot->k_known ||
+      asm_slot->data_symbols == 0 ||
+      asm_slot->received_count < asm_slot->data_symbols)
+    return true;
+
+  uint16_t data_symbols = asm_slot->data_symbols;
+  uint16_t total_symbols = asm_slot->total_symbols;
+  uint16_t symbol_size = asm_slot->symbol_size;
+  uint32_t original_size = asm_slot->original_size;
+  uint64_t group_id = asm_slot->group_id;
+  uint64_t object_id = asm_slot->object_id;
+
+  bool got_all_data = true;
+  for (size_t i = 0; i < data_symbols; i++) {
+    if (!asm_slot->received_mask[i]) {
+      got_all_data = false;
+      break;
+    }
+  }
+
+  bool success = false;
+  if (got_all_data) {
+    success = true;
+  } else {
+    size_t parity_symbols = total_symbols - data_symbols;
+    if (parity_symbols > 0) {
+      fec_type_t fec_type = fec_select_type(rateless, total_symbols);
+      fec_t *fec = transport_fec_cache_get(
+          &t->fec_cache, fec_type, data_symbols, parity_symbols, symbol_size);
+      if (fec) {
+        for (size_t i = 0; i < total_symbols; i++)
+          asm_slot->missing_mask[i] = !asm_slot->received_mask[i];
+        success = fec_decode(fec, asm_slot->buffers, asm_slot->missing_mask);
+        if (success) {
+          for (size_t i = 0; i < data_symbols; i++)
+            asm_slot->received_mask[i] = true;
+          asm_slot->received_count = data_symbols;
+        }
+      }
+    }
+  }
+
+  if (!success)
+    return true;
+
+  transport_subscription_state_t *sub_state = transport_subscriptions_get_state(
+      &tconn->receive_subscriptions, track_id);
+  if (asm_slot->symbol_framed) {
+    completed_remember(tconn, track_id, generation, group_id, object_id);
+    if (sub_state)
+      transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
+    bool ok = scan_and_deliver_framed_symbols(
+        t, tconn, asm_slot, resolved_track, track_id, generation, false);
+    bool alive = receive_subscription_alive(tconn, track_id, generation);
+    if (alive && asm_slot->total_symbols != 0 &&
+        asm_slot->track_id == track_id && asm_slot->group_id == group_id &&
+        asm_slot->object_id == object_id) {
+      transport_reset_assembler(t, asm_slot);
+    }
+    if (!ok)
+      return false;
+    if (alive && rateless_data)
+      transport_recovery_delivered(tconn, track_id, group_id, object_id);
+    t->stats.ep.fec_objects_recovered++;
+    if (!got_all_data)
+      t->stats.ep.fec_objects_decoded++;
+    return true;
+  }
+
+  if (!ensure_delivery_buffer(t, original_size)) {
+    transport_reset_assembler(t, asm_slot);
+    return true;
+  }
+  uint8_t *full_data = t->delivery_buffer;
+  size_t bytes_left = original_size;
+  for (size_t i = 0; i < data_symbols; i++) {
+    size_t chunk = (bytes_left < symbol_size) ? bytes_left : symbol_size;
+    if (chunk > 0) {
+      memcpy(full_data + i * symbol_size, asm_slot->buffers[i], chunk);
+      bytes_left -= chunk;
+    }
+  }
+  bool kf = asm_slot->is_keyframe;
+  uint8_t completed_priority = asm_slot->priority;
+  transport_reset_assembler(t, asm_slot);
+
+  if (transport_get_receive_track_profile(t, resolved_track).grouped_records) {
+    qlinq_wire_cursor_t check = {full_data, original_size};
+    size_t rec_count = 0;
+    while (check.remaining != 0) {
+      const uint8_t *rec = NULL;
+      size_t rlen = 0;
+      if (!qlinq_wire_next_record(&check, &rec, &rlen) || rlen == 0 ||
+          rlen > tconn->negotiated_limits.max_fec_record_bytes)
+        return false;
+      rec_count++;
+    }
+    if (rec_count == 0)
+      return false;
+    completed_remember(tconn, track_id, generation, group_id, object_id);
+    if (sub_state)
+      transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
+    if (rateless_data)
+      transport_recovery_delivered(tconn, track_id, group_id, object_id);
+    t->stats.ep.fec_objects_recovered++;
+    if (!got_all_data)
+      t->stats.ep.fec_objects_decoded++;
+    uint8_t *owned_copy = NULL;
+    const uint8_t *walk_buf = full_data;
+    if (rec_count > 1U) {
+      owned_copy = malloc(original_size);
+      if (!owned_copy)
+        return true;
+      memcpy(owned_copy, full_data, original_size);
+      walk_buf = owned_copy;
+    }
+    qlinq_wire_cursor_t cur = {walk_buf, original_size};
+    for (size_t idx = 0; idx < rec_count; idx++) {
+      const uint8_t *rec = NULL;
+      size_t rlen = 0;
+      (void)qlinq_wire_next_record(&cur, &rec, &rlen);
+      transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT,
+                              .conn = tconn,
+                              .track_id = *resolved_track,
+                              .block_symbol_index = 0,
+                              .block_symbol_span =
+                                  (idx + 1U == rec_count) ? 1U : 0U,
+                              .block_data_symbols = 1U,
+                              .block_symbol_framed = true,
+                              .object = {.track_id = *resolved_track,
+                                         .group_id = group_id,
+                                         .object_id = object_id,
+                                         .data = rec,
+                                         .size = rlen,
+                                         .is_keyframe = kf,
+                                         .priority = completed_priority}};
+      transport_emit_event(t, &ev);
+      if (!receive_subscription_alive(tconn, track_id, generation))
+        break;
+    }
+    free(owned_copy);
+    return true;
+  }
+
+  completed_remember(tconn, track_id, generation, group_id, object_id);
+  if (sub_state)
+    transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
+  if (rateless_data)
+    transport_recovery_delivered(tconn, track_id, group_id, object_id);
+
+  t->stats.ep.fec_objects_recovered++;
+  if (!got_all_data)
+    t->stats.ep.fec_objects_decoded++;
+  transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT,
+                          .conn = tconn,
+                          .track_id = *resolved_track,
+                          .block_symbol_index = 0,
+                          .block_symbol_span = 1U,
+                          .block_data_symbols = 1U,
+                          .block_symbol_framed = false,
+                          .object = {.track_id = *resolved_track,
+                                     .group_id = group_id,
+                                     .object_id = object_id,
+                                     .data = full_data,
+                                     .size = original_size,
+                                     .is_keyframe = kf,
+                                     .priority = completed_priority}};
+  transport_emit_event(t, &ev);
+  return true;
+}
+
+static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
+                                   ptls_iovec_t input) {
+  qlinq_wire_block_frontier_t frontier;
+  if (!conn->authenticated ||
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_BLOCK_FRONTIER) == 0 ||
+      qlinq_wire_decode_block_frontier(input.base, input.len, &frontier) !=
+          QLINQ_WIRE_OK)
+    return close_protocol_error(conn, "protocol error: invalid block frontier");
+
+  moq_track_id_t resolved_track;
+  if (transport_subscriptions_find_by_alias(
+          &conn->receive_subscriptions, frontier.alias, &resolved_track) != 0) {
+    if (transport_subscriptions_find_retired_by_alias(
+            &conn->receive_subscriptions, frontier.alias, &resolved_track) == 0)
+      return true;
+    return close_protocol_error(conn, "protocol error: unknown frontier alias");
+  }
+  if ((resolved_track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
+    return close_protocol_error(conn,
+                                "protocol error: frontier on reliable track");
+
+  transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
+                                            frontier.alias);
+  transport_subscription_state_t *sub_state = transport_subscriptions_get_state(
+      &conn->receive_subscriptions, frontier.alias);
+  if (!sub_state)
+    return true;
+  if (!conn->receive) {
+    conn->receive = calloc(1, sizeof(*conn->receive));
+    if (!conn->receive) {
+      t->stats.ep.resource_limit_errors++;
+      return true;
+    }
+  }
+  uint64_t generation = sub_state->generation;
+  transport_track_profile_t profile =
+      transport_get_receive_track_profile(t, &resolved_track);
+  bool rateless = profile.fec_rateless;
+  bool rateless_data = profile.checkpoint_recovery;
+
+  if (completed_contains(conn, frontier.alias, generation, frontier.group_id,
+                         frontier.object_id) ||
+      transport_dedup_should_drop(&sub_state->dedup, frontier.group_id,
+                                  frontier.object_id) ||
+      (rateless_data &&
+       transport_recovery_is_terminal(&sub_state->object_gap, frontier.group_id,
+                                      frontier.object_id)))
+    return true;
+
+  transport_dedup_observe(&sub_state->dedup, frontier.group_id,
+                          frontier.object_id);
+  frame_assembler_t *asm_slot = transport_find_assembler(
+      conn, frontier.alias, frontier.group_id, frontier.object_id);
+  if (asm_slot) {
+    if (!asm_slot->symbol_framed ||
+        (asm_slot->k_known && asm_slot->data_symbols != frontier.final_k))
+      return close_protocol_error(conn,
+                                  "protocol error: conflicting block frontier");
+    if (!asm_slot->k_known) {
+      for (uint16_t s = frontier.final_k; s < asm_slot->total_symbols; s++) {
+        if (asm_slot->received_mask[s])
+          return close_protocol_error(
+              conn, "protocol error: block frontier below received source");
+      }
+      if (frontier.final_k > asm_slot->total_symbols) {
+        if (!transport_grow_assembler(t, asm_slot, frontier.final_k,
+                                      asm_slot->symbol_size))
+          return true;
+        asm_slot->total_symbols = frontier.final_k;
+      }
+      asm_slot->k_known = true;
+      asm_slot->data_symbols = frontier.final_k;
+    }
+    if (!try_complete_assembler(t, conn, asm_slot, &resolved_track,
+                                frontier.alias, generation, rateless,
+                                rateless_data)) {
+      t->stats.ep.malformed_datagrams++;
+      conn->malformed_datagrams++;
+    }
+    if (!receive_subscription_alive(conn, frontier.alias, generation))
+      return true;
+    sub_state = transport_subscriptions_get_state(&conn->receive_subscriptions,
+                                                  frontier.alias);
+    asm_slot = transport_find_assembler(conn, frontier.alias, frontier.group_id,
+                                        frontier.object_id);
+  }
+
+  bool terminal_now =
+      completed_contains(conn, frontier.alias, generation, frontier.group_id,
+                         frontier.object_id) ||
+      transport_dedup_should_drop(&sub_state->dedup, frontier.group_id,
+                                  frontier.object_id);
+  if (!terminal_now && profile.reactive_repair) {
+    if (rateless_data) {
+      transport_recovery_observe_frontier(
+          &sub_state->object_gap, transport_now_ms(t), frontier.group_id,
+          frontier.object_id, asm_slot != NULL);
+    } else if (!asm_slot) {
+      (void)transport_recovery_send_nack(conn, frontier.alias,
+                                         frontier.group_id, frontier.object_id,
+                                         NULL, 0, true);
+    }
+  }
+  return true;
+}
+
 void transport_protocol_receive_datagram(transport_conn_t *tconn,
                                          ptls_iovec_t payload,
                                          bool allow_telemetry) {
@@ -1181,6 +1982,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     return;
   }
 
+  bool symbol_framed = (hdr.flags & QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED) != 0;
+  bool open_block = (hdr.flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK) != 0;
   uint8_t is_keyframe = hdr.is_keyframe;
   uint64_t group_id = hdr.group_id;
   uint64_t object_id = hdr.object_id;
@@ -1191,11 +1994,43 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   uint32_t original_size = hdr.original_size;
 
   size_t payload_size = qlinq_wire_fec_payload_size(&hdr);
-  if (payload_size == 0 || total_symbols > QLINQ_FEC_MAX_TOTAL_SYMBOLS ||
+  if (payload_size == 0 || symbol_index >= QLINQ_FEC_MAX_TOTAL_SYMBOLS ||
+      total_symbols > QLINQ_FEC_MAX_TOTAL_SYMBOLS ||
       symbol_size > QLINQ_FEC_MAX_SYMBOL_SIZE ||
-      original_size > tconn->negotiated_limits.max_fec_record_bytes ||
+      (!symbol_framed &&
+       original_size > tconn->negotiated_limits.max_fec_record_bytes) ||
+      (symbol_framed &&
+       symbol_size > tconn->negotiated_limits.max_fec_record_bytes) ||
       payload.len != QLINQ_WIRE_FEC_HEADER_SIZE + payload_size)
     goto malformed_datagram;
+
+  /* validate systematic symbol framing prefix before mutating state */
+  if (symbol_framed && (open_block || symbol_index < data_symbols)) {
+    qlinq_wire_symbol_frame_t check_sf;
+    const uint8_t *check_content = NULL;
+    size_t check_hdr = 0;
+    if (qlinq_wire_decode_symbol_frame(
+            payload.base + QLINQ_WIRE_FEC_HEADER_SIZE, payload_size, &check_sf,
+            &check_content, &check_hdr) != QLINQ_WIRE_OK ||
+        check_hdr + check_sf.content_len != payload_size ||
+        check_sf.content_len == 0 ||
+        check_sf.content_len > tconn->negotiated_limits.max_fec_record_bytes)
+      goto malformed_datagram;
+    if (check_sf.kind == QLINQ_WIRE_SYM_MULTI_RECORD) {
+      qlinq_wire_cursor_t mc = {check_content, check_sf.content_len};
+      size_t mcnt = 0;
+      while (mc.remaining != 0) {
+        const uint8_t *mr = NULL;
+        size_t mlen = 0;
+        if (!qlinq_wire_next_record(&mc, &mr, &mlen) || mlen == 0 ||
+            mlen > tconn->negotiated_limits.max_fec_record_bytes)
+          goto malformed_datagram;
+        mcnt++;
+      }
+      if (mcnt == 0)
+        goto malformed_datagram;
+    }
+  }
 
   /* The echoed ID belongs to the sender, never to our local path table.
    * Bound feedback per wire path, and reserve queue space for application data.
@@ -1243,7 +2078,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   uint64_t generation = subscription_state->generation;
   transport_object_gap_state_t *object_state = &subscription_state->object_gap;
   transport_assembler_observe_receive(tconn, symbol_size);
-  if (completed_contains(tconn, track_id, generation, group_id, object_id)) {
+  if (completed_contains(tconn, track_id, generation, group_id, object_id) ||
+      transport_dedup_should_drop(&subscription_state->dedup, group_id,
+                                  object_id)) {
     t->stats.fec_duplicate_objects_suppressed++;
     return;
   }
@@ -1253,28 +2090,80 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     return;
   }
 
+  /* close preceding open block when prev_block_k arrives on block g + 1 */
+  if (symbol_framed && hdr.prev_block_k > 0 &&
+      hdr.prev_block_k <= QLINQ_FEC_MAX_TOTAL_SYMBOLS && object_id > 0) {
+    frame_assembler_t *prev_asm =
+        transport_find_assembler(tconn, track_id, group_id, object_id - 1U);
+    if (prev_asm && prev_asm->symbol_framed && !prev_asm->k_known) {
+      bool valid_prev = true;
+      for (uint16_t s = hdr.prev_block_k; s < prev_asm->total_symbols; s++) {
+        if (prev_asm->received_mask[s]) {
+          valid_prev = false;
+          break;
+        }
+      }
+      if (valid_prev) {
+        if (hdr.prev_block_k > prev_asm->total_symbols &&
+            transport_grow_assembler(t, prev_asm, hdr.prev_block_k,
+                                     prev_asm->symbol_size)) {
+          prev_asm->total_symbols = hdr.prev_block_k;
+        }
+        if (prev_asm->total_symbols >= hdr.prev_block_k) {
+          prev_asm->k_known = true;
+          prev_asm->data_symbols = hdr.prev_block_k;
+          (void)try_complete_assembler(t, tconn, prev_asm, &resolved_track,
+                                       track_id, generation, rateless,
+                                       rateless_data);
+          if (!receive_subscription_alive(tconn, track_id, generation))
+            return;
+          subscription_state = transport_subscriptions_get_state(
+              &tconn->receive_subscriptions, track_id);
+          object_state = &subscription_state->object_gap;
+        }
+      }
+    }
+  }
+
+  transport_dedup_observe(&subscription_state->dedup, group_id, object_id);
   if (rateless_data)
     transport_recovery_observe_at(object_state, transport_now_ms(t), group_id,
                                   object_id);
 
   frame_assembler_t *asm_slot =
       transport_find_assembler(tconn, track_id, group_id, object_id);
-  if (asm_slot && (asm_slot->symbol_size != symbol_size ||
-                   asm_slot->data_symbols != data_symbols ||
-                   asm_slot->original_size != original_size ||
-                   (!rateless && asm_slot->total_symbols != total_symbols)))
-    goto malformed_datagram;
+  if (asm_slot) {
+    if (asm_slot->symbol_framed != symbol_framed ||
+        asm_slot->symbol_size != symbol_size)
+      goto malformed_datagram;
+    if (!symbol_framed) {
+      if (asm_slot->data_symbols != data_symbols ||
+          asm_slot->original_size != original_size ||
+          (!rateless && asm_slot->total_symbols != total_symbols))
+        goto malformed_datagram;
+    } else if (open_block) {
+      if (asm_slot->k_known && symbol_index >= asm_slot->data_symbols)
+        goto malformed_datagram;
+    } else if (asm_slot->k_known) {
+      if (asm_slot->data_symbols != data_symbols ||
+          (asm_slot->total_known && !rateless &&
+           asm_slot->total_symbols != total_symbols) ||
+          total_symbols < asm_slot->total_symbols)
+        goto malformed_datagram;
+    } else {
+      for (uint16_t s = data_symbols; s < asm_slot->total_symbols; s++) {
+        if (asm_slot->received_mask[s])
+          goto malformed_datagram;
+      }
+    }
+  }
 
   if (!asm_slot) {
-    /* Completed small records leave reusable slots behind. Do not evict a
-     * still-assembling image merely because the round-robin cursor wrapped
-     * after several chat/PLI records. If every slot is occupied, evict the
-     * object that has gone longest without a new symbol. Ring order reflects
-     * slot reuse, not progress; it can otherwise discard a fresh object while
-     * retaining old incomplete objects whose remaining symbols never arrive.
-     * Equal timestamps retain the rotating cursor's tie-breaking order. */
+    uint16_t init_total =
+        open_block ? (uint16_t)(symbol_index + 1U) : total_symbols;
+    uint16_t alloc_total = open_block && init_total < 8U ? 8U : init_total;
     size_t assembler_limit =
-        transport_assembler_window(tconn, total_symbols, symbol_size);
+        transport_assembler_window(tconn, alloc_total, symbol_size);
     size_t selected = tconn->receive->assembler_index % assembler_limit;
     for (size_t offset = 0; offset < assembler_limit; offset++) {
       size_t index =
@@ -1297,6 +2186,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       uint8_t evicted_alias = asm_slot->track_id;
       uint64_t evicted_group = asm_slot->group_id;
       uint64_t evicted_object = asm_slot->object_id;
+      uint16_t evicted_total = asm_slot->total_symbols;
       asm_slot->total_symbols = 0;
       moq_track_id_t evicted_track;
       if (transport_subscriptions_find_by_alias(&tconn->receive_subscriptions,
@@ -1304,12 +2194,28 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
                                                 &evicted_track) == 0) {
         transport_track_profile_t evicted_profile =
             transport_get_receive_track_profile(t, &evicted_track);
-        /* slot eviction is non-terminal for fixed-rate assemblers so remaining
-         * in-flight symbols or repairs can still complete the object */
-        bool terminal = evicted_profile.checkpoint_recovery &&
-                        !evicted_profile.reactive_repair &&
-                        (tconn->peer_capabilities &
-                         QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0;
+        /* assembler slot eviction is terminal for fixed-rate and non-reactive
+         * tracks; reactive checkpoint tracks preserve partial symbol delivery
+         * bitmasks so whole-object repair cannot re-emit early records */
+        bool terminal = !evicted_profile.checkpoint_recovery ||
+                        (!evicted_profile.reactive_repair &&
+                         (tconn->peer_capabilities &
+                          QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0);
+        transport_subscription_state_t *evicted_sub =
+            transport_subscriptions_get_state(&tconn->receive_subscriptions,
+                                              evicted_alias);
+        if (evicted_sub) {
+          if (terminal) {
+            completed_remember(tconn, evicted_alias, evicted_sub->generation,
+                               evicted_group, evicted_object);
+            transport_dedup_mark_terminal(&evicted_sub->dedup, evicted_group,
+                                          evicted_object);
+          } else {
+            transport_dedup_save_partial(
+                &evicted_sub->dedup, evicted_group, evicted_object,
+                asm_slot->delivered_mask, evicted_total);
+          }
+        }
         transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT_LOST,
                                 .conn = tconn,
                                 .track_id = evicted_track,
@@ -1333,42 +2239,70 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       }
     }
 
-    if (!asm_slot->buffers || asm_slot->capacity_symbols < total_symbols ||
+    if (!asm_slot->buffers || asm_slot->capacity_symbols < alloc_total ||
         asm_slot->capacity_symbol_size < symbol_size)
       transport_release_assembler(t, asm_slot);
-    if (!transport_grow_assembler(t, asm_slot, total_symbols, symbol_size)) {
+    if (!transport_grow_assembler(t, asm_slot, alloc_total, symbol_size)) {
       transport_release_assembler(t, asm_slot);
       return;
     }
 
     memset(asm_slot->received_mask, 0,
            asm_slot->capacity_symbols * sizeof(bool));
+    memset(asm_slot->delivered_mask, 0,
+           asm_slot->capacity_symbols * sizeof(bool));
+    uint64_t partial_bits = transport_dedup_load_partial(
+        &subscription_state->dedup, group_id, object_id);
+    if (partial_bits != 0) {
+      uint16_t restore_lim =
+          asm_slot->capacity_symbols < 64U ? asm_slot->capacity_symbols : 64U;
+      for (uint16_t b = 0; b < restore_lim; b++) {
+        if ((partial_bits & (UINT64_C(1) << b)) != 0)
+          asm_slot->delivered_mask[b] = true;
+      }
+    }
     asm_slot->track_id = track_id;
     asm_slot->group_id = group_id;
     asm_slot->object_id = object_id;
-    asm_slot->total_symbols = total_symbols;
-    asm_slot->data_symbols = data_symbols;
+    asm_slot->total_symbols = init_total;
+    asm_slot->data_symbols = open_block ? 0 : data_symbols;
+    asm_slot->k_known = !open_block;
+    asm_slot->total_known = !open_block;
+    asm_slot->symbol_framed = symbol_framed;
     asm_slot->symbol_size = symbol_size;
     asm_slot->original_size = original_size;
     asm_slot->priority = hdr.priority;
+    asm_slot->is_keyframe = (is_keyframe != 0);
     asm_slot->received_count = 0;
     asm_slot->nack_sent = false;
     asm_slot->first_symbol_time_ms = transport_now_ms(t);
     asm_slot->last_activity_time_ms = asm_slot->first_symbol_time_ms;
     transport_index_assembler(tconn, asm_slot);
-  }
-
-  if (rateless && total_symbols > asm_slot->total_symbols) {
-    if (!transport_grow_assembler(t, asm_slot, total_symbols, symbol_size)) {
-      return;
+  } else {
+    if (is_keyframe != 0)
+      asm_slot->is_keyframe = true;
+    if (open_block) {
+      if (!asm_slot->k_known && symbol_index + 1U > asm_slot->total_symbols) {
+        uint16_t needed_syms = (uint16_t)(symbol_index + 1U);
+        if (!transport_grow_assembler(t, asm_slot, needed_syms, symbol_size))
+          return;
+        asm_slot->total_symbols = needed_syms;
+      }
+    } else if (!asm_slot->total_known) {
+      if (total_symbols > asm_slot->capacity_symbols &&
+          !transport_grow_assembler(t, asm_slot, total_symbols, symbol_size))
+        return;
+      asm_slot->k_known = true;
+      asm_slot->total_known = true;
+      asm_slot->data_symbols = data_symbols;
+      asm_slot->total_symbols = total_symbols;
+      asm_slot->original_size = original_size;
+    } else if (rateless && total_symbols > asm_slot->total_symbols) {
+      if (!transport_grow_assembler(t, asm_slot, total_symbols, symbol_size))
+        return;
+      asm_slot->total_symbols = total_symbols;
     }
-    asm_slot->total_symbols = total_symbols;
   }
-
-  total_symbols = asm_slot->total_symbols;
-  data_symbols = asm_slot->data_symbols;
-  symbol_size = asm_slot->symbol_size;
-  original_size = asm_slot->original_size;
 
   if (symbol_index >= asm_slot->total_symbols)
     return;
@@ -1378,93 +2312,28 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
            payload.base + QLINQ_WIRE_FEC_HEADER_SIZE, payload_size);
     /* zero any omitted source tail before FEC decoding */
     memset(asm_slot->buffers[symbol_index] + payload_size, 0,
-           symbol_size - payload_size);
+           asm_slot->symbol_size - payload_size);
     asm_slot->received_mask[symbol_index] = true;
     asm_slot->received_count++;
     asm_slot->last_activity_time_ms = transport_now_ms(t);
   }
 
-  if (asm_slot->received_count >= data_symbols) {
-    bool got_all_data = true;
-    for (size_t i = 0; i < data_symbols; i++) {
-      if (!asm_slot->received_mask[i]) {
-        got_all_data = false;
-        break;
-      }
-    }
+  if (asm_slot->k_known && asm_slot->received_count >= asm_slot->data_symbols) {
+    if (!try_complete_assembler(t, tconn, asm_slot, &resolved_track, track_id,
+                                generation, rateless, rateless_data))
+      goto malformed_datagram;
+    if (!receive_subscription_alive(tconn, track_id, generation))
+      return;
+    asm_slot = transport_find_assembler(tconn, track_id, group_id, object_id);
+  }
 
-    bool success = false;
-    if (got_all_data) {
-      success = true;
-    } else {
-      size_t parity_symbols = total_symbols - data_symbols;
-      if (parity_symbols > 0) {
-        /* Match the sender's codec for every content type. DATA alone uses
-         * the additional gap tracking and recovery-checkpoint machinery. */
-        fec_type_t fec_type = fec_select_type(rateless, total_symbols);
-        fec_t *fec = transport_fec_cache_get(
-            &t->fec_cache, fec_type, data_symbols, parity_symbols, symbol_size);
-        if (fec) {
-          for (size_t i = 0; i < total_symbols; i++) {
-            asm_slot->missing_mask[i] = !asm_slot->received_mask[i];
-          }
-          success = fec_decode(fec, asm_slot->buffers, asm_slot->missing_mask);
-        }
-      }
-    }
-
-    if (success) {
-      /* copy completed payload into reusable delivery buffer so assembler
-       * slot storage stays pooled across objects without per-object malloc */
-      if (original_size > t->delivery_buffer_capacity) {
-        size_t next_cap =
-            t->delivery_buffer_capacity ? t->delivery_buffer_capacity : 4096U;
-        while (next_cap < original_size) {
-          if (next_cap > SIZE_MAX / 2U) {
-            next_cap = original_size;
-            break;
-          }
-          next_cap *= 2U;
-        }
-        uint8_t *grown = realloc(t->delivery_buffer, next_cap);
-        if (!grown)
-          return;
-        t->delivery_buffer = grown;
-        t->delivery_buffer_capacity = next_cap;
-      }
-      uint8_t *full_data = t->delivery_buffer;
-      size_t bytes_left = original_size;
-      for (size_t i = 0; i < data_symbols; i++) {
-        size_t chunk = (bytes_left < symbol_size) ? bytes_left : symbol_size;
-        if (chunk > 0) {
-          memcpy(full_data + i * symbol_size, asm_slot->buffers[i], chunk);
-          bytes_left -= chunk;
-        }
-      }
-
-      /* preserve the negotiated identity for every datagram delivery mode */
-      transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT,
-                              .conn = tconn,
-                              .track_id = resolved_track,
-                              .object = {.track_id = resolved_track,
-                                         .group_id = group_id,
-                                         .object_id = object_id,
-                                         .data = full_data,
-                                         .size = original_size,
-                                         .is_keyframe = (is_keyframe != 0),
-                                         .priority = asm_slot->priority}};
-      uint8_t completed_priority = asm_slot->priority;
-      ev.object.priority = completed_priority;
-      transport_reset_assembler(t, asm_slot);
-      completed_remember(tconn, track_id, generation, group_id, object_id);
-      if (rateless_data) {
-        transport_recovery_delivered(tconn, track_id, group_id, object_id);
-      }
-      t->stats.ep.fec_objects_recovered++;
-      if (!got_all_data)
-        t->stats.ep.fec_objects_decoded++;
-      transport_emit_event(t, &ev);
-    }
+  /* emit intact systematic records immediately without waiting for block decode
+   */
+  if (asm_slot && asm_slot->total_symbols != 0 && asm_slot->symbol_framed &&
+      (!asm_slot->k_known || symbol_index < asm_slot->data_symbols)) {
+    if (!scan_and_deliver_framed_symbols(t, tconn, asm_slot, &resolved_track,
+                                         track_id, generation, true))
+      goto malformed_datagram;
   }
   return;
 

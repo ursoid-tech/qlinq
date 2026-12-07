@@ -67,7 +67,7 @@ bool qlinq_wire_next_record(qlinq_wire_cursor_t *cursor, const uint8_t **data,
 }
 
 bool qlinq_wire_frame_type_is_known(uint8_t type) {
-  return type >= QLINQ_WIRE_SUBSCRIBE && type <= QLINQ_WIRE_OBJECT_RETIRE_ACK;
+  return type >= QLINQ_WIRE_SUBSCRIBE && type <= QLINQ_WIRE_BLOCK_FRONTIER;
 }
 
 qlinq_wire_result_t
@@ -295,7 +295,45 @@ qlinq_wire_decode_track_object(const uint8_t *src, size_t len,
 }
 
 size_t qlinq_wire_fec_payload_size(const qlinq_wire_fec_header_t *header) {
-  if (!header || header->symbol_size == 0 || header->data_symbols == 0 ||
+  if (!header || header->symbol_size == 0)
+    return 0;
+  if ((header->flags & ~QLINQ_WIRE_FEC_FLAGS_KNOWN) != 0)
+    return 0;
+  if ((header->flags & QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED) != 0) {
+    if (header->symbol_size < QLINQ_WIRE_SYMBOL_FRAME_SIZE)
+      return 0;
+    bool open_block = (header->flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK) != 0;
+    bool eob = (header->flags & QLINQ_WIRE_FEC_FLAG_EOB) != 0;
+    bool parity_flag = (header->flags & QLINQ_WIRE_FEC_FLAG_PARITY) != 0;
+    if (open_block) {
+      if (eob || parity_flag || header->data_symbols != 0 ||
+          header->total_symbols != 0 ||
+          header->wire_payload_size < QLINQ_WIRE_SYMBOL_FRAME_SIZE ||
+          header->wire_payload_size > header->symbol_size)
+        return 0;
+      return header->wire_payload_size;
+    }
+    if (header->data_symbols == 0 ||
+        header->data_symbols > header->total_symbols ||
+        header->symbol_index >= header->total_symbols)
+      return 0;
+    if (eob &&
+        (parity_flag || header->symbol_index + 1U != header->data_symbols))
+      return 0;
+    if (header->symbol_index >= header->data_symbols) {
+      if (header->wire_payload_size != 0 &&
+          header->wire_payload_size != header->symbol_size)
+        return 0;
+      return header->symbol_size;
+    }
+    if (parity_flag ||
+        header->wire_payload_size < QLINQ_WIRE_SYMBOL_FRAME_SIZE ||
+        header->wire_payload_size > header->symbol_size)
+      return 0;
+    return header->wire_payload_size;
+  }
+  if ((header->flags & ~QLINQ_WIRE_FEC_FLAG_KEYFRAME) != 0 ||
+      header->wire_payload_size != 0 || header->data_symbols == 0 ||
       header->data_symbols > header->total_symbols ||
       header->symbol_index >= header->total_symbols ||
       header->original_size <=
@@ -313,18 +351,90 @@ size_t qlinq_wire_fec_payload_size(const qlinq_wire_fec_header_t *header) {
 }
 
 qlinq_wire_result_t
+qlinq_wire_encode_symbol_frame(uint8_t *dst, size_t capacity,
+                               const qlinq_wire_symbol_frame_t *frame,
+                               size_t *written) {
+  if (!dst || !frame || !written)
+    return QLINQ_WIRE_INVALID;
+  if (frame->kind < QLINQ_WIRE_SYM_WHOLE ||
+      frame->kind > QLINQ_WIRE_SYM_MULTI_RECORD)
+    return QLINQ_WIRE_INVALID;
+  if (frame->subblock && (frame->subblock_count == 0U ||
+                          frame->subblock_index >= frame->subblock_count))
+    return QLINQ_WIRE_INVALID;
+  size_t hdr_len = qlinq_wire_symbol_frame_header_size(frame->subblock);
+  if (capacity < hdr_len)
+    return QLINQ_WIRE_TOO_LARGE;
+  dst[0] = (uint8_t)(frame->kind |
+                     (frame->subblock ? QLINQ_WIRE_SYM_FLAG_SUBBLOCK : 0U));
+  write_u16(dst + 1, frame->content_len);
+  if (frame->subblock) {
+    write_u64(dst + 3, frame->frame_id);
+    dst[11] = frame->subblock_index;
+    dst[12] = frame->subblock_count;
+  }
+  *written = hdr_len;
+  return QLINQ_WIRE_OK;
+}
+
+qlinq_wire_result_t
+qlinq_wire_decode_symbol_frame(const uint8_t *src, size_t len,
+                               qlinq_wire_symbol_frame_t *frame,
+                               const uint8_t **content, size_t *header_len) {
+  if (!src || !frame || len < QLINQ_WIRE_SYMBOL_FRAME_SIZE)
+    return QLINQ_WIRE_INVALID;
+  uint8_t raw_flags = src[0];
+  if ((raw_flags &
+       ~(QLINQ_WIRE_SYM_KIND_MASK | QLINQ_WIRE_SYM_FLAG_SUBBLOCK)) != 0)
+    return QLINQ_WIRE_INVALID;
+  uint8_t kind = raw_flags & QLINQ_WIRE_SYM_KIND_MASK;
+  if (kind < QLINQ_WIRE_SYM_WHOLE || kind > QLINQ_WIRE_SYM_MULTI_RECORD)
+    return QLINQ_WIRE_INVALID;
+  bool subblock = (raw_flags & QLINQ_WIRE_SYM_FLAG_SUBBLOCK) != 0;
+  size_t hdr_len = qlinq_wire_symbol_frame_header_size(subblock);
+  if (len < hdr_len)
+    return QLINQ_WIRE_INVALID;
+  uint16_t content_len = read_u16(src + 1);
+  if (content_len > len - hdr_len)
+    return QLINQ_WIRE_INVALID;
+  memset(frame, 0, sizeof(*frame));
+  frame->kind = kind;
+  frame->subblock = subblock;
+  frame->content_len = content_len;
+  if (subblock) {
+    frame->frame_id = read_u64(src + 3);
+    frame->subblock_index = src[11];
+    frame->subblock_count = src[12];
+    if (frame->subblock_count == 0U ||
+        frame->subblock_index >= frame->subblock_count)
+      return QLINQ_WIRE_INVALID;
+  }
+  if (content)
+    *content = src + hdr_len;
+  if (header_len)
+    *header_len = hdr_len;
+  return QLINQ_WIRE_OK;
+}
+
+qlinq_wire_result_t
 qlinq_wire_encode_fec_header(uint8_t *dst, size_t capacity,
                              const qlinq_wire_fec_header_t *header) {
-  if (!dst || !header)
+  if (!dst || !header || (header->flags & ~QLINQ_WIRE_FEC_FLAGS_KNOWN) != 0)
     return QLINQ_WIRE_INVALID;
   if (capacity < QLINQ_WIRE_FEC_HEADER_SIZE)
     return QLINQ_WIRE_TOO_LARGE;
+  uint8_t flags =
+      (uint8_t)((header->flags & ~QLINQ_WIRE_FEC_FLAG_KEYFRAME) |
+                (header->is_keyframe ||
+                         (header->flags & QLINQ_WIRE_FEC_FLAG_KEYFRAME) != 0
+                     ? QLINQ_WIRE_FEC_FLAG_KEYFRAME
+                     : 0U));
   dst[0] = QLINQ_WIRE_MAGIC_0;
   dst[1] = QLINQ_WIRE_MAGIC_1;
   dst[2] = QLINQ_WIRE_VERSION;
   dst[3] = QLINQ_WIRE_DATAGRAM_FEC;
   dst[4] = header->alias;
-  dst[5] = header->is_keyframe ? 1U : 0U;
+  dst[5] = flags;
   dst[6] = header->priority;
   dst[7] = header->path_id;
   write_u64(dst + 8, header->group_id);
@@ -335,6 +445,8 @@ qlinq_wire_encode_fec_header(uint8_t *dst, size_t capacity,
   write_u16(dst + 30, header->symbol_size);
   write_u32(dst + 32, header->original_size);
   write_u64(dst + 36, header->send_time_ns);
+  write_u16(dst + 44, header->wire_payload_size);
+  write_u16(dst + 46, header->prev_block_k);
   return QLINQ_WIRE_OK;
 }
 
@@ -349,10 +461,11 @@ qlinq_wire_decode_fec_header(const uint8_t *src, size_t len,
     return result;
   if (len < QLINQ_WIRE_FEC_HEADER_SIZE)
     return QLINQ_WIRE_NEED_MORE;
-  if (src[5] > 1)
+  if ((src[5] & ~QLINQ_WIRE_FEC_FLAGS_KNOWN) != 0)
     return QLINQ_WIRE_INVALID;
   header->alias = src[4];
-  header->is_keyframe = src[5] != 0;
+  header->flags = src[5];
+  header->is_keyframe = (src[5] & QLINQ_WIRE_FEC_FLAG_KEYFRAME) != 0;
   header->priority = src[6];
   header->path_id = src[7];
   header->group_id = read_u64(src + 8);
@@ -363,6 +476,8 @@ qlinq_wire_decode_fec_header(const uint8_t *src, size_t len,
   header->symbol_size = read_u16(src + 30);
   header->original_size = read_u32(src + 32);
   header->send_time_ns = read_u64(src + 36);
+  header->wire_payload_size = read_u16(src + 44);
+  header->prev_block_k = read_u16(src + 46);
   return QLINQ_WIRE_OK;
 }
 
@@ -580,5 +695,35 @@ qlinq_wire_decode_object_retire(const uint8_t *src, size_t len,
   retire->alias = src[0];
   retire->group_id = read_u64(src + 1);
   retire->object_id = read_u64(src + 9);
+  return QLINQ_WIRE_OK;
+}
+
+qlinq_wire_result_t
+qlinq_wire_encode_block_frontier(uint8_t *dst, size_t capacity,
+                                 const qlinq_wire_block_frontier_t *frontier) {
+  if (!dst || !frontier || frontier->final_k == 0 ||
+      frontier->final_k > QLINQ_WIRE_MAX_NACK_SYMBOLS)
+    return QLINQ_WIRE_INVALID;
+  if (capacity < QLINQ_WIRE_BLOCK_FRONTIER_SIZE)
+    return QLINQ_WIRE_TOO_LARGE;
+  dst[0] = frontier->alias;
+  write_u64(dst + 1, frontier->group_id);
+  write_u64(dst + 9, frontier->object_id);
+  write_u16(dst + 17, frontier->final_k);
+  return QLINQ_WIRE_OK;
+}
+
+qlinq_wire_result_t
+qlinq_wire_decode_block_frontier(const uint8_t *src, size_t len,
+                                 qlinq_wire_block_frontier_t *frontier) {
+  if (!src || !frontier || len != QLINQ_WIRE_BLOCK_FRONTIER_SIZE)
+    return QLINQ_WIRE_INVALID;
+  uint16_t final_k = read_u16(src + 17);
+  if (final_k == 0 || final_k > QLINQ_WIRE_MAX_NACK_SYMBOLS)
+    return QLINQ_WIRE_INVALID;
+  frontier->alias = src[0];
+  frontier->group_id = read_u64(src + 1);
+  frontier->object_id = read_u64(src + 9);
+  frontier->final_k = final_k;
   return QLINQ_WIRE_OK;
 }

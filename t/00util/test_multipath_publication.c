@@ -354,6 +354,10 @@ static void check_feedback(transport_fixture_t *f,
   for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
     if (conn->receive->assemblers[i].total_symbols)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
+  transport_subscription_state_t *sub_st =
+      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+  if (sub_st)
+    memset(&sub_st->dedup, 0, sizeof(sub_st->dedup));
 }
 
 static void check_striped_local_sockets(const char *client_bind,

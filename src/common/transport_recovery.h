@@ -20,8 +20,23 @@ bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
 void transport_recovery_observe_at(transport_object_gap_state_t *gap,
                                    int64_t now_ms, uint64_t group_id,
                                    uint64_t object_id);
+void transport_recovery_observe_frontier(transport_object_gap_state_t *gap,
+                                         int64_t now_ms, uint64_t group_id,
+                                         uint64_t object_id,
+                                         bool has_active_assembler);
 void transport_recovery_delivered(transport_conn_t *conn, uint8_t alias,
                                   uint64_t group_id, uint64_t object_id);
+bool transport_dedup_should_drop(const transport_dedup_horizon_t *horizon,
+                                 uint64_t group_id, uint64_t object_id);
+void transport_dedup_observe(transport_dedup_horizon_t *horizon,
+                             uint64_t group_id, uint64_t object_id);
+void transport_dedup_mark_terminal(transport_dedup_horizon_t *horizon,
+                                   uint64_t group_id, uint64_t object_id);
+void transport_dedup_save_partial(transport_dedup_horizon_t *horizon,
+                                  uint64_t group_id, uint64_t object_id,
+                                  const bool *delivered_mask, uint16_t count);
+uint64_t transport_dedup_load_partial(const transport_dedup_horizon_t *horizon,
+                                      uint64_t group_id, uint64_t object_id);
 /* NULL means success; failures retain their protocol close reason. */
 const char *
 transport_recovery_checkpoint(transport_conn_t *conn,

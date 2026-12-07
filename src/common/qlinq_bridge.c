@@ -164,31 +164,13 @@ static void clear_queue(qlinq_bridge_t *bridge) {
   bridge->queued_bytes = 0;
 }
 
-static uint64_t count_payload_records(const qlinq_bridge_t *bridge,
-                                      const uint8_t *data, size_t size) {
-  if (!bridge->upstream_grouped_data)
-    return 1U;
-  uint64_t count = 0;
-  qlinq_wire_cursor_t cursor = {data, size};
-  while (cursor.remaining != 0) {
-    const uint8_t *record = NULL;
-    size_t record_size = 0;
-    if (!qlinq_wire_next_record(&cursor, &record, &record_size) ||
-        record_size == 0)
-      break;
-    count++;
-  }
-  return count;
-}
-
 static void fail_upstream_resource_limit(qlinq_bridge_t *bridge,
                                          transport_conn_t *conn) {
   if (bridge->reorder.slots && bridge->reorder.initialized) {
     for (size_t i = 0; i < bridge->reorder.capacity; i++) {
       const qlinq_reorder_slot_t *slot = &bridge->reorder.slots[i];
-      if (slot->active && !slot->retired)
-        bridge->records_dropped +=
-            count_payload_records(bridge, slot->data, slot->size);
+      if (slot->active && slot->record_count != 0)
+        bridge->records_dropped += slot->record_count;
     }
     qlinq_reorder_reset(&bridge->reorder);
   }
@@ -274,39 +256,14 @@ static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
 static bool unpack_and_enqueue(qlinq_bridge_t *bridge, uint64_t group_id,
                                const uint8_t *data, size_t size, bool keyframe,
                                uint8_t priority) {
-  if (!bridge->upstream_grouped_data)
-    return enqueue_record(bridge, group_id, data, size, keyframe, priority);
-
-  qlinq_wire_cursor_t check = {data, size};
-  while (check.remaining != 0) {
-    const uint8_t *record;
-    size_t record_size;
-    if (!qlinq_wire_next_record(&check, &record, &record_size) ||
-        record_size == 0 ||
-        (bridge->downstream_grouped_data &&
-         record_size > TRANSPORT_MAX_FEC_RECORD_SIZE)) {
-      bridge->failed = true;
-      bridge->failure_status = QLINQ_STATUS_INVALID;
-      return false;
-    }
+  if (bridge->upstream_grouped_data &&
+      (size == 0 || (bridge->downstream_grouped_data &&
+                     size > TRANSPORT_MAX_FEC_RECORD_SIZE))) {
+    bridge->failed = true;
+    bridge->failure_status = QLINQ_STATUS_INVALID;
+    return false;
   }
-
-  qlinq_wire_cursor_t cursor = {data, size};
-  while (cursor.remaining != 0) {
-    const uint8_t *record;
-    size_t record_size;
-    (void)qlinq_wire_next_record(&cursor, &record, &record_size);
-    if (!enqueue_record(bridge, group_id, record, record_size, keyframe,
-                        priority)) {
-      if (!bridge->failed) {
-        while (cursor.remaining != 0 &&
-               qlinq_wire_next_record(&cursor, &record, &record_size))
-          bridge->records_dropped++;
-      }
-      return false;
-    }
-  }
-  return true;
+  return enqueue_record(bridge, group_id, data, size, keyframe, priority);
 }
 
 static bool bridge_emit_reordered(void *ctx, uint64_t group_id,
@@ -362,8 +319,7 @@ static bool receive_upstream_object(qlinq_bridge_t *bridge,
     return false;
   }
   if (rc == QLINQ_REORDER_LIMIT) {
-    bridge->records_dropped +=
-        count_payload_records(bridge, ev->object.data, ev->object.size);
+    bridge->records_dropped++;
   }
   return false;
 }

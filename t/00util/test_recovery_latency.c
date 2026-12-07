@@ -57,16 +57,7 @@ static void event(void *context, const transport_event_t *ev) {
   endpoint_t *endpoint = context;
   latency_fixture_t *f = endpoint->fixture;
   if (ev->type == TRANSPORT_EVENT_OBJECT) {
-    if (ev->track_id.flags &
-        (MOQ_TRACK_FLAG_FEC_ENABLED | MOQ_TRACK_FLAG_FEC_RATELESS)) {
-      qlinq_wire_cursor_t cursor = {ev->object.data, ev->object.size};
-      const uint8_t *data;
-      size_t size;
-      while (qlinq_wire_next_record(&cursor, &data, &size))
-        record(endpoint, data, size);
-      assert(!cursor.remaining);
-    } else
-      record(endpoint, ev->object.data, ev->object.size);
+    record(endpoint, ev->object.data, ev->object.size);
     return;
   }
   if (ev->type == TRANSPORT_EVENT_OBJECT_LOST) {
@@ -438,7 +429,7 @@ static void policy_retirement(qlinq_repair_policy_t policy, unsigned sides,
    * emit another loss event. */
   uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
   qlinq_wire_fec_header_t header = {.alias = sub->alias,
-                                    .group_id = 0,
+                                    .group_id = 1,
                                     .object_id = 0,
                                     .total_symbols = 1,
                                     .data_symbols = 1,
@@ -449,7 +440,7 @@ static void policy_retirement(qlinq_repair_policy_t policy, unsigned sides,
   memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, "abc", 3);
   receiver->receive_datagram.cb(&receiver->receive_datagram, conn->quic,
                                 ptls_iovec_init(datagram, sizeof(datagram)));
-  assert(transport_recovery_retire(conn, sub->alias, 0, 0));
+  assert(transport_recovery_retire(conn, sub->alias, 1, 0));
   assert(f->endpoint[1].lost == 1 &&
          f->endpoint[1].received == TRANSPORT_RECOVERY_MAX_WINDOWS + 2U);
   destroy(f);
@@ -511,11 +502,12 @@ static void retired_gap_reobservation(bool receiver_disabled) {
     gap->pending_base = object_id;
     gap->pending_mask = 1U | (1U << (3U - object_id));
     *window = (transport_recovery_window_t){.active = true,
-                                            .group_id = 0,
+                                            .group_id = gap->group_id,
                                             .first_object_id = object_id,
                                             .final_object_id = 3,
                                             .missing_mask = gap->pending_mask};
-    assert(transport_recovery_retire(conn, sub->alias, 0, object_id));
+    assert(
+        transport_recovery_retire(conn, sub->alias, gap->group_id, object_id));
     assert(gap->pending_mask == (1U << (3U - object_id)));
     assert(window->active && window->missing_mask == gap->pending_mask);
     assert(receiver->stats.ep.stream_egress_frames == frames);

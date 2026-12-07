@@ -37,6 +37,7 @@ typedef struct {
   uint64_t retired_mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U];
   bool retired_initialized;
   bool checkpoint_initialized;
+  uint64_t checkpoint_group_id;
   uint64_t last_checkpoint_object_id;
   bool baseline_initialized;
   uint64_t baseline_group_id;
@@ -61,14 +62,46 @@ typedef struct {
   bool acked_initialized;
   uint64_t acked_group_id;
   uint64_t acked_object_id;
+  uint64_t pending_window_groups[QLINQ_RECOVERY_MAX_WINDOWS];
   uint64_t pending_window_ends[QLINQ_RECOVERY_MAX_WINDOWS];
   size_t pending_window_head, pending_window_count;
+  bool frontier_sent_initialized;
+  uint64_t frontier_group_id;
+  uint64_t frontier_object_id;
 } transport_checkpoint_ack_state_t;
+
+#define QLINQ_DEDUP_GROUP_SLOTS 2U
+#define QLINQ_DEDUP_PARTIAL_SLOTS 64U
+
+typedef struct {
+  bool active;
+  uint64_t group_id;
+  bool object_initialized;
+  uint64_t max_object_id;
+  uint64_t terminal_mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U];
+} transport_group_horizon_t;
+
+typedef struct {
+  bool active;
+  uint64_t group_id;
+  uint64_t object_id;
+  uint64_t delivered_mask;
+} transport_partial_delivery_t;
+
+typedef struct {
+  bool initialized;
+  uint64_t min_active_group_id;
+  uint64_t max_group_id;
+  transport_group_horizon_t groups[QLINQ_DEDUP_GROUP_SLOTS];
+  transport_partial_delivery_t partial[QLINQ_DEDUP_PARTIAL_SLOTS];
+  size_t partial_cursor;
+} transport_dedup_horizon_t;
 
 typedef struct {
   uint64_t generation;
   transport_object_gap_state_t object_gap;
   transport_checkpoint_ack_state_t checkpoint_ack;
+  transport_dedup_horizon_t dedup;
 } transport_subscription_state_t;
 
 #endif

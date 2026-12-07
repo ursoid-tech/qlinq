@@ -52,17 +52,8 @@ static void driven_event(void *context, const transport_event_t *event) {
     return;
   }
   if (event->type == TRANSPORT_EVENT_OBJECT) {
-    if (event->track_id.flags &
-        (MOQ_TRACK_FLAG_FEC_ENABLED | MOQ_TRACK_FLAG_FEC_RATELESS)) {
-      qlinq_wire_cursor_t cursor = {event->object.data, event->object.size};
-      const uint8_t *p;
-      size_t size;
-      while (qlinq_wire_next_record(&cursor, &p, &size))
-        verify_record(endpoint, p, size, false);
-      assert(!cursor.remaining);
-    } else
-      verify_record(endpoint, event->object.data, event->object.size,
-                    (event->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) != 0);
+    verify_record(endpoint, event->object.data, event->object.size,
+                  (event->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) != 0);
   }
   fixture_event(&endpoint->base, event);
 }
@@ -249,7 +240,7 @@ static void deadlines_and_paths(void) {
   assert(deadline <= now + 3);
   step(f);
   step(f);
-  assert(t->pending_group.size && !f->client.records);
+  assert(t->pending_group.size && f->client.records == 1);
   step(f);
   assert(!t->pending_group.size);
   for (unsigned i = 0; i < 1000 && !f->client.records; i++)

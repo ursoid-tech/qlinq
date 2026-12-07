@@ -270,7 +270,9 @@ static void test_expired_before_append(void) {
   assert(!sender->pending_group.pending);
   assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(sender->pending_group.record_count == 1 &&
-         sender->pending_group.size == sizeof(bytes) + 2);
+         sender->pending_group.raw_size == sizeof(bytes) &&
+         sender->pending_group.size ==
+             sizeof(bytes) + QLINQ_WIRE_SYMBOL_FRAME_SIZE);
   for (unsigned i = 0; i < 20 && sender->pending_group.size != 0; i++) {
     (void)transport_publish_flush(sender);
     advance(f, 1);

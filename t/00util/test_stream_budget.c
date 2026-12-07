@@ -1209,17 +1209,18 @@ static int checkpoint_retires_redundant_recovery(void) {
                         sizeof(payload)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 2 &&
         gap->pending_mask == 4);
-  uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
+  uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 5] = {0};
   qlinq_wire_fec_header_t header = {.alias = 7,
                                     .group_id = 3,
                                     .object_id = 12,
                                     .total_symbols = 1,
                                     .data_symbols = 1,
-                                    .symbol_size = 3,
-                                    .original_size = 3};
+                                    .symbol_size = 5,
+                                    .original_size = 5};
   CHECK(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
         QLINQ_WIRE_OK);
-  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, "abc", 3);
+  const uint8_t framed_abc[5] = {0, 3, 'a', 'b', 'c'};
+  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, framed_abc, sizeof(framed_abc));
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                          ptls_iovec_init(datagram, sizeof(datagram)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 3 &&
@@ -1322,17 +1323,18 @@ static int checkpoint_ack_pressure(void) {
   CHECK(t->stats.ep.stream_egress_frames > 256 &&
         t->stats.ep.stream_egress_frames <=
             TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
-  uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
+  uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 5] = {0};
   qlinq_wire_fec_header_t header = {.alias = 7,
                                     .group_id = 3,
                                     .object_id = 0,
                                     .total_symbols = 1,
                                     .data_symbols = 1,
-                                    .symbol_size = 3,
-                                    .original_size = 3};
+                                    .symbol_size = 5,
+                                    .original_size = 5};
   CHECK(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
         QLINQ_WIRE_OK);
-  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, "abc", 3);
+  const uint8_t framed_abc[5] = {0, 3, 'a', 'b', 'c'};
+  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, framed_abc, sizeof(framed_abc));
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                          ptls_iovec_init(datagram, sizeof(datagram)));
   CHECK(quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING);
