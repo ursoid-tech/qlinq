@@ -331,8 +331,9 @@ static void test_zero_start(void) {
   sender->pending_group.record_count = 1;
   assert(transport_drive_time(sender, 100000000));
   assert(transport_publish_flush_grouped(sender));
-  assert(sender->fec_tracks[0].next_object_id == 1 &&
-         sender->fec_tracks[0].checkpoint_initialized &&
+  const transport_track_group_slot_t *ag =
+      transport_fec_track_active_group_const(&sender->fec_tracks[0]);
+  assert(ag->next_object_id == 1 && ag->checkpoint_initialized &&
          sender->stats.ep.publish_delivered == 0 &&
          !sender->pending_group.size);
   transport_destroy(sender);

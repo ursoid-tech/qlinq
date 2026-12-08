@@ -536,7 +536,9 @@ static void test_bulk_loose_deadline_no_stalls_bdp_and_gate5(void) {
   rig->filter_ctx = &drop_g5;
   rig->filter = media_filter_drop_sym0_once;
   media_fill_pattern(pkt, sizeof(pkt), 9999U);
-  uint64_t g5_oid = rig->ep[0].transport->fec_tracks[0].next_object_id;
+  uint64_t g5_oid = transport_fec_track_active_group_const(
+                        &rig->ep[0].transport->fec_tracks[0])
+                        ->next_object_id;
   media_pub(rig->ep[0].transport, track, 0, g5_oid, pkt, sizeof(pkt),
             QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(10));
   assert(transport_publish_flush(rig->ep[0].transport));

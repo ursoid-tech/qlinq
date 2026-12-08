@@ -902,7 +902,8 @@ static void test_unsent_frontier_retained_across_rollover(void) {
   for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
     const transport_fec_track_state_t *ts =
         &rig->ep[0].transport->fec_tracks[i];
-    if (ts->active && ts->current_group_id == 1U &&
+    if (ts->active &&
+        transport_fec_track_active_group_const(ts)->group_id == 1U &&
         ts->pending_frontier_count >= 1U)
       found_retained = true;
   }
@@ -1064,7 +1065,8 @@ static void test_resume_partially_sent_video_frame(void) {
 
   assert(p2_retry_publish(rig, &obj, &track, 50U) == QLINQ_SEND_SENT);
   assert(!vts->subblock_resume.active);
-  assert(vts->next_object_id == (uint64_t)total_sb);
+  assert(transport_fec_track_active_group_const(vts)->next_object_id ==
+         (uint64_t)total_sb);
 
   media_rig_step_ms_track(rig, 20, &track);
   assert(rig->delivered_count == 1U);

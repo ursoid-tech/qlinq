@@ -301,7 +301,8 @@ static void test_partial_group_retry(void) {
   object.size = sizeof(original);
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush_grouped(t));
-  uint64_t pending_object_id = t->fec_tracks[0].next_object_id;
+  uint64_t pending_object_id =
+      transport_fec_track_active_group_const(&t->fec_tracks[0])->next_object_id;
   size_t before_join = quicly_get_num_datagram_frames_path(first_conn->quic, 0);
   assert(transport_subscriptions_add(&first_conn->send_subscriptions,
                                      track.type, track.flags, track.name,
@@ -328,7 +329,8 @@ static void test_partial_group_retry(void) {
   assert(t->pending_group.raw_size == 2000 &&
          t->pending_group.size == 2000 + 2U * QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
          memcmp(t->pending_group.raw_data, original, 2000) == 0);
-  assert(t->fec_tracks[0].next_object_id == pending_object_id);
+  assert(transport_fec_track_active_group_const(&t->fec_tracks[0])
+             ->next_object_id == pending_object_id);
   /* when the last undelivered subscriber leaves, the partial group completes */
   uint8_t blocked_alias;
   assert(transport_subscriptions_find_alias(&blocked_conn->send_subscriptions,
@@ -341,7 +343,8 @@ static void test_partial_group_retry(void) {
       quicly_get_num_datagram_frames_path(first_conn->quic, 0);
   assert(transport_publish_flush_grouped(t));
   assert(t->pending_group.size == 0);
-  assert(t->fec_tracks[0].next_object_id == pending_object_id + 1U);
+  assert(transport_fec_track_active_group_const(&t->fec_tracks[0])
+             ->next_object_id == pending_object_id + 1U);
   assert(quicly_get_num_datagram_frames_path(first_conn->quic, 0) ==
          first_before_finish);
   /* ungrouped media isolates a healthy peer from a full 64-frame peer queue */
@@ -982,10 +985,12 @@ static void test_recovery_history_bound(void) {
   t->fec_tracks[0] = (transport_fec_track_state_t){
       .track_id = track,
       .active = true,
-      .has_objects = true,
-      .next_object_id = t->sent_cache.capacity,
-      .checkpoint_initialized = true,
-      .last_checkpoint_object_id = t->sent_cache.capacity - 1};
+      .max_group_initialized = true,
+      .groups[0] = {.active = true,
+                    .has_objects = true,
+                    .next_object_id = t->sent_cache.capacity,
+                    .checkpoint_initialized = true,
+                    .last_checkpoint_object_id = t->sent_cache.capacity - 1}};
   assert(!transport_publish_recovery_ready(t, &track));
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush_grouped(t));
@@ -1018,10 +1023,12 @@ static void test_group_timer_backpressure(void) {
   t->fec_tracks[0] = (transport_fec_track_state_t){
       .track_id = track,
       .active = true,
-      .has_objects = true,
-      .next_object_id = t->sent_cache.capacity,
-      .checkpoint_initialized = true,
-      .last_checkpoint_object_id = t->sent_cache.capacity - 1};
+      .max_group_initialized = true,
+      .groups[0] = {.active = true,
+                    .has_objects = true,
+                    .next_object_id = t->sent_cache.capacity,
+                    .checkpoint_initialized = true,
+                    .last_checkpoint_object_id = t->sent_cache.capacity - 1}};
   group_timer_now = transport_get_time_ms();
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   uint64_t started = t->pending_group.started_at_ms;

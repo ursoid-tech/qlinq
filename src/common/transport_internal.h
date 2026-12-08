@@ -79,6 +79,7 @@ typedef struct {
 
 typedef struct {
   bool active;
+  bool has_objects;
   uint64_t group_id;
   uint64_t next_object_id;
   bool checkpoint_initialized;
@@ -94,27 +95,19 @@ typedef struct {
   bool group_closed;
   bool subblocked_group;
   uint64_t last_used_seq;
-} transport_track_group_cursor_t;
+} transport_track_group_slot_t;
 
 typedef struct {
   moq_track_id_t track_id;
-  uint64_t current_group_id;
-  uint64_t next_object_id;
   bool active;
-  bool has_objects;
   bool finished;
-  bool current_group_closed;
-  bool checkpoint_initialized;
-  uint64_t last_checkpoint_object_id;
-  bool window_deadline_tracked;
-  bool window_has_unlimited;
-  uint64_t window_max_expires_ns;
-  bool has_closed_block;
-  uint64_t last_closed_group_id;
-  uint64_t last_closed_object_id;
-  uint16_t last_closed_k;
-  bool last_closed_explicit_unlimited;
-  uint64_t last_closed_expires_ns;
+  transport_track_group_slot_t groups[QLINQ_TRACK_GROUP_HISTORY];
+  uint8_t active_group_slot;
+  uint64_t group_slot_seq;
+  uint64_t max_seen_group_id;
+  bool max_group_initialized;
+  bool idle_frontier_pending;
+  int64_t idle_frontier_due_ms;
   transport_pending_frontier_t pending_frontiers[QLINQ_PENDING_FRONTIER_SLOTS];
   uint8_t pending_frontier_head;
   uint8_t pending_frontier_count;
@@ -122,13 +115,6 @@ typedef struct {
       deferred_retires[QLINQ_DEFERRED_RETIRE_SLOTS];
   uint8_t deferred_retire_head;
   uint8_t deferred_retire_count;
-  transport_track_group_cursor_t group_cursors[QLINQ_TRACK_GROUP_HISTORY];
-  uint64_t group_cursor_seq;
-  uint64_t max_seen_group_id;
-  bool max_group_initialized;
-  bool idle_frontier_pending;
-  int64_t idle_frontier_due_ms;
-  bool subblocked_group;
   struct {
     bool active;
     uint64_t group_id;
@@ -144,6 +130,40 @@ typedef struct {
     uint64_t expires_at_ns;
   } subblock_resume;
 } transport_fec_track_state_t;
+
+static inline transport_track_group_slot_t *
+transport_fec_track_active_group(transport_fec_track_state_t *ts) {
+  return &ts->groups[ts->active_group_slot % QLINQ_TRACK_GROUP_HISTORY];
+}
+
+static inline const transport_track_group_slot_t *
+transport_fec_track_active_group_const(const transport_fec_track_state_t *ts) {
+  return &ts->groups[ts->active_group_slot % QLINQ_TRACK_GROUP_HISTORY];
+}
+
+static inline transport_track_group_slot_t *
+transport_fec_track_find_group(transport_fec_track_state_t *ts,
+                               uint64_t group_id) {
+  if (!ts)
+    return NULL;
+  for (size_t i = 0; i < QLINQ_TRACK_GROUP_HISTORY; i++) {
+    if (ts->groups[i].active && ts->groups[i].group_id == group_id)
+      return &ts->groups[i];
+  }
+  return NULL;
+}
+
+static inline const transport_track_group_slot_t *
+transport_fec_track_find_group_const(const transport_fec_track_state_t *ts,
+                                     uint64_t group_id) {
+  if (!ts)
+    return NULL;
+  for (size_t i = 0; i < QLINQ_TRACK_GROUP_HISTORY; i++) {
+    if (ts->groups[i].active && ts->groups[i].group_id == group_id)
+      return &ts->groups[i];
+  }
+  return NULL;
+}
 
 typedef struct {
   uint8_t *data;
