@@ -3,6 +3,7 @@
 
 #include "fec.h"
 #include "transport.h"
+#include "transport_egress.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -128,5 +129,39 @@ fec_t *transport_fec_cache_get(transport_fec_cache_t *cache, fec_type_t type,
                                size_t data_symbols, size_t parity_symbols,
                                size_t symbol_size);
 void transport_fec_cache_destroy(transport_fec_cache_t *cache);
+
+typedef struct {
+  uint8_t alias;
+  bool is_keyframe;
+  uint8_t priority;
+  uint8_t path_id;
+  uint64_t group_id;
+  uint64_t object_id;
+  uint16_t symbol_index;
+  uint16_t total_symbols;
+  uint16_t data_symbols;
+  uint16_t symbol_size;
+  uint32_t original_size;
+  uint16_t prev_block_k;
+  uint16_t framed_row_len;
+  bool symbol_framed;
+  bool open_block;
+  bool decode_framed_len;
+  uint64_t send_time_ns;
+  uint64_t origin_time_ns;
+  uint64_t expires_at_ns;
+  bool has_finite_record;
+  bool explicit_unlimited;
+  const uint8_t *symbol_bytes;
+} transport_fec_symbol_spec_t;
+
+uint64_t transport_sent_cache_expires_ns(const sent_object_cache_t *cached);
+uint64_t transport_fec_wire_budget_us(uint64_t expires_at_ns,
+                                      bool explicit_unlimited, uint64_t now_ns);
+bool transport_fec_build_symbol_packet(const transport_fec_symbol_spec_t *spec,
+                                       uint8_t *dst, size_t dst_cap,
+                                       size_t *out_packet_len,
+                                       size_t *out_payload_len,
+                                       transport_deadline_meta_t *out_deadline);
 
 #endif

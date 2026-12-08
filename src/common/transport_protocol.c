@@ -385,43 +385,12 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
   return best == SIZE_MAX && horizon == FP_MAX ? fallback : best;
 }
 
-static uint64_t protocol_cached_expires_ns(const sent_object_cache_t *cached) {
-  if (!cached)
-    return 0;
-  if (cached->expires_at_ms != cached->synced_expires_at_ms) {
-    return cached->expires_at_ms > 0
-               ? (uint64_t)cached->expires_at_ms * UINT64_C(1000000)
-               : 0U;
-  }
-  if (cached->expires_at_ns != 0)
-    return cached->expires_at_ns;
-  return cached->expires_at_ms > 0
-             ? (uint64_t)cached->expires_at_ms * UINT64_C(1000000)
-             : 0U;
-}
-
-static uint64_t protocol_wire_budget_us(uint64_t expires_at_ns,
-                                        bool explicit_unlimited,
-                                        uint64_t now_ns) {
-  if (expires_at_ns == 0)
-    return explicit_unlimited ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
-                              : QLINQ_WIRE_BUDGET_NONE;
-  if (now_ns >= expires_at_ns)
-    return 1U;
-  uint64_t rem_us = (expires_at_ns - now_ns) / UINT64_C(1000);
-  if (rem_us == 0)
-    return 1U;
-  if (rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE)
-    return QLINQ_WIRE_BUDGET_MAX_FINITE;
-  return rem_us;
-}
-
 static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
                             const sent_object_cache_t *cached,
                             const transport_repair_batch_t *repair,
                             repair_placement_t *plan, fp_t horizon) {
   size_t queued = 0;
-  uint64_t exp_ns = protocol_cached_expires_ns(cached);
+  uint64_t exp_ns = transport_sent_cache_expires_ns(cached);
   for (size_t i = 0; i < repair->count; i++) {
     size_t slot = select_repair_path(plan, horizon);
     if (slot == SIZE_MAX)
@@ -429,31 +398,9 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
     size_t path = plan->native[slot].quic;
     uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_FEC_MAX_SYMBOL_SIZE];
     const uint8_t *sym_bytes = repair->symbols + i * repair->symbol_size;
-    uint8_t flags = 0;
-    uint16_t wire_payload = 0;
-    uint16_t prev_k = 0;
-    if (cached->symbol_framed) {
-      flags |= QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED;
-      prev_k = cached->prev_block_k;
-      if (repair->indices[i] < cached->data_symbols) {
-        qlinq_wire_symbol_frame_t sf;
-        size_t sf_hdr = 0;
-        if (qlinq_wire_decode_symbol_frame(sym_bytes, repair->symbol_size, &sf,
-                                           NULL, &sf_hdr) != QLINQ_WIRE_OK)
-          break;
-        wire_payload = (uint16_t)(sf_hdr + sf.content_len);
-        if (repair->indices[i] + 1U == cached->data_symbols)
-          flags |= QLINQ_WIRE_FEC_FLAG_EOB;
-      } else {
-        flags |= QLINQ_WIRE_FEC_FLAG_PARITY;
-        wire_payload = repair->symbol_size;
-      }
-    }
-    uint64_t send_now_ns = transport_now_ns(conn->transport);
-    qlinq_wire_fec_header_t header = {
+    transport_fec_symbol_spec_t spec = {
         .alias = alias,
         .is_keyframe = cached->is_keyframe,
-        .flags = flags,
         .priority = cached->priority,
         .path_id = (uint8_t)path,
         .group_id = cached->group_id,
@@ -463,27 +410,22 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
         .data_symbols = cached->data_symbols,
         .symbol_size = repair->symbol_size,
         .original_size = (uint32_t)cached->size,
-        .send_time_ns = send_now_ns,
-        .origin_time_ns =
-            cached->origin_time_ns != 0 && cached->origin_time_ns <= send_now_ns
-                ? cached->origin_time_ns
-                : send_now_ns,
-        .wire_payload_size = wire_payload,
-        .prev_block_k = prev_k,
-        .remaining_budget_us = protocol_wire_budget_us(
-            exp_ns, exp_ns == 0 && cached->explicit_unlimited, send_now_ns)};
-    size_t payload_size = qlinq_wire_fec_payload_size(&header);
-    size_t wire_len = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
-    if (payload_size == 0 || wire_len > sizeof(packet) ||
-        qlinq_wire_encode_fec_header(packet, wire_len, &header) !=
-            QLINQ_WIRE_OK)
-      break;
-    memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, sym_bytes, payload_size);
-    transport_deadline_meta_t repair_dl = {
-        .origin_time_ns = header.origin_time_ns,
+        .prev_block_k = cached->symbol_framed ? cached->prev_block_k : 0U,
+        .symbol_framed = cached->symbol_framed,
+        .decode_framed_len =
+            cached->symbol_framed && repair->indices[i] < cached->data_symbols,
+        .send_time_ns = transport_now_ns(conn->transport),
+        .origin_time_ns = cached->origin_time_ns,
         .expires_at_ns = exp_ns,
         .has_finite_record = exp_ns != 0 || cached->has_finite_record,
-        .explicit_unlimited = exp_ns == 0 && cached->explicit_unlimited};
+        .explicit_unlimited = exp_ns == 0 && cached->explicit_unlimited,
+        .symbol_bytes = sym_bytes};
+    size_t wire_len = 0, payload_size = 0;
+    transport_deadline_meta_t repair_dl;
+    if (!transport_fec_build_symbol_packet(&spec, packet, sizeof(packet),
+                                           &wire_len, &payload_size,
+                                           &repair_dl))
+      break;
     if (!transport_queue_datagram_on_quic_path_meta(
             conn, path, plan->native[slot].payload_limit,
             ptls_iovec_init(packet, wire_len), repair_dl))
@@ -539,7 +481,7 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   uint64_t now_ns = transport_now_ns(t);
   sent_object_cache_t *cached = transport_sent_cache_find(
       &t->sent_cache, &track, nack.group_id, nack.object_id);
-  uint64_t cached_exp_ns = protocol_cached_expires_ns(cached);
+  uint64_t cached_exp_ns = transport_sent_cache_expires_ns(cached);
   bool cached_expired = cached && cached_exp_ns != 0 && now_ns >= cached_exp_ns;
   if (!cached || cached_expired || cached->remaining_repair_symbols == 0) {
     if (cached_expired)

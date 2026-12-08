@@ -1,5 +1,6 @@
 #include "transport_fec_state.h"
 #include "transport_tracks.h"
+#include "transport_wire.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -546,4 +547,109 @@ void transport_fec_cache_destroy(transport_fec_cache_t *cache) {
   for (size_t i = 0; i < TRANSPORT_FEC_CACHE_SIZE; i++)
     fec_destroy(cache->entries[i].fec);
   memset(cache, 0, sizeof(*cache));
+}
+
+uint64_t transport_sent_cache_expires_ns(const sent_object_cache_t *cached) {
+  if (!cached)
+    return 0;
+  if (cached->expires_at_ms != cached->synced_expires_at_ms) {
+    return cached->expires_at_ms > 0
+               ? (uint64_t)cached->expires_at_ms * UINT64_C(1000000)
+               : 0U;
+  }
+  if (cached->expires_at_ns != 0)
+    return cached->expires_at_ns;
+  return cached->expires_at_ms > 0
+             ? (uint64_t)cached->expires_at_ms * UINT64_C(1000000)
+             : 0U;
+}
+
+uint64_t transport_fec_wire_budget_us(uint64_t expires_at_ns,
+                                      bool explicit_unlimited,
+                                      uint64_t now_ns) {
+  if (expires_at_ns == 0)
+    return explicit_unlimited ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
+                              : QLINQ_WIRE_BUDGET_NONE;
+  if (now_ns >= expires_at_ns)
+    return 1U;
+  uint64_t rem_us = (expires_at_ns - now_ns) / UINT64_C(1000);
+  if (rem_us == 0)
+    return 1U;
+  return rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE ? QLINQ_WIRE_BUDGET_MAX_FINITE
+                                               : rem_us;
+}
+
+bool transport_fec_build_symbol_packet(
+    const transport_fec_symbol_spec_t *spec, uint8_t *dst, size_t dst_cap,
+    size_t *out_packet_len, size_t *out_payload_len,
+    transport_deadline_meta_t *out_deadline) {
+  if (!spec || !dst || !spec->symbol_bytes || !out_packet_len ||
+      !out_payload_len || !out_deadline)
+    return false;
+
+  uint8_t flags = 0;
+  uint16_t wire_payload = 0;
+  if (spec->open_block) {
+    flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED | QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK;
+    wire_payload = spec->framed_row_len;
+  } else if (spec->symbol_framed) {
+    flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED;
+    if (spec->symbol_index < spec->data_symbols) {
+      if (spec->decode_framed_len) {
+        qlinq_wire_symbol_frame_t sf;
+        size_t sf_hdr = 0;
+        if (qlinq_wire_decode_symbol_frame(spec->symbol_bytes,
+                                           spec->symbol_size, &sf, NULL,
+                                           &sf_hdr) != QLINQ_WIRE_OK)
+          return false;
+        wire_payload = (uint16_t)(sf_hdr + sf.content_len);
+      } else {
+        wire_payload = spec->framed_row_len;
+      }
+      if (spec->symbol_index + 1U == spec->data_symbols)
+        flags |= QLINQ_WIRE_FEC_FLAG_EOB;
+    } else {
+      flags |= QLINQ_WIRE_FEC_FLAG_PARITY;
+      wire_payload = spec->symbol_size;
+    }
+  }
+
+  uint64_t eff_origin_ns =
+      spec->origin_time_ns != 0 && spec->origin_time_ns <= spec->send_time_ns
+          ? spec->origin_time_ns
+          : spec->send_time_ns;
+  qlinq_wire_fec_header_t header = {
+      .alias = spec->alias,
+      .is_keyframe = spec->is_keyframe,
+      .flags = flags,
+      .priority = spec->priority,
+      .path_id = spec->path_id,
+      .group_id = spec->group_id,
+      .object_id = spec->object_id,
+      .symbol_index = spec->symbol_index,
+      .total_symbols = spec->open_block ? 0U : spec->total_symbols,
+      .data_symbols = spec->open_block ? 0U : spec->data_symbols,
+      .symbol_size = spec->symbol_size,
+      .original_size = spec->open_block ? 0U : spec->original_size,
+      .send_time_ns = spec->send_time_ns,
+      .origin_time_ns = eff_origin_ns,
+      .wire_payload_size = wire_payload,
+      .prev_block_k = spec->prev_block_k,
+      .remaining_budget_us = transport_fec_wire_budget_us(
+          spec->expires_at_ns, spec->explicit_unlimited, spec->send_time_ns)};
+  size_t payload_size = qlinq_wire_fec_payload_size(&header);
+  size_t pkt_len = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
+  if (payload_size == 0 || pkt_len > dst_cap ||
+      qlinq_wire_encode_fec_header(dst, pkt_len, &header) != QLINQ_WIRE_OK)
+    return false;
+
+  memcpy(dst + QLINQ_WIRE_FEC_HEADER_SIZE, spec->symbol_bytes, payload_size);
+  *out_packet_len = pkt_len;
+  *out_payload_len = payload_size;
+  *out_deadline = (transport_deadline_meta_t){
+      .origin_time_ns = eff_origin_ns,
+      .expires_at_ns = spec->expires_at_ns,
+      .has_finite_record = spec->has_finite_record,
+      .explicit_unlimited = spec->explicit_unlimited};
+  return true;
 }

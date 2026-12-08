@@ -418,37 +418,6 @@ publication_deadline_latency(transport_conn_t *conn,
 static bool track_has_listening_flexicast(const transport_t *t,
                                           const moq_track_id_t *track_id);
 
-static uint64_t effective_cached_expires_ns(const sent_object_cache_t *cached) {
-  if (!cached)
-    return 0;
-  if (cached->expires_at_ms != cached->synced_expires_at_ms) {
-    return cached->expires_at_ms > 0
-               ? (uint64_t)cached->expires_at_ms * UINT64_C(1000000)
-               : 0U;
-  }
-  if (cached->expires_at_ns != 0)
-    return cached->expires_at_ns;
-  return cached->expires_at_ms > 0
-             ? (uint64_t)cached->expires_at_ms * UINT64_C(1000000)
-             : 0U;
-}
-
-static uint64_t compute_wire_budget_us(uint64_t expires_at_ns,
-                                       bool explicit_unlimited,
-                                       uint64_t now_ns) {
-  if (expires_at_ns == 0)
-    return explicit_unlimited ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
-                              : QLINQ_WIRE_BUDGET_NONE;
-  if (now_ns >= expires_at_ns)
-    return 1U;
-  uint64_t rem_us = (expires_at_ns - now_ns) / UINT64_C(1000);
-  if (rem_us == 0)
-    return 1U;
-  if (rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE)
-    return QLINQ_WIRE_BUDGET_MAX_FINITE;
-  return rem_us;
-}
-
 static uint64_t compute_origin_budget_us(uint64_t origin_time_ns,
                                          uint64_t inner_expires_ns,
                                          bool explicit_unlimited) {
@@ -501,7 +470,7 @@ resolve_publication_expiry_ns(transport_t *t, const moq_object_t *obj,
                               const sent_object_cache_t *retained,
                               const publication_frame_meta_t *meta,
                               bool grouped, uint64_t now_ns) {
-  uint64_t retained_exp = effective_cached_expires_ns(retained);
+  uint64_t retained_exp = transport_sent_cache_expires_ns(retained);
   if (retained && (retained_exp != 0 || retained->policy_initialized))
     return retained_exp;
   if (meta && meta->has_explicit_expiry)
@@ -1036,6 +1005,46 @@ static bool ensure_encoded_symbols(transport_t *t, const moq_object_t *obj,
   return true;
 }
 
+static bool submit_unicast_fec_datagram(transport_conn_t *conn, size_t mapped,
+                                        size_t payload_limit,
+                                        ptls_iovec_t datagram,
+                                        transport_deadline_meta_t deadline,
+                                        bool *out_staged,
+                                        bool *out_stream_work) {
+  bool stream_work = transport_conn_has_stream_work(conn);
+  if (stream_work && !conn->dgram_drr_initialized) {
+    conn->dgram_drr_initialized = true;
+    conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
+  }
+  bool stage = stream_work &&
+               (conn->dgram_stage_count != 0 || conn->dgram_drr_deficit <= 0);
+  *out_staged = stage;
+  *out_stream_work = stream_work;
+  return stage ? transport_stage_datagram_on_quic_path_meta(
+                     conn, mapped, payload_limit, datagram, deadline)
+               : transport_queue_datagram_on_quic_path_meta(
+                     conn, mapped, payload_limit, datagram, deadline);
+}
+
+static void commit_unicast_fec_drr(transport_t *t, transport_conn_t *conn,
+                                   size_t pkt_len, bool staged,
+                                   bool stream_work) {
+  if (staged) {
+    conn->dgram_drr_blocked = true;
+    t->send_backlog = true;
+    return;
+  }
+  if (!conn->dgram_drr_initialized) {
+    conn->dgram_drr_initialized = true;
+    conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
+  }
+  int64_t next_def = conn->dgram_drr_deficit -
+                     (int64_t)(pkt_len + QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES);
+  if (!stream_work && next_def < -QLINQ_MIXED_DRR_QUANTUM_BYTES)
+    next_def = -QLINQ_MIXED_DRR_QUANTUM_BYTES;
+  conn->dgram_drr_deficit = next_def;
+}
+
 static qlinq_send_result_t
 enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                 const publication_plan_t *plan,
@@ -1054,8 +1063,8 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                                          &obj->track_id, &alias) != 0)
     return QLINQ_SEND_NO_SUBSCRIBERS;
 
-  uint8_t *pkt_buf = transport_arena_alloc(
-      &t->arena, QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size);
+  size_t pkt_cap = QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size;
+  uint8_t *pkt_buf = transport_arena_alloc(&t->arena, pkt_cap);
   if (!pkt_buf)
     return QLINQ_SEND_FAILED;
 
@@ -1069,25 +1078,11 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     size_t mapped = paths[scheduled].quic;
     if (mapped > UINT8_MAX)
       return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
-    uint8_t flags = 0;
-    uint16_t wire_payload = 0;
-    uint16_t prev_k = meta ? meta->prev_block_k : 0;
-    if (symbol_framed) {
-      flags |= QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED;
-      if (s < data_symbols) {
-        if (s + 1U == data_symbols)
-          flags |= QLINQ_WIRE_FEC_FLAG_EOB;
-        wire_payload = meta->row_lens[s];
-      } else {
-        flags |= QLINQ_WIRE_FEC_FLAG_PARITY;
-        wire_payload = (uint16_t)symbol_size;
-      }
-    }
-    uint64_t send_now_ns = transport_now_ns(t);
-    qlinq_wire_fec_header_t header = {
+    const uint8_t *symbol =
+        s < data_symbols ? symbols->data[s] : symbols->parity[s - data_symbols];
+    transport_fec_symbol_spec_t spec = {
         .alias = alias,
         .is_keyframe = obj->is_keyframe,
-        .flags = flags,
         .priority = obj->priority,
         .path_id = (uint8_t)mapped,
         .group_id = obj->group_id,
@@ -1097,46 +1092,26 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
         .data_symbols = (uint16_t)data_symbols,
         .symbol_size = (uint16_t)symbol_size,
         .original_size = (uint32_t)obj->size,
-        .send_time_ns = send_now_ns,
-        .origin_time_ns =
-            plan->origin_time_ns != 0 && plan->origin_time_ns <= send_now_ns
-                ? plan->origin_time_ns
-                : send_now_ns,
-        .wire_payload_size = wire_payload,
-        .prev_block_k = prev_k,
-        .remaining_budget_us = compute_wire_budget_us(
-            plan->expires_at_ns, plan->explicit_unlimited, send_now_ns)};
-    size_t payload_size = qlinq_wire_fec_payload_size(&header);
-    if (payload_size == 0)
-      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
-    size_t pkt_len = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
-    if (qlinq_wire_encode_fec_header(pkt_buf, pkt_len, &header) !=
-        QLINQ_WIRE_OK)
-      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
-    const uint8_t *symbol =
-        s < data_symbols ? symbols->data[s] : symbols->parity[s - data_symbols];
-    memcpy(pkt_buf + QLINQ_WIRE_FEC_HEADER_SIZE, symbol, payload_size);
-    ptls_iovec_t datagram = ptls_iovec_init(pkt_buf, pkt_len);
-    bool stream_work = transport_conn_has_stream_work(conn);
-    if (stream_work && !conn->dgram_drr_initialized) {
-      conn->dgram_drr_initialized = true;
-      conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
-    }
-    bool stage_symbol = stream_work && (conn->dgram_stage_count != 0 ||
-                                        conn->dgram_drr_deficit <= 0);
-    transport_deadline_meta_t sym_dl = {
-        .origin_time_ns = header.origin_time_ns,
+        .prev_block_k = meta ? meta->prev_block_k : 0U,
+        .framed_row_len =
+            (symbol_framed && s < data_symbols) ? meta->row_lens[s] : 0U,
+        .symbol_framed = symbol_framed,
+        .send_time_ns = transport_now_ns(t),
+        .origin_time_ns = plan->origin_time_ns,
         .expires_at_ns = plan->expires_at_ns,
         .has_finite_record = plan->has_finite_record,
-        .explicit_unlimited = plan->explicit_unlimited};
-    bool accepted = stage_symbol
-                        ? transport_stage_datagram_on_quic_path_meta(
-                              conn, mapped, paths[scheduled].payload_limit,
-                              datagram, sym_dl)
-                        : transport_queue_datagram_on_quic_path_meta(
-                              conn, mapped, paths[scheduled].payload_limit,
-                              datagram, sym_dl);
-    if (!accepted) {
+        .explicit_unlimited = plan->explicit_unlimited,
+        .symbol_bytes = symbol};
+    size_t pkt_len = 0, payload_size = 0;
+    transport_deadline_meta_t sym_dl;
+    if (!transport_fec_build_symbol_packet(&spec, pkt_buf, pkt_cap, &pkt_len,
+                                           &payload_size, &sym_dl))
+      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
+    bool stage_symbol = false, stream_work = false;
+    if (!submit_unicast_fec_datagram(conn, mapped,
+                                     paths[scheduled].payload_limit,
+                                     ptls_iovec_init(pkt_buf, pkt_len), sym_dl,
+                                     &stage_symbol, &stream_work)) {
       t->stats.ep.publish_blocked_quic_datagram_queue++;
       quicly_path_stats_t qstats;
       if (quicly_get_path_stats(conn->quic, mapped, &qstats) == 0 &&
@@ -1161,21 +1136,7 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
         transport_conn_slot_for_native(conn, paths[scheduled].physical, mapped);
     if (plan->multipath_budget && !slot->state_overridden)
       transport_path_budget_charge(&slot->budget);
-    if (stage_symbol) {
-      conn->dgram_drr_blocked = true;
-      t->send_backlog = true;
-    } else {
-      if (!conn->dgram_drr_initialized) {
-        conn->dgram_drr_initialized = true;
-        conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
-      }
-      int64_t next_def =
-          conn->dgram_drr_deficit -
-          (int64_t)(pkt_len + QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES);
-      if (!stream_work && next_def < -QLINQ_MIXED_DRR_QUANTUM_BYTES)
-        next_def = -QLINQ_MIXED_DRR_QUANTUM_BYTES;
-      conn->dgram_drr_deficit = next_def;
-    }
+    commit_unicast_fec_drr(t, conn, pkt_len, stage_symbol, stream_work);
     queued++;
   }
   return QLINQ_SEND_SENT;
@@ -1470,25 +1431,11 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
   bool symbol_framed = meta && meta->symbol_framed;
   size_t sent = 0;
   for (size_t s = 0; s < total_symbols; s++) {
-    uint8_t flags = 0;
-    uint16_t wire_payload = 0;
-    uint16_t prev_k = meta ? meta->prev_block_k : 0;
-    if (symbol_framed) {
-      flags |= QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED;
-      if (s < data_symbols) {
-        if (s + 1U == data_symbols)
-          flags |= QLINQ_WIRE_FEC_FLAG_EOB;
-        wire_payload = meta->row_lens[s];
-      } else {
-        flags |= QLINQ_WIRE_FEC_FLAG_PARITY;
-        wire_payload = (uint16_t)symbol_size;
-      }
-    }
-    uint64_t fc_send_ns = transport_now_ns(t);
-    qlinq_wire_fec_header_t header = {
+    const uint8_t *symbol =
+        s < data_symbols ? cached->data[s] : cached->parity[s - data_symbols];
+    transport_fec_symbol_spec_t spec = {
         .alias = 0,
         .is_keyframe = obj->is_keyframe,
-        .flags = flags,
         .priority = obj->priority,
         .path_id = 0,
         .group_id = obj->group_id,
@@ -1498,26 +1445,21 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
         .data_symbols = (uint16_t)data_symbols,
         .symbol_size = (uint16_t)symbol_size,
         .original_size = (uint32_t)obj->size,
-        .send_time_ns = fc_send_ns,
-        .origin_time_ns = fc_origin_ns != 0 && fc_origin_ns <= fc_send_ns
-                              ? fc_origin_ns
-                              : fc_send_ns,
-        .wire_payload_size = wire_payload,
-        .prev_block_k = prev_k,
-        .remaining_budget_us = compute_wire_budget_us(
-            fc_expires_ns, fc_explicit_unlim, fc_send_ns)};
-    size_t payload_size = qlinq_wire_fec_payload_size(&header);
-    if (payload_size == 0 || qlinq_wire_encode_fec_header(
-                                 packet, packet_size, &header) != QLINQ_WIRE_OK)
+        .prev_block_k = meta ? meta->prev_block_k : 0U,
+        .framed_row_len =
+            (symbol_framed && s < data_symbols) ? meta->row_lens[s] : 0U,
+        .symbol_framed = symbol_framed,
+        .send_time_ns = transport_now_ns(t),
+        .origin_time_ns = fc_origin_ns,
+        .expires_at_ns = fc_expires_ns,
+        .has_finite_record = fc_has_finite,
+        .explicit_unlimited = fc_explicit_unlim,
+        .symbol_bytes = symbol};
+    size_t encoded_size = 0, payload_size = 0;
+    transport_deadline_meta_t fc_dl;
+    if (!transport_fec_build_symbol_packet(
+            &spec, packet, packet_size, &encoded_size, &payload_size, &fc_dl))
       break;
-    const uint8_t *symbol =
-        s < data_symbols ? cached->data[s] : cached->parity[s - data_symbols];
-    memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, symbol, payload_size);
-    size_t encoded_size = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
-    transport_deadline_meta_t fc_dl = {.origin_time_ns = header.origin_time_ns,
-                                       .expires_at_ns = fc_expires_ns,
-                                       .has_finite_record = fc_has_finite,
-                                       .explicit_unlimited = fc_explicit_unlim};
     if (!fc->enqueue_payload(t, flow, ptls_iovec_init(packet, encoded_size),
                              fc_dl, fc_min_transit_us))
       break;
@@ -1918,7 +1860,7 @@ static void reap_expired_sent_cache(transport_t *t, uint64_t now_ns) {
     sent_object_cache_t *entry = &cache->entries[i];
     if (!entry->data)
       continue;
-    uint64_t exp_ns = effective_cached_expires_ns(entry);
+    uint64_t exp_ns = transport_sent_cache_expires_ns(entry);
     if (exp_ns != 0 && now_ns >= exp_ns) {
       moq_track_id_t trk = entry->track_id;
       uint64_t gid = entry->group_id;
@@ -2341,7 +2283,7 @@ static uint64_t resolve_catchup_chunk_expiry_ns(
                                   &track->track_id, group_id, oid);
     if (ce) {
       any_cached = true;
-      uint64_t cexp = effective_cached_expires_ns(ce);
+      uint64_t cexp = transport_sent_cache_expires_ns(ce);
       if (cexp == 0)
         return 0U;
       if (cexp > max_exp)
@@ -2508,8 +2450,8 @@ static bool drain_pending_frontiers(transport_t *t,
                                        : QLINQ_WIRE_BUDGET_NONE)
               : (f_now_ns >= f->expires_at_ns
                      ? QLINQ_WIRE_BUDGET_EXPIRED
-                     : compute_wire_budget_us(f->expires_at_ns, false,
-                                              f_now_ns));
+                     : transport_fec_wire_budget_us(f->expires_at_ns, false,
+                                                    f_now_ns));
       if (!transport_stream_write_block_frontier_frame(
               conn->stream, sub->alias, f->group_id, f->object_id, f->final_k,
               f->group_end, f_now_ns, f_rem_us)) {
@@ -3700,59 +3642,45 @@ static void emit_open_systematic_symbols(transport_t *t) {
       size_t mapped = paths[scheduled].quic;
       uint16_t wire_len = group->row_lens[s];
       uint64_t open_send_ns = transport_now_ns(t);
-      qlinq_wire_fec_header_t hdr = {
+      if (wire_len < QLINQ_WIRE_SYMBOL_FRAME_SIZE || wire_len > sym_size ||
+          QLINQ_WIRE_FEC_HEADER_SIZE + wire_len > sizeof(pkt_buf)) {
+        ok_all = false;
+        break;
+      }
+      stamp_pending_group_row(group, (uint16_t)s, open_send_ns, false);
+      transport_fec_symbol_spec_t spec = {
           .alias = alias,
           .is_keyframe = group->is_keyframe,
-          .flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |
-                   QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK,
           .priority = group->priority,
           .path_id = (uint8_t)mapped,
           .group_id = group->group_id,
           .object_id = object_id,
           .symbol_index = (uint16_t)s,
-          .total_symbols = 0,
-          .data_symbols = 0,
           .symbol_size = (uint16_t)sym_size,
-          .original_size = 0,
-          .send_time_ns = open_send_ns,
-          .origin_time_ns = group->origin_time_ns != 0 &&
-                                    group->origin_time_ns <= open_send_ns
-                                ? group->origin_time_ns
-                                : open_send_ns,
-          .wire_payload_size = wire_len,
           .prev_block_k = prev_k,
-          .remaining_budget_us = compute_wire_budget_us(
-              group_exp_ns,
-              group_exp_ns == 0 && group->has_explicit_unlimited_record,
-              open_send_ns)};
-      size_t pkt_len = QLINQ_WIRE_FEC_HEADER_SIZE + wire_len;
-      if (pkt_len > sizeof(pkt_buf) ||
-          qlinq_wire_encode_fec_header(pkt_buf, pkt_len, &hdr) !=
-              QLINQ_WIRE_OK) {
-        ok_all = false;
-        break;
-      }
-      stamp_pending_group_row(group, (uint16_t)s, open_send_ns, false);
-      memcpy(pkt_buf + QLINQ_WIRE_FEC_HEADER_SIZE,
-             group->data + s * group->row_stride, wire_len);
-      ptls_iovec_t dgram = ptls_iovec_init(pkt_buf, pkt_len);
-      stream_work = transport_conn_has_stream_work(conn);
-      bool stage_sym = stream_work && (conn->dgram_stage_count != 0 ||
-                                       conn->dgram_drr_deficit <= 0);
-      transport_deadline_meta_t open_dl = {
-          .origin_time_ns = hdr.origin_time_ns,
+          .framed_row_len = wire_len,
+          .symbol_framed = true,
+          .open_block = true,
+          .send_time_ns = open_send_ns,
+          .origin_time_ns = group->origin_time_ns,
           .expires_at_ns = group_exp_ns,
           .has_finite_record = group_exp_ns != 0 || group->max_expires_ns != 0,
           .explicit_unlimited =
-              group_exp_ns == 0 && group->has_explicit_unlimited_record};
-      bool accepted = stage_sym
-                          ? transport_stage_datagram_on_quic_path_meta(
-                                conn, mapped, paths[scheduled].payload_limit,
-                                dgram, open_dl)
-                          : transport_queue_datagram_on_quic_path_meta(
-                                conn, mapped, paths[scheduled].payload_limit,
-                                dgram, open_dl);
-      if (!accepted) {
+              group_exp_ns == 0 && group->has_explicit_unlimited_record,
+          .symbol_bytes = group->data + s * group->row_stride};
+      size_t pkt_len = 0, payload_len = 0;
+      transport_deadline_meta_t open_dl;
+      if (!transport_fec_build_symbol_packet(&spec, pkt_buf, sizeof(pkt_buf),
+                                             &pkt_len, &payload_len,
+                                             &open_dl)) {
+        ok_all = false;
+        break;
+      }
+      bool stage_sym = false;
+      if (!submit_unicast_fec_datagram(conn, mapped,
+                                       paths[scheduled].payload_limit,
+                                       ptls_iovec_init(pkt_buf, pkt_len),
+                                       open_dl, &stage_sym, &stream_work)) {
         ok_all = false;
         break;
       }
@@ -3761,27 +3689,13 @@ static void emit_open_systematic_symbols(transport_t *t) {
       group->symbol_size = sym_size;
       group->open_emitted = true;
       t->stats.ep.proactive_source_symbols_sent++;
-      t->stats.ep.proactive_source_bytes_sent += wire_len;
+      t->stats.ep.proactive_source_bytes_sent += payload_len;
       t->stats.ep.datagram_framing_bytes_sent += QLINQ_WIRE_FEC_HEADER_SIZE;
       transport_conn_path_t *slot = transport_conn_slot_for_native(
           conn, paths[scheduled].physical, mapped);
       if (multipath_budget && !slot->state_overridden)
         transport_path_budget_charge(&slot->budget);
-      if (stage_sym) {
-        conn->dgram_drr_blocked = true;
-        t->send_backlog = true;
-      } else {
-        if (!conn->dgram_drr_initialized) {
-          conn->dgram_drr_initialized = true;
-          conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
-        }
-        int64_t next_def =
-            conn->dgram_drr_deficit -
-            (int64_t)(pkt_len + QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES);
-        if (!stream_work && next_def < -QLINQ_MIXED_DRR_QUANTUM_BYTES)
-          next_def = -QLINQ_MIXED_DRR_QUANTUM_BYTES;
-        conn->dgram_drr_deficit = next_def;
-      }
+      commit_unicast_fec_drr(t, conn, pkt_len, stage_sym, stream_work);
     }
     if (ok_all)
       conn->round_robin_path = rr;
