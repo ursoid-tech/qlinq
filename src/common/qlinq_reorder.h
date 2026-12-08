@@ -13,7 +13,9 @@ typedef struct qlinq_reorder_record {
   uint16_t symbol_index;
   uint16_t symbol_span;
   bool keyframe;
+  bool has_playout_deadline;
   uint8_t priority;
+  uint64_t playout_expires_ns;
   uint8_t data[];
 } qlinq_reorder_record_t;
 
@@ -75,6 +77,7 @@ typedef struct qlinq_reorder {
   qlinq_reorder_emit_fn emit;
   void *emit_ctx;
   uint64_t *objects_lost;
+  const transport_t *last_transport;
 } qlinq_reorder_t;
 
 bool qlinq_reorder_init(qlinq_reorder_t *r, size_t capacity, size_t max_bytes,

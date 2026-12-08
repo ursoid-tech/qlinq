@@ -66,6 +66,8 @@ typedef struct {
   uint16_t final_k;
   bool group_end;
   bool open_block;
+  bool explicit_unlimited;
+  uint64_t expires_at_ns;
 } transport_pending_frontier_t;
 
 typedef struct {
@@ -77,6 +79,8 @@ typedef struct {
   bool has_closed_block;
   uint64_t last_closed_object_id;
   uint16_t last_closed_k;
+  bool last_closed_explicit_unlimited;
+  uint64_t last_closed_expires_ns;
   bool group_closed;
   bool subblocked_group;
   uint64_t last_used_seq;
@@ -96,6 +100,8 @@ typedef struct {
   uint64_t last_closed_group_id;
   uint64_t last_closed_object_id;
   uint16_t last_closed_k;
+  bool last_closed_explicit_unlimited;
+  uint64_t last_closed_expires_ns;
   transport_pending_frontier_t pending_frontiers[QLINQ_PENDING_FRONTIER_SLOTS];
   uint8_t pending_frontier_head;
   uint8_t pending_frontier_count;
@@ -116,6 +122,8 @@ typedef struct {
     uint8_t subblock_count;
     uint8_t next_subblock;
     bool had_partial;
+    bool explicit_unlimited;
+    uint64_t origin_time_ns;
     uint64_t expires_at_ns;
   } subblock_resume;
 } transport_fec_track_state_t;
@@ -128,21 +136,27 @@ typedef struct {
   size_t raw_offsets[QLINQ_MAX_PENDING_GROUP_RECORDS];
   size_t raw_lengths[QLINQ_MAX_PENDING_GROUP_RECORDS];
   uint64_t raw_expires_ns[QLINQ_MAX_PENDING_GROUP_RECORDS];
+  bool raw_explicit_unlimited[QLINQ_MAX_PENDING_GROUP_RECORDS];
   uint16_t row_lens[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   uint8_t row_subrecords[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   uint64_t row_expires_ns[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   bool row_has_unlimited[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
+  bool row_explicit_unlimited[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   bool row_stamped[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   uint64_t row_subrecord_expires_ns[QLINQ_MAX_PENDING_GROUP_SYMBOLS]
                                    [QLINQ_MAX_COALESCED_SUBRECORDS];
+  bool row_subrecord_explicit_unlimited[QLINQ_MAX_PENDING_GROUP_SYMBOLS]
+                                       [QLINQ_MAX_COALESCED_SUBRECORDS];
   uint16_t symbol_count;
   uint16_t sealed_symbols;
   size_t row_stride;
   uint64_t group_id;
   uint64_t started_at_ms;
   uint64_t started_at_ns;
+  uint64_t origin_time_ns;
   uint64_t max_expires_ns;
   bool has_unlimited_record;
+  bool has_explicit_unlimited_record;
   bool deadline_resolved;
   /* only timer-driven retries back off; explicit publication remains eager */
   int64_t flush_retry_at_ms;
@@ -393,6 +407,20 @@ typedef struct {
   uint64_t expires_at_ns;
 } transport_staged_dgram_t;
 
+typedef struct {
+  uint8_t *data;
+  uint16_t len;
+  uint64_t expires_at_ns;
+  bool is_fec;
+  bool untracked;
+} transport_native_dgram_entry_t;
+
+typedef struct {
+  transport_native_dgram_entry_t entries[QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+  size_t head;
+  size_t count;
+} transport_native_dgram_ring_t;
+
 struct transport_conn_t {
   transport_t *transport;
   quicly_conn_t *quic;
@@ -452,6 +480,7 @@ struct transport_conn_t {
   size_t dgram_stage_capacity;
   uint8_t dgram_stage_edf_streak;
   uint16_t dgram_stage_path_counts[TRANSPORT_MAX_QUIC_PATHS];
+  transport_native_dgram_ring_t *native_dgram_mirror;
   transport_repair_limiter_t nack_request_limiter;
 };
 
@@ -672,6 +701,11 @@ bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
                                            size_t path_index,
                                            size_t payload_limit,
                                            ptls_iovec_t datagram);
+bool transport_queue_datagram_on_quic_path_ex(transport_conn_t *conn,
+                                              size_t path_index,
+                                              size_t payload_limit,
+                                              ptls_iovec_t datagram,
+                                              uint64_t expires_at_ns);
 bool transport_stage_datagram_on_quic_path(transport_conn_t *conn,
                                            size_t path_index,
                                            size_t payload_limit,

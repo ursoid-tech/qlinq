@@ -115,6 +115,9 @@ typedef struct {
   uint64_t group_id;
   uint64_t object_id;
   uint16_t final_k;
+  bool has_deadline_info;
+  bool deadline_unlimited;
+  uint64_t expires_at_ns;
 } transport_known_frontier_t;
 
 typedef struct {

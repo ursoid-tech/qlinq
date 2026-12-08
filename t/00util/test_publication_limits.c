@@ -1220,20 +1220,20 @@ int main(void) {
   test_group_timer_backpressure();
   test_partial_group_retry();
   transport_fixture_t fixture;
-  qlinq_limits_t limits = {.max_fec_record_bytes = 32};
+  qlinq_limits_t limits = {.max_fec_record_bytes = 48};
   fixture_create(&fixture, 19931, NULL, &limits);
   moq_track_id_t track = {.type = MOQ_TRACK_DATA,
                           .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
                           .name = "small"};
   fixture_subscribe(&fixture, &fixture.client, track);
-  uint8_t payload[33];
+  uint8_t payload[49];
   memset(payload, 17, sizeof(payload));
-  moq_object_t object = {.track_id = track, .data = payload, .size = 31};
+  moq_object_t object = {.track_id = track, .data = payload, .size = 40};
   assert(transport_publish_ex(fixture.server.transport, &object) ==
          QLINQ_SEND_INVALID);
   assert(fixture.server.transport->pending_group.size == 0);
   object.size = 6;
-  /* Three framed records cannot share one 32-byte object: flush the first
+  /* Three framed records cannot share one 48-byte object: flush the first
    * two before admitting the third, preserving every record exactly once. */
   for (size_t i = 0; i < 3; i++)
     assert(transport_publish(fixture.server.transport, &object));
@@ -1251,7 +1251,7 @@ int main(void) {
   track.flags = 0;
   fixture_subscribe(&fixture, &fixture.client, track);
   object.track_id = track;
-  object.size = 33;
+  object.size = 49;
   assert(transport_publish_ex(fixture.server.transport, &object) ==
          QLINQ_SEND_INVALID);
   const uint8_t flags[] = {0, MOQ_TRACK_FLAG_FEC_ENABLED,

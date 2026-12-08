@@ -83,6 +83,8 @@ typedef struct {
   uint16_t block_symbol_span;
   uint16_t block_data_symbols;
   bool block_symbol_framed;
+  bool has_playout_deadline;
+  uint64_t playout_expires_ns;
   bool loss_terminal; /* valid for TRANSPORT_EVENT_OBJECT_LOST */
   struct {
     const uint8_t *token;

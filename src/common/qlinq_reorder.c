@@ -406,6 +406,20 @@ static void promote_staged_group(qlinq_reorder_t *r) {
   r->staged.startup = false;
 }
 
+static bool emit_or_expire_record(qlinq_reorder_t *r, uint64_t group_id,
+                                  uint64_t object_id, const uint8_t *data,
+                                  size_t size, bool keyframe, uint8_t priority,
+                                  bool has_playout_deadline,
+                                  uint64_t playout_expires_ns) {
+  if (has_playout_deadline && r->last_transport &&
+      transport_now_ns(r->last_transport) >= playout_expires_ns) {
+    ((transport_t *)r->last_transport)->stats.ep.records_expired_at_playout++;
+    return true;
+  }
+  return r->emit(r->emit_ctx, group_id, object_id, data, size, keyframe,
+                 priority);
+}
+
 static bool drain_head_only(qlinq_reorder_t *r, transport_conn_t *conn,
                             const moq_track_id_t *track) {
   if (r->awaiting_baseline || r->startup)
@@ -420,8 +434,9 @@ static bool drain_head_only(qlinq_reorder_t *r, transport_conn_t *conn,
       uint64_t object_id = entry->object_id;
       while (entry->records) {
         qlinq_reorder_record_t *rec = pop_slot_record(r, entry);
-        bool ok = r->emit(r->emit_ctx, r->group_id, object_id, rec->data,
-                          rec->size, rec->keyframe, rec->priority);
+        bool ok = emit_or_expire_record(
+            r, r->group_id, object_id, rec->data, rec->size, rec->keyframe,
+            rec->priority, rec->has_playout_deadline, rec->playout_expires_ns);
         free(rec);
         if (!ok)
           return false;
@@ -445,8 +460,9 @@ static bool drain_head_only(qlinq_reorder_t *r, transport_conn_t *conn,
         release_slot(r, entry);
         r->next_object_id++;
       }
-      bool ok = r->emit(r->emit_ctx, r->group_id, object_id, rec->data,
-                        rec->size, rec->keyframe, rec->priority);
+      bool ok = emit_or_expire_record(
+          r, r->group_id, object_id, rec->data, rec->size, rec->keyframe,
+          rec->priority, rec->has_playout_deadline, rec->playout_expires_ns);
       free(rec);
       if (!ok)
         return false;
@@ -744,7 +760,9 @@ static qlinq_reorder_result_t buffer_into_staged(qlinq_reorder_t *r,
   rec->symbol_index = sym_idx;
   rec->symbol_span = sym_span;
   rec->keyframe = ev->object.is_keyframe;
+  rec->has_playout_deadline = ev->has_playout_deadline;
   rec->priority = ev->object.priority;
+  rec->playout_expires_ns = ev->playout_expires_ns;
   if (ev->object.size != 0)
     memcpy(rec->data, ev->object.data, ev->object.size);
 
@@ -955,6 +973,8 @@ bool qlinq_reorder_sync_baseline(qlinq_reorder_t *r, transport_conn_t *conn,
   if (!r || !r->slots || !conn || !track)
     return true;
   const transport_t *t = conn->transport;
+  if (t)
+    r->last_transport = t;
   if (!r->checkpoint_recovery)
     return r->initialized ? drain_reorder(r, t, conn, track) : true;
 
@@ -1069,6 +1089,8 @@ bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, const transport_t *t,
                                      int64_t now_ms, bool force_step) {
   if (!r || !r->slots || !r->initialized)
     return true;
+  if (t)
+    r->last_transport = t;
   if (!drain_reorder(r, t, conn, track))
     return false;
   if (!advance_fixedrate_bounded(r, t, conn, track, now_ms, force_step,
@@ -1211,6 +1233,8 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
                                              transport_conn_t *conn,
                                              const moq_track_id_t *track,
                                              const transport_event_t *ev) {
+  if (t)
+    r->last_transport = t;
   if (!qlinq_reorder_sync_baseline(r, conn, track))
     return QLINQ_REORDER_EMIT_FAILED;
 
@@ -1377,9 +1401,10 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
         release_slot(r, hentry);
         r->next_object_id++;
       }
-      if (!r->emit(r->emit_ctx, ev->object.group_id, ev->object.object_id,
-                   ev->object.data, ev->object.size, ev->object.is_keyframe,
-                   ev->object.priority))
+      if (!emit_or_expire_record(
+              r, ev->object.group_id, ev->object.object_id, ev->object.data,
+              ev->object.size, ev->object.is_keyframe, ev->object.priority,
+              ev->has_playout_deadline, ev->playout_expires_ns))
         return QLINQ_REORDER_EMIT_FAILED;
       r->head_emitted = true;
       return drain_reorder(r, t, conn, track) ? QLINQ_REORDER_OK
@@ -1458,9 +1483,10 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
         release_slot(r, entry);
         r->next_object_id++;
       }
-      if (!r->emit(r->emit_ctx, ev->object.group_id, ev->object.object_id,
-                   ev->object.data, ev->object.size, ev->object.is_keyframe,
-                   ev->object.priority))
+      if (!emit_or_expire_record(
+              r, ev->object.group_id, ev->object.object_id, ev->object.data,
+              ev->object.size, ev->object.is_keyframe, ev->object.priority,
+              ev->has_playout_deadline, ev->playout_expires_ns))
         return QLINQ_REORDER_EMIT_FAILED;
       r->head_emitted = true;
       return drain_reorder(r, t, conn, track) ? QLINQ_REORDER_OK
@@ -1483,7 +1509,9 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
   rec->symbol_index = sym_idx;
   rec->symbol_span = sym_span;
   rec->keyframe = ev->object.is_keyframe;
+  rec->has_playout_deadline = ev->has_playout_deadline;
   rec->priority = ev->object.priority;
+  rec->playout_expires_ns = ev->playout_expires_ns;
   if (ev->object.size != 0)
     memcpy(rec->data, ev->object.data, ev->object.size);
 
@@ -1519,6 +1547,8 @@ bool qlinq_reorder_object_lost(qlinq_reorder_t *r, const transport_t *t,
                                transport_conn_t *conn,
                                const moq_track_id_t *track,
                                const transport_event_t *ev) {
+  if (t)
+    r->last_transport = t;
   if (!qlinq_reorder_sync_baseline(r, conn, track))
     return false;
 

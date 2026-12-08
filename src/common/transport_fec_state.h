@@ -42,6 +42,8 @@ typedef struct {
   int64_t expires_at_ms;
   int64_t synced_expires_at_ms;
   uint64_t expires_at_ns;
+  uint64_t origin_time_ns;
+  bool explicit_unlimited;
   bool policy_initialized;
   /* Fixed codecs retain the geometry actually sent to each recipient. */
   transport_sent_recipient_t *recipients;

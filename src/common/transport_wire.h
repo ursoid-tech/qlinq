@@ -8,7 +8,7 @@
 #define QLINQ_WIRE_VERSION 2U
 #define QLINQ_WIRE_FRAME_HEADER_SIZE 8U
 #define QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE 20U
-#define QLINQ_WIRE_FEC_HEADER_SIZE 52U
+#define QLINQ_WIRE_FEC_HEADER_SIZE 58U
 #define QLINQ_WIRE_TELEMETRY_SIZE 24U
 #define QLINQ_WIRE_HELLO_SIZE 20U
 #define QLINQ_WIRE_FLEXICAST_BIND_SIZE 16U
@@ -16,12 +16,14 @@
 #define QLINQ_WIRE_TRACK_CHECKPOINT_SIZE 28U
 #define QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE 17U
 #define QLINQ_WIRE_OBJECT_RETIRE_SIZE 17U
-#define QLINQ_WIRE_BLOCK_FRONTIER_SIZE 19U
-#define QLINQ_WIRE_SYMBOL_FRAME_SIZE 7U
-#define QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE 17U
-#define QLINQ_WIRE_SUBRECORD_HEADER_SIZE 6U
-#define QLINQ_WIRE_BUDGET_NONE UINT32_C(0)
-#define QLINQ_WIRE_BUDGET_EXPIRED UINT32_MAX
+#define QLINQ_WIRE_BLOCK_FRONTIER_SIZE 33U
+#define QLINQ_WIRE_SYMBOL_FRAME_SIZE 9U
+#define QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE 19U
+#define QLINQ_WIRE_SUBRECORD_HEADER_SIZE 8U
+#define QLINQ_WIRE_BUDGET_NONE UINT64_C(0)
+#define QLINQ_WIRE_BUDGET_MAX_FINITE UINT64_C(0xFFFFFFFFFFFD)
+#define QLINQ_WIRE_BUDGET_EXPLICIT_NONE UINT64_C(0xFFFFFFFFFFFE)
+#define QLINQ_WIRE_BUDGET_EXPIRED UINT64_C(0xFFFFFFFFFFFF)
 #define QLINQ_WIRE_MAX_TRACK_NAME 63U
 #define QLINQ_WIRE_MAX_NACK_SYMBOLS 1024U
 #define QLINQ_WIRE_NACK_WHOLE_OBJECT 0x01U
@@ -150,16 +152,18 @@ typedef struct {
   uint16_t symbol_size;
   uint32_t original_size;
   uint64_t send_time_ns;
+  uint64_t origin_time_ns;
   uint16_t wire_payload_size;
   uint16_t prev_block_k;
-  uint32_t remaining_budget_us;
+  uint64_t remaining_budget_us;
 } qlinq_wire_fec_header_t;
 
 typedef struct {
   uint8_t kind;
   bool subblock;
   uint16_t content_len;
-  uint32_t budget_delta_us;
+  /* budget from block origin_time_ns in us (0 = none, UINT64_MAX = expired) */
+  uint64_t budget_delta_us;
   uint64_t frame_id;
   uint8_t subblock_index;
   uint8_t subblock_count;
@@ -248,6 +252,8 @@ typedef struct {
   uint64_t object_id;
   uint16_t final_k;
   bool group_end;
+  uint64_t send_time_ns;
+  uint64_t remaining_budget_us;
 } qlinq_wire_block_frontier_t;
 
 qlinq_wire_result_t
@@ -263,10 +269,10 @@ qlinq_wire_decode_block_frontier(const uint8_t *src, size_t len,
 bool qlinq_wire_next_record(qlinq_wire_cursor_t *cursor, const uint8_t **data,
                             size_t *size);
 void qlinq_wire_write_subrecord_header(uint8_t *dst, uint16_t record_len,
-                                       uint32_t budget_delta_us);
+                                       uint64_t budget_delta_us);
 bool qlinq_wire_next_subrecord(qlinq_wire_cursor_t *cursor,
                                const uint8_t **data, size_t *size,
-                               uint32_t *budget_delta_us);
+                               uint64_t *budget_delta_us);
 
 bool qlinq_wire_frame_type_is_known(uint8_t type);
 
@@ -314,7 +320,7 @@ qlinq_wire_decode_fec_header(const uint8_t *src, size_t len,
                              qlinq_wire_fec_header_t *header);
 qlinq_wire_result_t qlinq_wire_restamp_fec_header(uint8_t *packet, size_t len,
                                                   uint64_t send_time_ns,
-                                                  uint32_t remaining_budget_us);
+                                                  uint64_t remaining_budget_us);
 
 qlinq_wire_result_t qlinq_wire_decode_datagram_type(const uint8_t *src,
                                                     size_t len, uint8_t *type);

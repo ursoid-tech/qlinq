@@ -364,18 +364,20 @@ static uint64_t protocol_cached_expires_ns(const sent_object_cache_t *cached) {
              : 0U;
 }
 
-static uint32_t protocol_wire_budget_us(uint64_t expires_at_ns,
+static uint64_t protocol_wire_budget_us(uint64_t expires_at_ns,
+                                        bool explicit_unlimited,
                                         uint64_t now_ns) {
   if (expires_at_ns == 0)
-    return QLINQ_WIRE_BUDGET_NONE;
+    return explicit_unlimited ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
+                              : QLINQ_WIRE_BUDGET_NONE;
   if (now_ns >= expires_at_ns)
     return 1U;
   uint64_t rem_us = (expires_at_ns - now_ns) / UINT64_C(1000);
   if (rem_us == 0)
     return 1U;
-  if (rem_us >= QLINQ_WIRE_BUDGET_EXPIRED)
-    return QLINQ_WIRE_BUDGET_EXPIRED - 1U;
-  return (uint32_t)rem_us;
+  if (rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE)
+    return QLINQ_WIRE_BUDGET_MAX_FINITE;
+  return rem_us;
 }
 
 static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
@@ -426,9 +428,14 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
         .symbol_size = repair->symbol_size,
         .original_size = (uint32_t)cached->size,
         .send_time_ns = send_now_ns,
+        .origin_time_ns =
+            cached->origin_time_ns != 0 && cached->origin_time_ns <= send_now_ns
+                ? cached->origin_time_ns
+                : send_now_ns,
         .wire_payload_size = wire_payload,
         .prev_block_k = prev_k,
-        .remaining_budget_us = protocol_wire_budget_us(exp_ns, send_now_ns)};
+        .remaining_budget_us = protocol_wire_budget_us(
+            exp_ns, exp_ns == 0 && cached->explicit_unlimited, send_now_ns)};
     size_t payload_size = qlinq_wire_fec_payload_size(&header);
     size_t wire_len = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
     if (payload_size == 0 || wire_len > sizeof(packet) ||
@@ -436,9 +443,9 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
             QLINQ_WIRE_OK)
       break;
     memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, sym_bytes, payload_size);
-    if (!transport_queue_datagram_on_quic_path(
+    if (!transport_queue_datagram_on_quic_path_ex(
             conn, path, plan->native[slot].payload_limit,
-            ptls_iovec_init(packet, wire_len)))
+            ptls_iovec_init(packet, wire_len), exp_ns))
       break;
     conn->transport->stats.ep.reactive_repair_bytes_sent += payload_size;
     conn->transport->stats.ep.datagram_framing_bytes_sent +=
@@ -1377,6 +1384,13 @@ static void deliver_subblock_slice(
     t->stats.ep.malformed_datagrams++;
     tconn->malformed_datagrams++;
     return;
+  } else if (has_playout_deadline &&
+             (!tconn->receive->subblock_frames[slot].has_playout_deadline ||
+              playout_expires_ns <
+                  tconn->receive->subblock_frames[slot].playout_expires_ns)) {
+    tconn->receive->subblock_frames[slot].has_playout_deadline = true;
+    tconn->receive->subblock_frames[slot].playout_expires_ns =
+        playout_expires_ns;
   }
   if (tconn->receive->subblock_frames[slot].slices[sub_idx] != NULL) {
     free(slice_buf);
@@ -1438,6 +1452,8 @@ static void deliver_subblock_slice(
   transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT,
                           .conn = tconn,
                           .track_id = *resolved_track,
+                          .has_playout_deadline = sb_has_dl,
+                          .playout_expires_ns = sb_exp_ns,
                           .object = {.track_id = *resolved_track,
                                      .group_id = group_id,
                                      .object_id = frame_id,
@@ -1448,60 +1464,47 @@ static void deliver_subblock_slice(
   transport_emit_event(t, &ev);
 }
 
-static void resolve_symbol_playout_ns(const frame_assembler_t *asm_slot,
-                                      uint32_t sym_delta_us,
-                                      bool *out_has_deadline,
-                                      uint64_t *out_expires_ns) {
-  if (!asm_slot->has_playout_deadline) {
-    if (sym_delta_us == QLINQ_WIRE_BUDGET_NONE) {
-      *out_has_deadline = false;
-      *out_expires_ns = 0;
-      return;
-    }
-    *out_has_deadline = true;
-    if (sym_delta_us == QLINQ_WIRE_BUDGET_EXPIRED ||
-        (uint64_t)sym_delta_us <= asm_slot->owd_deduct_us) {
-      *out_expires_ns = 1U;
-      return;
-    }
-    uint64_t rem_ns =
-        ((uint64_t)sym_delta_us - asm_slot->owd_deduct_us) * UINT64_C(1000);
-    *out_expires_ns = asm_slot->first_symbol_time_ns > UINT64_MAX - rem_ns
-                          ? UINT64_MAX
-                          : asm_slot->first_symbol_time_ns + rem_ns;
+static void resolve_origin_budget_playout_ns(const frame_assembler_t *asm_slot,
+                                             uint64_t origin_budget_us,
+                                             bool fallback_has_deadline,
+                                             uint64_t fallback_expires_ns,
+                                             bool *out_has_deadline,
+                                             uint64_t *out_expires_ns) {
+  if (origin_budget_us == QLINQ_WIRE_BUDGET_EXPLICIT_NONE) {
+    *out_has_deadline = false;
+    *out_expires_ns = 0U;
+    return;
+  }
+  if (origin_budget_us == QLINQ_WIRE_BUDGET_NONE) {
+    *out_has_deadline = fallback_has_deadline;
+    *out_expires_ns = fallback_has_deadline ? fallback_expires_ns : 0U;
     return;
   }
   *out_has_deadline = true;
-  uint64_t delta_ns = (uint64_t)sym_delta_us * UINT64_C(1000);
-  if (sym_delta_us == QLINQ_WIRE_BUDGET_EXPIRED ||
-      asm_slot->playout_expires_ns <= delta_ns) {
+  if (origin_budget_us == QLINQ_WIRE_BUDGET_EXPIRED) {
     *out_expires_ns = 1U;
     return;
   }
-  *out_expires_ns = asm_slot->playout_expires_ns - delta_ns;
+  uint64_t budget_ns = origin_budget_us > UINT64_MAX / UINT64_C(1000)
+                           ? UINT64_MAX
+                           : origin_budget_us * UINT64_C(1000);
+  if (budget_ns <= asm_slot->origin_elapsed_ns) {
+    *out_expires_ns = 1U;
+    return;
+  }
+  uint64_t rem_ns = budget_ns - asm_slot->origin_elapsed_ns;
+  *out_expires_ns = asm_slot->first_symbol_time_ns > UINT64_MAX - rem_ns
+                        ? UINT64_MAX
+                        : asm_slot->first_symbol_time_ns + rem_ns;
 }
 
-static bool subrecord_playable_at_rx(const frame_assembler_t *asm_slot,
-                                     bool sym_has_deadline,
-                                     uint64_t sym_expires_ns,
-                                     uint32_t sub_delta_us, uint64_t now_ns) {
-  if (!sym_has_deadline) {
-    if (sub_delta_us == QLINQ_WIRE_BUDGET_NONE)
-      return true;
-    if (sub_delta_us == QLINQ_WIRE_BUDGET_EXPIRED ||
-        (uint64_t)sub_delta_us <= asm_slot->owd_deduct_us)
-      return false;
-    uint64_t rem_ns =
-        ((uint64_t)sub_delta_us - asm_slot->owd_deduct_us) * UINT64_C(1000);
-    uint64_t sub_exp = asm_slot->first_symbol_time_ns > UINT64_MAX - rem_ns
-                           ? UINT64_MAX
-                           : asm_slot->first_symbol_time_ns + rem_ns;
-    return now_ns < sub_exp;
-  }
-  uint64_t delta_ns = (uint64_t)sub_delta_us * UINT64_C(1000);
-  if (sub_delta_us == QLINQ_WIRE_BUDGET_EXPIRED || sym_expires_ns <= delta_ns)
-    return false;
-  return now_ns < (sym_expires_ns - delta_ns);
+static void resolve_symbol_playout_ns(const frame_assembler_t *asm_slot,
+                                      uint64_t sym_budget_us,
+                                      bool *out_has_deadline,
+                                      uint64_t *out_expires_ns) {
+  resolve_origin_budget_playout_ns(
+      asm_slot, sym_budget_us, asm_slot->has_playout_deadline,
+      asm_slot->playout_expires_ns, out_has_deadline, out_expires_ns);
 }
 
 /* unpack and emit any ready symbol-framed records; returns false on malformed
@@ -1558,8 +1561,10 @@ static bool scan_and_deliver_framed_symbols(
       }
       bool kf = asm_slot->is_keyframe;
       uint8_t prio = asm_slot->priority;
-      bool sb_dl = asm_slot->has_playout_deadline;
-      uint64_t sb_exp = asm_slot->playout_expires_ns;
+      bool sb_dl = false;
+      uint64_t sb_exp = 0;
+      resolve_symbol_playout_ns(asm_slot, probe.budget_delta_us, &sb_dl,
+                                &sb_exp);
       transport_reset_assembler(t, asm_slot);
       deliver_subblock_slice(t, tconn, resolved_track, alias, generation,
                              group_id, probe.frame_id, probe.subblock_index,
@@ -1614,6 +1619,8 @@ static bool scan_and_deliver_framed_symbols(
                               .block_symbol_span = 1U,
                               .block_data_symbols = known_k,
                               .block_symbol_framed = true,
+                              .has_playout_deadline = sym_has_dl,
+                              .playout_expires_ns = sym_exp_ns,
                               .object = {.track_id = *resolved_track,
                                          .group_id = group_id,
                                          .object_id = object_id,
@@ -1642,7 +1649,7 @@ static bool scan_and_deliver_framed_symbols(
       while (check.remaining != 0) {
         const uint8_t *rec = NULL;
         size_t rlen = 0;
-        uint32_t sdelta = 0;
+        uint64_t sdelta = 0;
         if (!qlinq_wire_next_subrecord(&check, &rec, &rlen, &sdelta) ||
             rlen == 0 || rlen > tconn->negotiated_limits.max_fec_record_bytes ||
             sub_count >= QLINQ_MAX_COALESCED_SUBRECORDS)
@@ -1651,23 +1658,23 @@ static bool scan_and_deliver_framed_symbols(
       }
       if (sub_count == 0)
         return false;
-      bool sym_has_dl = false;
-      uint64_t sym_exp_ns = 0;
-      resolve_symbol_playout_ns(asm_slot, sf.budget_delta_us, &sym_has_dl,
-                                &sym_exp_ns);
       uint64_t playout_now_ns = transport_now_ns(t);
       uint8_t multi_copy[QLINQ_FEC_MAX_SYMBOL_SIZE];
       memcpy(multi_copy, content, sf.content_len);
       bool sub_live[QLINQ_MAX_COALESCED_SUBRECORDS] = {0};
+      bool sub_has_dl[QLINQ_MAX_COALESCED_SUBRECORDS] = {0};
+      uint64_t sub_exp_ns[QLINQ_MAX_COALESCED_SUBRECORDS] = {0};
       size_t last_live_idx = SIZE_MAX;
       qlinq_wire_cursor_t scan_cur = {multi_copy, sf.content_len};
       for (size_t idx = 0; idx < sub_count; idx++) {
         const uint8_t *rec = NULL;
         size_t rlen = 0;
-        uint32_t sdelta = 0;
+        uint64_t sdelta = 0;
         (void)qlinq_wire_next_subrecord(&scan_cur, &rec, &rlen, &sdelta);
-        if (subrecord_playable_at_rx(asm_slot, sym_has_dl, sym_exp_ns, sdelta,
-                                     playout_now_ns)) {
+        resolve_origin_budget_playout_ns(
+            asm_slot, sdelta, asm_slot->has_playout_deadline,
+            asm_slot->playout_expires_ns, &sub_has_dl[idx], &sub_exp_ns[idx]);
+        if (!sub_has_dl[idx] || playout_now_ns < sub_exp_ns[idx]) {
           sub_live[idx] = true;
           last_live_idx = idx;
         } else {
@@ -1682,7 +1689,7 @@ static bool scan_and_deliver_framed_symbols(
       for (size_t idx = 0; idx < sub_count; idx++) {
         const uint8_t *rec = NULL;
         size_t rlen = 0;
-        uint32_t sdelta = 0;
+        uint64_t sdelta = 0;
         (void)qlinq_wire_next_subrecord(&cur, &rec, &rlen, &sdelta);
         if (!sub_live[idx])
           continue;
@@ -1699,6 +1706,8 @@ static bool scan_and_deliver_framed_symbols(
                                     (idx == last_live_idx) ? 1U : 0U,
                                 .block_data_symbols = known_k,
                                 .block_symbol_framed = true,
+                                .has_playout_deadline = sub_has_dl[idx],
+                                .playout_expires_ns = sub_exp_ns[idx],
                                 .object = {.track_id = *resolved_track,
                                            .group_id = group_id,
                                            .object_id = object_id,
@@ -1793,6 +1802,8 @@ static bool scan_and_deliver_framed_symbols(
                               .block_symbol_span = span,
                               .block_data_symbols = known_k,
                               .block_symbol_framed = true,
+                              .has_playout_deadline = frag_has_dl,
+                              .playout_expires_ns = frag_exp_ns,
                               .object = {.track_id = *resolved_track,
                                          .group_id = group_id,
                                          .object_id = object_id,
@@ -1967,6 +1978,8 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
                                   (idx + 1U == rec_count) ? 1U : 0U,
                               .block_data_symbols = 1U,
                               .block_symbol_framed = true,
+                              .has_playout_deadline = unframed_has_dl,
+                              .playout_expires_ns = unframed_exp_ns,
                               .object = {.track_id = *resolved_track,
                                          .group_id = group_id,
                                          .object_id = object_id,
@@ -1998,6 +2011,8 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
                           .block_symbol_span = 1U,
                           .block_data_symbols = 1U,
                           .block_symbol_framed = false,
+                          .has_playout_deadline = unframed_has_dl,
+                          .playout_expires_ns = unframed_exp_ns,
                           .object = {.track_id = *resolved_track,
                                      .group_id = group_id,
                                      .object_id = object_id,
@@ -2051,9 +2066,51 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
   bool rateless = profile.fec_rateless;
   bool rateless_data = profile.checkpoint_recovery;
 
-  if (!transport_dedup_remember_frontier(&sub_state->dedup, frontier.group_id,
-                                         frontier.object_id, frontier.final_k,
-                                         frontier.group_end))
+  uint64_t f_now_ns = transport_now_ns(t);
+  uint64_t f_rtt_min_us = 0, f_srtt_us = 0;
+  conn_rx_rtt_metrics_us(conn, SIZE_MAX, &f_rtt_min_us, &f_srtt_us);
+  uint8_t f_owd_mode =
+      profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
+  int64_t f_min_delta = 0;
+  bool f_delta_init = false;
+  for (size_t p = 0; p < TRANSPORT_MAX_QUIC_PATHS; p++) {
+    if (conn->rx_owd_delta_initialized[p] &&
+        (!f_delta_init || conn->rx_min_owd_delta_ns[p] < f_min_delta)) {
+      f_min_delta = conn->rx_min_owd_delta_ns[p];
+      f_delta_init = true;
+    }
+  }
+  uint64_t f_owd_us =
+      frontier.send_time_ns != 0
+          ? transport_rx_owd_deduct_us(&f_min_delta, &f_delta_init,
+                                       frontier.send_time_ns, f_now_ns,
+                                       f_rtt_min_us, f_owd_mode, NULL)
+          : (f_owd_mode != 0 ? f_rtt_min_us : (f_rtt_min_us / 2U));
+  bool f_has_dl_info = false;
+  bool f_unlimited = false;
+  uint64_t f_expires_ns = 0;
+  if (frontier.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPLICIT_NONE) {
+    f_has_dl_info = true;
+    f_unlimited = true;
+  } else if (frontier.remaining_budget_us != QLINQ_WIRE_BUDGET_NONE) {
+    f_has_dl_info = true;
+    if (frontier.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPIRED ||
+        frontier.remaining_budget_us <= f_owd_us) {
+      f_expires_ns = 1U;
+    } else {
+      uint64_t rem_us = frontier.remaining_budget_us - f_owd_us;
+      uint64_t rem_ns = rem_us > UINT64_MAX / UINT64_C(1000)
+                            ? UINT64_MAX
+                            : rem_us * UINT64_C(1000);
+      f_expires_ns =
+          f_now_ns > UINT64_MAX - rem_ns ? UINT64_MAX : f_now_ns + rem_ns;
+    }
+  }
+
+  if (!transport_dedup_remember_frontier_ex(
+          &sub_state->dedup, frontier.group_id, frontier.object_id,
+          frontier.final_k, frontier.group_end, f_has_dl_info, f_unlimited,
+          f_expires_ns))
     return close_protocol_error(conn,
                                 "protocol error: conflicting block frontier");
   transport_dedup_note_control_group(&sub_state->dedup, frontier.group_id,
@@ -2122,15 +2179,22 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
           frontier.object_id, asm_slot != NULL);
     } else if (!asm_slot) {
       bool allow_frontier_nack = true;
-      if (profile.policy.enabled && profile.policy.max_object_age_ms != 0) {
-        uint64_t rtt_min_us = 0, srtt_us = 0;
-        conn_rx_rtt_metrics_us(conn, SIZE_MAX, &rtt_min_us, &srtt_us);
-        uint64_t owd_us = profile.policy.owd_deduction_mode != 0
-                              ? rtt_min_us
-                              : (rtt_min_us / 2U);
+      if (f_has_dl_info) {
+        if (!f_unlimited) {
+          uint64_t rem_us = f_now_ns < f_expires_ns
+                                ? (f_expires_ns - f_now_ns) / UINT64_C(1000)
+                                : 0U;
+          if (rem_us <= f_srtt_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
+            allow_frontier_nack = false;
+            t->stats.ep.nacks_suppressed_by_deadline++;
+          }
+        }
+      } else if (profile.policy.enabled &&
+                 profile.policy.max_object_age_ms != 0) {
+        uint64_t owd_us = f_owd_mode != 0 ? f_rtt_min_us : (f_rtt_min_us / 2U);
         uint64_t age_us =
             (uint64_t)profile.policy.max_object_age_ms * UINT64_C(1000);
-        if (age_us <= owd_us + srtt_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
+        if (age_us <= owd_us + f_srtt_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
           allow_frontier_nack = false;
           t->stats.ep.nacks_suppressed_by_deadline++;
         }
@@ -2278,7 +2342,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       while (mc.remaining != 0) {
         const uint8_t *mr = NULL;
         size_t mlen = 0;
-        uint32_t mdelta = 0;
+        uint64_t mdelta = 0;
         if (!qlinq_wire_next_subrecord(&mc, &mr, &mlen, &mdelta) || mlen == 0 ||
             mlen > tconn->negotiated_limits.max_fec_record_bytes ||
             mcnt >= QLINQ_MAX_COALESCED_SUBRECORDS)
@@ -2625,19 +2689,34 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     asm_slot->first_symbol_time_ns = now_ns;
     asm_slot->last_activity_time_ms = asm_slot->first_symbol_time_ms;
     asm_slot->owd_deduct_us = rx_owd_deduct_us;
+    uint64_t tx_res_ns =
+        hdr.origin_time_ns != 0 && hdr.send_time_ns > hdr.origin_time_ns
+            ? hdr.send_time_ns - hdr.origin_time_ns
+            : 0U;
+    uint64_t owd_ns = rx_owd_deduct_us > UINT64_MAX / UINT64_C(1000)
+                          ? UINT64_MAX
+                          : rx_owd_deduct_us * UINT64_C(1000);
+    asm_slot->origin_elapsed_ns =
+        tx_res_ns > UINT64_MAX - owd_ns ? UINT64_MAX : tx_res_ns + owd_ns;
     if (hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_NONE) {
+      asm_slot->playout_unlimited = false;
+      asm_slot->has_playout_deadline = false;
+      asm_slot->playout_expires_ns = 0;
+    } else if (hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPLICIT_NONE) {
       asm_slot->playout_unlimited = true;
       asm_slot->has_playout_deadline = false;
       asm_slot->playout_expires_ns = 0;
     } else {
       asm_slot->playout_unlimited = false;
       asm_slot->has_playout_deadline = true;
-      if ((uint64_t)hdr.remaining_budget_us <= rx_owd_deduct_us) {
+      if (hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPIRED ||
+          hdr.remaining_budget_us <= rx_owd_deduct_us) {
         asm_slot->playout_expires_ns = 1U;
       } else {
-        uint64_t rem_ns =
-            ((uint64_t)hdr.remaining_budget_us - rx_owd_deduct_us) *
-            UINT64_C(1000);
+        uint64_t rem_us = hdr.remaining_budget_us - rx_owd_deduct_us;
+        uint64_t rem_ns = rem_us > UINT64_MAX / UINT64_C(1000)
+                              ? UINT64_MAX
+                              : rem_us * UINT64_C(1000);
         asm_slot->playout_expires_ns =
             now_ns > UINT64_MAX - rem_ns ? UINT64_MAX : now_ns + rem_ns;
       }

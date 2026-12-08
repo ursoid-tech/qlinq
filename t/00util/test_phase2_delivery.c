@@ -1499,8 +1499,8 @@ static void test_unsubscribe_inflight_frontier_isolation(void) {
 
   /* queue an in-flight BLOCK_FRONTIER on old_alias before server sees
    * UNSUBSCRIBE, then unsubscribe and immediately subscribe a RELIABLE track */
-  assert(transport_stream_write_block_frontier_frame(sconn->stream, old_alias,
-                                                     0, 0, 2, false));
+  assert(transport_stream_write_block_frontier_frame(
+      sconn->stream, old_alias, 0, 0, 2, false, 0, QLINQ_WIRE_BUDGET_NONE));
   assert(transport_unsubscribe(rig->ep[1].transport, track));
 
   moq_track_id_t rel_track = {.type = MOQ_TRACK_DATA,

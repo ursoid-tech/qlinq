@@ -38,6 +38,60 @@ static uint64_t read_u64(const uint8_t *src) {
   return value;
 }
 
+static uint64_t clamp_wire_budget_u48(uint64_t value) {
+  if (value == UINT64_MAX || value == QLINQ_WIRE_BUDGET_EXPIRED)
+    return QLINQ_WIRE_BUDGET_EXPIRED;
+  if (value == QLINQ_WIRE_BUDGET_EXPLICIT_NONE)
+    return QLINQ_WIRE_BUDGET_EXPLICIT_NONE;
+  if (value > QLINQ_WIRE_BUDGET_MAX_FINITE)
+    return QLINQ_WIRE_BUDGET_MAX_FINITE;
+  return value;
+}
+
+static void write_budget_u48(uint8_t *dst, uint64_t value) {
+  uint64_t v = clamp_wire_budget_u48(value);
+  for (size_t i = 0; i < 6; i++)
+    dst[i] = (uint8_t)(v >> (40U - i * 8U));
+}
+
+static uint64_t read_budget_u48(const uint8_t *src) {
+  uint64_t value = 0;
+  for (size_t i = 0; i < 6; i++)
+    value = (value << 8) | src[i];
+  return value;
+}
+
+static uint32_t encode_origin_elapsed_u32(uint64_t elapsed_ns) {
+  uint64_t us = elapsed_ns / UINT64_C(1000);
+  if (us <= UINT64_C(0x3FFFFFFF))
+    return (uint32_t)us;
+  uint64_t ms = elapsed_ns / UINT64_C(1000000);
+  if (ms <= UINT64_C(0x3FFFFFFF))
+    return UINT32_C(0x40000000) | (uint32_t)ms;
+  uint64_t cs10 = elapsed_ns / UINT64_C(100000000);
+  if (cs10 > UINT64_C(0x3FFFFFFF))
+    cs10 = UINT64_C(0x3FFFFFFF);
+  return UINT32_C(0x80000000) | (uint32_t)cs10;
+}
+
+static bool decode_origin_elapsed_u32(uint32_t raw, uint64_t *out_ns) {
+  uint32_t scale = raw >> 30U;
+  uint64_t mag = raw & UINT32_C(0x3FFFFFFF);
+  if (scale == 0U) {
+    *out_ns = mag * UINT64_C(1000);
+    return true;
+  }
+  if (scale == 1U) {
+    *out_ns = mag * UINT64_C(1000000);
+    return true;
+  }
+  if (scale == 2U) {
+    *out_ns = mag * UINT64_C(100000000);
+    return true;
+  }
+  return false;
+}
+
 static qlinq_wire_result_t check_envelope(const uint8_t *src, size_t len,
                                           uint8_t kind) {
   if (!src)
@@ -67,14 +121,14 @@ bool qlinq_wire_next_record(qlinq_wire_cursor_t *cursor, const uint8_t **data,
 }
 
 void qlinq_wire_write_subrecord_header(uint8_t *dst, uint16_t record_len,
-                                       uint32_t budget_delta_us) {
+                                       uint64_t budget_delta_us) {
   write_u16(dst, record_len);
-  write_u32(dst + 2U, budget_delta_us);
+  write_budget_u48(dst + 2U, budget_delta_us);
 }
 
 bool qlinq_wire_next_subrecord(qlinq_wire_cursor_t *cursor,
                                const uint8_t **data, size_t *size,
-                               uint32_t *budget_delta_us) {
+                               uint64_t *budget_delta_us) {
   if (!cursor || !cursor->data || !data || !size ||
       cursor->remaining < QLINQ_WIRE_SUBRECORD_HEADER_SIZE)
     return false;
@@ -82,7 +136,7 @@ bool qlinq_wire_next_subrecord(qlinq_wire_cursor_t *cursor,
   if (length > cursor->remaining - QLINQ_WIRE_SUBRECORD_HEADER_SIZE)
     return false;
   if (budget_delta_us)
-    *budget_delta_us = read_u32(cursor->data + 2U);
+    *budget_delta_us = read_budget_u48(cursor->data + 2U);
   *data = cursor->data + QLINQ_WIRE_SUBRECORD_HEADER_SIZE;
   *size = length;
   cursor->data += QLINQ_WIRE_SUBRECORD_HEADER_SIZE + length;
@@ -392,11 +446,11 @@ qlinq_wire_encode_symbol_frame(uint8_t *dst, size_t capacity,
   dst[0] = (uint8_t)(frame->kind |
                      (frame->subblock ? QLINQ_WIRE_SYM_FLAG_SUBBLOCK : 0U));
   write_u16(dst + 1, frame->content_len);
-  write_u32(dst + 3, frame->budget_delta_us);
+  write_budget_u48(dst + 3, frame->budget_delta_us);
   if (frame->subblock) {
-    write_u64(dst + 7, frame->frame_id);
-    dst[15] = frame->subblock_index;
-    dst[16] = frame->subblock_count;
+    write_u64(dst + 9, frame->frame_id);
+    dst[17] = frame->subblock_index;
+    dst[18] = frame->subblock_count;
   }
   *written = hdr_len;
   return QLINQ_WIRE_OK;
@@ -426,11 +480,11 @@ qlinq_wire_decode_symbol_frame(const uint8_t *src, size_t len,
   frame->kind = kind;
   frame->subblock = subblock;
   frame->content_len = content_len;
-  frame->budget_delta_us = read_u32(src + 3);
+  frame->budget_delta_us = read_budget_u48(src + 3);
   if (subblock) {
-    frame->frame_id = read_u64(src + 7);
-    frame->subblock_index = src[15];
-    frame->subblock_count = src[16];
+    frame->frame_id = read_u64(src + 9);
+    frame->subblock_index = src[17];
+    frame->subblock_count = src[18];
     if (frame->subblock_count == 0U ||
         frame->subblock_index >= frame->subblock_count)
       return QLINQ_WIRE_INVALID;
@@ -470,10 +524,17 @@ qlinq_wire_encode_fec_header(uint8_t *dst, size_t capacity,
   write_u16(dst + 28, header->data_symbols);
   write_u16(dst + 30, header->symbol_size);
   write_u32(dst + 32, header->original_size);
+  uint64_t origin_ns = header->origin_time_ns != 0 ? header->origin_time_ns
+                                                   : header->send_time_ns;
+  if (header->send_time_ns != 0 && origin_ns > header->send_time_ns)
+    return QLINQ_WIRE_INVALID;
+  uint64_t elapsed_ns =
+      header->send_time_ns > origin_ns ? header->send_time_ns - origin_ns : 0U;
   write_u64(dst + 36, header->send_time_ns);
   write_u16(dst + 44, header->wire_payload_size);
   write_u16(dst + 46, header->prev_block_k);
-  write_u32(dst + 48, header->remaining_budget_us);
+  write_budget_u48(dst + 48, header->remaining_budget_us);
+  write_u32(dst + 54, encode_origin_elapsed_u32(elapsed_ns));
   return QLINQ_WIRE_OK;
 }
 
@@ -490,6 +551,13 @@ qlinq_wire_decode_fec_header(const uint8_t *src, size_t len,
     return QLINQ_WIRE_NEED_MORE;
   if ((src[5] & ~QLINQ_WIRE_FEC_FLAGS_KNOWN) != 0)
     return QLINQ_WIRE_INVALID;
+  uint64_t send_time_ns = read_u64(src + 36);
+  uint64_t elapsed_ns = 0;
+  if (!decode_origin_elapsed_u32(read_u32(src + 54), &elapsed_ns))
+    return QLINQ_WIRE_INVALID;
+  if (send_time_ns != 0 && elapsed_ns > send_time_ns)
+    return QLINQ_WIRE_INVALID;
+  uint64_t origin_time_ns = send_time_ns != 0 ? send_time_ns - elapsed_ns : 0U;
   header->alias = src[4];
   header->flags = src[5];
   header->is_keyframe = (src[5] & QLINQ_WIRE_FEC_FLAG_KEYFRAME) != 0;
@@ -502,25 +570,42 @@ qlinq_wire_decode_fec_header(const uint8_t *src, size_t len,
   header->data_symbols = read_u16(src + 28);
   header->symbol_size = read_u16(src + 30);
   header->original_size = read_u32(src + 32);
-  header->send_time_ns = read_u64(src + 36);
+  header->send_time_ns = send_time_ns;
   header->wire_payload_size = read_u16(src + 44);
   header->prev_block_k = read_u16(src + 46);
-  header->remaining_budget_us = read_u32(src + 48);
+  header->remaining_budget_us = read_budget_u48(src + 48);
+  header->origin_time_ns = origin_time_ns;
   return QLINQ_WIRE_OK;
 }
 
 qlinq_wire_result_t
 qlinq_wire_restamp_fec_header(uint8_t *packet, size_t len,
                               uint64_t send_time_ns,
-                              uint32_t remaining_budget_us) {
+                              uint64_t remaining_budget_us) {
   qlinq_wire_result_t result =
       check_envelope(packet, len, QLINQ_WIRE_DATAGRAM_FEC);
   if (result != QLINQ_WIRE_OK)
     return result;
   if (len < QLINQ_WIRE_FEC_HEADER_SIZE)
     return QLINQ_WIRE_NEED_MORE;
+  uint64_t old_send_ns = read_u64(packet + 36);
+  uint64_t old_elapsed_ns = 0;
+  if (!decode_origin_elapsed_u32(read_u32(packet + 54), &old_elapsed_ns))
+    old_elapsed_ns = 0;
+  uint64_t origin_ns = (old_send_ns != 0 && old_send_ns >= old_elapsed_ns)
+                           ? old_send_ns - old_elapsed_ns
+                           : send_time_ns;
+  uint64_t new_elapsed_ns = (origin_ns != 0 && send_time_ns > origin_ns)
+                                ? send_time_ns - origin_ns
+                                : 0U;
+  uint64_t old_budget = read_budget_u48(packet + 48);
+  uint64_t write_budget = (remaining_budget_us == QLINQ_WIRE_BUDGET_NONE &&
+                           old_budget == QLINQ_WIRE_BUDGET_EXPLICIT_NONE)
+                              ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
+                              : remaining_budget_us;
   write_u64(packet + 36, send_time_ns);
-  write_u32(packet + 48, remaining_budget_us);
+  write_budget_u48(packet + 48, write_budget);
+  write_u32(packet + 54, encode_origin_elapsed_u32(new_elapsed_ns));
   return QLINQ_WIRE_OK;
 }
 
@@ -756,6 +841,8 @@ qlinq_wire_encode_block_frontier(uint8_t *dst, size_t capacity,
   write_u64(dst + 1, frontier->group_id);
   write_u64(dst + 9, frontier->object_id);
   write_u16(dst + 17, raw_k);
+  write_u64(dst + 19, frontier->send_time_ns);
+  write_budget_u48(dst + 27, frontier->remaining_budget_us);
   return QLINQ_WIRE_OK;
 }
 
@@ -774,5 +861,7 @@ qlinq_wire_decode_block_frontier(const uint8_t *src, size_t len,
   frontier->object_id = read_u64(src + 9);
   frontier->final_k = final_k;
   frontier->group_end = group_end;
+  frontier->send_time_ns = read_u64(src + 19);
+  frontier->remaining_budget_us = read_budget_u48(src + 27);
   return QLINQ_WIRE_OK;
 }

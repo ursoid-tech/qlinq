@@ -58,6 +58,7 @@ typedef struct {
   int64_t last_nack_time_ms;
   uint64_t playout_expires_ns;
   uint64_t owd_deduct_us;
+  uint64_t origin_elapsed_ns;
 } frame_assembler_t;
 
 void transport_assembler_release(frame_assembler_t *assembler);
