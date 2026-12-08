@@ -430,6 +430,16 @@ static inline void media_rig_clear_deliveries(media_sim_rig_t *rig) {
   rig->delivered_count = 0;
 }
 
+static inline size_t media_count_delivered_id(const media_sim_rig_t *rig,
+                                              uint64_t gid, uint64_t oid) {
+  size_t hits = 0;
+  for (size_t i = 0; rig && i < rig->delivered_count; i++) {
+    if (rig->delivered_gids[i] == gid && rig->delivered_oids[i] == oid)
+      hits++;
+  }
+  return hits;
+}
+
 static inline void media_rig_destroy(media_sim_rig_t *rig) {
   if (!rig)
     return;

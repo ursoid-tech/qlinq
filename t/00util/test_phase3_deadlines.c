@@ -2370,8 +2370,11 @@ test_repro21_group_rollover_preserves_previous_group_tail_recovery(void) {
       }
       media_rig_step_ms(rig, sat ? 4U : 5U);
     }
+    uint64_t tail_oid = sat ? 131U : 3U;
     media_rig_step_ms(rig, sat ? 30U : 40U);
-    assert(rig->delivered_count >= 7U);
+    assert(media_count_delivered_id(rig, 0U, tail_oid) == 0U);
+    assert(sat ? (rig->delivered_count >= 7U && rig->delivered_count <= 8U)
+               : rig->delivered_count == 7U);
 
     dctx.active = false;
     size_t exp_total = sat ? 9U : 8U;
@@ -2383,6 +2386,9 @@ test_repro21_group_rollover_preserves_previous_group_tail_recovery(void) {
     assert(transport_get_stats(rx, &rx_st));
     assert(rx_st.ep.protocol_errors == 0U);
     assert(rig->lost_events == 0U && rx_st.ep.fec_objects_lost == 0U);
+    assert(media_count_delivered_id(rig, 0U, tail_oid) == 1U);
+    if (sat)
+      assert(media_count_delivered_id(rig, 0U, 0U) == 1U);
     assert(rig->delivered_count == exp_total);
 
     media_rig_destroy(rig);
