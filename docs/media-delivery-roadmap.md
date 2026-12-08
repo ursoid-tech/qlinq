@@ -297,14 +297,35 @@ codec memory, and quantified recovery under random and burst loss.
 - [ ] Schedule across tracks using generic importance and remaining-budget hints
   (control/config > urgent deadline-viable repair > keyframes/audio > disposable
   delta data), dropping obsolete repairs under queue pressure.
-- [ ] Restrict multipath redundancy and block splitting to paths whose estimated
-  arrival (`OWD + queue / rate`) fits within the record's remaining deadline
-  budget; avoid splitting small blocks across asymmetric-RTT paths when the
-  slower leg misses the deadline.
+- [ ] **Workload-aware path pinning vs. goodput-weighted striping:** Restrict
+  multipath redundancy and block splitting to paths whose estimated arrival
+  (`OWD_fwd + queue / rate`) fits within the record's remaining deadline budget.
+  Pin small blocks (`K <= 2..4` / single-MTU writes) and tight-deadline
+  interactive tracks to the single path minimizing completion time to eliminate
+  cross-path reorder skew, and reserve goodput-weighted multi-path striping for
+  larger throughput/video blocks across disjoint deadline-viable paths.
+- [ ] **Shared-bottleneck detection (SBD) & cooldown demotion:** Combine
+  topological hints (shared local interface/gateway or remote prefix) with
+  runtime correlation of relative forward OWD spikes (`rx_latest_rel_owd_us` /
+  `latest_owd_fp`) and coincident loss or `cwnd`-reduction episodes (RFC 8382 /
+  APEX style). When multiple paths share a physical bottleneck, keep only the
+  best-performing path in the active scheduling set and demote sibling paths to
+  standby/cooldown so independent congestion windows do not inflate standing
+  queue delay or suffer correlated burst losses across one FEC block.
+- [ ] **Bounded active path set with promotion hysteresis & timer jitter:**
+  Maintain a bounded active set (`K` selected out of `N` candidates) with
+  periodic background probing of `1` standby/cooled-down candidate, requiring a
+  hysteresis margin (e.g., `~20%` score improvement over a measurement window)
+  before displacing an active path while promoting a probed standby immediately
+  on PTO/suspect failover. Add `±20%` jitter to probe intervals
+  ([transport_probe.c](../src/common/transport_probe.c)) and bottleneck
+  cooldowns to prevent synchronized probe and failover waves across peers.
 
-Gate: under contention and asymmetric/degraded multipath links, cross-track
-scheduling and path placement improve on-time useful delivery within the same
-wire and memory budget without starving lower-priority live streams.
+Gate: under contention, shared-bottleneck dual-stack/multi-tunnel paths, and
+asymmetric/degraded multipath links, cross-track scheduling, SBD demotion, and
+hysteresis-guarded path placement improve on-time useful delivery and tail
+latency within the same wire and memory budget without path flapping or starving
+lower-priority live streams.
 
 ## External references and interpretation
 
@@ -316,3 +337,7 @@ wire and memory budget without starving lower-priority live streams.
   and [sustained video socket test](https://github.com/wavey-ai/raptor-fec/blob/b9c570df53db568fb148880d5626f59c631abb19/crates/raptorq-datagram-fec/tests/video_loss_matrix.rs#L525-L665).
 - RFC 5109 (`length_recovery` for variable-length packets) and SMPTE 2022-1 /
   RFC 2733 disjoint 1D/2D parity-check block codes.
+- RFC 8382 (*Shared Bottleneck Detection for Coupled Congestion Control for RTP
+  Media*) and [Q-PARTS / APEX](https://github.com/netsys-lab/qparts)
+  (bounded active path-set selection, promotion hysteresis, shared-bottleneck
+  cooldowns, and jittered probing).
