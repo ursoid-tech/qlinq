@@ -331,6 +331,8 @@ typedef struct {
   size_t size;
   bool keyframe;
   uint8_t priority;
+  uint8_t deadline_mode;
+  uint64_t deadline_budget_us;
 } qlinq_record_t;
 
 typedef enum {
@@ -524,6 +526,11 @@ typedef struct {
   uint64_t publish_blocked_sent_cache;
   uint64_t publish_blocked_stream_sendbuf;
   uint64_t publish_blocked_control_pending;
+  /* stage-specific deadline accounting */
+  uint64_t publish_expired_before_wire;
+  uint64_t records_expired_at_playout;
+  uint64_t nacks_suppressed_by_deadline;
+  uint64_t repairs_suppressed_by_deadline;
 } qlinq_endpoint_stats_t;
 
 typedef struct {

@@ -40,6 +40,8 @@ typedef struct {
   uint16_t next_systematic_repair_symbol;
   uint32_t remaining_repair_symbols;
   int64_t expires_at_ms;
+  int64_t synced_expires_at_ms;
+  uint64_t expires_at_ns;
   bool policy_initialized;
   /* Fixed codecs retain the geometry actually sent to each recipient. */
   transport_sent_recipient_t *recipients;

@@ -369,6 +369,7 @@ TRANSPORT_TESTS = t/00util/test_transport_bind \
 	t/00util/test_multipath_nack \
 	t/00util/test_operational \
 	t/00util/test_phase2_delivery \
+	t/00util/test_phase3_deadlines \
 	t/00util/test_tls
 
 ifeq ($(UNAME_S),Linux)
@@ -492,7 +493,7 @@ CHECK_BINARIES = $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) t/00util/test_t
 	t/00util/test_multipath_feedback \
 	t/00util/test_multipath_publication \
 	t/00util/test_multipath_nack t/00util/test_operational \
-	t/00util/test_phase2_delivery t/00util/test_tls
+	t/00util/test_phase2_delivery t/00util/test_phase3_deadlines t/00util/test_tls
 
 t/00util/test_multipath_failover: t/00util/test_multipath_failover.o $(filter-out src/common/transport_udp.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)

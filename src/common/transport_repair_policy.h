@@ -30,4 +30,9 @@ bool transport_repair_policy_plan(const qlinq_effective_repair_policy_t *policy,
 bool transport_repair_policy_expiry(
     const qlinq_effective_repair_policy_t *policy, uint64_t accepted_ms,
     uint64_t earlier_expiry_ms, uint64_t *expiry_ms);
+
+/* resolve per-record override over policy default in nanoseconds; 0 = none */
+bool transport_repair_policy_record_expiry_ns(
+    const qlinq_effective_repair_policy_t *policy, uint8_t deadline_mode,
+    uint64_t deadline_budget_us, uint64_t accepted_ns, uint64_t *expiry_ns);
 #endif

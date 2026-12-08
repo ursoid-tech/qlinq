@@ -48,6 +48,22 @@ bool transport_policy_schedule(const qlinq_effective_repair_policy_t *policy,
                                transport_policy_schedule_t *schedule);
 
 /* build a unified multipath schedule from EWMA path states and track profile */
+typedef struct {
+  bool has_deadline;
+  bool unicast_feedback_active;
+  uint64_t remaining_budget_us;
+  uint64_t rtt_smooth_us;
+  uint64_t loss_detect_delay_us;
+  uint64_t decode_margin_us;
+} transport_regime_context_t;
+
+bool transport_policy_build_schedule_ex(
+    const transport_track_profile_t *profile, const path_state_t *states,
+    const size_t *capacities, size_t num_paths, size_t data_symbols,
+    size_t max_total_symbols, uint8_t priority, fp_t horizon,
+    const transport_regime_context_t *regime, size_t *round_robin,
+    transport_schedule_t *schedule);
+
 bool transport_policy_build_schedule(const transport_track_profile_t *profile,
                                      const path_state_t *states,
                                      const size_t *capacities, size_t num_paths,
@@ -55,6 +71,29 @@ bool transport_policy_build_schedule(const transport_track_profile_t *profile,
                                      size_t max_total_symbols, uint8_t priority,
                                      fp_t horizon, size_t *round_robin,
                                      transport_schedule_t *schedule);
+
+/* convert microsecond or millisecond deadline budget into fixed-point seconds
+ */
+static inline fp_t transport_policy_horizon_from_us(uint64_t remaining_us) {
+  if (remaining_us == 0 ||
+      remaining_us >= (uint64_t)FP_SAFE_WHOLE * UINT64_C(1000000))
+    return FP_MAX;
+  fp_t horizon = (fp_t)(((fp_wide_t)remaining_us * FP_ONE) / UINT64_C(1000000));
+  return horizon > 0 ? horizon : 1;
+}
+
+static inline fp_t
+transport_policy_remaining_horizon_ns(uint64_t expires_at_ns, uint64_t now_ns,
+                                      uint64_t deduct_margin_us) {
+  if (expires_at_ns == 0)
+    return FP_MAX;
+  if (now_ns >= expires_at_ns)
+    return -1;
+  uint64_t rem_us = (expires_at_ns - now_ns) / UINT64_C(1000);
+  if (rem_us <= deduct_margin_us)
+    return 0;
+  return transport_policy_horizon_from_us(rem_us - deduct_margin_us);
+}
 
 /* convert a millisecond deadline budget into fixed-point seconds */
 static inline fp_t transport_policy_horizon_seconds(uint64_t remaining_ms) {

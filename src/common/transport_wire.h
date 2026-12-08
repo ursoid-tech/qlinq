@@ -8,7 +8,7 @@
 #define QLINQ_WIRE_VERSION 2U
 #define QLINQ_WIRE_FRAME_HEADER_SIZE 8U
 #define QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE 20U
-#define QLINQ_WIRE_FEC_HEADER_SIZE 48U
+#define QLINQ_WIRE_FEC_HEADER_SIZE 52U
 #define QLINQ_WIRE_TELEMETRY_SIZE 24U
 #define QLINQ_WIRE_HELLO_SIZE 20U
 #define QLINQ_WIRE_FLEXICAST_BIND_SIZE 16U
@@ -17,8 +17,11 @@
 #define QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE 17U
 #define QLINQ_WIRE_OBJECT_RETIRE_SIZE 17U
 #define QLINQ_WIRE_BLOCK_FRONTIER_SIZE 19U
-#define QLINQ_WIRE_SYMBOL_FRAME_SIZE 3U
-#define QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE 13U
+#define QLINQ_WIRE_SYMBOL_FRAME_SIZE 7U
+#define QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE 17U
+#define QLINQ_WIRE_SUBRECORD_HEADER_SIZE 6U
+#define QLINQ_WIRE_BUDGET_NONE UINT32_C(0)
+#define QLINQ_WIRE_BUDGET_EXPIRED UINT32_MAX
 #define QLINQ_WIRE_MAX_TRACK_NAME 63U
 #define QLINQ_WIRE_MAX_NACK_SYMBOLS 1024U
 #define QLINQ_WIRE_NACK_WHOLE_OBJECT 0x01U
@@ -149,12 +152,14 @@ typedef struct {
   uint64_t send_time_ns;
   uint16_t wire_payload_size;
   uint16_t prev_block_k;
+  uint32_t remaining_budget_us;
 } qlinq_wire_fec_header_t;
 
 typedef struct {
   uint8_t kind;
   bool subblock;
   uint16_t content_len;
+  uint32_t budget_delta_us;
   uint64_t frame_id;
   uint8_t subblock_index;
   uint8_t subblock_count;
@@ -257,6 +262,11 @@ qlinq_wire_decode_block_frontier(const uint8_t *src, size_t len,
  * Callers decide whether empty records and incomplete tails are acceptable. */
 bool qlinq_wire_next_record(qlinq_wire_cursor_t *cursor, const uint8_t **data,
                             size_t *size);
+void qlinq_wire_write_subrecord_header(uint8_t *dst, uint16_t record_len,
+                                       uint32_t budget_delta_us);
+bool qlinq_wire_next_subrecord(qlinq_wire_cursor_t *cursor,
+                               const uint8_t **data, size_t *size,
+                               uint32_t *budget_delta_us);
 
 bool qlinq_wire_frame_type_is_known(uint8_t type);
 
@@ -302,6 +312,9 @@ qlinq_wire_encode_fec_header(uint8_t *dst, size_t capacity,
 qlinq_wire_result_t
 qlinq_wire_decode_fec_header(const uint8_t *src, size_t len,
                              qlinq_wire_fec_header_t *header);
+qlinq_wire_result_t qlinq_wire_restamp_fec_header(uint8_t *packet, size_t len,
+                                                  uint64_t send_time_ns,
+                                                  uint32_t remaining_budget_us);
 
 qlinq_wire_result_t qlinq_wire_decode_datagram_type(const uint8_t *src,
                                                     size_t len, uint8_t *type);

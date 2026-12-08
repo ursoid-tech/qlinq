@@ -60,6 +60,8 @@ transport_track_profile_resolve(const moq_track_id_t *track,
         (present & QLINQ_REPAIR_MIN_INITIAL) && profile.proactive_fec
             ? policy->min_initial_parity_symbols
             : 0U;
+    profile.policy.owd_deduction_mode =
+        (present & QLINQ_REPAIR_OWD_MODE) ? policy->owd_deduction_mode : 0U;
   }
   return profile;
 }

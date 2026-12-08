@@ -212,13 +212,12 @@ bool transport_policy_schedule(const qlinq_effective_repair_policy_t *policy,
   return true;
 }
 
-bool transport_policy_build_schedule(const transport_track_profile_t *profile,
-                                     const path_state_t *states,
-                                     const size_t *capacities, size_t num_paths,
-                                     size_t data_symbols,
-                                     size_t max_total_symbols, uint8_t priority,
-                                     fp_t horizon, size_t *round_robin,
-                                     transport_schedule_t *schedule) {
+bool transport_policy_build_schedule_ex(
+    const transport_track_profile_t *profile, const path_state_t *states,
+    const size_t *capacities, size_t num_paths, size_t data_symbols,
+    size_t max_total_symbols, uint8_t priority, fp_t horizon,
+    const transport_regime_context_t *regime, size_t *round_robin,
+    transport_schedule_t *schedule) {
   if (!profile || !states || !round_robin || !schedule || num_paths == 0 ||
       num_paths > TRANSPORT_POLICY_PATHS || data_symbols == 0 ||
       data_symbols > max_total_symbols ||
@@ -227,6 +226,7 @@ bool transport_policy_build_schedule(const transport_track_profile_t *profile,
   memset(schedule, 0, sizeof(*schedule));
 
   path_t defaults = transport_path_default_sample();
+  uint64_t min_owd_us = UINT64_MAX;
   for (size_t i = 0; i < num_paths; i++) {
     schedule->paths[i].b = states[i].b_ewma > 0 ? states[i].b_ewma : defaults.b;
     schedule->paths[i].l =
@@ -234,10 +234,73 @@ bool transport_policy_build_schedule(const transport_track_profile_t *profile,
     schedule->paths[i].p =
         states[i].initialized ? states[i].p_ewma : defaults.p;
     schedule->paths[i].q = states[i].q_ewma;
+    if (schedule->paths[i].b > 0 && schedule->paths[i].p < FP_ONE) {
+      uint64_t owd_us = schedule->paths[i].l > 0
+                            ? (uint64_t)(((fp_wide_t)schedule->paths[i].l *
+                                          UINT64_C(1000000)) /
+                                         FP_ONE)
+                            : 0U;
+      if (owd_us < min_owd_us)
+        min_owd_us = owd_us;
+    }
   }
+  if (min_owd_us == UINT64_MAX)
+    min_owd_us = 0;
 
   bool use_fec = profile->fec_enabled || profile->fec_rateless;
-  if (use_fec && !profile->policy.enabled && data_symbols == 1) {
+  bool effective_proactive = profile->proactive_fec;
+  bool suppress_proactive = false;
+  bool force_tight_proactive = false;
+
+  /* gate 2: stage-specific proactive vs reactive repair regime switch */
+  if (use_fec && regime && regime->has_deadline &&
+      regime->remaining_budget_us > 0) {
+    bool has_repair_budget =
+        data_symbols < max_total_symbols &&
+        (!profile->policy.enabled ||
+         (profile->policy.present & QLINQ_REPAIR_MAX_EXTRA) == 0 ||
+         (data_symbols * (size_t)profile->policy.max_extra_percent) / 100U >=
+             1U);
+    uint64_t rt_needed_us = min_owd_us;
+    if (regime->loss_detect_delay_us <= UINT64_MAX - rt_needed_us)
+      rt_needed_us += regime->loss_detect_delay_us;
+    else
+      rt_needed_us = UINT64_MAX;
+    if (regime->rtt_smooth_us <= UINT64_MAX - rt_needed_us)
+      rt_needed_us += regime->rtt_smooth_us;
+    else
+      rt_needed_us = UINT64_MAX;
+    if (regime->decode_margin_us <= UINT64_MAX - rt_needed_us)
+      rt_needed_us += regime->decode_margin_us;
+    else
+      rt_needed_us = UINT64_MAX;
+
+    bool reactive_viable =
+        profile->reactive_repair && regime->unicast_feedback_active &&
+        has_repair_budget && regime->remaining_budget_us > rt_needed_us;
+    if (reactive_viable) {
+      bool explicit_floor =
+          profile->policy.enabled &&
+          (profile->policy.present & QLINQ_REPAIR_MIN_INITIAL) != 0 &&
+          profile->policy.min_initial_parity_symbols > 0;
+      if (!explicit_floor) {
+        suppress_proactive = true;
+        effective_proactive = false;
+      }
+    } else if (!effective_proactive) {
+      bool explicit_zero_conf =
+          profile->policy.enabled &&
+          (profile->policy.present & QLINQ_REPAIR_CONFIDENCE) != 0 &&
+          profile->policy.proactive_confidence == 0;
+      if (!explicit_zero_conf) {
+        force_tight_proactive = true;
+        effective_proactive = true;
+      }
+    }
+  }
+
+  if (use_fec && !profile->policy.enabled && !force_tight_proactive &&
+      data_symbols == 1) {
     size_t start = *round_robin % num_paths;
     size_t chosen = SIZE_MAX;
     fp_t best = FP_MAX;
@@ -264,7 +327,7 @@ bool transport_policy_build_schedule(const transport_track_profile_t *profile,
   transport_policy_path_t candidates[TRANSPORT_POLICY_PATHS] = {0};
   for (size_t i = 0; i < num_paths; i++) {
     fp_t b = schedule->paths[i].b;
-    if (!profile->proactive_fec) {
+    if (!effective_proactive) {
       fp_t success = FP_ONE - schedule->paths[i].p;
       b = success > 0 ? FP_MUL(b, success) : 0;
     }
@@ -276,34 +339,36 @@ bool transport_policy_build_schedule(const transport_track_profile_t *profile,
         .capacity = capacities ? capacities[i] : max_total_symbols};
   }
 
+  uint8_t default_conf = priority == 0 ? 85U : (priority == 2 ? 99U : 95U);
   qlinq_effective_repair_policy_t policy;
   if (profile->policy.enabled) {
     policy = profile->policy;
-    if (!profile->proactive_fec) {
+    if (!effective_proactive || suppress_proactive) {
       policy.proactive_confidence = 0U;
       policy.min_initial_parity_symbols = 0U;
       policy.max_extra_percent = 0U;
       policy.max_initial_extra_percent = 0U;
-    } else if (profile->fec_enabled && data_symbols > 1 &&
-               data_symbols < max_total_symbols &&
-               (profile->policy.present & QLINQ_REPAIR_MIN_INITIAL) == 0 &&
-               data_symbols * policy.max_initial_extra_percent >= 100U) {
-      policy.min_initial_parity_symbols = 1U;
+    } else {
+      if (force_tight_proactive && policy.proactive_confidence == 0U)
+        policy.proactive_confidence = default_conf;
+      if ((profile->fec_enabled || force_tight_proactive) && data_symbols > 1 &&
+          data_symbols < max_total_symbols &&
+          (profile->policy.present & QLINQ_REPAIR_MIN_INITIAL) == 0 &&
+          data_symbols * policy.max_initial_extra_percent >= 100U) {
+        policy.min_initial_parity_symbols = 1U;
+      }
     }
   } else {
-    uint8_t confidence =
-        !profile->proactive_fec
-            ? 0U
-            : (priority == 0 ? 85U : (priority == 2 ? 99U : 95U));
+    uint8_t confidence = !effective_proactive ? 0U : default_conf;
     policy = (qlinq_effective_repair_policy_t){
         .enabled = true,
         .proactive_confidence = confidence,
         .max_extra_percent =
-            profile->proactive_fec ? QLINQ_REPAIR_MAX_PERCENT : 0U,
+            effective_proactive ? QLINQ_REPAIR_MAX_PERCENT : 0U,
         .min_initial_parity_symbols =
-            (uint16_t)(profile->proactive_fec && data_symbols > 1 ? 1U : 0U),
+            (uint16_t)(effective_proactive && data_symbols > 1 ? 1U : 0U),
         .max_initial_extra_percent =
-            profile->proactive_fec ? QLINQ_REPAIR_MAX_PERCENT : 0U};
+            effective_proactive ? QLINQ_REPAIR_MAX_PERCENT : 0U};
   }
 
   transport_policy_schedule_t planned;
@@ -318,4 +383,16 @@ bool transport_policy_build_schedule(const transport_track_profile_t *profile,
     schedule->paths[i].x = planned.source[i] + planned.parity[i];
   }
   return true;
+}
+
+bool transport_policy_build_schedule(const transport_track_profile_t *profile,
+                                     const path_state_t *states,
+                                     const size_t *capacities, size_t num_paths,
+                                     size_t data_symbols,
+                                     size_t max_total_symbols, uint8_t priority,
+                                     fp_t horizon, size_t *round_robin,
+                                     transport_schedule_t *schedule) {
+  return transport_policy_build_schedule_ex(
+      profile, states, capacities, num_paths, data_symbols, max_total_symbols,
+      priority, horizon, NULL, round_robin, schedule);
 }

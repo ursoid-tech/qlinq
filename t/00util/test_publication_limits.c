@@ -199,7 +199,8 @@ static void test_partial_group_retry(void) {
   sent_object_cache_t *cached =
       transport_sent_cache_find(&t->sent_cache, &track, 0, 0);
   assert(cached == NULL); /* Fixed-rate FEC never retains repair obligations. */
-  assert(t->pending_group.raw_size == 2000 && t->pending_group.size == 2006 &&
+  assert(t->pending_group.raw_size == 2000 &&
+         t->pending_group.size == 2000 + 2U * QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
          memcmp(t->pending_group.raw_data, original, 2000) == 0);
   size_t first_queued =
       quicly_get_num_datagram_frames_path(first_conn->quic, 0);
@@ -209,7 +210,8 @@ static void test_partial_group_retry(void) {
   object.data = next;
   for (size_t i = 0; i < 3; i++) {
     assert(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
-    assert(t->pending_group.raw_size == 2000 && t->pending_group.size == 2006 &&
+    assert(t->pending_group.raw_size == 2000 &&
+           t->pending_group.size == 2000 + 2U * QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
            memcmp(t->pending_group.raw_data, original, 2000) == 0);
     assert(quicly_get_num_datagram_frames_path(first_conn->quic, 0) ==
            first_queued);
@@ -233,7 +235,8 @@ static void test_partial_group_retry(void) {
   other_object.track_id = other_track;
   assert(transport_publish_ex(t, &other_object) == QLINQ_SEND_WOULD_BLOCK);
   assert(t->pending_group.symbol_size == frozen_symbol_size &&
-         t->pending_group.raw_size == 2000 && t->pending_group.size == 2006);
+         t->pending_group.raw_size == 2000 &&
+         t->pending_group.size == 2000 + 2U * QLINQ_WIRE_SYMBOL_FRAME_SIZE);
   assert(quicly_get_num_datagram_frames_path(blocked_conn->quic, 0) == 0 &&
          quicly_get_num_datagram_frames_path(first_conn->quic, 0) ==
              first_queued);
@@ -271,7 +274,8 @@ static void test_partial_group_retry(void) {
       1000; /* Four framed records fit the fixture's receive buffer. */
   for (size_t i = 0; i < 4; i++)
     assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
-  assert(t->pending_group.raw_size == 4000 && t->pending_group.size == 4012 &&
+  assert(t->pending_group.raw_size == 4000 &&
+         t->pending_group.size == 4000 + 4U * QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
          t->pending_group.pending);
   for (size_t i = 0; i < 2000 && (t->pending_group.size ||
                                   f.client.objects < 6 || second.objects < 6);
@@ -321,7 +325,8 @@ static void test_partial_group_retry(void) {
   assert(!first_conn->fec_group_delivered);
   assert(!transport_publish_flush_grouped(t));
   assert(quicly_get_num_datagram_frames_path(first_conn->quic, 0) > after_join);
-  assert(t->pending_group.raw_size == 2000 && t->pending_group.size == 2006 &&
+  assert(t->pending_group.raw_size == 2000 &&
+         t->pending_group.size == 2000 + 2U * QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
          memcmp(t->pending_group.raw_data, original, 2000) == 0);
   assert(t->fec_tracks[0].next_object_id == pending_object_id);
   /* when the last undelivered subscriber leaves, the partial group completes */
@@ -1030,7 +1035,8 @@ static void test_group_timer_backpressure(void) {
   for (size_t i = 0; i < 64; i++)
     transport_tick(t);
   assert(t->stats.ep.recovery_cache_backpressure == blocked &&
-         t->pending_group.raw_size == 1000 && t->pending_group.size == 1003 &&
+         t->pending_group.raw_size == 1000 &&
+         t->pending_group.size == 1000 + QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
          memcmp(t->pending_group.raw_data, payload, sizeof(payload)) == 0);
 
   /* isolate group deadline from independent QUIC/Pathflow deadlines */
@@ -1226,17 +1232,21 @@ int main(void) {
   assert(transport_publish_ex(fixture.server.transport, &object) ==
          QLINQ_SEND_INVALID);
   assert(fixture.server.transport->pending_group.size == 0);
-  object.size = 10;
+  object.size = 6;
   /* Three framed records cannot share one 32-byte object: flush the first
    * two before admitting the third, preserving every record exactly once. */
   for (size_t i = 0; i < 3; i++)
     assert(transport_publish(fixture.server.transport, &object));
   fixture_receive(&fixture, &fixture.client, 3);
-  assert(fixture.client.payload_size == 10);
+  assert(fixture.client.payload_size == 6);
   sent_object_cache_t *cached = transport_sent_cache_find(
       &fixture.server.transport->sent_cache, &track, 0, 0);
-  assert(cached && cached->symbol_size == 27 && cached->data_symbols == 1);
-  assert(memcmp(fixture.client.payload, payload, 10) == 0);
+  assert(cached &&
+         cached->symbol_size ==
+             QLINQ_WIRE_SYMBOL_FRAME_SIZE +
+                 2U * (QLINQ_WIRE_SUBRECORD_HEADER_SIZE + 6U) &&
+         cached->data_symbols == 1);
+  assert(memcmp(fixture.client.payload, payload, 6) == 0);
   track.type = MOQ_TRACK_VIDEO;
   track.flags = 0;
   fixture_subscribe(&fixture, &fixture.client, track);

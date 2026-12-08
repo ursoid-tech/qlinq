@@ -167,6 +167,18 @@ uint64_t transport_path_budget_wait(const transport_path_budget_t *budget,
 
 /* clamp smoothed float RTT in milliseconds into uint32_t */
 uint32_t transport_path_rtt_ms(const quicly_path_stats_t *stats);
+uint64_t transport_path_min_rtt_us(const quicly_path_stats_t *stats);
+uint64_t transport_path_smoothed_rtt_us(const quicly_path_stats_t *stats);
+uint64_t transport_path_rtt_var_us(const quicly_path_stats_t *stats);
+
+/* update per-path receiver clock-offset/min-OWD filter and compute forward OWD
+ * deduction in microseconds (0 = nominal RTT_min/2 + rel_owd, 1 = conservative
+ * RTT_min + rel_owd) */
+uint64_t transport_rx_owd_deduct_us(int64_t *min_delta_ns, bool *initialized,
+                                    uint64_t send_time_ns,
+                                    uint64_t recv_time_ns, uint64_t rtt_min_us,
+                                    uint8_t owd_deduction_mode,
+                                    uint64_t *out_relative_owd_us);
 
 /* Rates are symbol-equivalents/second, latency is seconds, and q counts
  * unsent symbol-equivalents. Missing measurements use independent defaults.

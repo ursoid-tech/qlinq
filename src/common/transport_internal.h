@@ -51,6 +51,14 @@ typedef struct {
 #define QLINQ_PENDING_FRONTIER_SLOTS 64U
 #define QLINQ_TRACK_GROUP_HISTORY 2U
 #define QLINQ_GROUP_FLUSH_MS 3U
+#define QLINQ_DEADLINE_DECODE_MARGIN_US UINT64_C(500)
+#define QLINQ_FEC_FAST_NACK_MIN_DELAY_US UINT64_C(1000)
+#define QLINQ_FEC_FAST_NACK_MAX_DELAY_US UINT64_C(4000)
+#define QLINQ_MAX_COALESCED_SUBRECORDS 16U
+#define QLINQ_STAGE_EDF_STARVATION_GUARD 8U
+#define QLINQ_LIMITER_PEER_REPAIR 0U
+#define QLINQ_LIMITER_AGGREGATE_NACK 1U
+#define QLINQ_LIMITER_AGGREGATE_REPAIR 2U
 
 typedef struct {
   uint64_t group_id;
@@ -108,6 +116,7 @@ typedef struct {
     uint8_t subblock_count;
     uint8_t next_subblock;
     bool had_partial;
+    uint64_t expires_at_ns;
   } subblock_resume;
 } transport_fec_track_state_t;
 
@@ -118,13 +127,23 @@ typedef struct {
   size_t raw_size, raw_capacity;
   size_t raw_offsets[QLINQ_MAX_PENDING_GROUP_RECORDS];
   size_t raw_lengths[QLINQ_MAX_PENDING_GROUP_RECORDS];
+  uint64_t raw_expires_ns[QLINQ_MAX_PENDING_GROUP_RECORDS];
   uint16_t row_lens[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   uint8_t row_subrecords[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
+  uint64_t row_expires_ns[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
+  bool row_has_unlimited[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
+  bool row_stamped[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
+  uint64_t row_subrecord_expires_ns[QLINQ_MAX_PENDING_GROUP_SYMBOLS]
+                                   [QLINQ_MAX_COALESCED_SUBRECORDS];
   uint16_t symbol_count;
   uint16_t sealed_symbols;
   size_t row_stride;
   uint64_t group_id;
   uint64_t started_at_ms;
+  uint64_t started_at_ns;
+  uint64_t max_expires_ns;
+  bool has_unlimited_record;
+  bool deadline_resolved;
   /* only timer-driven retries back off; explicit publication remains eager */
   int64_t flush_retry_at_ms;
   uint64_t flush_retry_cache_releases;
@@ -220,6 +239,8 @@ typedef struct {
     uint8_t received_subblocks;
     uint8_t priority;
     bool is_keyframe;
+    bool has_playout_deadline;
+    uint64_t playout_expires_ns;
     int64_t last_activity_ms;
     size_t total_bytes;
     uint8_t *slices[QLINQ_MAX_SUBBLOCKS_PER_FRAME];
@@ -266,6 +287,12 @@ struct transport_t {
   char path_interface_names[TRANSPORT_MAX_PATHS][64];
   size_t num_path_interface_names;
   qlinq_limits_t limits;
+  bool auto_repair_request_limit;
+  bool auto_aggregate_nack_limit;
+  bool auto_aggregate_repair_limit;
+  size_t configured_repair_request_limit;
+  size_t configured_aggregate_nack_limit;
+  size_t configured_aggregate_repair_limit;
   transport_stats_t stats;
   atomic_uint_fast64_t cross_thread_violations;
   pthread_t owner_thread;
@@ -363,6 +390,7 @@ typedef struct {
   uint8_t *data;
   uint16_t len;
   uint8_t quic_path;
+  uint64_t expires_at_ns;
 } transport_staged_dgram_t;
 
 struct transport_conn_t {
@@ -392,6 +420,9 @@ struct transport_conn_t {
   uint64_t datagrams_received;
   uint64_t malformed_datagrams;
   uint64_t telemetry_reply_at_ns[TRANSPORT_MAX_QUIC_PATHS];
+  int64_t rx_min_owd_delta_ns[TRANSPORT_MAX_QUIC_PATHS];
+  bool rx_owd_delta_initialized[TRANSPORT_MAX_QUIC_PATHS];
+  uint64_t rx_latest_rel_owd_us[TRANSPORT_MAX_QUIC_PATHS];
 
   quicly_stream_t *stream;
   transport_receive_state_t *receive;
@@ -419,6 +450,7 @@ struct transport_conn_t {
   size_t dgram_stage_head;
   size_t dgram_stage_count;
   size_t dgram_stage_capacity;
+  uint8_t dgram_stage_edf_streak;
   uint16_t dgram_stage_path_counts[TRANSPORT_MAX_QUIC_PATHS];
   transport_repair_limiter_t nack_request_limiter;
 };
@@ -643,7 +675,8 @@ bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
 bool transport_stage_datagram_on_quic_path(transport_conn_t *conn,
                                            size_t path_index,
                                            size_t payload_limit,
-                                           ptls_iovec_t datagram);
+                                           ptls_iovec_t datagram,
+                                           uint64_t expires_at_ns);
 void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn);
 void transport_discard_staged_datagrams_path(transport_conn_t *conn,
                                              size_t path_index);
@@ -675,6 +708,9 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
 bool transport_limits_resolve(const qlinq_limits_t *configured,
                               qlinq_limits_t *resolved, char *error,
                               size_t error_capacity);
+size_t transport_effective_repair_limit(const transport_t *t,
+                                        const transport_conn_t *conn,
+                                        uint8_t kind);
 void transport_probe_tick(transport_conn_t *conn, int64_t now_ms);
 int64_t transport_probe_deadline(transport_conn_t *conn, int64_t now_ms);
 void transport_protocol_resume_deferred(transport_conn_t *conn);

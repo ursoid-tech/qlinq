@@ -53,6 +53,60 @@ uint32_t transport_path_rtt_ms(const quicly_path_stats_t *stats) {
   return (uint32_t)stats->rtt.smoothed;
 }
 
+uint64_t transport_path_min_rtt_us(const quicly_path_stats_t *stats) {
+  if (!stats || !(isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f))
+    return 0;
+  float ms = (isfinite(stats->rtt.minimum) && stats->rtt.minimum > 0.0f &&
+              stats->rtt.minimum < 1.0e9f)
+                 ? stats->rtt.minimum
+                 : stats->rtt.smoothed;
+  if (!isfinite(ms) || ms <= 0.0f)
+    return 0;
+  double us = (double)ms * 1000.0;
+  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+}
+
+uint64_t transport_path_smoothed_rtt_us(const quicly_path_stats_t *stats) {
+  if (!stats || !(isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f) ||
+      !isfinite(stats->rtt.smoothed) || stats->rtt.smoothed <= 0.0f)
+    return 0;
+  double us = (double)stats->rtt.smoothed * 1000.0;
+  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+}
+
+uint64_t transport_path_rtt_var_us(const quicly_path_stats_t *stats) {
+  if (!stats || !(isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f) ||
+      !isfinite(stats->rtt.variance) || stats->rtt.variance < 0.0f)
+    return 0;
+  double us = (double)stats->rtt.variance * 1000.0;
+  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+}
+
+uint64_t transport_rx_owd_deduct_us(int64_t *min_delta_ns, bool *initialized,
+                                    uint64_t send_time_ns,
+                                    uint64_t recv_time_ns, uint64_t rtt_min_us,
+                                    uint8_t owd_deduction_mode,
+                                    uint64_t *out_relative_owd_us) {
+  uint64_t rel_us = 0;
+  if (min_delta_ns && initialized && send_time_ns != 0 && recv_time_ns != 0) {
+    int64_t delta_ns = (int64_t)(recv_time_ns - send_time_ns);
+    if (!*initialized || delta_ns < *min_delta_ns) {
+      *min_delta_ns = delta_ns;
+      *initialized = true;
+    }
+    if (delta_ns > *min_delta_ns) {
+      uint64_t diff_ns = (uint64_t)delta_ns - (uint64_t)(*min_delta_ns);
+      rel_us = diff_ns / UINT64_C(1000);
+    }
+  }
+  if (out_relative_owd_us)
+    *out_relative_owd_us = rel_us;
+  uint64_t base_us = (owd_deduction_mode != 0) ? rtt_min_us : (rtt_min_us / 2U);
+  if (rel_us > UINT64_MAX - base_us)
+    return UINT64_MAX;
+  return base_us + rel_us;
+}
+
 path_t transport_path_estimate(const quicly_path_stats_t *stats,
                                size_t queued_datagrams, size_t egress_bytes,
                                size_t symbol_size, fp_t relative_owd) {

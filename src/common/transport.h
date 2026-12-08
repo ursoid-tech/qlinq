@@ -51,6 +51,8 @@ typedef struct {
   size_t size;
   bool is_keyframe; /* true if object starts a new group */
   uint8_t priority; /* 0 = low, 1 = medium, 2 = high */
+  uint8_t deadline_mode;
+  uint64_t deadline_budget_us;
 } moq_object_t;
 
 typedef enum {

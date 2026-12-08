@@ -19,6 +19,45 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void conn_rx_rtt_metrics_us(const transport_conn_t *tconn,
+                                   size_t wire_path, uint64_t *out_min_us,
+                                   uint64_t *out_smooth_us) {
+  uint64_t best_min = UINT64_MAX;
+  uint64_t best_smooth = UINT64_MAX;
+  if (tconn && tconn->quic) {
+    if (wire_path < TRANSPORT_MAX_SEND_PATHS &&
+        quicly_is_path_available(tconn->quic, wire_path)) {
+      quicly_path_stats_t ws;
+      if (quicly_get_path_stats(tconn->quic, wire_path, &ws) == 0) {
+        uint64_t m = transport_path_min_rtt_us(&ws);
+        uint64_t s = transport_path_smoothed_rtt_us(&ws);
+        if (m > 0)
+          best_min = m;
+        if (s > 0)
+          best_smooth = s;
+      }
+    }
+    if (best_min == UINT64_MAX || best_smooth == UINT64_MAX) {
+      for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+        quicly_path_stats_t ps;
+        if (!quicly_is_path_available(tconn->quic, p) ||
+            quicly_get_path_stats(tconn->quic, p, &ps) != 0)
+          continue;
+        uint64_t m = transport_path_min_rtt_us(&ps);
+        uint64_t s = transport_path_smoothed_rtt_us(&ps);
+        if (m > 0 && m < best_min)
+          best_min = m;
+        if (s > 0 && s < best_smooth)
+          best_smooth = s;
+      }
+    }
+  }
+  if (out_min_us)
+    *out_min_us = best_min == UINT64_MAX ? 0U : best_min;
+  if (out_smooth_us)
+    *out_smooth_us = best_smooth == UINT64_MAX ? 0U : best_smooth;
+}
+
 static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
                                    ptls_iovec_t input);
 
@@ -140,9 +179,10 @@ static void close_wire_error(transport_conn_t *conn,
 static bool repair_request_allowed(transport_conn_t *conn) {
   int64_t now = transport_now_ms(conn->transport);
   conn->transport->stats.ep.repair_requests_received++;
-  if (!transport_repair_limiter_take(
-          &conn->repair_request_limiter,
-          conn->transport->limits.max_repair_requests_per_second, now)) {
+  size_t limit = transport_effective_repair_limit(conn->transport, conn,
+                                                  QLINQ_LIMITER_PEER_REPAIR);
+  if (!transport_repair_limiter_take(&conn->repair_request_limiter, limit,
+                                     now)) {
     conn->transport->stats.ep.repair_requests_throttled++;
     return false;
   }
@@ -309,11 +349,41 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
   return best == SIZE_MAX && horizon == FP_MAX ? fallback : best;
 }
 
+static uint64_t protocol_cached_expires_ns(const sent_object_cache_t *cached) {
+  if (!cached)
+    return 0;
+  if (cached->expires_at_ms != cached->synced_expires_at_ms) {
+    return cached->expires_at_ms > 0
+               ? (uint64_t)cached->expires_at_ms * UINT64_C(1000000)
+               : 0U;
+  }
+  if (cached->expires_at_ns != 0)
+    return cached->expires_at_ns;
+  return cached->expires_at_ms > 0
+             ? (uint64_t)cached->expires_at_ms * UINT64_C(1000000)
+             : 0U;
+}
+
+static uint32_t protocol_wire_budget_us(uint64_t expires_at_ns,
+                                        uint64_t now_ns) {
+  if (expires_at_ns == 0)
+    return QLINQ_WIRE_BUDGET_NONE;
+  if (now_ns >= expires_at_ns)
+    return 1U;
+  uint64_t rem_us = (expires_at_ns - now_ns) / UINT64_C(1000);
+  if (rem_us == 0)
+    return 1U;
+  if (rem_us >= QLINQ_WIRE_BUDGET_EXPIRED)
+    return QLINQ_WIRE_BUDGET_EXPIRED - 1U;
+  return (uint32_t)rem_us;
+}
+
 static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
                             const sent_object_cache_t *cached,
                             const transport_repair_batch_t *repair,
                             repair_placement_t *plan, fp_t horizon) {
   size_t queued = 0;
+  uint64_t exp_ns = protocol_cached_expires_ns(cached);
   for (size_t i = 0; i < repair->count; i++) {
     size_t slot = select_repair_path(plan, horizon);
     if (slot == SIZE_MAX)
@@ -341,22 +411,24 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
         wire_payload = repair->symbol_size;
       }
     }
-    qlinq_wire_fec_header_t header = {.alias = alias,
-                                      .is_keyframe = cached->is_keyframe,
-                                      .flags = flags,
-                                      .priority = cached->priority,
-                                      .path_id = (uint8_t)path,
-                                      .group_id = cached->group_id,
-                                      .object_id = cached->object_id,
-                                      .symbol_index = repair->indices[i],
-                                      .total_symbols = repair->total_symbols,
-                                      .data_symbols = cached->data_symbols,
-                                      .symbol_size = repair->symbol_size,
-                                      .original_size = (uint32_t)cached->size,
-                                      .send_time_ns =
-                                          transport_now_ns(conn->transport),
-                                      .wire_payload_size = wire_payload,
-                                      .prev_block_k = prev_k};
+    uint64_t send_now_ns = transport_now_ns(conn->transport);
+    qlinq_wire_fec_header_t header = {
+        .alias = alias,
+        .is_keyframe = cached->is_keyframe,
+        .flags = flags,
+        .priority = cached->priority,
+        .path_id = (uint8_t)path,
+        .group_id = cached->group_id,
+        .object_id = cached->object_id,
+        .symbol_index = repair->indices[i],
+        .total_symbols = repair->total_symbols,
+        .data_symbols = cached->data_symbols,
+        .symbol_size = repair->symbol_size,
+        .original_size = (uint32_t)cached->size,
+        .send_time_ns = send_now_ns,
+        .wire_payload_size = wire_payload,
+        .prev_block_k = prev_k,
+        .remaining_budget_us = protocol_wire_budget_us(exp_ns, send_now_ns)};
     size_t payload_size = qlinq_wire_fec_payload_size(&header);
     size_t wire_len = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
     if (payload_size == 0 || wire_len > sizeof(packet) ||
@@ -416,10 +488,14 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
     return true;
   }
   int64_t now = transport_now_ms(t);
+  uint64_t now_ns = transport_now_ns(t);
   sent_object_cache_t *cached = transport_sent_cache_find(
       &t->sent_cache, &track, nack.group_id, nack.object_id);
-  if (!cached || (cached->expires_at_ms > 0 && now >= cached->expires_at_ms) ||
-      cached->remaining_repair_symbols == 0) {
+  uint64_t cached_exp_ns = protocol_cached_expires_ns(cached);
+  bool cached_expired = cached && cached_exp_ns != 0 && now_ns >= cached_exp_ns;
+  if (!cached || cached_expired || cached->remaining_repair_symbols == 0) {
+    if (cached_expired)
+      t->stats.ep.repairs_suppressed_by_deadline++;
     t->stats.ep.repair_cache_misses++;
     const transport_checkpoint_ack_state_t *ack =
         transport_checkpoint_ack(conn, nack.alias);
@@ -463,20 +539,26 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   }
   if (missing_count > cached->remaining_repair_symbols)
     missing_count = cached->remaining_repair_symbols;
-  if (!transport_repair_limiter_take(
-          &t->aggregate_repair_limiter,
-          t->limits.max_aggregate_repair_requests_per_second, now)) {
+  size_t agg_repair_limit =
+      transport_effective_repair_limit(t, conn, QLINQ_LIMITER_AGGREGATE_REPAIR);
+  if (!transport_repair_limiter_take(&t->aggregate_repair_limiter,
+                                     agg_repair_limit, now)) {
     t->stats.ep.repair_requests_aggregate_throttled++;
     return true;
   }
-  /* charge the request, but avoid encoding when no eligible path can deliver */
+  /* gate 5: sender NACK-response deadline check (B_rem > OWD_fwd + q + margin)
+   */
   size_t packet_len = QLINQ_WIRE_FEC_HEADER_SIZE + cached->symbol_size;
-  fp_t horizon = transport_policy_remaining_horizon(cached->expires_at_ms, now);
-  repair_placement_t plan;
-  collect_repair_paths(conn, packet_len, horizon, &plan);
-  bool can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
+  fp_t horizon = transport_policy_remaining_horizon_ns(
+      cached_exp_ns, now_ns, QLINQ_DEADLINE_DECODE_MARGIN_US);
+  repair_placement_t plan = {0};
+  bool can_queue = false;
+  if (horizon > 0) {
+    collect_repair_paths(conn, packet_len, horizon, &plan);
+    can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
+  }
   bool mtu_systematic_only = false;
-  if (!can_queue && cached->symbol_framed) {
+  if (!can_queue && horizon > 0 && cached->symbol_framed) {
     uint16_t max_row_len = 0;
     bool rows_ok = true;
     for (uint16_t s = 0; s < cached->data_symbols; s++) {
@@ -501,6 +583,16 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
     }
   }
   if (indices_valid && missing_count != 0 && !can_queue) {
+    if (horizon != FP_MAX) {
+      bool deadline_blocked = horizon <= 0;
+      if (!deadline_blocked) {
+        repair_placement_t unb_plan;
+        collect_repair_paths(conn, packet_len, FP_MAX, &unb_plan);
+        deadline_blocked = select_repair_path(&unb_plan, FP_MAX) != SIZE_MAX;
+      }
+      if (deadline_blocked)
+        t->stats.ep.repairs_suppressed_by_deadline++;
+    }
     if (rateless && cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS)
       t->stats.ep.repair_rateless_exhausted++;
     t->stats.ep.repair_queue_failures++;
@@ -1226,13 +1318,12 @@ static void completed_frame_remember(transport_conn_t *conn, uint8_t alias,
   conn->receive->completed_frames[idx].frame_id = frame_id;
 }
 
-static void deliver_subblock_slice(transport_t *t, transport_conn_t *tconn,
-                                   const moq_track_id_t *resolved_track,
-                                   uint8_t alias, uint64_t generation,
-                                   uint64_t group_id, uint64_t frame_id,
-                                   uint8_t sub_idx, uint8_t sub_cnt,
-                                   uint8_t *slice_buf, size_t slice_len,
-                                   bool is_keyframe, uint8_t priority) {
+static void deliver_subblock_slice(
+    transport_t *t, transport_conn_t *tconn,
+    const moq_track_id_t *resolved_track, uint8_t alias, uint64_t generation,
+    uint64_t group_id, uint64_t frame_id, uint8_t sub_idx, uint8_t sub_cnt,
+    uint8_t *slice_buf, size_t slice_len, bool is_keyframe, uint8_t priority,
+    bool has_playout_deadline, uint64_t playout_expires_ns) {
   if (completed_frame_contains(tconn, alias, generation, group_id, frame_id)) {
     free(slice_buf);
     t->stats.fec_duplicate_objects_suppressed++;
@@ -1277,6 +1368,10 @@ static void deliver_subblock_slice(transport_t *t, transport_conn_t *tconn,
     tconn->receive->subblock_frames[slot].subblock_count = sub_cnt;
     tconn->receive->subblock_frames[slot].priority = priority;
     tconn->receive->subblock_frames[slot].is_keyframe = is_keyframe;
+    tconn->receive->subblock_frames[slot].has_playout_deadline =
+        has_playout_deadline;
+    tconn->receive->subblock_frames[slot].playout_expires_ns =
+        playout_expires_ns;
   } else if (tconn->receive->subblock_frames[slot].subblock_count != sub_cnt) {
     free(slice_buf);
     t->stats.ep.malformed_datagrams++;
@@ -1329,9 +1424,16 @@ static void deliver_subblock_slice(transport_t *t, transport_conn_t *tconn,
   }
   bool kf = tconn->receive->subblock_frames[slot].is_keyframe;
   uint8_t prio = tconn->receive->subblock_frames[slot].priority;
+  bool sb_has_dl = tconn->receive->subblock_frames[slot].has_playout_deadline;
+  uint64_t sb_exp_ns = tconn->receive->subblock_frames[slot].playout_expires_ns;
   memset(&tconn->receive->subblock_frames[slot], 0,
          sizeof(tconn->receive->subblock_frames[slot]));
   completed_frame_remember(tconn, alias, generation, group_id, frame_id);
+
+  if (sb_has_dl && transport_now_ns(t) >= sb_exp_ns) {
+    t->stats.ep.records_expired_at_playout++;
+    return;
+  }
 
   transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT,
                           .conn = tconn,
@@ -1344,6 +1446,62 @@ static void deliver_subblock_slice(transport_t *t, transport_conn_t *tconn,
                                      .is_keyframe = kf,
                                      .priority = prio}};
   transport_emit_event(t, &ev);
+}
+
+static void resolve_symbol_playout_ns(const frame_assembler_t *asm_slot,
+                                      uint32_t sym_delta_us,
+                                      bool *out_has_deadline,
+                                      uint64_t *out_expires_ns) {
+  if (!asm_slot->has_playout_deadline) {
+    if (sym_delta_us == QLINQ_WIRE_BUDGET_NONE) {
+      *out_has_deadline = false;
+      *out_expires_ns = 0;
+      return;
+    }
+    *out_has_deadline = true;
+    if (sym_delta_us == QLINQ_WIRE_BUDGET_EXPIRED ||
+        (uint64_t)sym_delta_us <= asm_slot->owd_deduct_us) {
+      *out_expires_ns = 1U;
+      return;
+    }
+    uint64_t rem_ns =
+        ((uint64_t)sym_delta_us - asm_slot->owd_deduct_us) * UINT64_C(1000);
+    *out_expires_ns = asm_slot->first_symbol_time_ns > UINT64_MAX - rem_ns
+                          ? UINT64_MAX
+                          : asm_slot->first_symbol_time_ns + rem_ns;
+    return;
+  }
+  *out_has_deadline = true;
+  uint64_t delta_ns = (uint64_t)sym_delta_us * UINT64_C(1000);
+  if (sym_delta_us == QLINQ_WIRE_BUDGET_EXPIRED ||
+      asm_slot->playout_expires_ns <= delta_ns) {
+    *out_expires_ns = 1U;
+    return;
+  }
+  *out_expires_ns = asm_slot->playout_expires_ns - delta_ns;
+}
+
+static bool subrecord_playable_at_rx(const frame_assembler_t *asm_slot,
+                                     bool sym_has_deadline,
+                                     uint64_t sym_expires_ns,
+                                     uint32_t sub_delta_us, uint64_t now_ns) {
+  if (!sym_has_deadline) {
+    if (sub_delta_us == QLINQ_WIRE_BUDGET_NONE)
+      return true;
+    if (sub_delta_us == QLINQ_WIRE_BUDGET_EXPIRED ||
+        (uint64_t)sub_delta_us <= asm_slot->owd_deduct_us)
+      return false;
+    uint64_t rem_ns =
+        ((uint64_t)sub_delta_us - asm_slot->owd_deduct_us) * UINT64_C(1000);
+    uint64_t sub_exp = asm_slot->first_symbol_time_ns > UINT64_MAX - rem_ns
+                           ? UINT64_MAX
+                           : asm_slot->first_symbol_time_ns + rem_ns;
+    return now_ns < sub_exp;
+  }
+  uint64_t delta_ns = (uint64_t)sub_delta_us * UINT64_C(1000);
+  if (sub_delta_us == QLINQ_WIRE_BUDGET_EXPIRED || sym_expires_ns <= delta_ns)
+    return false;
+  return now_ns < (sym_expires_ns - delta_ns);
 }
 
 /* unpack and emit any ready symbol-framed records; returns false on malformed
@@ -1400,11 +1558,13 @@ static bool scan_and_deliver_framed_symbols(
       }
       bool kf = asm_slot->is_keyframe;
       uint8_t prio = asm_slot->priority;
+      bool sb_dl = asm_slot->has_playout_deadline;
+      uint64_t sb_exp = asm_slot->playout_expires_ns;
       transport_reset_assembler(t, asm_slot);
       deliver_subblock_slice(t, tconn, resolved_track, alias, generation,
                              group_id, probe.frame_id, probe.subblock_index,
                              probe.subblock_count, slice_buf, total_slice, kf,
-                             prio);
+                             prio, sb_dl, sb_exp);
       return true;
     }
     break;
@@ -1428,6 +1588,16 @@ static bool scan_and_deliver_framed_symbols(
       if (sf.content_len == 0 ||
           sf.content_len > tconn->negotiated_limits.max_fec_record_bytes)
         return false;
+      bool sym_has_dl = false;
+      uint64_t sym_exp_ns = 0;
+      resolve_symbol_playout_ns(asm_slot, sf.budget_delta_us, &sym_has_dl,
+                                &sym_exp_ns);
+      if (sym_has_dl && transport_now_ns(t) >= sym_exp_ns) {
+        asm_slot->delivered_mask[s] = true;
+        t->stats.ep.records_expired_at_playout++;
+        s++;
+        continue;
+      }
       if (!ensure_delivery_buffer(t, sf.content_len))
         return true;
       memcpy(t->delivery_buffer, content, sf.content_len);
@@ -1464,22 +1634,46 @@ static bool scan_and_deliver_framed_symbols(
     }
 
     if (sf.kind == QLINQ_WIRE_SYM_MULTI_RECORD) {
-      if (sf.content_len < 2U || sf.content_len > QLINQ_FEC_MAX_SYMBOL_SIZE)
+      if (sf.content_len < QLINQ_WIRE_SUBRECORD_HEADER_SIZE ||
+          sf.content_len > QLINQ_FEC_MAX_SYMBOL_SIZE)
         return false;
       qlinq_wire_cursor_t check = {content, sf.content_len};
       size_t sub_count = 0;
       while (check.remaining != 0) {
         const uint8_t *rec = NULL;
         size_t rlen = 0;
-        if (!qlinq_wire_next_record(&check, &rec, &rlen) || rlen == 0 ||
-            rlen > tconn->negotiated_limits.max_fec_record_bytes)
+        uint32_t sdelta = 0;
+        if (!qlinq_wire_next_subrecord(&check, &rec, &rlen, &sdelta) ||
+            rlen == 0 || rlen > tconn->negotiated_limits.max_fec_record_bytes ||
+            sub_count >= QLINQ_MAX_COALESCED_SUBRECORDS)
           return false;
         sub_count++;
       }
       if (sub_count == 0)
         return false;
+      bool sym_has_dl = false;
+      uint64_t sym_exp_ns = 0;
+      resolve_symbol_playout_ns(asm_slot, sf.budget_delta_us, &sym_has_dl,
+                                &sym_exp_ns);
+      uint64_t playout_now_ns = transport_now_ns(t);
       uint8_t multi_copy[QLINQ_FEC_MAX_SYMBOL_SIZE];
       memcpy(multi_copy, content, sf.content_len);
+      bool sub_live[QLINQ_MAX_COALESCED_SUBRECORDS] = {0};
+      size_t last_live_idx = SIZE_MAX;
+      qlinq_wire_cursor_t scan_cur = {multi_copy, sf.content_len};
+      for (size_t idx = 0; idx < sub_count; idx++) {
+        const uint8_t *rec = NULL;
+        size_t rlen = 0;
+        uint32_t sdelta = 0;
+        (void)qlinq_wire_next_subrecord(&scan_cur, &rec, &rlen, &sdelta);
+        if (subrecord_playable_at_rx(asm_slot, sym_has_dl, sym_exp_ns, sdelta,
+                                     playout_now_ns)) {
+          sub_live[idx] = true;
+          last_live_idx = idx;
+        } else {
+          t->stats.ep.records_expired_at_playout++;
+        }
+      }
       asm_slot->delivered_mask[s] = true;
       uint16_t known_k = asm_slot->k_known ? asm_slot->data_symbols : 0;
       bool kf = asm_slot->is_keyframe;
@@ -1488,7 +1682,10 @@ static bool scan_and_deliver_framed_symbols(
       for (size_t idx = 0; idx < sub_count; idx++) {
         const uint8_t *rec = NULL;
         size_t rlen = 0;
-        (void)qlinq_wire_next_record(&cur, &rec, &rlen);
+        uint32_t sdelta = 0;
+        (void)qlinq_wire_next_subrecord(&cur, &rec, &rlen, &sdelta);
+        if (!sub_live[idx])
+          continue;
         if (!ensure_delivery_buffer(t, rlen))
           return true;
         memcpy(t->delivery_buffer, rec, rlen);
@@ -1499,7 +1696,7 @@ static bool scan_and_deliver_framed_symbols(
                                 .track_id = *resolved_track,
                                 .block_symbol_index = s,
                                 .block_symbol_span =
-                                    (idx + 1U == sub_count) ? 1U : 0U,
+                                    (idx == last_live_idx) ? 1U : 0U,
                                 .block_data_symbols = known_k,
                                 .block_symbol_framed = true,
                                 .object = {.track_id = *resolved_track,
@@ -1559,6 +1756,17 @@ static bool scan_and_deliver_framed_symbols(
         if (!early_pass && asm_slot->k_known)
           return false;
         break;
+      }
+      bool frag_has_dl = false;
+      uint64_t frag_exp_ns = 0;
+      resolve_symbol_playout_ns(asm_slot, sf.budget_delta_us, &frag_has_dl,
+                                &frag_exp_ns);
+      if (frag_has_dl && transport_now_ns(t) >= frag_exp_ns) {
+        for (uint16_t j = s; j <= end_s; j++)
+          asm_slot->delivered_mask[j] = true;
+        t->stats.ep.records_expired_at_playout++;
+        s = (uint16_t)(end_s + 1U);
+        continue;
       }
       if (!ensure_delivery_buffer(t, total_frag))
         return true;
@@ -1702,7 +1910,19 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
   }
   bool kf = asm_slot->is_keyframe;
   uint8_t completed_priority = asm_slot->priority;
+  bool unframed_has_dl = asm_slot->has_playout_deadline;
+  uint64_t unframed_exp_ns = asm_slot->playout_expires_ns;
   transport_reset_assembler(t, asm_slot);
+
+  if (unframed_has_dl && transport_now_ns(t) >= unframed_exp_ns) {
+    completed_remember(tconn, track_id, generation, group_id, object_id);
+    if (sub_state)
+      transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
+    if (rateless_data)
+      transport_recovery_delivered(tconn, track_id, group_id, object_id);
+    t->stats.ep.records_expired_at_playout++;
+    return true;
+  }
 
   if (transport_get_receive_track_profile(t, resolved_track).grouped_records) {
     qlinq_wire_cursor_t check = {full_data, original_size};
@@ -1885,6 +2105,9 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
                                                   frontier.alias);
     asm_slot = transport_find_assembler(conn, frontier.alias, frontier.group_id,
                                         frontier.object_id);
+    if (asm_slot && asm_slot->total_symbols > 0 && asm_slot->k_known &&
+        asm_slot->received_count < asm_slot->data_symbols)
+      asm_slot->gap_opened = true;
   }
 
   bool terminal_now =
@@ -1898,9 +2121,25 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
           &sub_state->object_gap, transport_now_ms(t), frontier.group_id,
           frontier.object_id, asm_slot != NULL);
     } else if (!asm_slot) {
-      (void)transport_recovery_send_nack(conn, frontier.alias,
-                                         frontier.group_id, frontier.object_id,
-                                         NULL, 0, true);
+      bool allow_frontier_nack = true;
+      if (profile.policy.enabled && profile.policy.max_object_age_ms != 0) {
+        uint64_t rtt_min_us = 0, srtt_us = 0;
+        conn_rx_rtt_metrics_us(conn, SIZE_MAX, &rtt_min_us, &srtt_us);
+        uint64_t owd_us = profile.policy.owd_deduction_mode != 0
+                              ? rtt_min_us
+                              : (rtt_min_us / 2U);
+        uint64_t age_us =
+            (uint64_t)profile.policy.max_object_age_ms * UINT64_C(1000);
+        if (age_us <= owd_us + srtt_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
+          allow_frontier_nack = false;
+          t->stats.ep.nacks_suppressed_by_deadline++;
+        }
+      }
+      if (allow_frontier_nack) {
+        (void)transport_recovery_send_nack(conn, frontier.alias,
+                                           frontier.group_id,
+                                           frontier.object_id, NULL, 0, true);
+      }
     }
   }
   return true;
@@ -2039,8 +2278,10 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       while (mc.remaining != 0) {
         const uint8_t *mr = NULL;
         size_t mlen = 0;
-        if (!qlinq_wire_next_record(&mc, &mr, &mlen) || mlen == 0 ||
-            mlen > tconn->negotiated_limits.max_fec_record_bytes)
+        uint32_t mdelta = 0;
+        if (!qlinq_wire_next_subrecord(&mc, &mr, &mlen, &mdelta) || mlen == 0 ||
+            mlen > tconn->negotiated_limits.max_fec_record_bytes ||
+            mcnt >= QLINQ_MAX_COALESCED_SUBRECORDS)
           goto malformed_datagram;
         mcnt++;
       }
@@ -2077,6 +2318,20 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       transport_get_receive_track_profile(t, &resolved_track);
   bool rateless = profile.fec_rateless;
   bool rateless_data = profile.checkpoint_recovery;
+  uint64_t rx_rtt_min_us = 0;
+  conn_rx_rtt_metrics_us(tconn, wire_path, &rx_rtt_min_us, NULL);
+  uint8_t owd_mode =
+      profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
+  uint64_t rx_rel_owd_us = 0;
+  uint64_t rx_owd_deduct_us =
+      wire_path < TRANSPORT_MAX_QUIC_PATHS
+          ? transport_rx_owd_deduct_us(
+                &tconn->rx_min_owd_delta_ns[wire_path],
+                &tconn->rx_owd_delta_initialized[wire_path], hdr.send_time_ns,
+                now_ns, rx_rtt_min_us, owd_mode, &rx_rel_owd_us)
+          : (owd_mode != 0 ? rx_rtt_min_us : (rx_rtt_min_us / 2U));
+  if (wire_path < TRANSPORT_MAX_QUIC_PATHS)
+    tconn->rx_latest_rel_owd_us[wire_path] = rx_rel_owd_us;
   transport_subscription_state_t *subscription_state =
       transport_subscriptions_get_state(&tconn->receive_subscriptions,
                                         track_id);
@@ -2143,6 +2398,19 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       (void)transport_dedup_remember_frontier(&subscription_state->dedup,
                                               group_id, object_id - 1U,
                                               hdr.prev_block_k, false);
+    }
+  }
+
+  /* mark earlier incomplete assemblers on this track as gap-opened immediately
+   */
+  for (size_t ai = transport_next_assembler(tconn, 0);
+       ai < t->limits.max_active_receive_objects_per_peer;
+       ai = transport_next_assembler(tconn, ai + 1U)) {
+    frame_assembler_t *older = &tconn->receive->assemblers[ai];
+    if (older->total_symbols != 0 && older->track_id == track_id &&
+        (older->group_id < group_id ||
+         (older->group_id == group_id && older->object_id < object_id))) {
+      older->gap_opened = true;
     }
   }
 
@@ -2351,8 +2619,29 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     asm_slot->is_keyframe = (is_keyframe != 0);
     asm_slot->received_count = 0;
     asm_slot->nack_sent = false;
+    asm_slot->gap_opened = false;
+    asm_slot->nack_deadline_suppressed = false;
     asm_slot->first_symbol_time_ms = transport_now_ms(t);
+    asm_slot->first_symbol_time_ns = now_ns;
     asm_slot->last_activity_time_ms = asm_slot->first_symbol_time_ms;
+    asm_slot->owd_deduct_us = rx_owd_deduct_us;
+    if (hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_NONE) {
+      asm_slot->playout_unlimited = true;
+      asm_slot->has_playout_deadline = false;
+      asm_slot->playout_expires_ns = 0;
+    } else {
+      asm_slot->playout_unlimited = false;
+      asm_slot->has_playout_deadline = true;
+      if ((uint64_t)hdr.remaining_budget_us <= rx_owd_deduct_us) {
+        asm_slot->playout_expires_ns = 1U;
+      } else {
+        uint64_t rem_ns =
+            ((uint64_t)hdr.remaining_budget_us - rx_owd_deduct_us) *
+            UINT64_C(1000);
+        asm_slot->playout_expires_ns =
+            now_ns > UINT64_MAX - rem_ns ? UINT64_MAX : now_ns + rem_ns;
+      }
+    }
     (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
                                        object_id, asm_slot->delivered_mask,
                                        asm_slot->capacity_symbols);
@@ -2404,6 +2693,22 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     asm_slot->received_mask[symbol_index] = true;
     asm_slot->received_count++;
     asm_slot->last_activity_time_ms = transport_now_ms(t);
+    uint16_t check_hi = symbol_index;
+    if (asm_slot->k_known && check_hi > asm_slot->data_symbols)
+      check_hi = asm_slot->data_symbols;
+    for (uint16_t gs = 0; gs < check_hi; gs++) {
+      if (!asm_slot->received_mask[gs]) {
+        asm_slot->gap_opened = true;
+        break;
+      }
+    }
+    if (!asm_slot->gap_opened && asm_slot->k_known &&
+        ((hdr.flags & (QLINQ_WIRE_FEC_FLAG_EOB | QLINQ_WIRE_FEC_FLAG_PARITY)) !=
+             0 ||
+         symbol_index >= asm_slot->data_symbols) &&
+        asm_slot->received_count < asm_slot->data_symbols) {
+      asm_slot->gap_opened = true;
+    }
   }
 
   if (asm_slot->k_known && asm_slot->received_count >= asm_slot->data_symbols) {

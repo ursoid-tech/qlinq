@@ -500,7 +500,8 @@ bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
 bool transport_stage_datagram_on_quic_path(transport_conn_t *conn,
                                            size_t path_index,
                                            size_t payload_limit,
-                                           ptls_iovec_t datagram) {
+                                           ptls_iovec_t datagram,
+                                           uint64_t expires_at_ns) {
   if (!conn || !conn->quic || path_index >= TRANSPORT_MAX_QUIC_PATHS ||
       payload_limit == 0 || datagram.len == 0 || datagram.len > UINT16_MAX ||
       datagram.len > payload_limit ||
@@ -529,7 +530,8 @@ bool transport_stage_datagram_on_quic_path(transport_conn_t *conn,
   conn->dgram_stage[slot] =
       (transport_staged_dgram_t){.data = copy,
                                  .len = (uint16_t)datagram.len,
-                                 .quic_path = (uint8_t)path_index};
+                                 .quic_path = (uint8_t)path_index,
+                                 .expires_at_ns = expires_at_ns};
   conn->dgram_stage_count++;
   conn->dgram_stage_path_counts[path_index]++;
   return true;
@@ -580,6 +582,59 @@ void transport_discard_all_staged_datagrams(transport_conn_t *conn) {
          sizeof(conn->dgram_stage_path_counts));
 }
 
+static uint64_t staged_path_owd_us(const transport_t *t, transport_conn_t *conn,
+                                   size_t quic_path,
+                                   const quicly_path_stats_t *stats) {
+  struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+  for (size_t i = 0; i < t->socket_count; i++)
+    local_addrs[i] = t->sockets[i].local_addr;
+  size_t physical = transport_path_socket_for_source(
+      local_addrs, t->socket_count, &stats->local.sa);
+  const transport_conn_path_t *slot =
+      (physical < t->socket_count && quic_path < TRANSPORT_MAX_SEND_PATHS)
+          ? transport_conn_slot_for_native(conn, physical, quic_path)
+          : NULL;
+  if (slot && slot->state_overridden) {
+    return slot->state.l_ewma > 0 ? (uint64_t)(((fp_wide_t)slot->state.l_ewma *
+                                                UINT64_C(1000000)) /
+                                               FP_ONE)
+                                  : 0U;
+  }
+  uint64_t owd_us = transport_path_smoothed_rtt_us(stats) / 2U;
+  if (slot && slot->owd_initialized && slot->telemetry_path == quic_path &&
+      slot->latest_owd_fp > 0) {
+    owd_us += (uint64_t)(((fp_wide_t)slot->latest_owd_fp * UINT64_C(1000000)) /
+                         FP_ONE);
+  }
+  return owd_us;
+}
+
+static void remove_staged_datagram_at(transport_conn_t *conn, size_t offset) {
+  size_t cap = conn->dgram_stage_capacity;
+  size_t head = conn->dgram_stage_head;
+  size_t slot = (head + offset) % cap;
+  uint8_t path = conn->dgram_stage[slot].quic_path;
+  free(conn->dgram_stage[slot].data);
+  if (path < TRANSPORT_MAX_QUIC_PATHS &&
+      conn->dgram_stage_path_counts[path] > 0)
+    conn->dgram_stage_path_counts[path]--;
+  if (offset == 0) {
+    conn->dgram_stage[slot] = (transport_staged_dgram_t){0};
+    conn->dgram_stage_head = (head + 1U) % cap;
+    conn->dgram_stage_count--;
+  } else {
+    for (size_t i = offset; i + 1U < conn->dgram_stage_count; i++) {
+      conn->dgram_stage[(head + i) % cap] =
+          conn->dgram_stage[(head + i + 1U) % cap];
+    }
+    conn->dgram_stage[(head + conn->dgram_stage_count - 1U) % cap] =
+        (transport_staged_dgram_t){0};
+    conn->dgram_stage_count--;
+  }
+  if (conn->dgram_stage_count == 0)
+    conn->dgram_stage_head = 0;
+}
+
 void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
   if (!t || !conn || !conn->quic || conn->dgram_stage_count == 0)
     return;
@@ -588,11 +643,11 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
     conn->dgram_drr_initialized = true;
     conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
   }
-  while (conn->dgram_stage_count != 0) {
-    if (stream_work && conn->dgram_drr_deficit <= 0)
-      break;
-    transport_staged_dgram_t *entry =
-        &conn->dgram_stage[conn->dgram_stage_head];
+  uint64_t now_ns = transport_now_ns(t);
+  size_t idx = 0;
+  while (idx < conn->dgram_stage_count) {
+    size_t slot = (conn->dgram_stage_head + idx) % conn->dgram_stage_capacity;
+    transport_staged_dgram_t *entry = &conn->dgram_stage[slot];
     size_t path = entry->quic_path;
     quicly_path_stats_t stats;
     bool path_usable = path < TRANSPORT_MAX_QUIC_PATHS &&
@@ -600,32 +655,89 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
                        quicly_get_path_stats(conn->quic, path, &stats) == 0 &&
                        !stats.abandoned && !transport_path_is_suspect(&stats);
     if (!path_usable) {
-      free(entry->data);
-      *entry = (transport_staged_dgram_t){0};
-      conn->dgram_stage_head =
-          (conn->dgram_stage_head + 1U) % conn->dgram_stage_capacity;
-      conn->dgram_stage_count--;
-      if (path < TRANSPORT_MAX_QUIC_PATHS &&
-          conn->dgram_stage_path_counts[path] > 0)
-        conn->dgram_stage_path_counts[path]--;
+      remove_staged_datagram_at(conn, idx);
       continue;
     }
+    if (entry->expires_at_ns != 0) {
+      uint64_t owd_us = staged_path_owd_us(t, conn, path, &stats);
+      uint64_t rem_us = entry->expires_at_ns > now_ns
+                            ? (entry->expires_at_ns - now_ns) / UINT64_C(1000)
+                            : 0U;
+      if (rem_us <= owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
+        /* gate 1 dequeue head-drop: avoid charging DRR deficit on stale data */
+        t->stats.ep.publish_expired_before_wire++;
+        remove_staged_datagram_at(conn, idx);
+        continue;
+      }
+    }
+    idx++;
+  }
+
+  while (conn->dgram_stage_count != 0) {
+    if (stream_work && conn->dgram_drr_deficit <= 0)
+      break;
+    size_t best_edf = SIZE_MAX;
+    uint64_t best_exp = UINT64_MAX;
+    size_t first_unbounded = SIZE_MAX;
+    for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+      size_t slot = (conn->dgram_stage_head + i) % conn->dgram_stage_capacity;
+      const transport_staged_dgram_t *cand = &conn->dgram_stage[slot];
+      if (cand->expires_at_ns != 0) {
+        if (cand->expires_at_ns < best_exp) {
+          best_exp = cand->expires_at_ns;
+          best_edf = i;
+        }
+      } else if (first_unbounded == SIZE_MAX) {
+        first_unbounded = i;
+      }
+    }
+    size_t pick = 0;
+    if (best_edf != SIZE_MAX &&
+        (first_unbounded == SIZE_MAX ||
+         conn->dgram_stage_edf_streak < QLINQ_STAGE_EDF_STARVATION_GUARD)) {
+      pick = best_edf;
+      conn->dgram_stage_edf_streak++;
+    } else {
+      pick = first_unbounded != SIZE_MAX ? first_unbounded : 0U;
+      conn->dgram_stage_edf_streak = 0;
+    }
+
+    size_t slot = (conn->dgram_stage_head + pick) % conn->dgram_stage_capacity;
+    transport_staged_dgram_t *entry = &conn->dgram_stage[slot];
+    size_t path = entry->quic_path;
     size_t native_limit = quicly_get_datagram_payload_limit(conn->quic, path);
     if (native_limit == 0)
       break;
+    now_ns = transport_now_ns(t);
+    uint32_t wire_budget_us = QLINQ_WIRE_BUDGET_NONE;
+    if (entry->expires_at_ns != 0) {
+      quicly_path_stats_t stats;
+      uint64_t owd_us = quicly_get_path_stats(conn->quic, path, &stats) == 0
+                            ? staged_path_owd_us(t, conn, path, &stats)
+                            : 0U;
+      uint64_t rem_us = entry->expires_at_ns > now_ns
+                            ? (entry->expires_at_ns - now_ns) / UINT64_C(1000)
+                            : 0U;
+      if (rem_us <= owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
+        t->stats.ep.publish_expired_before_wire++;
+        remove_staged_datagram_at(conn, pick);
+        continue;
+      }
+      wire_budget_us = rem_us >= (uint64_t)QLINQ_WIRE_BUDGET_EXPIRED
+                           ? QLINQ_WIRE_BUDGET_EXPIRED - 1U
+                           : (uint32_t)rem_us;
+      if (wire_budget_us == 0)
+        wire_budget_us = 1U;
+    }
+    (void)qlinq_wire_restamp_fec_header(entry->data, entry->len, now_ns,
+                                        wire_budget_us);
     ptls_iovec_t iov = ptls_iovec_init(entry->data, entry->len);
     size_t before = quicly_get_num_datagram_frames_path(conn->quic, path);
     if (entry->len <= native_limit)
       quicly_send_datagram_frames_path(conn->quic, path, &iov, 1);
     size_t after = quicly_get_num_datagram_frames_path(conn->quic, path);
     uint16_t len = entry->len;
-    free(entry->data);
-    *entry = (transport_staged_dgram_t){0};
-    conn->dgram_stage_head =
-        (conn->dgram_stage_head + 1U) % conn->dgram_stage_capacity;
-    conn->dgram_stage_count--;
-    if (conn->dgram_stage_path_counts[path] > 0)
-      conn->dgram_stage_path_counts[path]--;
+    remove_staged_datagram_at(conn, pick);
     if (after == before + 1U) {
       int64_t next_def =
           conn->dgram_drr_deficit -
@@ -637,6 +749,7 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
   }
   if (conn->dgram_stage_count == 0) {
     conn->dgram_stage_head = 0;
+    conn->dgram_stage_edf_streak = 0;
     if (!stream_work || conn->dgram_drr_deficit > 0)
       conn->dgram_drr_blocked = false;
   } else {
@@ -1299,6 +1412,17 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   }
   atomic_init(&t->cross_thread_violations, 0);
   t->limits = limits;
+  t->auto_repair_request_limit =
+      (ep->limits.max_repair_requests_per_second == 0);
+  t->auto_aggregate_nack_limit =
+      (ep->limits.max_aggregate_nack_requests_per_second == 0);
+  t->auto_aggregate_repair_limit =
+      (ep->limits.max_aggregate_repair_requests_per_second == 0);
+  t->configured_repair_request_limit = limits.max_repair_requests_per_second;
+  t->configured_aggregate_nack_limit =
+      limits.max_aggregate_nack_requests_per_second;
+  t->configured_aggregate_repair_limit =
+      limits.max_aggregate_repair_requests_per_second;
   t->fec_cache.memory.limit = limits.max_codec_memory_bytes;
   size_t recovery_object_bytes =
       limits.max_fec_record_bytes < TRANSPORT_MAX_FEC_GROUP_SIZE

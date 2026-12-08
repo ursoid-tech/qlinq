@@ -38,6 +38,7 @@ typedef struct {
   uint64_t pending_base;
   uint32_t pending_mask;
   uint8_t pending_cursor;
+  bool pending_datagram_gap;
   uint64_t group_id;
   int64_t detected_at_ms;
   int64_t first_missing_at_ms;
@@ -79,6 +80,7 @@ typedef struct {
   uint64_t acked_object_id;
   uint64_t pending_window_groups[QLINQ_RECOVERY_MAX_WINDOWS];
   uint64_t pending_window_ends[QLINQ_RECOVERY_MAX_WINDOWS];
+  uint64_t pending_window_expires_ns[QLINQ_RECOVERY_MAX_WINDOWS];
   size_t pending_window_head, pending_window_count;
   bool frontier_sent_initialized;
   bool frontier_group_end_sent;

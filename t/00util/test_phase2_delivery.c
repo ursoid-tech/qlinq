@@ -289,9 +289,10 @@ static void test_early_systematic_and_ordering(void) {
     assert(rx_st.ep.fec_objects_recovered == 0U);
     assert(memcmp(rig->delivered_copy[0], recs[1], sizeof(recs[1])) == 0);
     assert(memcmp(rig->delivered_copy[1], recs[2], sizeof(recs[2])) == 0);
-    /* verify unpadded wire payload: 3 B symbol frame + 500 B record = 503 B */
+    /* verify unpadded wire payload: symbol frame + 500 B record */
     assert(fctx.seen_systematic_count >= 2U &&
-           fctx.seen_systematic_wire_lens[0] == 503U);
+           fctx.seen_systematic_wire_lens[0] ==
+               QLINQ_WIRE_SYMBOL_FRAME_SIZE + 500U);
     assert(fctx.held_parity_count >= 1U);
 
     /* release 1 parity symbol -> decodes ONLY missing record 0, 0 duplicates */
@@ -380,9 +381,11 @@ static void test_early_systematic_and_ordering(void) {
       assert(transport_publish(rig->ep[0].transport, &obj));
     }
     rig_step_ms(rig, 5, &track);
-    /* 3 B frame + (2+100) + (2+120) + (2+140) = 369 B single wire symbol */
+    /* symbol frame + 3 subrecord headers + 360 B payload in one wire symbol */
     assert(fctx.seen_systematic_count == 1U &&
-           fctx.seen_systematic_wire_lens[0] == 369U);
+           fctx.seen_systematic_wire_lens[0] ==
+               QLINQ_WIRE_SYMBOL_FRAME_SIZE +
+                   3U * QLINQ_WIRE_SUBRECORD_HEADER_SIZE + 360U);
     assert(rig->delivered_count == 3U);
     for (size_t r = 0; r < 3; r++) {
       assert(rig->delivered_sizes[r] == lens[r] &&

@@ -488,7 +488,8 @@ int main(void) {
           "retirement and acknowledgement frame types");
   }
 
-  /* Phase 2 open-block, EOB, symbol-framed FEC header, and BLOCK_FRONTIER */
+  /* Phase 2/3 open-block, EOB, symbol-framed FEC header, budget fields,
+   * restamping, subrecord framing, and BLOCK_FRONTIER */
   qlinq_wire_fec_header_t open_fec = {.alias = 9,
                                       .flags =
                                           QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |
@@ -499,7 +500,8 @@ int main(void) {
                                       .symbol_size = 1348,
                                       .wire_payload_size = 503,
                                       .prev_block_k = 4,
-                                      .send_time_ns = UINT64_C(777777)};
+                                      .send_time_ns = UINT64_C(777777),
+                                      .remaining_budget_us = 18500U};
   CHECK(qlinq_wire_encode_fec_header(payload, sizeof(payload), &open_fec) ==
                 QLINQ_WIRE_OK &&
             qlinq_wire_decode_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
@@ -507,8 +509,18 @@ int main(void) {
             decoded_fec.flags == open_fec.flags &&
             decoded_fec.wire_payload_size == 503 &&
             decoded_fec.prev_block_k == 4 &&
+            decoded_fec.remaining_budget_us == 18500U &&
             qlinq_wire_fec_payload_size(&decoded_fec) == 503,
         "open-block symbol-framed FEC header roundtrip");
+  CHECK(qlinq_wire_restamp_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
+                                      UINT64_C(888888),
+                                      14250U) == QLINQ_WIRE_OK &&
+            qlinq_wire_decode_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
+                                         &decoded_fec) == QLINQ_WIRE_OK &&
+            decoded_fec.send_time_ns == UINT64_C(888888) &&
+            decoded_fec.remaining_budget_us == 14250U &&
+            decoded_fec.wire_payload_size == 503,
+        "in-place FEC header restamp preserves envelope");
 
   qlinq_wire_fec_header_t eob_fec = {
       .alias = 9,
@@ -527,6 +539,7 @@ int main(void) {
   qlinq_wire_symbol_frame_t sym_in = {.kind = QLINQ_WIRE_SYM_FRAG_START,
                                       .subblock = true,
                                       .content_len = 1300,
+                                      .budget_delta_us = 68000U,
                                       .frame_id = large_object_id,
                                       .subblock_index = 1,
                                       .subblock_count = 3};
@@ -543,11 +556,50 @@ int main(void) {
                                        &decoded_hdr_len) == QLINQ_WIRE_OK &&
             decoded_hdr_len == QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE &&
             sym_out.kind == QLINQ_WIRE_SYM_FRAG_START && sym_out.subblock &&
-            sym_out.content_len == 1300 &&
+            sym_out.content_len == 1300 && sym_out.budget_delta_us == 68000U &&
             sym_out.frame_id == large_object_id &&
             sym_out.subblock_index == 1 && sym_out.subblock_count == 3 &&
             sym_content == payload + QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE,
         "symbol frame subblock decode");
+
+  qlinq_wire_symbol_frame_t whole_in = {.kind = QLINQ_WIRE_SYM_WHOLE,
+                                        .subblock = false,
+                                        .content_len = 64,
+                                        .budget_delta_us =
+                                            QLINQ_WIRE_BUDGET_EXPIRED};
+  CHECK(qlinq_wire_encode_symbol_frame(payload, sizeof(payload), &whole_in,
+                                       &sym_hdr_len) == QLINQ_WIRE_OK &&
+            sym_hdr_len == QLINQ_WIRE_SYMBOL_FRAME_SIZE,
+        "normal symbol frame encode");
+  memset(payload + sym_hdr_len, 0x33, 64);
+  CHECK(qlinq_wire_decode_symbol_frame(payload, sym_hdr_len + 64U, &sym_out,
+                                       &sym_content,
+                                       &decoded_hdr_len) == QLINQ_WIRE_OK &&
+            decoded_hdr_len == QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
+            !sym_out.subblock && sym_out.content_len == 64 &&
+            sym_out.budget_delta_us == QLINQ_WIRE_BUDGET_EXPIRED,
+        "normal symbol frame budget delta roundtrip");
+
+  uint8_t sub_buf[32] = {0};
+  qlinq_wire_write_subrecord_header(sub_buf, 3U, 68000U);
+  memcpy(sub_buf + QLINQ_WIRE_SUBRECORD_HEADER_SIZE, "abc", 3U);
+  qlinq_wire_write_subrecord_header(sub_buf + QLINQ_WIRE_SUBRECORD_HEADER_SIZE +
+                                        3U,
+                                    2U, QLINQ_WIRE_BUDGET_NONE);
+  memcpy(sub_buf + 2U * QLINQ_WIRE_SUBRECORD_HEADER_SIZE + 3U, "xy", 2U);
+  qlinq_wire_cursor_t sub_cur = {sub_buf,
+                                 2U * QLINQ_WIRE_SUBRECORD_HEADER_SIZE + 5U};
+  const uint8_t *sub_rec = NULL;
+  size_t sub_len = 0;
+  uint32_t sub_delta = 0;
+  CHECK(
+      qlinq_wire_next_subrecord(&sub_cur, &sub_rec, &sub_len, &sub_delta) &&
+          sub_len == 3U && sub_delta == 68000U &&
+          memcmp(sub_rec, "abc", 3U) == 0 &&
+          qlinq_wire_next_subrecord(&sub_cur, &sub_rec, &sub_len, &sub_delta) &&
+          sub_len == 2U && sub_delta == QLINQ_WIRE_BUDGET_NONE &&
+          memcmp(sub_rec, "xy", 2U) == 0 && sub_cur.remaining == 0,
+      "coalesced subrecord header roundtrip");
 
   qlinq_wire_block_frontier_t frontier = {.alias = 9,
                                           .group_id = large_group_id,

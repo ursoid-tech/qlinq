@@ -1315,13 +1315,18 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
       !stream->endpoint->transport || (record->size != 0 && !record->data))
     return QLINQ_SEND_INVALID;
 
+  if (record->deadline_mode > QLINQ_DEADLINE_NONE)
+    return QLINQ_SEND_INVALID;
+
   moq_object_t object = {.track_id = stream->track,
                          .group_id = record->group_id,
                          .object_id = record->sequence,
                          .data = record->data,
                          .size = record->size,
                          .is_keyframe = record->keyframe,
-                         .priority = record->priority};
+                         .priority = record->priority,
+                         .deadline_mode = record->deadline_mode,
+                         .deadline_budget_us = record->deadline_budget_us};
   stream->endpoint->service_pending = true;
   qlinq_send_result_t result =
       transport_publish_ex(stream->endpoint->transport, &object);
