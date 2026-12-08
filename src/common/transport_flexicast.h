@@ -70,10 +70,13 @@ typedef struct transport_flexicast_queued_payload_t {
   uint64_t packet_number;
   uint32_t packet_epoch;
   uint64_t delivery_id;
+  uint64_t expires_at_ns;
+  uint64_t min_transit_us;
   size_t next_member;
   bool packet_ready;
   bool replicated;
   bool counted;
+  bool explicit_unlimited;
 } transport_flexicast_queued_payload_t;
 
 typedef struct transport_flexicast_queue_t {
@@ -235,7 +238,8 @@ bool tf_reserve_queue_slots(transport_flexicast_flow_t *flow, size_t count,
                             size_t slot_bytes);
 bool tf_rotate_source_flow(transport_t *t, transport_flexicast_flow_t *flow);
 bool tf_enqueue_payload(transport_t *, transport_flexicast_flow_t *,
-                        ptls_iovec_t);
+                        ptls_iovec_t, uint64_t expires_at_ns,
+                        uint64_t min_transit_us, bool explicit_unlimited);
 void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow);
 
 #else /* !QUICLY_HAVE_FLEXICAST */
@@ -292,7 +296,8 @@ typedef struct {
   bool (*reserve_queue_slots)(transport_flexicast_flow_t *flow, size_t count,
                               size_t slot_bytes);
   bool (*enqueue_payload)(transport_t *t, transport_flexicast_flow_t *flow,
-                          ptls_iovec_t payload);
+                          ptls_iovec_t payload, uint64_t expires_at_ns,
+                          uint64_t min_transit_us, bool explicit_unlimited);
   void (*drain_paced_payloads)(transport_t *t,
                                transport_flexicast_flow_t *flow);
   void (*tick)(transport_t *t);

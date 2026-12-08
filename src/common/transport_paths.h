@@ -171,6 +171,23 @@ uint64_t transport_path_min_rtt_us(const quicly_path_stats_t *stats);
 uint64_t transport_path_smoothed_rtt_us(const quicly_path_stats_t *stats);
 uint64_t transport_path_rtt_var_us(const quicly_path_stats_t *stats);
 
+#define QLINQ_OWD_MIN_BUCKETS 4U
+#define QLINQ_OWD_MIN_BUCKET_NS UINT64_C(2500000000)
+#define QLINQ_OWD_MIN_WINDOW_NS                                                \
+  (QLINQ_OWD_MIN_BUCKET_NS * (uint64_t)QLINQ_OWD_MIN_BUCKETS)
+
+typedef struct {
+  int64_t delta_ns[QLINQ_OWD_MIN_BUCKETS];
+  uint64_t epoch[QLINQ_OWD_MIN_BUCKETS];
+  bool valid[QLINQ_OWD_MIN_BUCKETS];
+} transport_owd_min_filter_t;
+
+int64_t transport_owd_min_filter_observe(transport_owd_min_filter_t *filter,
+                                         int64_t delta_ns,
+                                         uint64_t sample_time_ns);
+bool transport_owd_min_filter_current(const transport_owd_min_filter_t *filter,
+                                      uint64_t now_ns, int64_t *out_min_ns);
+
 /* update per-path receiver clock-offset/min-OWD filter and compute forward OWD
  * deduction in microseconds (0 = nominal RTT_min/2 + rel_owd, 1 = conservative
  * RTT_min + rel_owd) */
@@ -179,6 +196,12 @@ uint64_t transport_rx_owd_deduct_us(int64_t *min_delta_ns, bool *initialized,
                                     uint64_t recv_time_ns, uint64_t rtt_min_us,
                                     uint8_t owd_deduction_mode,
                                     uint64_t *out_relative_owd_us);
+uint64_t transport_rx_owd_filter_deduct_us(transport_owd_min_filter_t *filter,
+                                           uint64_t send_time_ns,
+                                           uint64_t recv_time_ns,
+                                           uint64_t rtt_min_us,
+                                           uint8_t owd_deduction_mode,
+                                           uint64_t *out_relative_owd_us);
 
 /* Rates are symbol-equivalents/second, latency is seconds, and q counts
  * unsent symbol-equivalents. Missing measurements use independent defaults.

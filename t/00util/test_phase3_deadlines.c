@@ -2424,6 +2424,503 @@ static void test_p1_ordered_expired_span_advances_cursor(void) {
   rig_destroy(rig);
 }
 
+/* 20. repro 7: UDP socket egress backpressure: a 30 ms record that already
+ * left the native QUIC queue into transport_egress_t on EAGAIN must be dropped
+ * before wire when egress stays blocked for 100 ms, while a subsequent 160 ms
+ * record is held in plaintext staging and restamped on release */
+static void test_repro7_udp_socket_egress_backpressure(void) {
+  p3_rig_t *rig = rig_create(19781, 4ULL * P3_MS, 4ULL * P3_MS, 0);
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p3-repro7-egress"};
+  qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_CONFIDENCE,
+                               .proactive_confidence = 0};
+  assert(transport_set_repair_policy(rig->ep[0].transport, &pol));
+  rig_subscribe(rig, track);
+
+  stage_obs_t obs = {0};
+  rig->filter_ctx = &obs;
+  rig->filter = filter_observe_staged;
+
+  transport_t *tx = rig->ep[0].transport;
+  transport_conn_t *conn = rig->ep[0].conn;
+  uint64_t t0_ns = transport_now_ns(tx);
+  uint8_t msg30[800], msg90[800], msg160[800];
+  fill_pattern(msg30, sizeof(msg30), 0x7001U);
+  fill_pattern(msg90, sizeof(msg90), 0x7002U);
+  fill_pattern(msg160, sizeof(msg160), 0x7003U);
+
+  transport_stats_t tx_b, tx_a;
+  assert(transport_get_stats(tx, &tx_b));
+
+  /* block UDP socket (EAGAIN) and publish 30 ms record; ticking tx drains it
+   * out of conn->quic into tx->sockets[0].egress */
+  rig->nodes[0].blocked = true;
+  moq_object_t obj30 = {.track_id = track,
+                        .group_id = 0,
+                        .object_id = 0,
+                        .data = msg30,
+                        .size = sizeof(msg30),
+                        .deadline_mode = QLINQ_DEADLINE_FINITE,
+                        .deadline_budget_us = QLINQ_DEADLINE_MS(30)};
+  assert(transport_publish_ex(tx, &obj30) == QLINQ_SEND_SENT);
+  assert(transport_drive_tick(tx, rig_node_time_ns(rig, 0)));
+  assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 0U);
+  assert(tx->sockets[0].egress.count >= 1U);
+
+  /* publish a 90 ms record (which also expires during the 100 ms stall) and a
+   * 160 ms record (which survives the 100 ms stall) while egress is blocked */
+  moq_object_t obj90 = {.track_id = track,
+                        .group_id = 0,
+                        .object_id = 1,
+                        .data = msg90,
+                        .size = sizeof(msg90),
+                        .deadline_mode = QLINQ_DEADLINE_FINITE,
+                        .deadline_budget_us = QLINQ_DEADLINE_MS(90)};
+  moq_object_t obj160 = {.track_id = track,
+                         .group_id = 0,
+                         .object_id = 2,
+                         .data = msg160,
+                         .size = sizeof(msg160),
+                         .deadline_mode = QLINQ_DEADLINE_FINITE,
+                         .deadline_budget_us = QLINQ_DEADLINE_MS(160)};
+  assert(transport_publish_ex(tx, &obj90) == QLINQ_SEND_SENT);
+  assert(transport_publish_ex(tx, &obj160) == QLINQ_SEND_SENT);
+  assert(transport_drive_tick(tx, rig_node_time_ns(rig, 0)));
+  assert(conn->dgram_stage_count == 2U);
+
+  /* hold backpressure for 100 ms, then unblock and drain */
+  rig_step_ms(rig, 100);
+  rig->nodes[0].blocked = false;
+  rig_step_ms(rig, 12);
+
+  assert(transport_get_stats(tx, &tx_a));
+  assert(tx_a.ep.publish_expired_before_wire ==
+         tx_b.ep.publish_expired_before_wire + 2U);
+  assert(rig->delivered_count == 1U);
+  assert(rig->delivered_oids[0] == 2U);
+  assert(obs.count == 1U);
+  assert(obs.seen_oids[0] == 2U);
+  uint64_t wire_exp_ns =
+      obs.seen_send_ns[0] + obs.seen_budgets[0] * UINT64_C(1000);
+  assert(wire_exp_ns <= t0_ns + 161ULL * P3_MS &&
+         wire_exp_ns >= t0_ns + 159ULL * P3_MS);
+
+  rig_destroy(rig);
+}
+
+/* 21. repro 8: flexicast group pacer expiry and restamping: a 22 ms record
+ * waiting 60 ms in flow->data_queue is dropped before encryption instead of
+ * delivering at 68 ms, while a 140 ms record is restamped at dispatch */
+static void test_repro8_flexicast_pacer_expiry_and_restamp(void) {
+#if QUICLY_HAVE_FLEXICAST
+  p3_rig_t *rig = calloc(1, sizeof(*rig));
+  assert(rig != NULL);
+  rig->net.now_ns = 1000ULL * P3_MS;
+  rig->fwd_delay_ns = 8ULL * P3_MS;
+  rig->rev_delay_ns = 8ULL * P3_MS;
+  rig->ep[0].server = true;
+
+  transport_drive_host_t hosts[2] = {sim_host(&rig->nodes[0], &rig->net),
+                                     sim_host(&rig->nodes[1], &rig->net)};
+  hosts[0].send = p3_sim_send;
+  hosts[1].send = p3_sim_send;
+
+  for (size_t i = 0; i < 2; i++) {
+    transport_config_t cfg = transport_test_multipath_config(
+        i == 0, 19785, i == 0 ? "127.0.0.1" : "127.0.0.2", NULL,
+        i == 0 ? NULL : "127.0.0.1", NULL, on_rig_event, &rig->ep[i]);
+    cfg.drive_host = &hosts[i];
+    cfg.ep.group_delivery.enabled = true;
+    if (i == 0) {
+      cfg.ep.group_delivery.startup_rate_bytes_per_second = 100000U;
+      cfg.ep.group_delivery.maximum_rate_bytes_per_second = 100000U;
+    }
+    cfg.ep.limits.max_udp_payload_bytes = 1472U;
+    cfg.ep.limits.max_fec_record_bytes = 65535U;
+    rig->nodes[i].transport = rig->ep[i].transport =
+        transport_drive_create(&cfg);
+    assert(rig->nodes[i].transport != NULL);
+  }
+
+  for (unsigned i = 0; i < 3000 && !rig->ep[1].authenticated; i++)
+    rig_step_ms(rig, 1);
+  assert(rig->ep[0].authenticated && rig->ep[1].authenticated);
+
+  moq_track_id_t track = {
+      .type = MOQ_TRACK_AUDIO, .flags = 0, .name = "p3-repro8-fc-pacer"};
+  assert(transport_subscribe(rig->ep[1].transport, track));
+  transport_stats_t srv_st = {0};
+  for (unsigned i = 0; i < 1000; i++) {
+    rig_step_ms(rig, 2);
+    assert(transport_get_stats(rig->ep[0].transport, &srv_st));
+    if (rig->ep[0].subscriptions == 1U && srv_st.ep.active_group_flows == 1U &&
+        srv_st.ep.active_group_members == 1U)
+      break;
+  }
+  assert(srv_st.ep.active_group_flows == 1U &&
+         srv_st.ep.active_group_members == 1U);
+
+  transport_t *tx = rig->ep[0].transport;
+  assert(transport_mock_path_state(tx, 0, 2000, 8.0, 0.0));
+
+  /* consume initial burst (~4 packets) and build ~60 ms of pacer backlog
+   * (6000 B at 100,000 B/s = 60 ms) ahead of the 22 ms and 140 ms records */
+  uint8_t filler[1100], msg22[1100], msg140[1100];
+  fill_pattern(filler, sizeof(filler), 0x7100U);
+  fill_pattern(msg22, sizeof(msg22), 0x7101U);
+  fill_pattern(msg140, sizeof(msg140), 0x7102U);
+
+  for (unsigned k = 0; k < 10U; k++) {
+    moq_object_t fobj = {.track_id = track,
+                         .group_id = 0,
+                         .object_id = k,
+                         .data = filler,
+                         .size = sizeof(filler),
+                         .deadline_mode = QLINQ_DEADLINE_NONE};
+    assert(transport_publish(tx, &fobj));
+  }
+
+  transport_stats_t tx_b, tx_a;
+  assert(transport_get_stats(tx, &tx_b));
+
+  moq_object_t obj22 = {.track_id = track,
+                        .group_id = 0,
+                        .object_id = 10U,
+                        .data = msg22,
+                        .size = sizeof(msg22),
+                        .deadline_mode = QLINQ_DEADLINE_FINITE,
+                        .deadline_budget_us = QLINQ_DEADLINE_MS(22)};
+  moq_object_t obj140 = {.track_id = track,
+                         .group_id = 0,
+                         .object_id = 11U,
+                         .data = msg140,
+                         .size = sizeof(msg140),
+                         .deadline_mode = QLINQ_DEADLINE_FINITE,
+                         .deadline_budget_us = QLINQ_DEADLINE_MS(140)};
+  assert(transport_publish(tx, &obj22));
+  assert(transport_publish(tx, &obj140));
+
+  rig_step_ms(rig, 150);
+
+  assert(transport_get_stats(tx, &tx_a));
+  assert(tx_a.ep.publish_expired_before_wire >=
+         tx_b.ep.publish_expired_before_wire + 1U);
+  bool saw22 = false, saw140 = false;
+  for (size_t i = 0; i < rig->delivered_count; i++) {
+    if (rig->delivered_oids[i] == 10U)
+      saw22 = true;
+    if (rig->delivered_oids[i] == 11U)
+      saw140 = true;
+  }
+  assert(!saw22);
+  assert(saw140);
+
+  rig_destroy(rig);
+#endif
+}
+
+/* 22. repro 9: partial video retry with a full native QUIC queue: after 1 of 5
+ * subblocks is sent and the frame expires while the native queue remains full,
+ * the very first retry must clear subblock_resume and return QLINQ_SEND_PARTIAL
+ * instead of returning WOULD_BLOCK with the cursor still active */
+static void test_repro9_partial_video_retry_with_full_native_queue(void) {
+  p3_rig_t *rig = rig_create(19789, 5ULL * P3_MS, 5ULL * P3_MS, 0);
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p3-repro9-video-full"};
+  rig_subscribe(rig, track);
+
+  transport_t *tx = rig->ep[0].transport;
+  transport_conn_t *conn = rig->ep[0].conn;
+  tx->subblock_max_source_symbols = 10U;
+
+  uint8_t filler[32] = {0x7f};
+  size_t lim = quicly_get_datagram_payload_limit(conn->quic, 0);
+  assert(lim >= sizeof(filler));
+  for (unsigned i = 0; i < 50U; i++) {
+    assert(transport_queue_datagram_on_quic_path(
+        conn, 0, lim, ptls_iovec_init(filler, sizeof(filler))));
+  }
+
+  uint8_t frame[60000];
+  fill_pattern(frame, sizeof(frame), 0x7200U);
+  moq_object_t vobj = {.track_id = track,
+                       .group_id = 0,
+                       .object_id = 0,
+                       .data = frame,
+                       .size = sizeof(frame),
+                       .is_keyframe = true,
+                       .deadline_mode = QLINQ_DEADLINE_FINITE,
+                       .deadline_budget_us = QLINQ_DEADLINE_MS(25)};
+  assert(transport_publish_ex(tx, &vobj) == QLINQ_SEND_WOULD_BLOCK);
+  assert(tx->fec_tracks[0].subblock_resume.active);
+
+  /* drain subblock 0 onto the wire, then fill all 64/64 native queue slots
+   * with unbounded datagrams so !any_ready holds across expiry */
+  rig_step_ms(rig, 2);
+  assert(tx->fec_tracks[0].subblock_resume.active);
+  while (quicly_get_num_datagram_frames_path(conn->quic, 0) <
+         quicly_get_max_datagram_frames_path(conn->quic, 0)) {
+    assert(transport_queue_datagram_on_quic_path(
+        conn, 0, lim, ptls_iovec_init(filler, sizeof(filler))));
+  }
+  assert(transport_connection_datagram_symbol_size(conn) == 0U);
+
+  /* advance clock past the 25 ms deadline WITHOUT draining the native queue */
+  rig->net.now_ns += 30ULL * P3_MS;
+  assert(transport_drive_time(tx, rig_node_time_ns(rig, 0)));
+
+  transport_stats_t tx_b, tx_a;
+  assert(transport_get_stats(tx, &tx_b));
+  assert(transport_publish_ex(tx, &vobj) == QLINQ_SEND_PARTIAL);
+  assert(!tx->fec_tracks[0].subblock_resume.active);
+  assert(transport_get_stats(tx, &tx_a));
+  assert(tx_a.ep.publish_expired_before_wire ==
+         tx_b.ep.publish_expired_before_wire + 1U);
+
+  rig_destroy(rig);
+}
+
+/* 23. repro 10: flushing a 15 ms block followed by an inherited-unlimited block
+ * in the same turn must preserve the first block's frontier cutoff so losing
+ * its source triggers zero futile NACKs */
+static void test_repro10_frontier_coalescing_preserves_finite_cutoff(void) {
+  p3_rig_t *rig = rig_create(19793, 10ULL * P3_MS, 10ULL * P3_MS, 0);
+  qlinq_repair_policy_t unlim_pol = {.present = QLINQ_REPAIR_REACTIVE |
+                                                QLINQ_REPAIR_CONFIDENCE,
+                                     .reactive_repair = true,
+                                     .proactive_confidence = 0};
+  assert(transport_set_repair_policy(rig->ep[0].transport, &unlim_pol));
+  assert(transport_set_repair_policy(rig->ep[1].transport, &unlim_pol));
+
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p3-repro10-frontier"};
+  rig_subscribe(rig, track);
+
+  drop_wave_filter_t fctx = {.target_oid = 0U, .drop_waves = 4U};
+  rig->filter_ctx = &fctx;
+  rig->filter = filter_drop_initial_wave;
+
+  transport_t *tx = rig->ep[0].transport;
+  transport_t *rx = rig->ep[1].transport;
+  uint8_t blk0[300], blk1[300];
+  fill_pattern(blk0, sizeof(blk0), 0x7300U);
+  fill_pattern(blk1, sizeof(blk1), 0x7301U);
+
+  transport_stats_t tx_b, rx_b, tx_a, rx_a;
+  assert(transport_get_stats(tx, &tx_b));
+  assert(transport_get_stats(rx, &rx_b));
+
+  /* flush 15 ms block 0 and inherited-unlimited block 1 in the exact same turn
+   */
+  moq_object_t o0 = {.track_id = track,
+                     .group_id = 0,
+                     .data = blk0,
+                     .size = sizeof(blk0),
+                     .deadline_mode = QLINQ_DEADLINE_FINITE,
+                     .deadline_budget_us = QLINQ_DEADLINE_MS(15)};
+  moq_object_t o1 = {.track_id = track,
+                     .group_id = 0,
+                     .data = blk1,
+                     .size = sizeof(blk1),
+                     .deadline_mode = QLINQ_DEADLINE_INHERIT};
+  assert(transport_publish(tx, &o0));
+  assert(transport_publish_flush_grouped(tx));
+  assert(transport_publish(tx, &o1));
+  assert(transport_publish_flush(tx));
+
+  rig_step_ms(rig, 50);
+
+  assert(transport_get_stats(tx, &tx_a));
+  assert(transport_get_stats(rx, &rx_a));
+  assert(fctx.seen >= 1U);
+  assert(rx_a.ep.repair_requests_sent == rx_b.ep.repair_requests_sent);
+  assert(rx_a.ep.nacks_suppressed_by_deadline >
+         rx_b.ep.nacks_suppressed_by_deadline);
+  assert(tx_a.ep.repairs_suppressed_by_deadline ==
+         tx_b.ep.repairs_suppressed_by_deadline);
+  assert(rig->delivered_count == 1U);
+  assert(rig->delivered_sizes[0] == sizeof(blk1) &&
+         memcmp(rig->delivered_copy[0], blk1, sizeof(blk1)) == 0);
+
+  rig_destroy(rig);
+}
+
+/* 24. repro 11: closing an expired 20 ms OPEN_BLOCK whose systematic symbols
+ * already departed must populate sent_cache expiry metadata so a later NACK is
+ * suppressed at Gate 5 instead of putting an unlimited repair on the wire */
+static void test_repro11_expired_open_block_cache_suppresses_nack_repair(void) {
+  p3_rig_t *rig = rig_create(19797, 4ULL * P3_MS, 4ULL * P3_MS, 0);
+  qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_REACTIVE |
+                                          QLINQ_REPAIR_CONFIDENCE,
+                               .reactive_repair = true,
+                               .proactive_confidence = 0};
+  assert(transport_set_repair_policy(rig->ep[0].transport, &pol));
+  assert(transport_set_repair_policy(rig->ep[1].transport, &pol));
+
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p3-repro11-exp-cache"};
+  rig_subscribe(rig, track);
+
+  stage_obs_t obs = {0};
+  gap_nack_filter_t gctx = {.drop_first_sym0 = true, .drop_parity = false};
+  rig->filter_ctx = &gctx;
+  rig->filter = filter_drop_sym0_once;
+
+  transport_t *tx = rig->ep[0].transport;
+  uint8_t row_a[900], row_b[900];
+  fill_pattern(row_a, sizeof(row_a), 0x7400U);
+  fill_pattern(row_b, sizeof(row_b), 0x7401U);
+
+  /* emit OPEN_BLOCK systematic symbols with a 20 ms deadline (row 0 dropped on
+   * wire, row 1 arrives at receiver) */
+  moq_object_t oa = {.track_id = track,
+                     .group_id = 0,
+                     .data = row_a,
+                     .size = sizeof(row_a),
+                     .deadline_mode = QLINQ_DEADLINE_FINITE,
+                     .deadline_budget_us = QLINQ_DEADLINE_MS(20)};
+  moq_object_t ob = {.track_id = track,
+                     .group_id = 0,
+                     .data = row_b,
+                     .size = sizeof(row_b),
+                     .deadline_mode = QLINQ_DEADLINE_FINITE,
+                     .deadline_budget_us = QLINQ_DEADLINE_MS(20)};
+  assert(transport_publish_ex(tx, &oa) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_ex(tx, &ob) == QLINQ_SEND_BUFFERED);
+  /* service open block so both systematic symbols depart before expiry */
+  transport_publish_service_open_blocks(tx);
+  assert(tx->pending_group.open_emitted);
+  assert(rig->ep[0].conn->fec_block_symbols_sent == 2U);
+
+  /* advance clock past 20 ms BEFORE closing the open block so flush_group hits
+   * pending_group_expired(t) && all_systematic_delivered */
+  rig->net.now_ns += 22ULL * P3_MS;
+  assert(transport_drive_time(tx, rig_node_time_ns(rig, 0)));
+  assert(transport_drive_time(rig->ep[1].transport, rig_node_time_ns(rig, 1)));
+  assert(transport_publish_flush_grouped(tx));
+
+  sent_object_cache_t *ce =
+      transport_sent_cache_find(&tx->sent_cache, &track, 0, 0);
+  assert(ce != NULL);
+  assert(ce->policy_initialized);
+  assert(ce->expires_at_ns != 0U);
+
+  /* observe any subsequent wire datagrams and inject a NACK for missing sym 0
+   * from the receiver control stream -> sender must suppress repair at Gate 5
+   * and never emit a repair datagram with remaining_budget_us == 0 */
+  rig->filter_ctx = &obs;
+  rig->filter = filter_observe_staged;
+  transport_stats_t tx_b, tx_a;
+  assert(transport_get_stats(tx, &tx_b));
+  uint16_t missing_sym = 0U;
+  uint8_t rx_alias = 0;
+  assert(transport_subscriptions_find_alias(
+             &rig->ep[1].conn->receive_subscriptions, &track, &rx_alias) == 0);
+  assert(transport_recovery_send_nack(rig->ep[1].conn, rx_alias, 0, 0,
+                                      &missing_sym, 1U, false));
+  rig_step_ms(rig, 15);
+
+  assert(transport_get_stats(tx, &tx_a));
+  assert(tx_a.ep.repairs_suppressed_by_deadline >=
+         tx_b.ep.repairs_suppressed_by_deadline + 1U);
+  assert(tx_a.ep.repair_symbols_sent == tx_b.ep.repair_symbols_sent);
+  for (size_t i = 0; i < obs.count; i++)
+    assert(obs.seen_budgets[i] != QLINQ_WIRE_BUDGET_NONE);
+
+  rig_destroy(rig);
+}
+
+/* 25. repro 12: receiver clock drift: on a constant 4 ms path, 100 ppm of
+ * relative clock drift over 60 seconds (6 ms cumulative drift) must not create
+ * phantom queueing that expires an 8 ms record, while a genuine +10 ms queueing
+ * spike still expires an 8 ms record */
+static void test_repro12_receiver_clock_drift_100ppm(void) {
+  p3_rig_t *rig = rig_create(19801, 4ULL * P3_MS, 4ULL * P3_MS, 0);
+  moq_track_id_t track = {
+      .type = MOQ_TRACK_AUDIO, .flags = 0, .name = "p3-repro12-drift"};
+  rig_subscribe(rig, track);
+
+  transport_t *tx = rig->ep[0].transport;
+  transport_t *rx = rig->ep[1].transport;
+  uint8_t msg[160];
+  fill_pattern(msg, sizeof(msg), 0x7500U);
+
+  /* initial 8 ms record delivers cleanly at t = 0 */
+  moq_object_t obj0 = {.track_id = track,
+                       .group_id = 0,
+                       .object_id = 0,
+                       .data = msg,
+                       .size = sizeof(msg),
+                       .deadline_mode = QLINQ_DEADLINE_FINITE,
+                       .deadline_budget_us = QLINQ_DEADLINE_MS(8)};
+  assert(transport_publish(tx, &obj0));
+  rig_step_ms(rig, 10);
+  assert(rig->delivered_count == 1U);
+  rig_clear_deliveries(rig);
+
+  /* simulate 60 seconds of +100 ppm relative receiver clock drift (+2 us per
+   * 20 ms = +6.0 ms total drift) at 50 Hz audio cadence on a constant 4 ms path
+   */
+  for (unsigned pkt = 0; pkt < 3000U; pkt++) {
+    rig->rx_clock_skew_ns += 2000LL;
+    moq_object_t bg = {.track_id = track,
+                       .group_id = 0,
+                       .object_id = 1U + pkt,
+                       .data = msg,
+                       .size = sizeof(msg),
+                       .deadline_mode = QLINQ_DEADLINE_NONE};
+    assert(transport_publish(tx, &bg));
+    for (unsigned step = 0; step < 5U; step++)
+      rig_advance_ns(rig, 4ULL * P3_MS);
+    if (rig->delivered_count >= 128U)
+      rig_clear_deliveries(rig);
+  }
+  rig_clear_deliveries(rig);
+
+  transport_stats_t rx_b, rx_a;
+  assert(transport_get_stats(rx, &rx_b));
+
+  /* at t = 60 s under identical 4 ms network conditions, an 8 ms record must
+   * still deliver without false playout expiry */
+  moq_object_t obj60 = {.track_id = track,
+                        .group_id = 0,
+                        .object_id = 4000U,
+                        .data = msg,
+                        .size = sizeof(msg),
+                        .deadline_mode = QLINQ_DEADLINE_FINITE,
+                        .deadline_budget_us = QLINQ_DEADLINE_MS(8)};
+  assert(transport_publish(tx, &obj60));
+  rig_step_ms(rig, 10);
+  assert(transport_get_stats(rx, &rx_a));
+  assert(rx_a.ep.records_expired_at_playout ==
+         rx_b.ep.records_expired_at_playout);
+  assert(rig->delivered_count == 1U);
+  assert(rig->delivered_oids[0] == 4000U);
+  rig_clear_deliveries(rig);
+
+  /* verify genuine +10 ms forward queue spike still expires an 8 ms record */
+  rig->extra_fwd_queue_ns = 10ULL * P3_MS;
+  moq_object_t obj_spike = {.track_id = track,
+                            .group_id = 0,
+                            .object_id = 4001U,
+                            .data = msg,
+                            .size = sizeof(msg),
+                            .deadline_mode = QLINQ_DEADLINE_FINITE,
+                            .deadline_budget_us = QLINQ_DEADLINE_MS(8)};
+  assert(transport_publish(tx, &obj_spike));
+  rig_step_ms(rig, 20);
+  assert(transport_get_stats(rx, &rx_a));
+  assert(rx_a.ep.records_expired_at_playout ==
+         rx_b.ep.records_expired_at_playout + 1U);
+  assert(rig->delivered_count == 0U);
+
+  rig_destroy(rig);
+}
+
 int main(void) {
   test_playable_below_owd_and_gates1_3();
   test_asymmetric_owd_accuracy();
@@ -2444,6 +2941,12 @@ int main(void) {
   test_review5_flexicast_repair_regime();
   test_p1_checkpoint_window_sync_10s_missing_oid0();
   test_p1_ordered_expired_span_advances_cursor();
+  test_repro7_udp_socket_egress_backpressure();
+  test_repro8_flexicast_pacer_expiry_and_restamp();
+  test_repro9_partial_video_retry_with_full_native_queue();
+  test_repro10_frontier_coalescing_preserves_finite_cutoff();
+  test_repro11_expired_open_block_cache_suppresses_nack_repair();
+  test_repro12_receiver_clock_drift_100ppm();
   puts("===PHASE 3 DEADLINES OK===");
   return 0;
 }

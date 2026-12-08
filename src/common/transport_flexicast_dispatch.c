@@ -441,6 +441,28 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
       return FLEXICAST_DISPATCH_FAILED;
     if (size > pacing_available(t, flow))
       return FLEXICAST_DISPATCH_BLOCKED;
+    uint64_t fc_now_ns = transport_now_ns(t);
+    if (queued->expires_at_ns != 0) {
+      uint64_t rem_us =
+          queued->expires_at_ns > fc_now_ns
+              ? (queued->expires_at_ns - fc_now_ns) / UINT64_C(1000)
+              : 0U;
+      if (rem_us <= queued->min_transit_us) {
+        t->stats.ep.publish_expired_before_wire++;
+        return FLEXICAST_DISPATCH_FAILED;
+      }
+      uint64_t wire_budget = rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE
+                                 ? QLINQ_WIRE_BUDGET_MAX_FINITE
+                                 : (rem_us == 0 ? 1U : rem_us);
+      (void)qlinq_wire_restamp_fec_header(queued->data, queued->size, fc_now_ns,
+                                          wire_budget);
+    } else if (queued->size >= QLINQ_WIRE_FEC_HEADER_SIZE) {
+      uint64_t wire_budget = queued->explicit_unlimited
+                                 ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
+                                 : QLINQ_WIRE_BUDGET_NONE;
+      (void)qlinq_wire_restamp_fec_header(queued->data, queued->size, fc_now_ns,
+                                          wire_budget);
+    }
     int result = quicly_flexicast_send_datagram(
         flow->crypto, ptls_iovec_init(queued->data, queued->size),
         queued->packet, size, &queued->packet_size, &queued->packet_number,
@@ -587,13 +609,18 @@ static bool queue_payload(transport_t *t, transport_flexicast_flow_t *flow,
 }
 
 bool tf_enqueue_payload(transport_t *t, transport_flexicast_flow_t *flow,
-                        ptls_iovec_t payload) {
+                        ptls_iovec_t payload, uint64_t expires_at_ns,
+                        uint64_t min_transit_us, bool explicit_unlimited) {
   if (!t || !flow || !flow->source || !flow->crypto || !payload.base ||
       flow->listening_count == 0)
     return false;
   size_t cost = pacing_cost(flow, payload.len);
   if (cost == 0 || cost > t->limits.max_udp_payload_bytes)
     return false;
+  transport_flexicast_queued_payload_t meta = {.expires_at_ns = expires_at_ns,
+                                               .min_transit_us = min_transit_us,
+                                               .explicit_unlimited =
+                                                   explicit_unlimited};
   if (flow->data_queue.count == 0 && cost <= sizeof(t->send_buffer) &&
       payload.len <= SIZE_MAX - cost &&
       transport_flexicast_can_queue(t, flow, 1, payload.len) &&
@@ -604,7 +631,10 @@ bool tf_enqueue_payload(transport_t *t, transport_flexicast_flow_t *flow,
           .data = (uint8_t *)payload.base,
           .size = payload.len,
           .packet = t->send_buffer,
-          .packet_capacity = sizeof(t->send_buffer)};
+          .packet_capacity = sizeof(t->send_buffer),
+          .expires_at_ns = expires_at_ns,
+          .min_transit_us = min_transit_us,
+          .explicit_unlimited = explicit_unlimited};
       flexicast_dispatch_result_t result =
           dispatch_payload(t, flow, &direct, true);
       if (result == FLEXICAST_DISPATCH_OK)
@@ -616,7 +646,7 @@ bool tf_enqueue_payload(transport_t *t, transport_flexicast_flow_t *flow,
       return queue_push_slot(flow, payload, cost, &direct);
     }
   }
-  return queue_payload(t, flow, payload, cost, NULL);
+  return queue_payload(t, flow, payload, cost, &meta);
 }
 
 void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow) {
@@ -636,6 +666,31 @@ void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow) {
         queue_front(&flow->data_queue);
     if (!queued || !queued->data)
       break;
+    if (queued->expires_at_ns != 0 &&
+        (!queued->packet_ready ||
+         (!queued->counted && queued->next_member == 0))) {
+      uint64_t now_ns = transport_now_ns(t);
+      uint64_t rem_us = queued->expires_at_ns > now_ns
+                            ? (queued->expires_at_ns - now_ns) / UINT64_C(1000)
+                            : 0U;
+      if (rem_us <= queued->min_transit_us) {
+        if (queued->packet_ready) {
+          for (size_t i = 0; i < flow->member_count; i++) {
+            transport_flexicast_member_t *member = &flow->members[i];
+            if (member->conn) {
+              int complete;
+              (void)quicly_flexicast_abandon_datagram(
+                  flow->crypto, member->conn->id, queued->packet_number,
+                  &complete);
+            }
+          }
+        }
+        t->stats.ep.publish_expired_before_wire++;
+        t->stats.flexicast_pacing_dropped++;
+        queue_pop(&flow->data_queue);
+        continue;
+      }
+    }
     size_t cost = pacing_cost(flow, queued->size);
     if (!queued->counted && cost > pacing_available(t, flow))
       break;

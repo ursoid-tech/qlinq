@@ -2163,17 +2163,18 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
       profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
   uint64_t f_owd_us = 0;
   if (frontier.send_time_ns != 0 && f_rx_path < TRANSPORT_MAX_QUIC_PATHS) {
-    f_owd_us = transport_rx_owd_deduct_us(
-        &conn->rx_min_owd_delta_ns[f_rx_path],
-        &conn->rx_owd_delta_initialized[f_rx_path], frontier.send_time_ns,
-        f_now_ns, f_rtt_min_us, f_owd_mode, NULL);
+    f_owd_us = transport_rx_owd_filter_deduct_us(
+        &conn->rx_owd_filter[f_rx_path], frontier.send_time_ns, f_now_ns,
+        f_rtt_min_us, f_owd_mode, NULL);
   } else {
     int64_t f_min_delta = 0;
     bool f_delta_init = false;
     for (size_t p = 0; p < TRANSPORT_MAX_QUIC_PATHS; p++) {
-      if (conn->rx_owd_delta_initialized[p] &&
-          (!f_delta_init || conn->rx_min_owd_delta_ns[p] < f_min_delta)) {
-        f_min_delta = conn->rx_min_owd_delta_ns[p];
+      int64_t cand = 0;
+      if (transport_owd_min_filter_current(&conn->rx_owd_filter[p], f_now_ns,
+                                           &cand) &&
+          (!f_delta_init || cand < f_min_delta)) {
+        f_min_delta = cand;
         f_delta_init = true;
       }
     }
@@ -2360,20 +2361,24 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     /* Both operands are nonnegative signed values, so their difference fits.
      * Subtract the baseline as unsigned to represent the full possible span. */
     int64_t current = (int64_t)r_ns - (int64_t)s_ns;
-    uint64_t relative = 0;
     if (!physical->owd_initialized ||
-        physical->telemetry_path != telemetry.path_id ||
-        current < physical->min_owd_ns) {
-      physical->min_owd_ns = current;
-    } else {
-      relative = (uint64_t)current - (uint64_t)physical->min_owd_ns;
+        physical->telemetry_path != telemetry.path_id)
+      memset(&physical->owd_filter, 0, sizeof(physical->owd_filter));
+    int64_t base_owd =
+        transport_owd_min_filter_observe(&physical->owd_filter, current, r_ns);
+    uint64_t relative = 0;
+    if (current > base_owd) {
+      relative = (uint64_t)current - (uint64_t)base_owd;
       /* Beyond ten seconds this is not a useful queue-delay sample. Treat it
        * as a clock discontinuity and establish a fresh baseline. */
-      if (relative > UINT64_C(10000000000)) {
-        physical->min_owd_ns = current;
+      if (relative > QLINQ_OWD_MIN_WINDOW_NS) {
+        memset(&physical->owd_filter, 0, sizeof(physical->owd_filter));
+        base_owd = transport_owd_min_filter_observe(&physical->owd_filter,
+                                                    current, r_ns);
         relative = 0;
       }
     }
+    physical->min_owd_ns = base_owd;
     physical->owd_initialized = true;
     physical->telemetry_path = telemetry.path_id;
     physical->latest_owd_fp = FP_FROM_INT(relative / 1000U) / 1000000;
@@ -2485,15 +2490,12 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   uint8_t owd_mode =
       profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
   uint64_t rx_rel_owd_us = 0;
-  int64_t *owd_min_delta_ptr = rx_path < TRANSPORT_MAX_QUIC_PATHS
-                                   ? &tconn->rx_min_owd_delta_ns[rx_path]
-                                   : &tconn->rx_flexicast_min_owd_delta_ns;
-  bool *owd_init_ptr = rx_path < TRANSPORT_MAX_QUIC_PATHS
-                           ? &tconn->rx_owd_delta_initialized[rx_path]
-                           : &tconn->rx_flexicast_owd_delta_initialized;
-  uint64_t rx_owd_deduct_us = transport_rx_owd_deduct_us(
-      owd_min_delta_ptr, owd_init_ptr, hdr.send_time_ns, now_ns, rx_rtt_min_us,
-      owd_mode, &rx_rel_owd_us);
+  transport_owd_min_filter_t *owd_filter =
+      rx_path < TRANSPORT_MAX_QUIC_PATHS ? &tconn->rx_owd_filter[rx_path]
+                                         : &tconn->rx_flexicast_owd_filter;
+  uint64_t rx_owd_deduct_us = transport_rx_owd_filter_deduct_us(
+      owd_filter, hdr.send_time_ns, now_ns, rx_rtt_min_us, owd_mode,
+      &rx_rel_owd_us);
   if (rx_path < TRANSPORT_MAX_QUIC_PATHS)
     tconn->rx_latest_rel_owd_us[rx_path] = rx_rel_owd_us;
   transport_subscription_state_t *subscription_state =

@@ -163,6 +163,7 @@ typedef struct {
   uint64_t max_expires_ns;
   bool has_unlimited_record;
   bool has_explicit_unlimited_record;
+  bool has_deadline_override;
   bool deadline_resolved;
   /* only timer-driven retries back off; explicit publication remains eager */
   int64_t flush_retry_at_ms;
@@ -221,6 +222,7 @@ typedef struct {
   path_state_t state;
   transport_path_measurement_t measurement;
   transport_path_budget_t budget;
+  transport_owd_min_filter_t owd_filter;
   int64_t min_owd_ns;
   bool owd_initialized;
   size_t telemetry_path;
@@ -454,11 +456,9 @@ struct transport_conn_t {
   uint64_t datagrams_received;
   uint64_t malformed_datagrams;
   uint64_t telemetry_reply_at_ns[TRANSPORT_MAX_QUIC_PATHS];
-  int64_t rx_min_owd_delta_ns[TRANSPORT_MAX_QUIC_PATHS];
-  bool rx_owd_delta_initialized[TRANSPORT_MAX_QUIC_PATHS];
+  transport_owd_min_filter_t rx_owd_filter[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t rx_latest_rel_owd_us[TRANSPORT_MAX_QUIC_PATHS];
-  int64_t rx_flexicast_min_owd_delta_ns;
-  bool rx_flexicast_owd_delta_initialized;
+  transport_owd_min_filter_t rx_flexicast_owd_filter;
   bool active_rx_valid;
   size_t active_rx_quic_path;
   const struct sockaddr *active_rx_local;
@@ -493,6 +493,8 @@ struct transport_conn_t {
   uint8_t dgram_stage_edf_streak;
   uint16_t dgram_stage_path_counts[TRANSPORT_MAX_QUIC_PATHS];
   transport_native_dgram_ring_t *native_dgram_mirror;
+  uint64_t batch_dgram_cutoffs_ns[64];
+  size_t batch_dgram_count;
   transport_repair_limiter_t nack_request_limiter;
 };
 

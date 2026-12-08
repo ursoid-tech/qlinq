@@ -82,6 +82,54 @@ uint64_t transport_path_rtt_var_us(const quicly_path_stats_t *stats) {
   return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
 }
 
+int64_t transport_owd_min_filter_observe(transport_owd_min_filter_t *filter,
+                                         int64_t delta_ns,
+                                         uint64_t sample_time_ns) {
+  if (!filter)
+    return delta_ns;
+  uint64_t cur_epoch = sample_time_ns / QLINQ_OWD_MIN_BUCKET_NS;
+  for (size_t i = 0; i < QLINQ_OWD_MIN_BUCKETS; i++) {
+    if (filter->valid[i] &&
+        (cur_epoch < filter->epoch[i] ||
+         cur_epoch - filter->epoch[i] >= QLINQ_OWD_MIN_BUCKETS))
+      filter->valid[i] = false;
+  }
+  size_t slot = (size_t)(cur_epoch % QLINQ_OWD_MIN_BUCKETS);
+  if (!filter->valid[slot] || filter->epoch[slot] != cur_epoch ||
+      delta_ns < filter->delta_ns[slot]) {
+    filter->delta_ns[slot] = delta_ns;
+    filter->epoch[slot] = cur_epoch;
+    filter->valid[slot] = true;
+  }
+  int64_t best = delta_ns;
+  for (size_t i = 0; i < QLINQ_OWD_MIN_BUCKETS; i++) {
+    if (filter->valid[i] && filter->delta_ns[i] < best)
+      best = filter->delta_ns[i];
+  }
+  return best;
+}
+
+bool transport_owd_min_filter_current(const transport_owd_min_filter_t *filter,
+                                      uint64_t now_ns, int64_t *out_min_ns) {
+  if (!filter)
+    return false;
+  uint64_t cur_epoch = now_ns / QLINQ_OWD_MIN_BUCKET_NS;
+  bool found = false;
+  int64_t best = 0;
+  for (size_t i = 0; i < QLINQ_OWD_MIN_BUCKETS; i++) {
+    if (!filter->valid[i] || cur_epoch < filter->epoch[i] ||
+        cur_epoch - filter->epoch[i] >= QLINQ_OWD_MIN_BUCKETS)
+      continue;
+    if (!found || filter->delta_ns[i] < best) {
+      best = filter->delta_ns[i];
+      found = true;
+    }
+  }
+  if (found && out_min_ns)
+    *out_min_ns = best;
+  return found;
+}
+
 uint64_t transport_rx_owd_deduct_us(int64_t *min_delta_ns, bool *initialized,
                                     uint64_t send_time_ns,
                                     uint64_t recv_time_ns, uint64_t rtt_min_us,
@@ -97,6 +145,35 @@ uint64_t transport_rx_owd_deduct_us(int64_t *min_delta_ns, bool *initialized,
     if (delta_ns > *min_delta_ns) {
       uint64_t diff_ns = (uint64_t)delta_ns - (uint64_t)(*min_delta_ns);
       rel_us = diff_ns / UINT64_C(1000);
+    }
+  }
+  if (out_relative_owd_us)
+    *out_relative_owd_us = rel_us;
+  uint64_t base_us = (owd_deduction_mode != 0) ? rtt_min_us : (rtt_min_us / 2U);
+  if (rel_us > UINT64_MAX - base_us)
+    return UINT64_MAX;
+  return base_us + rel_us;
+}
+
+uint64_t transport_rx_owd_filter_deduct_us(transport_owd_min_filter_t *filter,
+                                           uint64_t send_time_ns,
+                                           uint64_t recv_time_ns,
+                                           uint64_t rtt_min_us,
+                                           uint8_t owd_deduction_mode,
+                                           uint64_t *out_relative_owd_us) {
+  uint64_t rel_us = 0;
+  if (filter && send_time_ns != 0 && recv_time_ns != 0) {
+    int64_t delta_ns = (int64_t)(recv_time_ns - send_time_ns);
+    int64_t base_ns =
+        transport_owd_min_filter_observe(filter, delta_ns, recv_time_ns);
+    if (delta_ns > base_ns) {
+      uint64_t diff_ns = (uint64_t)delta_ns - (uint64_t)base_ns;
+      if (diff_ns > QLINQ_OWD_MIN_WINDOW_NS) {
+        memset(filter, 0, sizeof(*filter));
+        (void)transport_owd_min_filter_observe(filter, delta_ns, recv_time_ns);
+      } else {
+        rel_us = diff_ns / UINT64_C(1000);
+      }
     }
   }
   if (out_relative_owd_us)
