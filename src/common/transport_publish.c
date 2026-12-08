@@ -1574,10 +1574,66 @@ checkpoint_ack_pending(const transport_checkpoint_ack_state_t *state) {
           state->acked_object_id < state->sent_object_id);
 }
 
+static bool
+checkpoint_member_precedes_join(const transport_checkpoint_ack_state_t *ack,
+                                uint64_t group_id, uint64_t object_id) {
+  return ack && ack->join_initialized &&
+         (group_id < ack->join_group_id ||
+          (group_id == ack->join_group_id && object_id <= ack->join_object_id));
+}
+
+static bool
+checkpoint_clip_window_for_member(const transport_checkpoint_ack_state_t *ack,
+                                  uint64_t group_id, uint64_t first_object_id,
+                                  uint64_t final_object_id,
+                                  uint64_t *out_first_object_id) {
+  if (!ack || first_object_id > final_object_id)
+    return false;
+  uint64_t rec_first = first_object_id;
+  if (ack->join_initialized) {
+    if (group_id < ack->join_group_id)
+      return false;
+    if (group_id == ack->join_group_id) {
+      if (ack->join_object_id >= final_object_id)
+        return false;
+      if (ack->join_object_id >= rec_first)
+        rec_first = ack->join_object_id + 1U;
+    }
+  }
+  const transport_group_sent_watermark_t *gs = &ack->sent_groups[group_id & 1U];
+  if (gs->initialized && gs->group_id == group_id) {
+    if (gs->object_id >= final_object_id)
+      return false;
+    if (gs->object_id >= rec_first)
+      rec_first = gs->object_id + 1U;
+  } else if (ack->sent_initialized && ack->sent_group_id == group_id) {
+    if (ack->sent_object_id >= final_object_id)
+      return false;
+    if (ack->sent_object_id >= rec_first)
+      rec_first = ack->sent_object_id + 1U;
+  }
+  if (out_first_object_id)
+    *out_first_object_id = rec_first;
+  return true;
+}
+
+static void checkpoint_record_group_sent(transport_checkpoint_ack_state_t *ack,
+                                         uint64_t group_id,
+                                         uint64_t object_id) {
+  transport_group_sent_watermark_t *gs = &ack->sent_groups[group_id & 1U];
+  if (!gs->initialized || gs->group_id != group_id ||
+      object_id > gs->object_id) {
+    gs->initialized = true;
+    gs->group_id = group_id;
+    gs->object_id = object_id;
+  }
+}
+
 static void checkpoint_mark_sent(transport_t *t,
                                  transport_checkpoint_ack_state_t *state,
                                  uint64_t group_id, uint64_t object_id) {
   bool already_pending = checkpoint_ack_pending(state);
+  checkpoint_record_group_sent(state, group_id, object_id);
   if (!state->sent_initialized || group_id > state->sent_group_id ||
       (group_id == state->sent_group_id && object_id > state->sent_object_id)) {
     state->sent_initialized = true;
@@ -1613,12 +1669,12 @@ static void release_acked_checkpoints(transport_t *t,
     found_capable_member = true;
     if (!state->acked_initialized)
       return;
-    if (!minimum_initialized || state->acked_object_id < minimum_object_id) {
+    if (!minimum_initialized || state->acked_group_id < minimum_group_id ||
+        (state->acked_group_id == minimum_group_id &&
+         state->acked_object_id < minimum_object_id)) {
       minimum_initialized = true;
       minimum_group_id = state->acked_group_id;
       minimum_object_id = state->acked_object_id;
-    } else if (state->acked_group_id != minimum_group_id) {
-      return;
     }
   }
   if (found_legacy_member)
@@ -1665,6 +1721,7 @@ static bool flush_checkpoint_baseline(transport_t *t, transport_conn_t *conn,
   ack->sent_initialized = true;
   ack->sent_group_id = ack->acked_group_id;
   ack->sent_object_id = ack->acked_object_id;
+  checkpoint_record_group_sent(ack, ack->acked_group_id, ack->acked_object_id);
   t->stats.ep.recovery_checkpoints_sent++;
   return true;
 }
@@ -1694,24 +1751,22 @@ void transport_publish_checkpoint_member_added(transport_t *t,
   transport_fec_track_state_t *track = find_fec_track_state(t, track_id, false);
   /* new recipient owes no records before join; retry failed baseline */
   if (track) {
-    const transport_track_group_slot_t *cur =
-        transport_fec_track_active_group_const(track);
-    const transport_track_group_slot_t *best =
-        (cur->active && cur->has_objects) ? cur : NULL;
-    if (!best) {
-      for (size_t i = 0; i < QLINQ_TRACK_GROUP_HISTORY; i++) {
-        const transport_track_group_slot_t *c = &track->groups[i];
-        if (c->active && c->next_object_id > 0 &&
-            (!best || c->group_id > best->group_id))
-          best = c;
-      }
+    const transport_track_group_slot_t *best = NULL;
+    for (size_t i = 0; i < QLINQ_TRACK_GROUP_HISTORY; i++) {
+      const transport_track_group_slot_t *c = &track->groups[i];
+      if (c->active && (c->has_objects || c->next_object_id > 0) &&
+          (!best || c->group_id > best->group_id))
+        best = c;
     }
     if (best) {
       ack->baseline_pending = true;
-      ack->acked_initialized = true;
-      ack->acked_group_id = best->group_id;
-      ack->acked_object_id =
+      ack->join_initialized = true;
+      ack->join_group_id = best->group_id;
+      ack->join_object_id =
           best->next_object_id > 0 ? best->next_object_id - 1U : 0;
+      ack->acked_initialized = true;
+      ack->acked_group_id = ack->join_group_id;
+      ack->acked_object_id = ack->join_object_id;
       (void)flush_checkpoint_baseline(t, conn, alias, ack);
     }
   }
@@ -2152,12 +2207,9 @@ static bool checkpoint_windows_saturated(transport_t *t,
       continue;
     service_expired_pending_windows(t, conn, track_id, sub->alias, ack, now_ns);
     uint64_t rec_first = first_oid;
-    if (ack->sent_initialized && ack->sent_group_id == gs->group_id &&
-        ack->sent_object_id >= rec_first) {
-      if (ack->sent_object_id >= chunk_end)
-        continue;
-      rec_first = ack->sent_object_id + 1U;
-    }
+    if (!checkpoint_clip_window_for_member(ack, gs->group_id, first_oid,
+                                           chunk_end, &rec_first))
+      continue;
     if (can_merge_pending_window_tail(ack, gs->group_id, rec_first, chunk_end,
                                       window_exp_ns))
       continue;
@@ -2290,16 +2342,14 @@ static bool emit_rolling_checkpoint_chunk(transport_t *t,
     if (!ack->participating)
       transport_publish_checkpoint_member_added(t, conn, &track->track_id,
                                                 alias);
+    uint64_t recipient_first_object_id = first_object_id;
+    if (!checkpoint_clip_window_for_member(ack, group_id, first_object_id,
+                                           final_object_id,
+                                           &recipient_first_object_id))
+      continue;
     if (!flush_checkpoint_baseline(t, conn, alias, ack)) {
       succeeded = false;
       continue;
-    }
-    uint64_t recipient_first_object_id = first_object_id;
-    if (ack->sent_initialized && ack->sent_group_id == group_id &&
-        ack->sent_object_id >= recipient_first_object_id) {
-      if (ack->sent_object_id >= final_object_id)
-        continue;
-      recipient_first_object_id = ack->sent_object_id + 1U;
     }
     service_expired_pending_windows(t, conn, &track->track_id, alias, ack,
                                     now_ns);
@@ -2566,6 +2616,8 @@ flush_group_recovery_checkpoint(transport_t *t,
       if (!ack->participating)
         transport_publish_checkpoint_member_added(t, conn, &track->track_id,
                                                   sub->alias);
+      if (checkpoint_member_precedes_join(ack, slot->group_id, skip_oid))
+        continue;
       service_expired_pending_windows(t, conn, &track->track_id, sub->alias,
                                       ack, now_ns);
       if (!flush_checkpoint_baseline(t, conn, sub->alias, ack) ||
@@ -2593,6 +2645,11 @@ flush_group_recovery_checkpoint(transport_t *t,
           continue;
         transport_checkpoint_ack_state_t *ack =
             transport_checkpoint_ack(conn, sub->alias);
+        if (checkpoint_member_precedes_join(ack, slot->group_id, skip_oid) ||
+            (ack->sent_initialized && (slot->group_id < ack->sent_group_id ||
+                                       (slot->group_id == ack->sent_group_id &&
+                                        skip_oid <= ack->sent_object_id))))
+          continue;
         if (!transport_stream_write_track_checkpoint_frame(
                 conn->stream, sub->alias, slot->group_id, skip_oid, skip_oid,
                 true)) {
@@ -2902,17 +2959,17 @@ static bool drain_deferred_retires(transport_t *t,
           0) {
         const transport_checkpoint_ack_state_t *ack =
             transport_checkpoint_ack(conn, sub->alias);
+        if (checkpoint_member_precedes_join(ack, gid, oid))
+          continue;
+        const transport_group_sent_watermark_t *gs =
+            ack ? &ack->sent_groups[gid & 1U] : NULL;
         bool covered =
-            ack && ack->sent_initialized &&
-            (ack->sent_group_id > gid ||
-             (ack->sent_group_id == gid && ack->sent_object_id >= oid));
-        const transport_track_group_slot_t *cur =
-            transport_fec_track_active_group_const(track);
-        if (!covered) {
-          if (cur->active && gid < cur->group_id)
-            continue;
+            ack &&
+            ((gs->initialized && gs->group_id == gid && gs->object_id >= oid) ||
+             (!gs->initialized && ack->sent_initialized &&
+              ack->sent_group_id == gid && ack->sent_object_id >= oid));
+        if (!covered)
           return false;
-        }
         if (ack->acked_initialized &&
             (ack->acked_group_id > gid ||
              (ack->acked_group_id == gid && ack->acked_object_id >= oid)))
@@ -5509,13 +5566,14 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
           find_fec_track_state(t, &track_id, false);
       const transport_track_group_slot_t *fgs =
           fstate ? transport_fec_track_active_group_const(fstate) : NULL;
+      uint64_t final_gid = (fgs && fgs->active) ? fgs->group_id : 0;
+      uint64_t pre_tail_first = 0;
       bool opens_tail_window =
           has_objects &&
           (!fgs || !fgs->active || !fgs->checkpoint_initialized ||
            final_object_id > fgs->last_checkpoint_object_id) &&
-          (!ack->sent_initialized ||
-           (fgs && fgs->active && fgs->group_id > ack->sent_group_id) ||
-           final_object_id > ack->sent_object_id);
+          checkpoint_clip_window_for_member(ack, final_gid, 0, final_object_id,
+                                            &pre_tail_first);
       if (opens_tail_window &&
           ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS &&
           !retire_head_finite_pending_window(t, conn, &track_id, alias, ack,
@@ -5523,6 +5581,9 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
         return false;
       if (!has_objects && !ack->sent_initialized && !ack->baseline_pending) {
         ack->baseline_pending = true;
+        ack->join_initialized = true;
+        ack->join_group_id = 0;
+        ack->join_object_id = 0;
         ack->acked_initialized = true;
         ack->acked_group_id = 0;
         ack->acked_object_id = 0;
@@ -5574,18 +5635,12 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
     }
     t->stats.ep.track_ends_sent++;
     if (ack && has_objects) {
-      bool had_sent = ack->sent_initialized;
-      uint64_t prev_sent_gid = ack->sent_group_id;
-      uint64_t prev_sent_oid = ack->sent_object_id;
+      uint64_t tail_first = 0;
+      bool has_unannounced = checkpoint_clip_window_for_member(
+          ack, final_group_id, 0, final_object_id, &tail_first);
       checkpoint_mark_sent(t, ack, final_group_id, final_object_id);
-      bool opened_tail = (!had_sent || final_group_id > prev_sent_gid ||
-                          (final_group_id == prev_sent_gid &&
-                           final_object_id > prev_sent_oid)) &&
-                         ack->pending_window_count < QLINQ_RECOVERY_MAX_WINDOWS;
-      if (opened_tail) {
-        uint64_t tail_first = (had_sent && prev_sent_gid == final_group_id)
-                                  ? prev_sent_oid + 1U
-                                  : 0U;
+      if (has_unannounced &&
+          ack->pending_window_count < QLINQ_RECOVERY_MAX_WINDOWS) {
         uint64_t tail_exp =
             (fgs && fgs->active && fgs->window_deadline_tracked &&
              !fgs->window_has_unlimited)

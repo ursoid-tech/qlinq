@@ -144,12 +144,21 @@ transport_gap_group_has_pending(const transport_object_gap_state_t *state,
 }
 
 typedef struct {
+  bool initialized;
+  uint64_t group_id;
+  uint64_t object_id;
+} transport_group_sent_watermark_t;
+
+typedef struct {
   bool participating;
-  /* join boundary is retained in acked_* until announced */
   bool baseline_pending;
+  bool join_initialized;
+  uint64_t join_group_id;
+  uint64_t join_object_id;
   bool sent_initialized;
   uint64_t sent_group_id;
   uint64_t sent_object_id;
+  transport_group_sent_watermark_t sent_groups[QLINQ_CHECKPOINT_GROUP_HISTORY];
   int64_t oldest_unacked_sent_at_ms;
   bool acked_initialized;
   uint64_t acked_group_id;

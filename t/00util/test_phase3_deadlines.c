@@ -2925,6 +2925,70 @@ test_repro32_native_multicast_socket_retry_expires_stale_subrecord(void) {
 #endif
 }
 
+/* 45. repro 33: late subscriber joining in group 1 survives deferred group 0
+ * checkpoint catchup */
+static void test_repro33_late_subscriber_join_after_group_rollover(void) {
+  const uint16_t port = 19919U;
+  media_sim_rig_t *rig =
+      media_rig_create_p3(port, 3ULL * MEDIA_MS, 3ULL * MEDIA_MS, 0);
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "p3-repro33-late-rollover");
+  p3_subscribe(rig, track);
+
+  sim_node_t late_node = {0};
+  fixture_endpoint_t late = {0};
+  transport_drive_host_t host = sim_host(&late_node, &rig->net);
+  host.send = media_sim_send;
+  transport_config_t cfg = transport_test_multipath_config(
+      false, port, "127.0.0.3", NULL, "127.0.0.1", NULL, fixture_event, &late);
+  cfg.drive_host = &host;
+  late_node.transport = late.transport = transport_drive_create(&cfg);
+  assert(late.transport);
+  for (unsigned i = 0; i < 3000U && !late.authenticated; i++)
+    media_rig_step_ms(rig, 1);
+  assert(late.authenticated);
+
+  media_drop_target_filter_t drop = {
+      .active = true, .match_group = true, .target_gid = 0U, .target_oid = 0U};
+  p3_saturate_128_windows_missing_oid0(rig, track, &drop, 0x11U,
+                                       QLINQ_DEADLINE_NONE, 0U, 2U);
+  media_rig_step_ms(rig, 20);
+  assert(rig->delivered_count == 127U);
+
+  transport_t *tx = rig->ep[0].transport;
+  uint8_t bytes[88] = {0x44U};
+  media_pub(tx, track, 0U, 0, bytes, sizeof(bytes), QLINQ_DEADLINE_FINITE,
+            QLINQ_DEADLINE_MS(3500));
+  assert(transport_publish_flush_grouped(tx));
+  media_rig_step_ms(rig, 1);
+
+  bytes[0] = 0x55U;
+  media_pub(tx, track, 1U, 0, bytes, sizeof(bytes), QLINQ_DEADLINE_FINITE,
+            QLINQ_DEADLINE_MS(3500));
+  assert(transport_publish_flush_grouped(tx));
+  media_rig_step_ms(rig, 25);
+
+  assert(transport_subscribe_conn(late.transport, late.conn, track));
+  media_rig_step_ms(rig, 100);
+  assert(rig->ep[0].subscriptions == 2U);
+
+  drop.active = false;
+  media_rig_step_ms(rig, 2000);
+
+  bytes[0] = 0x66U;
+  media_pub(tx, track, 1U, 0, bytes, sizeof(bytes), QLINQ_DEADLINE_FINITE,
+            QLINQ_DEADLINE_MS(3500));
+  assert(transport_publish_flush(tx));
+  media_rig_step_ms(rig, 500);
+
+  assert(!late.failed && late.objects == 1U);
+  assert(transport_connection_count(tx) == 2U);
+  assert(rig->delivered_count == 131U);
+
+  transport_destroy(late.transport);
+  media_rig_destroy(rig);
+}
+
 int main(void) {
   test_playable_below_owd_and_gates1_3();
   test_asymmetric_owd_accuracy();
@@ -2971,6 +3035,7 @@ int main(void) {
   test_repro30_conservative_owd_sparse_12s_samples_and_varying_reverse_delay();
   test_repro31_flexicast_newer_expiry_preserves_older_unlimited_record();
   test_repro32_native_multicast_socket_retry_expires_stale_subrecord();
+  test_repro33_late_subscriber_join_after_group_rollover();
   puts("===PHASE 3 DEADLINES OK===");
   return 0;
 }
