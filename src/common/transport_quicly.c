@@ -505,41 +505,25 @@ size_t transport_select_datagram_path_for_size(transport_conn_t *conn,
   return best;
 }
 
-static bool fec_wire_budget_is_finite(uint64_t budget_us) {
-  return budget_us != QLINQ_WIRE_BUDGET_NONE &&
-         budget_us != QLINQ_WIRE_BUDGET_EXPLICIT_NONE;
-}
-
-static bool fec_datagram_has_finite_subrecord(const uint8_t *buf, size_t len) {
-  if (!buf || len <= QLINQ_WIRE_FEC_HEADER_SIZE)
-    return false;
-  qlinq_wire_fec_header_t hdr;
-  if (qlinq_wire_decode_fec_header(buf, len, &hdr) != QLINQ_WIRE_OK)
-    return false;
-  if ((hdr.flags & QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED) == 0 ||
-      (hdr.flags & QLINQ_WIRE_FEC_FLAG_PARITY) != 0)
-    return false;
-  const uint8_t *row = buf + QLINQ_WIRE_FEC_HEADER_SIZE;
-  size_t row_len = len - QLINQ_WIRE_FEC_HEADER_SIZE;
-  qlinq_wire_symbol_frame_t sf;
-  const uint8_t *payload = NULL;
-  size_t sf_hdr_len = 0;
-  if (qlinq_wire_decode_symbol_frame(row, row_len, &sf, &payload,
-                                     &sf_hdr_len) != QLINQ_WIRE_OK)
-    return false;
-  if (fec_wire_budget_is_finite(sf.budget_delta_us))
-    return true;
-  if (sf.kind == QLINQ_WIRE_SYM_MULTI_RECORD && payload != NULL) {
-    qlinq_wire_cursor_t cur = {.data = payload, .remaining = sf.content_len};
-    const uint8_t *rec = NULL;
-    size_t rec_len = 0;
-    uint64_t sub_budget = QLINQ_WIRE_BUDGET_NONE;
-    while (qlinq_wire_next_subrecord(&cur, &rec, &rec_len, &sub_budget)) {
-      if (fec_wire_budget_is_finite(sub_budget))
-        return true;
+static transport_deadline_meta_t
+infer_datagram_deadline_meta(ptls_iovec_t datagram, uint64_t expires_at_ns) {
+  transport_deadline_meta_t dl = {.expires_at_ns = expires_at_ns,
+                                  .has_finite_record = expires_at_ns != 0};
+  if (datagram.base && datagram.len >= QLINQ_WIRE_FEC_HEADER_SIZE) {
+    uint8_t dtype = 0;
+    qlinq_wire_fec_header_t hdr;
+    if (qlinq_wire_decode_datagram_type(datagram.base, datagram.len, &dtype) ==
+            QLINQ_WIRE_OK &&
+        dtype == QLINQ_WIRE_DATAGRAM_FEC &&
+        qlinq_wire_decode_fec_header(datagram.base, datagram.len, &hdr) ==
+            QLINQ_WIRE_OK) {
+      dl.origin_time_ns = hdr.origin_time_ns;
+      dl.explicit_unlimited =
+          expires_at_ns == 0 &&
+          hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPLICIT_NONE;
     }
   }
-  return false;
+  return dl;
 }
 
 static void clear_conn_batch_dgrams(transport_conn_t *conn) {
@@ -550,8 +534,7 @@ static void clear_conn_batch_dgrams(transport_conn_t *conn) {
     conn->batch_dgram_plain[i] = NULL;
     conn->batch_dgram_plain_lens[i] = 0;
     conn->batch_dgram_paths[i] = 0;
-    conn->batch_dgram_exp_ns[i] = 0;
-    conn->batch_dgram_has_finite_sub[i] = false;
+    conn->batch_dgram_deadline[i] = (transport_deadline_meta_t){0};
     conn->batch_dgram_cutoffs_ns[i] = 0;
   }
   conn->batch_dgram_count = 0;
@@ -603,19 +586,20 @@ static void sync_native_mirror_external_ex(
                                       sizeof(conn->batch_dgram_cutoffs_ns[0])) {
       size_t bidx = conn->batch_dgram_count++;
       uint64_t cutoff = 0U;
-      if (e.is_fec && !e.untracked && e.expires_at_ns != 0) {
+      if (e.is_fec && !e.untracked && e.deadline.expires_at_ns != 0) {
         uint64_t margin_ns =
             (owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) * UINT64_C(1000);
-        cutoff = e.expires_at_ns > margin_ns ? e.expires_at_ns - margin_ns : 1U;
+        cutoff = e.deadline.expires_at_ns > margin_ns
+                     ? e.deadline.expires_at_ns - margin_ns
+                     : 1U;
       }
       conn->batch_dgram_cutoffs_ns[bidx] = cutoff;
       conn->batch_dgram_plain[bidx] = NULL;
       conn->batch_dgram_plain_lens[bidx] = 0;
       conn->batch_dgram_paths[bidx] = (uint8_t)path;
-      conn->batch_dgram_exp_ns[bidx] = e.expires_at_ns;
-      conn->batch_dgram_has_finite_sub[bidx] = e.has_finite_subrecord;
+      conn->batch_dgram_deadline[bidx] = e.deadline;
       if (e.is_fec && !e.untracked && e.data != NULL &&
-          (e.expires_at_ns != 0 || e.has_finite_subrecord)) {
+          (e.deadline.expires_at_ns != 0 || e.deadline.has_finite_record)) {
         conn->batch_dgram_plain[bidx] = e.data;
         conn->batch_dgram_plain_lens[bidx] = e.len;
         e.data = NULL;
@@ -680,10 +664,11 @@ static void refresh_native_datagrams_path(transport_t *t,
     for (size_t i = 0; i < ring->count; i++) {
       const transport_native_dgram_entry_t *e =
           &ring->entries[(ring->head + i) % QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
-      if (e->is_fec && e->expires_at_ns != 0) {
-        uint64_t rem_us = e->expires_at_ns > now_ns
-                              ? (e->expires_at_ns - now_ns) / UINT64_C(1000)
-                              : 0U;
+      if (e->is_fec && e->deadline.expires_at_ns != 0) {
+        uint64_t rem_us =
+            e->deadline.expires_at_ns > now_ns
+                ? (e->deadline.expires_at_ns - now_ns) / UINT64_C(1000)
+                : 0U;
         if (rem_us <= owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
           any_expired = true;
           break;
@@ -702,25 +687,21 @@ static void refresh_native_datagrams_path(transport_t *t,
     transport_native_dgram_entry_t e = ring->entries[s];
     ring->entries[s] = (transport_native_dgram_entry_t){0};
     if (e.is_fec) {
-      uint64_t wire_budget_us = QLINQ_WIRE_BUDGET_NONE;
-      if (e.expires_at_ns != 0) {
-        uint64_t rem_us = e.expires_at_ns > now_ns
-                              ? (e.expires_at_ns - now_ns) / UINT64_C(1000)
-                              : 0U;
+      if (e.deadline.expires_at_ns != 0) {
+        uint64_t rem_us =
+            e.deadline.expires_at_ns > now_ns
+                ? (e.deadline.expires_at_ns - now_ns) / UINT64_C(1000)
+                : 0U;
         if (rem_us <= owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
           t->stats.ep.publish_expired_before_wire++;
           free(e.data);
           continue;
         }
-        wire_budget_us = rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE
-                             ? QLINQ_WIRE_BUDGET_MAX_FINITE
-                             : rem_us;
-        if (wire_budget_us == 0)
-          wire_budget_us = 1U;
       }
       if (restamp_for_wire)
-        (void)qlinq_wire_restamp_fec_header(e.data, e.len, now_ns,
-                                            wire_budget_us);
+        (void)qlinq_wire_stamp_fec_deadline(
+            e.data, e.len, e.deadline.origin_time_ns, e.deadline.expires_at_ns,
+            e.deadline.explicit_unlimited, now_ns);
     }
     kept[kept_count] = e;
     iovs[kept_count] = ptls_iovec_init(e.data, e.len);
@@ -748,7 +729,8 @@ static bool native_path_has_finite_fec(const transport_conn_t *conn,
         &ring->entries[(ring->head + i) % QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
     if (e->untracked || !e->data)
       return false;
-    if (e->is_fec && (e->expires_at_ns != 0 || e->has_finite_subrecord))
+    if (e->is_fec &&
+        (e->deadline.expires_at_ns != 0 || e->deadline.has_finite_record))
       has_finite = true;
   }
   return has_finite;
@@ -831,11 +813,9 @@ static void reattach_native_datagrams(
   }
 }
 
-bool transport_queue_datagram_on_quic_path_ex(transport_conn_t *conn,
-                                              size_t path_index,
-                                              size_t payload_limit,
-                                              ptls_iovec_t datagram,
-                                              uint64_t expires_at_ns) {
+bool transport_queue_datagram_on_quic_path_meta(
+    transport_conn_t *conn, size_t path_index, size_t payload_limit,
+    ptls_iovec_t datagram, transport_deadline_meta_t deadline) {
   if (!conn || !conn->quic || path_index >= TRANSPORT_MAX_QUIC_PATHS ||
       payload_limit == 0 || datagram.len > payload_limit ||
       datagram.len > UINT16_MAX ||
@@ -870,15 +850,20 @@ bool transport_queue_datagram_on_quic_path_ex(transport_conn_t *conn,
             qlinq_wire_decode_datagram_type(datagram.base, datagram.len,
                                             &dtype) == QLINQ_WIRE_OK &&
             dtype == QLINQ_WIRE_DATAGRAM_FEC;
-        bool has_finite_sub = is_fec && fec_datagram_has_finite_subrecord(
-                                            datagram.base, datagram.len);
-        ring->entries[s] = (transport_native_dgram_entry_t){
-            .data = copy,
-            .len = (uint16_t)datagram.len,
-            .expires_at_ns = expires_at_ns,
-            .is_fec = is_fec,
-            .has_finite_subrecord = has_finite_sub,
-            .untracked = false};
+        if (is_fec && deadline.origin_time_ns == 0) {
+          qlinq_wire_fec_header_t hdr;
+          if (qlinq_wire_decode_fec_header(datagram.base, datagram.len, &hdr) ==
+              QLINQ_WIRE_OK)
+            deadline.origin_time_ns = hdr.origin_time_ns;
+        }
+        if (deadline.expires_at_ns != 0)
+          deadline.has_finite_record = true;
+        ring->entries[s] =
+            (transport_native_dgram_entry_t){.data = copy,
+                                             .len = (uint16_t)datagram.len,
+                                             .deadline = deadline,
+                                             .is_fec = is_fec,
+                                             .untracked = false};
       } else {
         ring->entries[s] = (transport_native_dgram_entry_t){.untracked = true};
       }
@@ -886,6 +871,16 @@ bool transport_queue_datagram_on_quic_path_ex(transport_conn_t *conn,
     }
   }
   return true;
+}
+
+bool transport_queue_datagram_on_quic_path_ex(transport_conn_t *conn,
+                                              size_t path_index,
+                                              size_t payload_limit,
+                                              ptls_iovec_t datagram,
+                                              uint64_t expires_at_ns) {
+  return transport_queue_datagram_on_quic_path_meta(
+      conn, path_index, payload_limit, datagram,
+      infer_datagram_deadline_meta(datagram, expires_at_ns));
 }
 
 bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
@@ -896,11 +891,9 @@ bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
                                                   payload_limit, datagram, 0);
 }
 
-bool transport_stage_datagram_on_quic_path(transport_conn_t *conn,
-                                           size_t path_index,
-                                           size_t payload_limit,
-                                           ptls_iovec_t datagram,
-                                           uint64_t expires_at_ns) {
+bool transport_stage_datagram_on_quic_path_meta(
+    transport_conn_t *conn, size_t path_index, size_t payload_limit,
+    ptls_iovec_t datagram, transport_deadline_meta_t deadline) {
   if (!conn || !conn->quic || path_index >= TRANSPORT_MAX_QUIC_PATHS ||
       payload_limit == 0 || datagram.len == 0 || datagram.len > UINT16_MAX ||
       datagram.len > payload_limit ||
@@ -924,16 +917,28 @@ bool transport_stage_datagram_on_quic_path(transport_conn_t *conn,
   if (!copy)
     return false;
   memcpy(copy, datagram.base, datagram.len);
+  if (deadline.expires_at_ns != 0)
+    deadline.has_finite_record = true;
   size_t slot = (conn->dgram_stage_head + conn->dgram_stage_count) %
                 conn->dgram_stage_capacity;
   conn->dgram_stage[slot] =
       (transport_staged_dgram_t){.data = copy,
                                  .len = (uint16_t)datagram.len,
                                  .quic_path = (uint8_t)path_index,
-                                 .expires_at_ns = expires_at_ns};
+                                 .deadline = deadline};
   conn->dgram_stage_count++;
   conn->dgram_stage_path_counts[path_index]++;
   return true;
+}
+
+bool transport_stage_datagram_on_quic_path(transport_conn_t *conn,
+                                           size_t path_index,
+                                           size_t payload_limit,
+                                           ptls_iovec_t datagram,
+                                           uint64_t expires_at_ns) {
+  return transport_stage_datagram_on_quic_path_meta(
+      conn, path_index, payload_limit, datagram,
+      infer_datagram_deadline_meta(datagram, expires_at_ns));
 }
 
 void transport_discard_staged_datagrams_path(transport_conn_t *conn,
@@ -1087,7 +1092,7 @@ evacuate_native_fec_to_stage(transport_t *t, transport_conn_t *conn,
           (transport_staged_dgram_t){.data = e.data,
                                      .len = e.len,
                                      .quic_path = (uint8_t)path,
-                                     .expires_at_ns = e.expires_at_ns};
+                                     .deadline = e.deadline};
       conn->dgram_stage_count++;
       conn->dgram_stage_path_counts[path]++;
     } else {
@@ -1128,11 +1133,12 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
       remove_staged_datagram_at(conn, idx);
       continue;
     }
-    if (entry->expires_at_ns != 0) {
+    if (entry->deadline.expires_at_ns != 0) {
       uint64_t owd_us = staged_path_owd_us(t, conn, path, &stats);
-      uint64_t rem_us = entry->expires_at_ns > now_ns
-                            ? (entry->expires_at_ns - now_ns) / UINT64_C(1000)
-                            : 0U;
+      uint64_t rem_us =
+          entry->deadline.expires_at_ns > now_ns
+              ? (entry->deadline.expires_at_ns - now_ns) / UINT64_C(1000)
+              : 0U;
       if (rem_us <= owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
         /* gate 1 dequeue head-drop: avoid charging DRR deficit on stale data */
         t->stats.ep.publish_expired_before_wire++;
@@ -1160,9 +1166,9 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
         continue;
       if (first_eligible == SIZE_MAX)
         first_eligible = i;
-      if (cand->expires_at_ns != 0) {
-        if (cand->expires_at_ns < best_exp) {
-          best_exp = cand->expires_at_ns;
+      if (cand->deadline.expires_at_ns != 0) {
+        if (cand->deadline.expires_at_ns < best_exp) {
+          best_exp = cand->deadline.expires_at_ns;
           best_edf = i;
         }
       } else if (first_unbounded == SIZE_MAX) {
@@ -1189,33 +1195,29 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
     if (native_limit == 0)
       break;
     now_ns = transport_now_ns(t);
-    uint64_t wire_budget_us = QLINQ_WIRE_BUDGET_NONE;
-    if (entry->expires_at_ns != 0) {
+    if (entry->deadline.expires_at_ns != 0) {
       quicly_path_stats_t stats;
       uint64_t owd_us = quicly_get_path_stats(conn->quic, path, &stats) == 0
                             ? staged_path_owd_us(t, conn, path, &stats)
                             : 0U;
-      uint64_t rem_us = entry->expires_at_ns > now_ns
-                            ? (entry->expires_at_ns - now_ns) / UINT64_C(1000)
-                            : 0U;
+      uint64_t rem_us =
+          entry->deadline.expires_at_ns > now_ns
+              ? (entry->deadline.expires_at_ns - now_ns) / UINT64_C(1000)
+              : 0U;
       if (rem_us <= owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
         t->stats.ep.publish_expired_before_wire++;
         remove_staged_datagram_at(conn, pick);
         continue;
       }
-      wire_budget_us = rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE
-                           ? QLINQ_WIRE_BUDGET_MAX_FINITE
-                           : rem_us;
-      if (wire_budget_us == 0)
-        wire_budget_us = 1U;
     }
-    (void)qlinq_wire_restamp_fec_header(entry->data, entry->len, now_ns,
-                                        wire_budget_us);
+    (void)qlinq_wire_stamp_fec_deadline(
+        entry->data, entry->len, entry->deadline.origin_time_ns,
+        entry->deadline.expires_at_ns, entry->deadline.explicit_unlimited,
+        now_ns);
     ptls_iovec_t iov = ptls_iovec_init(entry->data, entry->len);
-    bool queued_native =
-        entry->len <= native_limit &&
-        transport_queue_datagram_on_quic_path_ex(conn, path, native_limit, iov,
-                                                 entry->expires_at_ns);
+    bool queued_native = entry->len <= native_limit &&
+                         transport_queue_datagram_on_quic_path_meta(
+                             conn, path, native_limit, iov, entry->deadline);
     uint16_t len = entry->len;
     remove_staged_datagram_at(conn, pick);
     if (queued_native) {
@@ -1482,19 +1484,31 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
     /* do not retry an empty send path */
     transport_path_mask_set(&attempted_paths, index);
     size_t send_path = quic_paths[index];
+    transport_native_dgram_entry_t held[QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+    size_t held_count = 0;
     if (quicly_get_num_datagram_frames_path(quic, send_path) != 0) {
       size_t send_phys = conn->scheduler_sockets[send_path];
       if (send_phys < t->socket_count &&
           t->sockets[send_phys].egress.count != 0)
         evacuate_native_fec_to_stage(t, conn, send_path, NULL);
-      if (quicly_get_num_datagram_frames_path(quic, send_path) != 0)
+      if (quicly_get_num_datagram_frames_path(quic, send_path) != 0) {
         refresh_native_datagrams_path(t, conn, send_path, NULL, true);
+        bool isolate_finite = native_path_has_finite_fec(conn, send_path);
+        if (isolate_finite &&
+            quicly_get_num_datagram_frames_path(quic, send_path) > 1U)
+          held_count = detach_native_datagrams_from(conn, send_path, 1U, held);
+        if (isolate_finite)
+          conn->suppress_stream_in_dgram_pkt = true;
+      }
     }
     size_t packets_sent = 0;
     quicly_error_t ret =
         quicly_send_on_path(quic, send_context, send_path, &packets_sent);
+    conn->suppress_stream_in_dgram_pkt = false;
     if (conn->native_dgram_mirror)
       sync_native_mirror_external_ex(t, conn, send_path, NULL, true);
+    if (held_count > 0)
+      reattach_native_datagrams(conn, send_path, held, held_count);
     if (ret != 0)
       return ret;
     if (packets_sent != 0) {
@@ -1657,7 +1671,7 @@ static void egress_restamp_fec_packet(void *ctx,
                                       uint64_t now_ns) {
   transport_t *t = (transport_t *)ctx;
   if (!t || !packet || !packet->raw_1rtt || !packet->data ||
-      now_ns <= packet->queued_at_ns ||
+      now_ns <= packet->last_stamped_ns ||
       (size_t)packet->fec_offset + (size_t)packet->fec_len > packet->size)
     return;
   transport_conn_t *conn = NULL;
@@ -1677,29 +1691,23 @@ static void egress_restamp_fec_packet(void *ctx,
       quicly_get_path_stats(conn->quic, packet->quic_path, &pstats) != 0 ||
       pstats.abandoned)
     return;
-  uint64_t wire_budget_us = QLINQ_WIRE_BUDGET_NONE;
-  if (packet->fec_expires_ns != 0) {
-    uint64_t rem_us = packet->fec_expires_ns > now_ns
-                          ? (packet->fec_expires_ns - now_ns) / UINT64_C(1000)
-                          : 0U;
-    wire_budget_us = rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE
-                         ? QLINQ_WIRE_BUDGET_MAX_FINITE
-                         : rem_us;
-    if (wire_budget_us == 0)
-      wire_budget_us = 1U;
-  }
-  if (qlinq_wire_restamp_fec_header(packet->raw_1rtt + packet->fec_offset,
-                                    packet->fec_len, now_ns,
-                                    wire_budget_us) != QLINQ_WIRE_OK)
+  if (packet->size > sizeof(t->captured_1rtt_raw))
     return;
-  memcpy(packet->data, packet->raw_1rtt, packet->size);
+  uint8_t plain[sizeof(t->captured_1rtt_raw)];
+  memcpy(plain, packet->raw_1rtt, packet->size);
+  if (qlinq_wire_stamp_fec_deadline(
+          plain + packet->fec_offset, packet->fec_len,
+          packet->deadline.origin_time_ns, packet->deadline.expires_at_ns,
+          packet->deadline.explicit_unlimited, now_ns) != QLINQ_WIRE_OK)
+    return;
+  memcpy(packet->data, plain, packet->size);
   quicly_default_crypto_engine.encrypt_packet(
       &quicly_default_crypto_engine, conn->quic,
       (ptls_cipher_context_t *)packet->hp_ctx,
       (ptls_aead_context_t *)packet->aead_ctx,
       ptls_iovec_init(packet->data, packet->size), 0, packet->payload_from,
       packet->packet_number, 0);
-  packet->queued_at_ns = now_ns;
+  packet->last_stamped_ns = now_ns;
 }
 
 /* install logical path after host open and egress allocation succeed */
@@ -3382,7 +3390,7 @@ static void service_connections(transport_t *t, uint64_t now) {
                   .quic_path = conn->batch_dgram_paths[0],
                   .hp_ctx = t->captured_1rtt_hp,
                   .aead_ctx = t->captured_1rtt_aead,
-                  .fec_expires_ns = conn->batch_dgram_exp_ns[0],
+                  .deadline = conn->batch_dgram_deadline[0],
                   .queued_at_ns = transport_now_ns(t)};
               fec_meta_arg = &fec_meta;
               break;

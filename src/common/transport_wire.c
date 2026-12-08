@@ -609,6 +609,40 @@ qlinq_wire_restamp_fec_header(uint8_t *packet, size_t len,
   return QLINQ_WIRE_OK;
 }
 
+qlinq_wire_result_t qlinq_wire_stamp_fec_deadline(uint8_t *packet, size_t len,
+                                                  uint64_t origin_time_ns,
+                                                  uint64_t expires_at_ns,
+                                                  bool explicit_unlimited,
+                                                  uint64_t send_time_ns) {
+  qlinq_wire_result_t result =
+      check_envelope(packet, len, QLINQ_WIRE_DATAGRAM_FEC);
+  if (result != QLINQ_WIRE_OK)
+    return result;
+  if (len < QLINQ_WIRE_FEC_HEADER_SIZE)
+    return QLINQ_WIRE_NEED_MORE;
+  uint64_t eff_origin_ns =
+      (origin_time_ns != 0 && origin_time_ns <= send_time_ns) ? origin_time_ns
+                                                              : send_time_ns;
+  uint64_t elapsed_ns = send_time_ns - eff_origin_ns;
+  uint64_t write_budget = QLINQ_WIRE_BUDGET_NONE;
+  if (expires_at_ns != 0) {
+    if (expires_at_ns <= send_time_ns) {
+      write_budget = QLINQ_WIRE_BUDGET_EXPIRED;
+    } else {
+      uint64_t rem_us = (expires_at_ns - send_time_ns) / UINT64_C(1000);
+      write_budget = rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE
+                         ? QLINQ_WIRE_BUDGET_MAX_FINITE
+                         : (rem_us == 0 ? 1U : rem_us);
+    }
+  } else if (explicit_unlimited) {
+    write_budget = QLINQ_WIRE_BUDGET_EXPLICIT_NONE;
+  }
+  write_u64(packet + 36, send_time_ns);
+  write_budget_u48(packet + 48, write_budget);
+  write_u32(packet + 54, encode_origin_elapsed_u32(elapsed_ns));
+  return QLINQ_WIRE_OK;
+}
+
 qlinq_wire_result_t
 qlinq_wire_encode_telemetry(uint8_t *dst, size_t capacity,
                             const qlinq_wire_telemetry_t *telemetry) {

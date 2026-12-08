@@ -479,9 +479,14 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
             QLINQ_WIRE_OK)
       break;
     memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, sym_bytes, payload_size);
-    if (!transport_queue_datagram_on_quic_path_ex(
+    transport_deadline_meta_t repair_dl = {
+        .origin_time_ns = header.origin_time_ns,
+        .expires_at_ns = exp_ns,
+        .has_finite_record = exp_ns != 0 || cached->has_finite_record,
+        .explicit_unlimited = exp_ns == 0 && cached->explicit_unlimited};
+    if (!transport_queue_datagram_on_quic_path_meta(
             conn, path, plan->native[slot].payload_limit,
-            ptls_iovec_init(packet, wire_len), exp_ns))
+            ptls_iovec_init(packet, wire_len), repair_dl))
       break;
     conn->transport->stats.ep.reactive_repair_bytes_sent += payload_size;
     conn->transport->stats.ep.datagram_framing_bytes_sent +=
@@ -2902,6 +2907,23 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
                                        asm_slot->capacity_symbols);
     transport_index_assembler(tconn, asm_slot);
   } else {
+    uint64_t tx_res_ns =
+        hdr.origin_time_ns != 0 && hdr.send_time_ns > hdr.origin_time_ns
+            ? hdr.send_time_ns - hdr.origin_time_ns
+            : 0U;
+    uint64_t owd_ns = rx_owd_deduct_us > UINT64_MAX / UINT64_C(1000)
+                          ? UINT64_MAX
+                          : rx_owd_deduct_us * UINT64_C(1000);
+    uint64_t sym_elapsed_ns =
+        tx_res_ns > UINT64_MAX - owd_ns ? UINT64_MAX : tx_res_ns + owd_ns;
+    if (now_ns >= asm_slot->first_symbol_time_ns) {
+      uint64_t since_first_ns = now_ns - asm_slot->first_symbol_time_ns;
+      if (sym_elapsed_ns > since_first_ns) {
+        uint64_t inferred_first_elapsed = sym_elapsed_ns - since_first_ns;
+        if (inferred_first_elapsed > asm_slot->origin_elapsed_ns)
+          asm_slot->origin_elapsed_ns = inferred_first_elapsed;
+      }
+    }
     if (is_keyframe != 0)
       asm_slot->is_keyframe = true;
     if (open_block) {

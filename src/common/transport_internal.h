@@ -432,15 +432,14 @@ typedef struct {
   uint8_t *data;
   uint16_t len;
   uint8_t quic_path;
-  uint64_t expires_at_ns;
+  transport_deadline_meta_t deadline;
 } transport_staged_dgram_t;
 
 typedef struct {
   uint8_t *data;
   uint16_t len;
-  uint64_t expires_at_ns;
+  transport_deadline_meta_t deadline;
   bool is_fec;
-  bool has_finite_subrecord;
   bool untracked;
 } transport_native_dgram_entry_t;
 
@@ -519,8 +518,7 @@ struct transport_conn_t {
   uint8_t *batch_dgram_plain[64];
   uint16_t batch_dgram_plain_lens[64];
   uint8_t batch_dgram_paths[64];
-  uint64_t batch_dgram_exp_ns[64];
-  bool batch_dgram_has_finite_sub[64];
+  transport_deadline_meta_t batch_dgram_deadline[64];
   size_t batch_dgram_count;
   uint64_t cipher_gen;
   bool suppress_stream_in_dgram_pkt;
@@ -749,11 +747,17 @@ bool transport_queue_datagram_on_quic_path_ex(transport_conn_t *conn,
                                               size_t payload_limit,
                                               ptls_iovec_t datagram,
                                               uint64_t expires_at_ns);
+bool transport_queue_datagram_on_quic_path_meta(
+    transport_conn_t *conn, size_t path_index, size_t payload_limit,
+    ptls_iovec_t datagram, transport_deadline_meta_t deadline);
 bool transport_stage_datagram_on_quic_path(transport_conn_t *conn,
                                            size_t path_index,
                                            size_t payload_limit,
                                            ptls_iovec_t datagram,
                                            uint64_t expires_at_ns);
+bool transport_stage_datagram_on_quic_path_meta(
+    transport_conn_t *conn, size_t path_index, size_t payload_limit,
+    ptls_iovec_t datagram, transport_deadline_meta_t deadline);
 void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn);
 void transport_discard_staged_datagrams_path(transport_conn_t *conn,
                                              size_t path_index);

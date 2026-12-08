@@ -21,6 +21,7 @@ typedef struct {
   bool symbol_framed;
   bool has_explicit_expiry;
   bool explicit_unlimited;
+  bool has_finite_record;
   uint64_t origin_time_ns;
   uint64_t expires_at_ns;
   const uint16_t *row_lens;
@@ -181,6 +182,7 @@ typedef struct {
   size_t skip_prefix;
   uint64_t origin_time_ns;
   uint64_t expires_at_ns;
+  bool has_finite_record;
   bool explicit_unlimited;
   bool multipath_budget;
 } publication_plan_t;
@@ -657,6 +659,10 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   uint64_t expires_at_ns = resolve_publication_expiry_ns(
       t, obj, profile, retained, meta, grouped, admission_now);
   plan->expires_at_ns = expires_at_ns;
+  plan->has_finite_record = expires_at_ns != 0 ||
+                            (retained && retained->has_finite_record) ||
+                            (meta && meta->has_finite_record) ||
+                            (grouped && t->pending_group.max_expires_ns != 0);
   plan->explicit_unlimited =
       expires_at_ns == 0 &&
       resolve_publication_explicit_unlimited(t, obj, retained, meta, grouped);
@@ -1118,13 +1124,18 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     }
     bool stage_symbol = stream_work && (conn->dgram_stage_count != 0 ||
                                         conn->dgram_drr_deficit <= 0);
+    transport_deadline_meta_t sym_dl = {
+        .origin_time_ns = header.origin_time_ns,
+        .expires_at_ns = plan->expires_at_ns,
+        .has_finite_record = plan->has_finite_record,
+        .explicit_unlimited = plan->explicit_unlimited};
     bool accepted = stage_symbol
-                        ? transport_stage_datagram_on_quic_path(
+                        ? transport_stage_datagram_on_quic_path_meta(
                               conn, mapped, paths[scheduled].payload_limit,
-                              datagram, plan->expires_at_ns)
-                        : transport_queue_datagram_on_quic_path_ex(
+                              datagram, sym_dl)
+                        : transport_queue_datagram_on_quic_path_meta(
                               conn, mapped, paths[scheduled].payload_limit,
-                              datagram, plan->expires_at_ns);
+                              datagram, sym_dl);
     if (!accepted) {
       t->stats.ep.publish_blocked_quic_datagram_queue++;
       quicly_path_stats_t qstats;
@@ -1251,6 +1262,10 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
   bool fc_explicit_unlim =
       fc_expires_ns == 0 &&
       resolve_publication_explicit_unlimited(t, obj, retained, meta, grouped);
+  bool fc_has_finite = fc_expires_ns != 0 ||
+                       (retained && retained->has_finite_record) ||
+                       (meta && meta->has_finite_record) ||
+                       (grouped && t->pending_group.max_expires_ns != 0);
   fp_t horizon = transport_policy_remaining_horizon_ns(
       fc_expires_ns, fc_now_ns, QLINQ_DEADLINE_DECODE_MARGIN_US);
   if (horizon <= 0) {
@@ -1499,9 +1514,12 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
         s < data_symbols ? cached->data[s] : cached->parity[s - data_symbols];
     memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, symbol, payload_size);
     size_t encoded_size = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
+    transport_deadline_meta_t fc_dl = {.origin_time_ns = header.origin_time_ns,
+                                       .expires_at_ns = fc_expires_ns,
+                                       .has_finite_record = fc_has_finite,
+                                       .explicit_unlimited = fc_explicit_unlim};
     if (!fc->enqueue_payload(t, flow, ptls_iovec_init(packet, encoded_size),
-                             fc_expires_ns, fc_min_transit_us,
-                             fc_explicit_unlim))
+                             fc_dl, fc_min_transit_us))
       break;
     sent++;
   }
@@ -3700,13 +3718,19 @@ static void emit_open_systematic_symbols(transport_t *t) {
       stream_work = transport_conn_has_stream_work(conn);
       bool stage_sym = stream_work && (conn->dgram_stage_count != 0 ||
                                        conn->dgram_drr_deficit <= 0);
+      transport_deadline_meta_t open_dl = {
+          .origin_time_ns = hdr.origin_time_ns,
+          .expires_at_ns = group_exp_ns,
+          .has_finite_record = group_exp_ns != 0 || group->max_expires_ns != 0,
+          .explicit_unlimited =
+              group_exp_ns == 0 && group->has_explicit_unlimited_record};
       bool accepted = stage_sym
-                          ? transport_stage_datagram_on_quic_path(
+                          ? transport_stage_datagram_on_quic_path_meta(
                                 conn, mapped, paths[scheduled].payload_limit,
-                                dgram, group_exp_ns)
-                          : transport_queue_datagram_on_quic_path_ex(
+                                dgram, open_dl)
+                          : transport_queue_datagram_on_quic_path_meta(
                                 conn, mapped, paths[scheduled].payload_limit,
-                                dgram, group_exp_ns);
+                                dgram, open_dl);
       if (!accepted) {
         ok_all = false;
         break;
@@ -3857,6 +3881,7 @@ pending_group_has_wire_progress(const transport_t *t,
 static void init_expired_group_cache_entry(sent_object_cache_t *ce,
                                            uint16_t prev_k, uint64_t origin_ns,
                                            uint64_t group_exp_ns,
+                                           bool has_finite,
                                            bool explicit_unlim) {
   if (!ce)
     return;
@@ -3864,6 +3889,7 @@ static void init_expired_group_cache_entry(sent_object_cache_t *ce,
   ce->prev_block_k = prev_k;
   ce->origin_time_ns = origin_ns;
   ce->policy_initialized = true;
+  ce->has_finite_record = group_exp_ns != 0 || has_finite;
   ce->explicit_unlimited = group_exp_ns == 0 && explicit_unlim;
   if (group_exp_ns != 0) {
     ce->expires_at_ns = group_exp_ns;
@@ -3963,15 +3989,16 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
                       .size = (size_t)group->symbol_count * group->row_stride,
                       .is_keyframe = group->is_keyframe,
                       .priority = group->priority};
-  publication_frame_meta_t meta = {.symbol_framed = true,
-                                   .has_explicit_expiry = true,
-                                   .explicit_unlimited =
-                                       group_exp_ns == 0 &&
-                                       group->has_explicit_unlimited_record,
-                                   .origin_time_ns = group->origin_time_ns,
-                                   .expires_at_ns = group_exp_ns,
-                                   .row_lens = group->row_lens,
-                                   .prev_block_k = prev_k};
+  publication_frame_meta_t meta = {
+      .symbol_framed = true,
+      .has_explicit_expiry = true,
+      .explicit_unlimited =
+          group_exp_ns == 0 && group->has_explicit_unlimited_record,
+      .has_finite_record = group_exp_ns != 0 || group->max_expires_ns != 0,
+      .origin_time_ns = group->origin_time_ns,
+      .expires_at_ns = group_exp_ns,
+      .row_lens = group->row_lens,
+      .prev_block_k = prev_k};
   bool was_pending = group->pending;
   bool had_open_emitted = group->open_emitted;
   group->pending = true;
@@ -4006,9 +4033,9 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
                                        (uint16_t)group->row_stride, !protect)) {
           sent_object_cache_t *ce = transport_sent_cache_find(
               &t->sent_cache, &obj.track_id, obj.group_id, obj.object_id);
-          init_expired_group_cache_entry(ce, prev_k, group->origin_time_ns,
-                                         group_exp_ns,
-                                         group->has_explicit_unlimited_record);
+          init_expired_group_cache_entry(
+              ce, prev_k, group->origin_time_ns, group_exp_ns,
+              group->max_expires_ns != 0, group->has_explicit_unlimited_record);
         }
       }
     } else {
@@ -4024,9 +4051,9 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
                                        (uint16_t)group->row_stride, !protect)) {
           sent_object_cache_t *ce = transport_sent_cache_find(
               &t->sent_cache, &obj.track_id, obj.group_id, obj.object_id);
-          init_expired_group_cache_entry(ce, prev_k, group->origin_time_ns,
-                                         group_exp_ns,
-                                         group->has_explicit_unlimited_record);
+          init_expired_group_cache_entry(
+              ce, prev_k, group->origin_time_ns, group_exp_ns,
+              group->max_expires_ns != 0, group->has_explicit_unlimited_record);
         }
       }
       note_track_window_expiry(track_state, group_exp_ns);
@@ -5066,16 +5093,17 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
                             .size = k_b * use_symbol_size,
                             .is_keyframe = obj->is_keyframe,
                             .priority = obj->priority};
-    publication_frame_meta_t sub_meta = {.symbol_framed = true,
-                                         .has_explicit_expiry = true,
-                                         .explicit_unlimited =
-                                             frame_explicit_unlim,
-                                         .origin_time_ns = frame_origin_ns,
-                                         .expires_at_ns = frame_expires_ns,
-                                         .row_lens = row_lens,
-                                         .row_stride = use_symbol_size,
-                                         .subblock_cohort_id = cohort_id,
-                                         .prev_block_k = 0};
+    publication_frame_meta_t sub_meta = {
+        .symbol_framed = true,
+        .has_explicit_expiry = true,
+        .explicit_unlimited = frame_explicit_unlim,
+        .has_finite_record = frame_expires_ns != 0,
+        .origin_time_ns = frame_origin_ns,
+        .expires_at_ns = frame_expires_ns,
+        .row_lens = row_lens,
+        .row_stride = use_symbol_size,
+        .subblock_cohort_id = cohort_id,
+        .prev_block_k = 0};
     qlinq_send_result_t last_res =
         publish_object_ex(t, &sub_obj, fec_limit, &sub_meta, false);
     if (last_res == QLINQ_SEND_SENT || last_res == QLINQ_SEND_PARTIAL) {
@@ -5345,6 +5373,11 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
               ? t->pending_group.origin_time_ns
               : pub_now_ns;
     }
+    if (entry) {
+      entry->has_finite_record =
+          pub_expires_ns != 0 || (meta && meta->has_finite_record) ||
+          (grouped && t->pending_group.max_expires_ns != 0);
+    }
     size_t capacity = entry->recipient_count;
     for (size_t c = 0; c < active_count; c++) {
       transport_conn_t *conn = transport_connection_at(t, c);
@@ -5525,6 +5558,11 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
             : (grouped && t->pending_group.origin_time_ns != 0)
                 ? t->pending_group.origin_time_ns
                 : pub_now_ns;
+      }
+      if (cached_entry) {
+        cached_entry->has_finite_record =
+            pub_expires_ns != 0 || (meta && meta->has_finite_record) ||
+            (grouped && t->pending_group.max_expires_ns != 0);
       }
       if (fixed_repair)
         for (size_t c = 0; c < active_count; c++)

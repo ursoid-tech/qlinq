@@ -8,6 +8,13 @@
 #include <sys/uio.h>
 
 typedef struct {
+  uint64_t origin_time_ns;
+  uint64_t expires_at_ns;
+  bool has_finite_record;
+  bool explicit_unlimited;
+} transport_deadline_meta_t;
+
+typedef struct {
   const uint8_t *raw_1rtt;
   uint16_t raw_len;
   uint16_t payload_from;
@@ -19,7 +26,7 @@ typedef struct {
   uint8_t quic_path;
   void *hp_ctx;
   void *aead_ctx;
-  uint64_t fec_expires_ns;
+  transport_deadline_meta_t deadline;
   uint64_t queued_at_ns;
 } transport_egress_fec_meta_t;
 
@@ -43,8 +50,9 @@ typedef struct {
   uint8_t quic_path;
   void *hp_ctx;
   void *aead_ctx;
-  uint64_t fec_expires_ns;
+  transport_deadline_meta_t deadline;
   uint64_t queued_at_ns;
+  uint64_t last_stamped_ns;
 } transport_egress_packet_t;
 
 typedef ssize_t (*transport_egress_sender_t)(void *, int,

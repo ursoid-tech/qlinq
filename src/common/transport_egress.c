@@ -123,9 +123,10 @@ static bool queue_remaining(transport_egress_t *egress,
       packet->quic_path = fec_meta->quic_path;
       packet->hp_ctx = fec_meta->hp_ctx;
       packet->aead_ctx = fec_meta->aead_ctx;
-      packet->fec_expires_ns = fec_meta->fec_expires_ns;
+      packet->deadline = fec_meta->deadline;
       packet->queued_at_ns =
           fec_meta->queued_at_ns != 0 ? fec_meta->queued_at_ns : now_ns;
+      packet->last_stamped_ns = packet->queued_at_ns;
     }
     egress->count++;
     egress->bytes += packet->size;

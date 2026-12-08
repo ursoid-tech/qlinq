@@ -324,6 +324,11 @@ qlinq_wire_result_t qlinq_wire_restamp_fec_header(uint8_t *packet, size_t len,
 
 qlinq_wire_result_t qlinq_wire_decode_datagram_type(const uint8_t *src,
                                                     size_t len, uint8_t *type);
+qlinq_wire_result_t qlinq_wire_stamp_fec_deadline(uint8_t *packet, size_t len,
+                                                  uint64_t origin_time_ns,
+                                                  uint64_t expires_at_ns,
+                                                  bool explicit_unlimited,
+                                                  uint64_t send_time_ns);
 
 qlinq_wire_result_t
 qlinq_wire_encode_telemetry(uint8_t *dst, size_t capacity,

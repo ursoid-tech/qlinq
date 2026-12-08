@@ -781,6 +781,9 @@ static void set_member_listening(transport_flexicast_flow_t *flow,
     flow->listening_count++;
     member->acknowledged_delivery_epoch = flow->delivery_epoch;
     member->first_unacknowledged_ms = 0;
+    member->payload_delivery_id = flow->next_payload_delivery_id;
+    memset(member->resolved_queue_tags, 0, sizeof(member->resolved_queue_tags));
+    member->dispatch_retry_at_ms = 0;
   } else {
     if (flow->listening_count == 0)
       inconsistent = true;
@@ -794,6 +797,7 @@ static void set_member_listening(transport_flexicast_flow_t *flow,
     }
     member->acknowledged_delivery_epoch = flow->delivery_epoch;
     member->first_unacknowledged_ms = 0;
+    memset(member->resolved_queue_tags, 0, sizeof(member->resolved_queue_tags));
   }
   member->listening = listening;
   if (inconsistent)
