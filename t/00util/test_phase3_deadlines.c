@@ -3170,6 +3170,7 @@ typedef struct {
   fixture_endpoint_t ep[3];
   bool block_member_a;
   bool block_member_b;
+  bool block_multicast;
   size_t delivered_a;
   uint64_t a_oids[16];
   size_t a_sizes[16];
@@ -3228,6 +3229,19 @@ static ssize_t fc3_srv_send(void *context, const transport_drive_path_t *path,
   if (destination && destination->sa_family == AF_INET) {
     const struct sockaddr_in *sin = (const struct sockaddr_in *)destination;
     uint32_t dst_ip = ntohl(sin->sin_addr.s_addr);
+    if (IN_MULTICAST(dst_ip)) {
+      if (rig->block_multicast)
+        return 0;
+      for (size_t m = 1; m <= 2; m++) {
+        if (rig->nodes[m].path_count > 0) {
+          (void)sim_send(context, path, (const struct sockaddr *)&path->local,
+                         (const struct sockaddr *)&rig->nodes[m].paths[0].local,
+                         sizeof(struct sockaddr_in), ifindex, ecn, gso,
+                         datagrams, count);
+        }
+      }
+      return (ssize_t)count;
+    }
     if ((rig->block_member_a && dst_ip == 0x7f000002U) ||
         (rig->block_member_b && dst_ip == 0x7f000003U))
       return 0;
@@ -3235,6 +3249,41 @@ static ssize_t fc3_srv_send(void *context, const transport_drive_path_t *path,
   return sim_send(context, path, source, destination, len, ifindex, ecn, gso,
                   datagrams, count);
 }
+
+static uint32_t fc3_mcast_ifindex(int family, const void *addr) {
+  (void)family;
+  (void)addr;
+  return 100U;
+}
+
+static int fc3_mcast_open(uint8_t version, uint16_t port) {
+  (void)version;
+  (void)port;
+  return 77;
+}
+
+static int fc3_mcast_membership(transport_t *t, int fd, uint8_t version,
+                                const uint8_t *src, const uint8_t *grp,
+                                uint32_t ifidx, bool join) {
+  (void)t;
+  (void)fd;
+  (void)version;
+  (void)src;
+  (void)grp;
+  (void)ifidx;
+  (void)join;
+  return 0;
+}
+
+static void fc3_mcast_close(int fd) {
+  (void)fd;
+}
+
+static const transport_flexicast_io_t fc3_sim_mcast_io = {
+    .interface_index = fc3_mcast_ifindex,
+    .open = fc3_mcast_open,
+    .membership = fc3_mcast_membership,
+    .close = fc3_mcast_close};
 #endif
 
 /* 29. repro 16: flexicast per-recipient deadline check on resumed dispatch:
@@ -4858,6 +4907,425 @@ test_repro29_flexicast_stalled_member_does_not_block_next_record(void) {
 #endif
 }
 
+/* 43. repro 30: conservative playout under -100 ppm slow receiver clock drift
+ * and steady forward queueing must reject expired records both when samples
+ * arrive 12 seconds apart (crossing the 10 s OWD bucket window) and when
+ * reverse-path delay oscillates continuously across buckets */
+static void
+test_repro30_conservative_owd_sparse_12s_samples_and_varying_reverse_delay(
+    void) {
+  /* part a: sparse samples 12 seconds apart over 180 seconds (-100 ppm slow
+   * clock = -18 ms total drift) on a 5 ms + 5 ms path with +20 ms steady
+   * forward queue (arrival = 25 ms): 20 ms record must expire at playout */
+  {
+    p3_rig_t *rig = rig_create(19889, 5ULL * P3_MS, 5ULL * P3_MS, 0);
+    qlinq_repair_policy_t cpol = {.present = QLINQ_REPAIR_OWD_MODE |
+                                             QLINQ_REPAIR_CONFIDENCE,
+                                  .owd_deduction_mode = 1U,
+                                  .proactive_confidence = 0};
+    assert(transport_set_repair_policy(rig->ep[0].transport, &cpol));
+    assert(transport_set_repair_policy(rig->ep[1].transport, &cpol));
+
+    moq_track_id_t track = {.type = MOQ_TRACK_AUDIO,
+                            .flags = 0,
+                            .name = "p3-repro30-sparse-12s-owd"};
+    rig_subscribe(rig, track);
+
+    transport_t *tx = rig->ep[0].transport;
+    transport_t *rx = rig->ep[1].transport;
+    assert(transport_mock_path_state(tx, 0, 2000, 5.0, 0.0));
+    uint8_t msg[160];
+    fill_pattern(msg, sizeof(msg), 0x8b01U);
+
+    /* calibrate clean 5 ms + 5 ms baseline */
+    moq_object_t warm = {.track_id = track,
+                         .group_id = 0U,
+                         .object_id = 0U,
+                         .data = msg,
+                         .size = sizeof(msg),
+                         .deadline_mode = QLINQ_DEADLINE_NONE};
+    assert(transport_publish(tx, &warm));
+    rig_step_ms(rig, 15);
+    assert(rig->delivered_count == 1U);
+    rig_clear_deliveries(rig);
+
+    /* steady +20 ms forward queue (forward transit = 25 ms) with samples 12 s
+     * apart and -100 ppm slow receiver clock (-1.2 ms per 12 s = -18 ms) */
+    rig->extra_fwd_queue_ns = 20ULL * P3_MS;
+    for (unsigned s_idx = 0; s_idx < 15U; s_idx++) {
+      moq_object_t bg = {.track_id = track,
+                         .group_id = 0U,
+                         .object_id = 1U + s_idx,
+                         .data = msg,
+                         .size = sizeof(msg),
+                         .deadline_mode = QLINQ_DEADLINE_NONE};
+      assert(transport_publish(tx, &bg));
+      /* deliver sample + ACK within 60 ms, then stay idle for 11.94 s */
+      for (unsigned m = 0; m < 6U; m++) {
+        rig->rx_clock_skew_ns -= 1000LL;
+        rig_advance_ns(rig, 10ULL * P3_MS);
+      }
+      for (unsigned idle = 0; idle < 1194U; idle++) {
+        rig->rx_clock_skew_ns -= 1000LL;
+        rig_advance_ns(rig, 10ULL * P3_MS);
+      }
+    }
+    rig_clear_deliveries(rig);
+
+    transport_stats_t rx_b, rx_a;
+    assert(transport_get_stats(rx, &rx_b));
+
+    moq_object_t rec20 = {.track_id = track,
+                          .group_id = 0U,
+                          .object_id = 100U,
+                          .data = msg,
+                          .size = sizeof(msg),
+                          .deadline_mode = QLINQ_DEADLINE_FINITE,
+                          .deadline_budget_us = QLINQ_DEADLINE_MS(20)};
+    assert(transport_publish(tx, &rec20));
+    rig_step_ms(rig, 35);
+
+    assert(transport_get_stats(rx, &rx_a));
+    assert(rx_a.ep.records_expired_at_playout ==
+           rx_b.ep.records_expired_at_playout + 1U);
+    assert(rig->delivered_count == 0U);
+
+    moq_object_t rec45 = {.track_id = track,
+                          .group_id = 0U,
+                          .object_id = 101U,
+                          .data = msg,
+                          .size = sizeof(msg),
+                          .deadline_mode = QLINQ_DEADLINE_FINITE,
+                          .deadline_budget_us = QLINQ_DEADLINE_MS(45)};
+    assert(transport_publish(tx, &rec45));
+    rig_step_ms(rig, 35);
+    assert(rig->delivered_count == 1U && rig->delivered_oids[0] == 101U);
+
+    rig_destroy(rig);
+  }
+
+  /* part b: frequent samples over 180 seconds (-100 ppm slow clock = -18 ms)
+   * on a 2.5 ms + 2.5 ms base path (min_rtt = 5 ms) with +22.5 ms steady
+   * forward queue (true forward arrival = 25.0 ms) and varying reverse delay
+   * oscillating 0..15 ms across buckets: a 23 ms record must expire instead of
+   * playing at 25 ms */
+  {
+    p3_rig_t *rig = rig_create(19893, 2500ULL * P3_US, 2500ULL * P3_US, 0);
+    qlinq_repair_policy_t cpol = {.present = QLINQ_REPAIR_OWD_MODE |
+                                             QLINQ_REPAIR_CONFIDENCE,
+                                  .owd_deduction_mode = 1U,
+                                  .proactive_confidence = 0};
+    assert(transport_set_repair_policy(rig->ep[0].transport, &cpol));
+    assert(transport_set_repair_policy(rig->ep[1].transport, &cpol));
+
+    moq_track_id_t track = {
+        .type = MOQ_TRACK_AUDIO, .flags = 0, .name = "p3-repro30-var-rev-owd"};
+    rig_subscribe(rig, track);
+
+    transport_t *tx = rig->ep[0].transport;
+    transport_t *rx = rig->ep[1].transport;
+    assert(transport_mock_path_state(tx, 0, 2000, 2.5, 0.0));
+    uint8_t msg[160];
+    fill_pattern(msg, sizeof(msg), 0x8b02U);
+
+    moq_object_t warm = {.track_id = track,
+                         .group_id = 0U,
+                         .object_id = 0U,
+                         .data = msg,
+                         .size = sizeof(msg),
+                         .deadline_mode = QLINQ_DEADLINE_NONE};
+    assert(transport_publish(tx, &warm));
+    rig_step_ms(rig, 15);
+    assert(rig->delivered_count == 1U);
+    rig_clear_deliveries(rig);
+
+    /* steady +22.5 ms forward queue (arrival = 25.0 ms) + oscillating reverse
+     * delay (2.5 ms + {15, 11, 7, 3, 0, 12, ...} ms) + -100 ppm slow clock */
+    static const uint64_t rev_extra_ms[8] = {15, 11, 7, 3, 0, 12, 6, 1};
+    rig->extra_fwd_queue_ns = 22500ULL * P3_US;
+    for (unsigned pkt = 0; pkt < 1800U; pkt++) {
+      uint64_t rev_ex = rev_extra_ms[(pkt / 25U) % 8U] * P3_MS;
+      rig->rev_delay_ns = 2500ULL * P3_US + rev_ex;
+      rig->rx_clock_skew_ns -= 10000LL;
+      moq_object_t bg = {.track_id = track,
+                         .group_id = 0U,
+                         .object_id = 1U + pkt,
+                         .data = msg,
+                         .size = sizeof(msg),
+                         .deadline_mode = QLINQ_DEADLINE_NONE};
+      assert(transport_publish(tx, &bg));
+      for (unsigned s = 0; s < 10U; s++)
+        rig_advance_ns(rig, 10ULL * P3_MS);
+      if (rig->delivered_count >= 128U)
+        rig_clear_deliveries(rig);
+    }
+    rig->rev_delay_ns = 2500ULL * P3_US;
+    rig_clear_deliveries(rig);
+
+    assert(rig->ep[1].conn->rx_latest_rel_owd_us[0] >= 20500U);
+
+    transport_stats_t rx_b, rx_a;
+    assert(transport_get_stats(rx, &rx_b));
+
+    moq_object_t rec23 = {.track_id = track,
+                          .group_id = 0U,
+                          .object_id = 3000U,
+                          .data = msg,
+                          .size = sizeof(msg),
+                          .deadline_mode = QLINQ_DEADLINE_FINITE,
+                          .deadline_budget_us = QLINQ_DEADLINE_MS(23)};
+    assert(transport_publish(tx, &rec23));
+    rig_step_ms(rig, 35);
+
+    assert(transport_get_stats(rx, &rx_a));
+    assert(rx_a.ep.records_expired_at_playout ==
+           rx_b.ep.records_expired_at_playout + 1U);
+    assert(rig->delivered_count == 0U);
+
+    moq_object_t rec45 = {.track_id = track,
+                          .group_id = 0U,
+                          .object_id = 3001U,
+                          .data = msg,
+                          .size = sizeof(msg),
+                          .deadline_mode = QLINQ_DEADLINE_FINITE,
+                          .deadline_budget_us = QLINQ_DEADLINE_MS(45)};
+    assert(transport_publish(tx, &rec45));
+    rig_step_ms(rig, 35);
+    assert(rig->delivered_count == 1U && rig->delivered_oids[0] == 3001U);
+
+    rig_destroy(rig);
+  }
+}
+
+/* 44. repro 31: in replicated flexicast, when an older unlimited record is
+ * queued waiting on a stalled subscriber and a newer 22 ms record arrives
+ * (delivering both at 8 and 9 ms to the healthy subscriber) and then expires
+ * for the stalled subscriber, expiring the newer record must never advance the
+ * stalled subscriber's cumulative delivery ID past the older unlimited record,
+ * which must still deliver at ~78 ms once the stalled subscriber unblocks */
+static void
+test_repro31_flexicast_newer_expiry_preserves_older_unlimited_record(void) {
+#if QUICLY_HAVE_FLEXICAST
+  fc3_rig_t *rig = calloc(1, sizeof(*rig));
+  assert(rig != NULL);
+  rig->net.now_ns = 1000ULL * P3_MS;
+  rig->net.delay_ns = 8ULL * P3_MS;
+  rig->ep[0].server = true;
+
+  transport_drive_host_t hosts[3] = {sim_host(&rig->nodes[0], &rig->net),
+                                     sim_host(&rig->nodes[1], &rig->net),
+                                     sim_host(&rig->nodes[2], &rig->net)};
+  hosts[0].send = fc3_srv_send;
+
+  const char *ips[3] = {"127.0.0.1", "127.0.0.2", "127.0.0.3"};
+  for (size_t i = 0; i < 3; i++) {
+    transport_config_t cfg = transport_test_multipath_config(
+        i == 0, 19897, ips[i], NULL, i == 0 ? NULL : "127.0.0.1", NULL,
+        on_fc3_event, &rig->ep[i]);
+    cfg.drive_host = &hosts[i];
+    cfg.ep.group_delivery.enabled = true;
+    cfg.ep.limits.max_udp_payload_bytes = 1472U;
+    cfg.ep.limits.max_fec_record_bytes = 65535U;
+    rig->nodes[i].transport = rig->ep[i].transport =
+        transport_drive_create(&cfg);
+    assert(rig->nodes[i].transport != NULL);
+  }
+
+  for (unsigned step = 0;
+       step < 3000U && (!rig->ep[1].authenticated || !rig->ep[2].authenticated);
+       step++) {
+    sim_advance(&rig->net, P3_MS);
+  }
+  assert(rig->ep[0].authenticated && rig->ep[1].authenticated &&
+         rig->ep[2].authenticated);
+
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
+                          .flags = 0,
+                          .name = "p3-repro31-fc-unlim-survives"};
+  assert(transport_subscribe(rig->ep[1].transport, track));
+  assert(transport_subscribe(rig->ep[2].transport, track));
+
+  transport_stats_t srv_st = {0};
+  for (unsigned step = 0; step < 1000U; step++) {
+    sim_advance(&rig->net, 2ULL * P3_MS);
+    assert(transport_get_stats(rig->ep[0].transport, &srv_st));
+    if (srv_st.ep.active_group_flows == 1U &&
+        srv_st.ep.active_group_members == 2U)
+      break;
+  }
+  assert(srv_st.ep.active_group_flows == 1U &&
+         srv_st.ep.active_group_members == 2U);
+
+  transport_t *tx = rig->ep[0].transport;
+  uint8_t msg_unlim[600], msg_22ms[600];
+  fill_pattern(msg_unlim, sizeof(msg_unlim), 0x8c01U);
+  fill_pattern(msg_22ms, sizeof(msg_22ms), 0x8c02U);
+  msg_unlim[0] = 0xa0U;
+  msg_22ms[0] = 0xb1U;
+
+  /* stall member B; publish unlimited record 0 at t=0 and 22 ms record 1 at
+   * t=1 ms */
+  rig->block_member_b = true;
+  moq_object_t obj0 = {.track_id = track,
+                       .group_id = 0U,
+                       .object_id = 0U,
+                       .data = msg_unlim,
+                       .size = sizeof(msg_unlim),
+                       .deadline_mode = QLINQ_DEADLINE_NONE};
+  assert(transport_publish(tx, &obj0));
+
+  sim_advance_ms(&rig->net, 1U);
+  moq_object_t obj1 = {.track_id = track,
+                       .group_id = 0U,
+                       .object_id = 1U,
+                       .data = msg_22ms,
+                       .size = sizeof(msg_22ms),
+                       .deadline_mode = QLINQ_DEADLINE_FINITE,
+                       .deadline_budget_us = QLINQ_DEADLINE_MS(22)};
+  assert(transport_publish(tx, &obj1));
+
+  /* healthy member A gets record 0 at 8 ms and record 1 at 9 ms */
+  sim_advance_ms(&rig->net, 9U);
+  assert(rig->delivered_a == 2U);
+  assert(rig->a_oids[0] == 0U && rig->a_oids[1] == 1U);
+  assert(rig->delivered_b == 0U);
+
+  /* keep member B stalled until t=70 ms (expiring newer record 1 at ~14 ms),
+   * then unblock: member B must receive older unlimited record 0 at ~78 ms */
+  sim_advance_ms(&rig->net, 60U);
+  rig->block_member_b = false;
+  sim_advance_ms(&rig->net, 20U);
+
+  assert(rig->delivered_a == 2U);
+  assert(rig->delivered_b == 1U);
+  assert(rig->b_oids[0] == 0U && rig->b_tags[0] == 0xa0U);
+
+  for (size_t i = 0; i < 3; i++)
+    transport_destroy(rig->nodes[i].transport);
+  free(rig);
+#endif
+}
+
+/* 45. repro 32: native multicast socket stall (25 ms) on a mixed-deadline
+ * coalesced row (22 ms + unlimited) must refresh the deadline stamp and
+ * re-protect the native multicast packet before retrying so both subscribers
+ * expire the 22 ms subrecord at ~38 ms and deliver only the unlimited sibling
+ */
+static void
+test_repro32_native_multicast_socket_retry_expires_stale_subrecord(void) {
+#if QUICLY_HAVE_FLEXICAST
+  fc3_rig_t *rig = calloc(1, sizeof(*rig));
+  assert(rig != NULL);
+  rig->net.now_ns = 1000ULL * P3_MS;
+  rig->net.delay_ns = 13ULL * P3_MS;
+  rig->ep[0].server = true;
+
+  transport_drive_host_t hosts[3] = {sim_host(&rig->nodes[0], &rig->net),
+                                     sim_host(&rig->nodes[1], &rig->net),
+                                     sim_host(&rig->nodes[2], &rig->net)};
+  hosts[0].send = fc3_srv_send;
+  for (size_t i = 0; i < 3; i++)
+    hosts[i].flexicast_io = &fc3_sim_mcast_io;
+
+  const char *ips[3] = {"127.0.0.1", "127.0.0.2", "127.0.0.3"};
+  for (size_t i = 0; i < 3; i++) {
+    transport_config_t cfg = transport_test_multipath_config(
+        i == 0, 19901, ips[i], NULL, i == 0 ? NULL : "127.0.0.1", NULL,
+        on_fc3_event, &rig->ep[i]);
+    cfg.drive_host = &hosts[i];
+    cfg.ep.group_delivery.enabled = true;
+    cfg.ep.group_delivery.interface_address = ips[i];
+    if (i == 0) {
+      cfg.ep.group_delivery.group_address = "232.42.42.99";
+      cfg.ep.group_delivery.port = 19902U;
+    }
+    cfg.ep.limits.max_udp_payload_bytes = 1472U;
+    cfg.ep.limits.max_fec_record_bytes = 65535U;
+    rig->nodes[i].transport = rig->ep[i].transport =
+        transport_drive_create(&cfg);
+    assert(rig->nodes[i].transport != NULL);
+  }
+
+  qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_CONFIDENCE,
+                               .proactive_confidence = 0};
+  for (size_t i = 0; i < 3; i++)
+    assert(transport_set_repair_policy(rig->ep[i].transport, &pol));
+
+  for (unsigned step = 0;
+       step < 3000U && (!rig->ep[1].authenticated || !rig->ep[2].authenticated);
+       step++) {
+    sim_advance(&rig->net, P3_MS);
+  }
+  assert(rig->ep[0].authenticated && rig->ep[1].authenticated &&
+         rig->ep[2].authenticated);
+
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p3-repro32-native-mcast-retry"};
+  assert(transport_subscribe(rig->ep[1].transport, track));
+  assert(transport_subscribe(rig->ep[2].transport, track));
+
+  transport_stats_t srv_st = {0};
+  for (unsigned step = 0; step < 1000U; step++) {
+    sim_advance(&rig->net, 2ULL * P3_MS);
+    assert(transport_get_stats(rig->ep[0].transport, &srv_st));
+    if (srv_st.ep.active_group_flows == 1U &&
+        srv_st.ep.active_group_members == 2U)
+      break;
+  }
+  assert(srv_st.ep.active_group_flows == 1U &&
+         srv_st.ep.active_group_members == 2U);
+
+  transport_t *tx = rig->ep[0].transport;
+  assert(tx->flexicast_native_source);
+  uint8_t rec22[80], rec_unlim[80];
+  fill_pattern(rec22, sizeof(rec22), 0x8d01U);
+  fill_pattern(rec_unlim, sizeof(rec_unlim), 0x8d02U);
+  rec22[0] = 0x22U;
+  rec_unlim[0] = 0xeeU;
+
+  /* stall native multicast socket for 25 ms, then unblock */
+  rig->block_multicast = true;
+  moq_object_t o22 = {.track_id = track,
+                      .group_id = 0U,
+                      .data = rec22,
+                      .size = sizeof(rec22),
+                      .deadline_mode = QLINQ_DEADLINE_FINITE,
+                      .deadline_budget_us = QLINQ_DEADLINE_MS(22)};
+  moq_object_t ounl = {.track_id = track,
+                       .group_id = 0U,
+                       .data = rec_unlim,
+                       .size = sizeof(rec_unlim),
+                       .deadline_mode = QLINQ_DEADLINE_NONE};
+  assert(transport_publish_ex(tx, &o22) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_ex(tx, &ounl) == QLINQ_SEND_BUFFERED);
+  assert(tx->pending_group.symbol_count == 1U);
+  assert(transport_publish_flush_grouped(tx));
+
+  sim_advance_ms(&rig->net, 25U);
+  assert(rig->delivered_a == 0U && rig->delivered_b == 0U);
+
+  rig->block_multicast = false;
+  sim_advance_ms(&rig->net, 25U);
+
+  assert(transport_get_stats(tx, &srv_st));
+  assert(srv_st.ep.group_native_packets_sent >= 1U);
+  assert(srv_st.ep.group_fallbacks == 0U);
+
+  transport_stats_t st_a = {0}, st_b = {0};
+  assert(transport_get_stats(rig->ep[1].transport, &st_a));
+  assert(transport_get_stats(rig->ep[2].transport, &st_b));
+  assert(st_a.ep.records_expired_at_playout == 1U);
+  assert(st_b.ep.records_expired_at_playout == 1U);
+  assert(rig->delivered_a == 1U && rig->a_tags[0] == 0xeeU);
+  assert(rig->delivered_b == 1U && rig->b_tags[0] == 0xeeU);
+
+  for (size_t i = 0; i < 3; i++)
+    transport_destroy(rig->nodes[i].transport);
+  free(rig);
+#endif
+}
+
 int main(void) {
   test_playable_below_owd_and_gates1_3();
   test_asymmetric_owd_accuracy();
@@ -4901,6 +5369,9 @@ int main(void) {
   test_repro27_submicrosecond_socket_retries_preserve_exact_elapsed_age();
   test_repro28_flexicast_mixed_row_stalled_member_expires_stale_subrecord();
   test_repro29_flexicast_stalled_member_does_not_block_next_record();
+  test_repro30_conservative_owd_sparse_12s_samples_and_varying_reverse_delay();
+  test_repro31_flexicast_newer_expiry_preserves_older_unlimited_record();
+  test_repro32_native_multicast_socket_retry_expires_stale_subrecord();
   puts("===PHASE 3 DEADLINES OK===");
   return 0;
 }

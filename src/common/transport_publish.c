@@ -2291,9 +2291,48 @@ static void note_track_window_expiry(transport_fec_track_state_t *track,
   }
 }
 
+typedef struct {
+  uint64_t group_id;
+  uint64_t next_object_id;
+  bool has_objects;
+  bool *checkpoint_initialized;
+  uint64_t *last_checkpoint_object_id;
+  bool *window_deadline_tracked;
+  bool *window_has_unlimited;
+  uint64_t *window_max_expires_ns;
+} checkpoint_group_target_t;
+
+static checkpoint_group_target_t
+track_current_checkpoint_target(transport_fec_track_state_t *track,
+                                uint64_t group_id) {
+  return (checkpoint_group_target_t){
+      .group_id = group_id,
+      .next_object_id = track->next_object_id,
+      .has_objects = track->has_objects,
+      .checkpoint_initialized = &track->checkpoint_initialized,
+      .last_checkpoint_object_id = &track->last_checkpoint_object_id,
+      .window_deadline_tracked = &track->window_deadline_tracked,
+      .window_has_unlimited = &track->window_has_unlimited,
+      .window_max_expires_ns = &track->window_max_expires_ns};
+}
+
+static checkpoint_group_target_t
+track_cursor_checkpoint_target(transport_track_group_cursor_t *c) {
+  return (checkpoint_group_target_t){
+      .group_id = c->group_id,
+      .next_object_id = c->next_object_id,
+      .has_objects = true,
+      .checkpoint_initialized = &c->checkpoint_initialized,
+      .last_checkpoint_object_id = &c->last_checkpoint_object_id,
+      .window_deadline_tracked = &c->window_deadline_tracked,
+      .window_has_unlimited = &c->window_has_unlimited,
+      .window_max_expires_ns = &c->window_max_expires_ns};
+}
+
 static uint64_t resolve_catchup_chunk_expiry_ns(
     const transport_t *t, const transport_fec_track_state_t *track,
-    uint64_t group_id, uint64_t first_object_id, uint64_t final_object_id) {
+    uint64_t group_id, bool window_has_unlimited, uint64_t first_object_id,
+    uint64_t final_object_id) {
   uint64_t max_exp = 0;
   bool any_cached = false;
   for (uint64_t oid = first_object_id; oid <= final_object_id; oid++) {
@@ -2313,13 +2352,15 @@ static uint64_t resolve_catchup_chunk_expiry_ns(
   }
   if (any_cached)
     return max_exp;
-  return track->window_has_unlimited ? 0U : 1U;
+  return window_has_unlimited ? 0U : 1U;
 }
 
 static bool emit_rolling_checkpoint_chunk(
-    transport_t *t, transport_fec_track_state_t *track, uint64_t group_id,
-    uint64_t first_object_id, uint64_t final_object_id, uint64_t window_exp_ns,
+    transport_t *t, transport_fec_track_state_t *track,
+    const checkpoint_group_target_t *target, uint64_t first_object_id,
+    uint64_t final_object_id, uint64_t window_exp_ns,
     bool reset_window_deadline) {
+  uint64_t group_id = target->group_id;
   bool succeeded = true;
   uint64_t now_ns = transport_now_ns(t);
   size_t active_count = transport_connection_count(t);
@@ -2395,27 +2436,37 @@ static bool emit_rolling_checkpoint_chunk(
     t->stats.ep.recovery_checkpoints_sent++;
   }
   if (succeeded) {
-    track->checkpoint_initialized = true;
-    track->last_checkpoint_object_id = final_object_id;
+    *target->checkpoint_initialized = true;
+    *target->last_checkpoint_object_id = final_object_id;
     if (reset_window_deadline) {
-      track->window_deadline_tracked = false;
-      track->window_has_unlimited = false;
-      track->window_max_expires_ns = 0;
+      *target->window_deadline_tracked = false;
+      *target->window_has_unlimited = false;
+      *target->window_max_expires_ns = 0;
     }
   }
   return succeeded;
+}
+
+static bool emit_rolling_checkpoint_target(
+    transport_t *t, transport_fec_track_state_t *track,
+    const checkpoint_group_target_t *target, uint64_t first_object_id,
+    uint64_t final_object_id) {
+  uint64_t window_exp_ns =
+      (*target->window_deadline_tracked && !*target->window_has_unlimited)
+          ? *target->window_max_expires_ns
+          : 0U;
+  return emit_rolling_checkpoint_chunk(t, track, target, first_object_id,
+                                       final_object_id, window_exp_ns, true);
 }
 
 static bool emit_rolling_checkpoint(transport_t *t,
                                     transport_fec_track_state_t *track,
                                     uint64_t group_id, uint64_t first_object_id,
                                     uint64_t final_object_id) {
-  uint64_t window_exp_ns =
-      (track->window_deadline_tracked && !track->window_has_unlimited)
-          ? track->window_max_expires_ns
-          : 0U;
-  return emit_rolling_checkpoint_chunk(t, track, group_id, first_object_id,
-                                       final_object_id, window_exp_ns, true);
+  checkpoint_group_target_t target =
+      track_current_checkpoint_target(track, group_id);
+  return emit_rolling_checkpoint_target(t, track, &target, first_object_id,
+                                        final_object_id);
 }
 
 static bool drain_pending_frontiers(transport_t *t,
@@ -2555,24 +2606,26 @@ track_has_uncheckpointed_closed_group(const transport_fec_track_state_t *ts) {
 }
 
 static bool
-flush_current_group_recovery_checkpoint(transport_t *t,
-                                        transport_fec_track_state_t *track) {
-  if (!track->active || !track->has_objects || track->next_object_id == 0 ||
+flush_group_recovery_checkpoint(transport_t *t,
+                                transport_fec_track_state_t *track,
+                                const checkpoint_group_target_t *target) {
+  if (!track->active || !target->has_objects || target->next_object_id == 0 ||
       !transport_get_track_profile(t, &track->track_id).checkpoint_recovery)
     return true;
-  uint64_t final_object_id = track->next_object_id - 1U;
-  if (track->checkpoint_initialized &&
-      track->last_checkpoint_object_id >= final_object_id)
+  uint64_t final_object_id = target->next_object_id - 1U;
+  if (*target->checkpoint_initialized &&
+      *target->last_checkpoint_object_id >= final_object_id)
     return true;
-  uint64_t first_object_id =
-      track->checkpoint_initialized ? track->last_checkpoint_object_id + 1U : 0;
+  uint64_t first_object_id = *target->checkpoint_initialized
+                                 ? *target->last_checkpoint_object_id + 1U
+                                 : 0;
   if (final_object_id - first_object_id < QLINQ_RECOVERY_WINDOW_OBJECTS)
-    return emit_rolling_checkpoint(t, track, track->current_group_id,
-                                   first_object_id, final_object_id);
+    return emit_rolling_checkpoint_target(t, track, target, first_object_id,
+                                          final_object_id);
 
   /* catch up decoupled finite checkpoints in <= 32-object windows, skipping
    * past 4096 via BASELINE once older windows drain */
-  if (!track->window_has_unlimited &&
+  if (!*target->window_has_unlimited &&
       final_object_id - first_object_id >= QLINQ_RECOVERY_HISTORY_OBJECTS) {
     uint64_t skip_oid = final_object_id - QLINQ_RECOVERY_HISTORY_OBJECTS;
     uint64_t now_ns = transport_now_ns(t);
@@ -2621,17 +2674,17 @@ flush_current_group_recovery_checkpoint(transport_t *t,
         transport_checkpoint_ack_state_t *ack =
             transport_checkpoint_ack(conn, sub->alias);
         if (!transport_stream_write_track_checkpoint_frame(
-                conn->stream, sub->alias, track->current_group_id, skip_oid,
-                skip_oid, true)) {
+                conn->stream, sub->alias, target->group_id, skip_oid, skip_oid,
+                true)) {
           skipped_all = false;
           continue;
         }
-        checkpoint_mark_sent(t, ack, track->current_group_id, skip_oid);
+        checkpoint_mark_sent(t, ack, target->group_id, skip_oid);
         t->stats.ep.recovery_checkpoints_sent++;
       }
       if (skipped_all) {
-        track->checkpoint_initialized = true;
-        track->last_checkpoint_object_id = skip_oid;
+        *target->checkpoint_initialized = true;
+        *target->last_checkpoint_object_id = skip_oid;
         first_object_id = skip_oid + 1U;
       }
     }
@@ -2644,10 +2697,10 @@ flush_current_group_recovery_checkpoint(transport_t *t,
             : final_object_id;
     bool is_last = (chunk_end == final_object_id);
     uint64_t chunk_exp_ns = resolve_catchup_chunk_expiry_ns(
-        t, track, track->current_group_id, first_object_id, chunk_end);
-    if (!emit_rolling_checkpoint_chunk(t, track, track->current_group_id,
-                                       first_object_id, chunk_end, chunk_exp_ns,
-                                       is_last))
+        t, track, target->group_id, *target->window_has_unlimited,
+        first_object_id, chunk_end);
+    if (!emit_rolling_checkpoint_chunk(t, track, target, first_object_id,
+                                       chunk_end, chunk_exp_ns, is_last))
       return false;
     if (chunk_end == UINT64_MAX)
       break;
@@ -2675,46 +2728,14 @@ static bool flush_recovery_checkpoint(transport_t *t,
     }
     if (best == SIZE_MAX)
       break;
-    transport_track_group_cursor_t *c = &track->group_cursors[best];
-    uint64_t saved_gid = track->current_group_id;
-    uint64_t saved_next = track->next_object_id;
-    bool saved_has = track->has_objects;
-    bool saved_cp_init = track->checkpoint_initialized;
-    uint64_t saved_cp_oid = track->last_checkpoint_object_id;
-    bool saved_wd_trk = track->window_deadline_tracked;
-    bool saved_wd_unlim = track->window_has_unlimited;
-    uint64_t saved_wd_max = track->window_max_expires_ns;
-
-    track->current_group_id = c->group_id;
-    track->next_object_id = c->next_object_id;
-    track->has_objects = true;
-    track->checkpoint_initialized = c->checkpoint_initialized;
-    track->last_checkpoint_object_id = c->last_checkpoint_object_id;
-    track->window_deadline_tracked = c->window_deadline_tracked;
-    track->window_has_unlimited = c->window_has_unlimited;
-    track->window_max_expires_ns = c->window_max_expires_ns;
-
-    bool ok = flush_current_group_recovery_checkpoint(t, track);
-
-    c->checkpoint_initialized = track->checkpoint_initialized;
-    c->last_checkpoint_object_id = track->last_checkpoint_object_id;
-    c->window_deadline_tracked = track->window_deadline_tracked;
-    c->window_has_unlimited = track->window_has_unlimited;
-    c->window_max_expires_ns = track->window_max_expires_ns;
-
-    track->current_group_id = saved_gid;
-    track->next_object_id = saved_next;
-    track->has_objects = saved_has;
-    track->checkpoint_initialized = saved_cp_init;
-    track->last_checkpoint_object_id = saved_cp_oid;
-    track->window_deadline_tracked = saved_wd_trk;
-    track->window_has_unlimited = saved_wd_unlim;
-    track->window_max_expires_ns = saved_wd_max;
-
-    if (!ok)
+    checkpoint_group_target_t closed_target =
+        track_cursor_checkpoint_target(&track->group_cursors[best]);
+    if (!flush_group_recovery_checkpoint(t, track, &closed_target))
       return false;
   }
-  return flush_current_group_recovery_checkpoint(t, track);
+  checkpoint_group_target_t cur_target =
+      track_current_checkpoint_target(track, track->current_group_id);
+  return flush_group_recovery_checkpoint(t, track, &cur_target);
 }
 
 static inline bool group_within_active_window(uint64_t group_id,

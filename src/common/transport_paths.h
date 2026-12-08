@@ -190,6 +190,8 @@ typedef struct {
   bool ref_valid;
   int64_t base_ns;
   uint64_t base_time_ns;
+  uint64_t uncertainty_ns;
+  uint64_t uncertainty_time_ns;
   bool base_initialized;
 } transport_owd_min_filter_t;
 
