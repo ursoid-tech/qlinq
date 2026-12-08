@@ -348,8 +348,11 @@ static bool head_group_settled(const qlinq_reorder_t *r, const transport_t *t,
     return false;
 
   if (r->checkpoint_recovery) {
-    if (st->object_gap.group_id == r->group_id &&
-        st->object_gap.pending_mask != 0)
+    if ((st->object_gap.group_id == r->group_id &&
+         st->object_gap.pending_mask != 0) ||
+        (st->object_gap.prev_active &&
+         st->object_gap.prev.group_id == r->group_id &&
+         st->object_gap.prev.pending_mask != 0))
       return false;
     for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
       const transport_recovery_window_t *w =

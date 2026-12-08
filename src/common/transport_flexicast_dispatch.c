@@ -417,6 +417,67 @@ account_protected_packet(transport_t *t, transport_flexicast_flow_t *flow,
   flow->last_payload_sent_ms = now;
 }
 
+static uint64_t
+flexicast_member_min_transit_us(const transport_t *t,
+                                const transport_flexicast_member_t *member,
+                                uint64_t fallback_us) {
+  if (!t || !member || !member->conn)
+    return fallback_us;
+  const transport_conn_t *conn = member->conn;
+  uint64_t best_owd_us = UINT64_MAX;
+  for (size_t p = 0; p < TRANSPORT_MAX_PATHS; p++) {
+    if (conn->paths[p].state_overridden && conn->paths[p].state.initialized &&
+        conn->paths[p].state.l_ewma > 0) {
+      uint64_t owd = (uint64_t)(((fp_wide_t)conn->paths[p].state.l_ewma *
+                                 UINT64_C(1000000)) /
+                                FP_ONE);
+      if (owd < best_owd_us)
+        best_owd_us = owd;
+    }
+  }
+  if (best_owd_us == UINT64_MAX && conn->quic) {
+    for (size_t qp = 0; qp < TRANSPORT_MAX_QUIC_PATHS; qp++) {
+      quicly_path_stats_t st;
+      if (!quicly_is_path_available(conn->quic, qp) ||
+          quicly_get_path_stats(conn->quic, qp, &st) != 0 || st.abandoned ||
+          transport_path_is_suspect(&st))
+        continue;
+      uint64_t owd = transport_path_smoothed_rtt_us(&st) / 2U;
+      for (size_t p = 0; p < TRANSPORT_MAX_PATHS; p++) {
+        if (conn->paths[p].owd_initialized &&
+            conn->paths[p].telemetry_path == qp &&
+            conn->paths[p].latest_owd_fp > 0) {
+          owd += (uint64_t)(((fp_wide_t)conn->paths[p].latest_owd_fp *
+                             UINT64_C(1000000)) /
+                            FP_ONE);
+          break;
+        }
+      }
+      if (owd > 0 && owd < best_owd_us)
+        best_owd_us = owd;
+    }
+  }
+  if (best_owd_us == UINT64_MAX)
+    return fallback_us;
+  return best_owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US;
+}
+
+static void abandon_unsent_flexicast_members(
+    transport_flexicast_flow_t *flow,
+    const transport_flexicast_queued_payload_t *queued) {
+  if (!flow || !queued || !queued->packet_ready)
+    return;
+  for (size_t i = 0; i < flow->member_count; i++) {
+    transport_flexicast_member_t *member = &flow->members[i];
+    if (member->conn && (queued->delivery_id == 0 ||
+                         member->payload_delivery_id != queued->delivery_id)) {
+      int complete;
+      (void)quicly_flexicast_abandon_datagram(flow->crypto, member->conn->id,
+                                              queued->packet_number, &complete);
+    }
+  }
+}
+
 static flexicast_dispatch_result_t
 dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
                  transport_flexicast_queued_payload_t *queued,
@@ -509,6 +570,18 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
     local_addrs[i] = t->sockets[i].local_addr;
   if (!queued->replicated && flow->native_multicast &&
       t->flexicast_native_source && !t->flexicast_interface_down) {
+    if (queued->expires_at_ns != 0) {
+      uint64_t m_now_ns = transport_now_ns(t);
+      uint64_t m_rem_us =
+          queued->expires_at_ns > m_now_ns
+              ? (queued->expires_at_ns - m_now_ns) / UINT64_C(1000)
+              : 0U;
+      if (m_rem_us <= queued->min_transit_us) {
+        abandon_unsent_flexicast_members(flow, queued);
+        t->stats.ep.publish_expired_before_wire++;
+        return FLEXICAST_DISPATCH_FAILED;
+      }
+    }
     struct sockaddr *group = (struct sockaddr *)&t->flexicast_group_addr;
     struct sockaddr_storage source = multicast_source_address(t);
     size_t fd_index = transport_path_socket_for_source(
@@ -536,6 +609,8 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
   }
   if (fanout == 0)
     fanout = 1U;
+  bool any_blocked = false;
+  size_t first_blocked = SIZE_MAX;
   while (queued->next_member < flow->member_count) {
     transport_flexicast_member_t *member = &flow->members[queued->next_member];
     if (!member->listening ||
@@ -544,6 +619,24 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
                                               &flow->track_id)) {
       queued->next_member++;
       continue;
+    }
+    if (queued->expires_at_ns != 0) {
+      uint64_t r_now_ns = transport_now_ns(t);
+      uint64_t r_rem_us =
+          queued->expires_at_ns > r_now_ns
+              ? (queued->expires_at_ns - r_now_ns) / UINT64_C(1000)
+              : 0U;
+      uint64_t r_min_us =
+          flexicast_member_min_transit_us(t, member, queued->min_transit_us);
+      if (r_rem_us <= r_min_us) {
+        int complete;
+        (void)quicly_flexicast_abandon_datagram(
+            flow->crypto, member->conn->id, queued->packet_number, &complete);
+        t->stats.ep.publish_expired_before_wire++;
+        member->payload_delivery_id = queued->delivery_id;
+        queued->next_member++;
+        continue;
+      }
     }
     struct sockaddr_storage destination, peer_source;
     size_t fd_index = transport_path_select_peer_egress(
@@ -554,8 +647,12 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
         (const struct sockaddr *)&peer_source, false,
         flow_ecn_mark(t, member->conn), queued);
     if (result == 0) {
-      flow->dispatch_retry_at_ms = now + 10;
-      return FLEXICAST_DISPATCH_BLOCKED;
+      if (!any_blocked) {
+        any_blocked = true;
+        first_blocked = queued->next_member;
+      }
+      queued->next_member++;
+      continue;
     }
     if (result > 0) {
       account_protected_packet(t, flow, queued, member, fanout, app_limited);
@@ -569,6 +666,11 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
     member->payload_delivery_id = queued->delivery_id;
     queued->next_member++;
   }
+  if (any_blocked) {
+    queued->next_member = first_blocked;
+    flow->dispatch_retry_at_ms = now + 10;
+    return FLEXICAST_DISPATCH_BLOCKED;
+  }
   /* rescan once in case member removal swapped a survivor into an earlier slot
    */
   for (size_t i = 0; i < flow->member_count; i++) {
@@ -578,9 +680,12 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
         transport_publish_recipient_eligible(t, member->conn,
                                              &flow->track_id)) {
       queued->next_member = i;
+      flow->dispatch_retry_at_ms = now + 10;
       return FLEXICAST_DISPATCH_BLOCKED;
     }
   }
+  if (!queued->counted)
+    return FLEXICAST_DISPATCH_FAILED;
   return FLEXICAST_DISPATCH_OK;
 }
 
@@ -666,27 +771,33 @@ void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow) {
         queue_front(&flow->data_queue);
     if (!queued || !queued->data)
       break;
-    if (queued->expires_at_ns != 0 &&
-        (!queued->packet_ready ||
-         (!queued->counted && queued->next_member == 0))) {
+    if (queued->expires_at_ns != 0) {
       uint64_t now_ns = transport_now_ns(t);
       uint64_t rem_us = queued->expires_at_ns > now_ns
                             ? (queued->expires_at_ns - now_ns) / UINT64_C(1000)
                             : 0U;
-      if (rem_us <= queued->min_transit_us) {
-        if (queued->packet_ready) {
-          for (size_t i = 0; i < flow->member_count; i++) {
-            transport_flexicast_member_t *member = &flow->members[i];
-            if (member->conn) {
-              int complete;
-              (void)quicly_flexicast_abandon_datagram(
-                  flow->crypto, member->conn->id, queued->packet_number,
-                  &complete);
-            }
-          }
+      uint64_t min_needed_us = queued->min_transit_us;
+      if (queued->packet_ready && queued->replicated) {
+        uint64_t best_unsent_us = UINT64_MAX;
+        for (size_t i = 0; i < flow->member_count; i++) {
+          const transport_flexicast_member_t *m = &flow->members[i];
+          if (!m->listening || m->payload_delivery_id == queued->delivery_id ||
+              !transport_publish_recipient_eligible(t, m->conn,
+                                                    &flow->track_id))
+            continue;
+          uint64_t cand_us =
+              flexicast_member_min_transit_us(t, m, queued->min_transit_us);
+          if (cand_us < best_unsent_us)
+            best_unsent_us = cand_us;
         }
+        if (best_unsent_us != UINT64_MAX)
+          min_needed_us = best_unsent_us;
+      }
+      if (rem_us <= min_needed_us) {
+        abandon_unsent_flexicast_members(flow, queued);
         t->stats.ep.publish_expired_before_wire++;
-        t->stats.flexicast_pacing_dropped++;
+        if (!queued->counted)
+          t->stats.flexicast_pacing_dropped++;
         queue_pop(&flow->data_queue);
         continue;
       }

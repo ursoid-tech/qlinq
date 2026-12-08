@@ -69,6 +69,31 @@ static void conn_rx_rtt_metrics_us(const transport_conn_t *tconn,
     *out_smooth_us = best_smooth == UINT64_MAX ? 0U : best_smooth;
 }
 
+static uint64_t conn_rx_rtt_inflation_ns(const transport_conn_t *tconn,
+                                         size_t rx_quic_path) {
+  if (!tconn || !tconn->quic)
+    return 0;
+  if (rx_quic_path < TRANSPORT_MAX_QUIC_PATHS) {
+    quicly_path_stats_t ws;
+    if (quicly_get_path_stats(tconn->quic, rx_quic_path, &ws) == 0 &&
+        !ws.abandoned)
+      return transport_path_rtt_inflation_ns(&ws);
+  }
+  uint64_t best = UINT64_MAX;
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    quicly_path_stats_t ps;
+    if (!quicly_is_path_available(tconn->quic, p) ||
+        quicly_get_path_stats(tconn->quic, p, &ps) != 0)
+      continue;
+    if (transport_path_min_rtt_us(&ps) == 0)
+      continue;
+    uint64_t inf = transport_path_rtt_inflation_ns(&ps);
+    if (inf < best)
+      best = inf;
+  }
+  return best == UINT64_MAX ? 0U : best;
+}
+
 static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
                                    ptls_iovec_t input);
 
@@ -2163,9 +2188,10 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
       profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
   uint64_t f_owd_us = 0;
   if (frontier.send_time_ns != 0 && f_rx_path < TRANSPORT_MAX_QUIC_PATHS) {
-    f_owd_us = transport_rx_owd_filter_deduct_us(
+    uint64_t f_rtt_inf_ns = conn_rx_rtt_inflation_ns(conn, f_rx_path);
+    f_owd_us = transport_rx_owd_filter_deduct_ex_us(
         &conn->rx_owd_filter[f_rx_path], frontier.send_time_ns, f_now_ns,
-        f_rtt_min_us, f_owd_mode, NULL);
+        f_rtt_min_us, f_rtt_inf_ns, f_owd_mode, NULL);
   } else {
     int64_t f_min_delta = 0;
     bool f_delta_init = false;
@@ -2211,6 +2237,10 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
           f_expires_ns))
     return close_protocol_error(conn,
                                 "protocol error: conflicting block frontier");
+  if (f_has_dl_info)
+    transport_recovery_note_object_deadline(sub_state, frontier.group_id,
+                                            frontier.object_id, f_unlimited,
+                                            f_expires_ns);
   transport_dedup_note_control_group(&sub_state->dedup, frontier.group_id,
                                      frontier.object_id, frontier.group_end);
 
@@ -2248,6 +2278,12 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
       asm_slot->k_known = true;
       asm_slot->data_symbols = frontier.final_k;
     }
+    if (f_has_dl_info && !asm_slot->playout_unlimited &&
+        !asm_slot->has_playout_deadline) {
+      asm_slot->playout_unlimited = f_unlimited;
+      asm_slot->has_playout_deadline = !f_unlimited;
+      asm_slot->playout_expires_ns = f_unlimited ? 0U : f_expires_ns;
+    }
     if (!try_complete_assembler(t, conn, asm_slot, &resolved_track,
                                 frontier.alias, generation, rateless,
                                 rateless_data)) {
@@ -2272,9 +2308,16 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
                                   frontier.object_id);
   if (!terminal_now && profile.reactive_repair) {
     if (rateless_data) {
-      transport_recovery_observe_frontier(
-          &sub_state->object_gap, transport_now_ms(t), frontier.group_id,
-          frontier.object_id, asm_slot != NULL);
+      int64_t f_now_ms = transport_now_ms(t);
+      transport_recovery_observe_frontier(&sub_state->object_gap, f_now_ms,
+                                          frontier.group_id, frontier.object_id,
+                                          asm_slot != NULL);
+      if (f_has_dl_info)
+        transport_recovery_note_object_deadline(sub_state, frontier.group_id,
+                                                frontier.object_id, f_unlimited,
+                                                f_expires_ns);
+      transport_recovery_sync_gap_deadlines(sub_state);
+      transport_recovery_refill_frontier_gaps(conn, frontier.alias, f_now_ms);
     } else if (!asm_slot) {
       bool allow_frontier_nack = true;
       if (f_has_dl_info) {
@@ -2364,8 +2407,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     if (!physical->owd_initialized ||
         physical->telemetry_path != telemetry.path_id)
       memset(&physical->owd_filter, 0, sizeof(physical->owd_filter));
-    int64_t base_owd =
-        transport_owd_min_filter_observe(&physical->owd_filter, current, r_ns);
+    uint64_t tx_rtt_inf_ns = transport_path_rtt_inflation_ns(&path);
+    int64_t base_owd = transport_owd_min_filter_observe_ex(
+        &physical->owd_filter, current, r_ns, tx_rtt_inf_ns);
     uint64_t relative = 0;
     if (current > base_owd) {
       relative = (uint64_t)current - (uint64_t)base_owd;
@@ -2373,8 +2417,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
        * as a clock discontinuity and establish a fresh baseline. */
       if (relative > QLINQ_OWD_MIN_WINDOW_NS) {
         memset(&physical->owd_filter, 0, sizeof(physical->owd_filter));
-        base_owd = transport_owd_min_filter_observe(&physical->owd_filter,
-                                                    current, r_ns);
+        base_owd = transport_owd_min_filter_observe_ex(
+            &physical->owd_filter, current, r_ns, tx_rtt_inf_ns);
         relative = 0;
       }
     }
@@ -2486,16 +2530,29 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   bool rateless_data = profile.checkpoint_recovery;
   uint64_t rx_rtt_min_us = 0;
   size_t rx_path = conn_rx_ingress_quic_path(tconn);
+  if (hdr.send_time_ns != 0 && rx_path < TRANSPORT_MAX_QUIC_PATHS &&
+      now_ns >= tconn->rx_owd_rtt_probe_ns[rx_path]) {
+    quicly_path_stats_t probe_st;
+    if (quicly_is_path_available(tconn->quic, rx_path) &&
+        quicly_get_path_stats(tconn->quic, rx_path, &probe_st) == 0 &&
+        probe_st.validated && !probe_st.probe_only && !probe_st.abandoned &&
+        probe_st.bytes_in_flight == 0 && probe_st.pto_count == 0) {
+      (void)quicly_request_path_probe(tconn->quic, rx_path);
+    }
+    tconn->rx_owd_rtt_probe_ns[rx_path] =
+        now_ns + UINT64_C(250) * UINT64_C(1000000);
+  }
   conn_rx_rtt_metrics_us(tconn, rx_path, &rx_rtt_min_us, NULL);
   uint8_t owd_mode =
       profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
   uint64_t rx_rel_owd_us = 0;
+  uint64_t rx_rtt_inf_ns = conn_rx_rtt_inflation_ns(tconn, rx_path);
   transport_owd_min_filter_t *owd_filter =
       rx_path < TRANSPORT_MAX_QUIC_PATHS ? &tconn->rx_owd_filter[rx_path]
                                          : &tconn->rx_flexicast_owd_filter;
-  uint64_t rx_owd_deduct_us = transport_rx_owd_filter_deduct_us(
-      owd_filter, hdr.send_time_ns, now_ns, rx_rtt_min_us, owd_mode,
-      &rx_rel_owd_us);
+  uint64_t rx_owd_deduct_us = transport_rx_owd_filter_deduct_ex_us(
+      owd_filter, hdr.send_time_ns, now_ns, rx_rtt_min_us, rx_rtt_inf_ns,
+      owd_mode, &rx_rel_owd_us);
   if (rx_path < TRANSPORT_MAX_QUIC_PATHS)
     tconn->rx_latest_rel_owd_us[rx_path] = rx_rel_owd_us;
   transport_subscription_state_t *subscription_state =
@@ -2581,9 +2638,11 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   }
 
   transport_dedup_observe(&subscription_state->dedup, group_id, object_id);
-  if (rateless_data)
+  if (rateless_data) {
     transport_recovery_observe_at(object_state, transport_now_ms(t), group_id,
                                   object_id);
+    transport_recovery_sync_gap_deadlines(subscription_state);
+  }
 
   frame_assembler_t *asm_slot =
       transport_find_assembler(tconn, track_id, group_id, object_id);
@@ -2801,9 +2860,19 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     asm_slot->origin_elapsed_ns =
         tx_res_ns > UINT64_MAX - owd_ns ? UINT64_MAX : tx_res_ns + owd_ns;
     if (hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_NONE) {
-      asm_slot->playout_unlimited = false;
-      asm_slot->has_playout_deadline = false;
-      asm_slot->playout_expires_ns = 0;
+      bool rem_unlim = false;
+      uint64_t rem_exp_ns = 0;
+      if (transport_dedup_lookup_frontier_deadline(&subscription_state->dedup,
+                                                   group_id, object_id,
+                                                   &rem_unlim, &rem_exp_ns)) {
+        asm_slot->playout_unlimited = rem_unlim;
+        asm_slot->has_playout_deadline = !rem_unlim;
+        asm_slot->playout_expires_ns = rem_unlim ? 0U : rem_exp_ns;
+      } else {
+        asm_slot->playout_unlimited = false;
+        asm_slot->has_playout_deadline = false;
+        asm_slot->playout_expires_ns = 0;
+      }
     } else if (hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPLICIT_NONE) {
       asm_slot->playout_unlimited = true;
       asm_slot->has_playout_deadline = false;
@@ -2822,6 +2891,11 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
         asm_slot->playout_expires_ns =
             now_ns > UINT64_MAX - rem_ns ? UINT64_MAX : now_ns + rem_ns;
       }
+    }
+    if (asm_slot->playout_unlimited || asm_slot->has_playout_deadline) {
+      transport_recovery_note_object_deadline(
+          subscription_state, group_id, object_id, asm_slot->playout_unlimited,
+          asm_slot->playout_expires_ns);
     }
     (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
                                        object_id, asm_slot->delivered_mask,

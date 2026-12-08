@@ -681,7 +681,8 @@ static bool upstream_recovery_settled(const qlinq_bridge_t *bridge) {
                                           sub->alias);
     if (!st)
       return false;
-    if (st->object_gap.pending_mask != 0)
+    if (st->object_gap.pending_mask != 0 ||
+        (st->object_gap.prev_active && st->object_gap.prev.pending_mask != 0))
       return false;
     for (size_t w = 0; w < QLINQ_RECOVERY_MAX_WINDOWS; w++) {
       if (st->object_gap.recovery_windows[w].active &&

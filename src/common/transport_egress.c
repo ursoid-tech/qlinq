@@ -25,6 +25,7 @@ void transport_egress_destroy(transport_egress_t *egress) {
   for (size_t i = 0; i < egress->count; i++) {
     size_t slot = (egress->head + i) % egress->capacity;
     free(egress->packets[slot].data);
+    free(egress->packets[slot].raw_1rtt);
   }
   egress->packets_dropped += egress->count;
   free(egress->packets);
@@ -43,8 +44,9 @@ static bool queue_remaining(transport_egress_t *egress,
                             const struct sockaddr *source, uint32_t ifindex,
                             const struct iovec *datagrams, size_t first,
                             size_t count, uint8_t max_gso_segments, uint8_t ecn,
-                            const uint64_t *cutoffs_ns) {
-  uint64_t now_ns = (cutoffs_ns && egress->now_ns_fn)
+                            const uint64_t *cutoffs_ns,
+                            const transport_egress_fec_meta_t *fec_meta) {
+  uint64_t now_ns = ((cutoffs_ns || fec_meta) && egress->now_ns_fn)
                         ? egress->now_ns_fn(egress->now_ns_context)
                         : 0U;
   size_t bytes = 0;
@@ -71,11 +73,19 @@ static bool queue_remaining(transport_egress_t *egress,
       continue;
     }
     uint8_t *copy = malloc(datagrams[i].iov_len);
+    uint8_t *raw_copy = NULL;
+    if (copy && fec_meta && count == 1U && i == 0U && fec_meta->raw_1rtt &&
+        fec_meta->raw_len == datagrams[i].iov_len) {
+      raw_copy = malloc(fec_meta->raw_len);
+      if (raw_copy)
+        memcpy(raw_copy, fec_meta->raw_1rtt, fec_meta->raw_len);
+    }
     if (!copy) {
       while (queued > 0) {
         size_t tail = (egress->head + egress->count - 1U) % egress->capacity;
         egress->bytes -= egress->packets[tail].size;
         free(egress->packets[tail].data);
+        free(egress->packets[tail].raw_1rtt);
         memset(&egress->packets[tail], 0, sizeof(egress->packets[tail]));
         egress->count--;
         queued--;
@@ -86,6 +96,7 @@ static bool queue_remaining(transport_egress_t *egress,
     memcpy(copy, datagrams[i].iov_base, datagrams[i].iov_len);
     size_t tail = (egress->head + egress->count) % egress->capacity;
     transport_egress_packet_t *packet = &egress->packets[tail];
+    memset(packet, 0, sizeof(*packet));
     packet->destination_len = destination_len;
     packet->max_gso_segments = max_gso_segments;
     packet->ecn = ecn;
@@ -101,6 +112,21 @@ static bool queue_remaining(transport_egress_t *egress,
     packet->cutoff_ns = cutoffs_ns ? cutoffs_ns[i] : 0U;
     packet->data = copy;
     packet->size = datagrams[i].iov_len;
+    if (raw_copy) {
+      packet->raw_1rtt = raw_copy;
+      packet->payload_from = fec_meta->payload_from;
+      packet->fec_offset = fec_meta->fec_offset;
+      packet->fec_len = fec_meta->fec_len;
+      packet->packet_number = fec_meta->packet_number;
+      packet->conn_id = fec_meta->conn_id;
+      packet->cipher_gen = fec_meta->cipher_gen;
+      packet->quic_path = fec_meta->quic_path;
+      packet->hp_ctx = fec_meta->hp_ctx;
+      packet->aead_ctx = fec_meta->aead_ctx;
+      packet->fec_expires_ns = fec_meta->fec_expires_ns;
+      packet->queued_at_ns =
+          fec_meta->queued_at_ns != 0 ? fec_meta->queued_at_ns : now_ns;
+    }
     egress->count++;
     egress->bytes += packet->size;
     queued++;
@@ -131,12 +157,13 @@ static ssize_t send_batch(transport_egress_t *egress, int path_token,
   return sent > (ssize_t)count ? -1 : sent;
 }
 
-bool transport_egress_submit_pktinfo_ex(
+bool transport_egress_submit_pktinfo_fec(
     transport_egress_t *egress, int path_token,
     const struct sockaddr *destination, socklen_t destination_len,
     const struct sockaddr *source, uint32_t ifindex,
     const struct iovec *datagrams, size_t count, size_t max_gso_segments,
-    uint8_t ecn, const uint64_t *cutoffs_ns) {
+    uint8_t ecn, const uint64_t *cutoffs_ns,
+    const transport_egress_fec_meta_t *fec_meta) {
   if (!egress || path_token < 0 || !destination || (!datagrams && count > 0) ||
       destination_len > sizeof(struct sockaddr_storage) ||
       max_gso_segments > TRANSPORT_EGRESS_BATCH || ecn > 3)
@@ -165,7 +192,18 @@ bool transport_egress_submit_pktinfo_ex(
   return first == count ||
          queue_remaining(egress, destination, destination_len, source, ifindex,
                          datagrams, first, count, (uint8_t)max_gso_segments,
-                         ecn, cutoffs_ns);
+                         ecn, cutoffs_ns, fec_meta);
+}
+
+bool transport_egress_submit_pktinfo_ex(
+    transport_egress_t *egress, int path_token,
+    const struct sockaddr *destination, socklen_t destination_len,
+    const struct sockaddr *source, uint32_t ifindex,
+    const struct iovec *datagrams, size_t count, size_t max_gso_segments,
+    uint8_t ecn, const uint64_t *cutoffs_ns) {
+  return transport_egress_submit_pktinfo_fec(
+      egress, path_token, destination, destination_len, source, ifindex,
+      datagrams, count, max_gso_segments, ecn, cutoffs_ns, NULL);
 }
 
 bool transport_egress_submit_pktinfo(transport_egress_t *egress, int path_token,
@@ -213,6 +251,7 @@ static void reap_expired_egress_packets(transport_egress_t *egress) {
     if (pkt.cutoff_ns != 0 && now_ns >= pkt.cutoff_ns) {
       egress->bytes -= pkt.size;
       free(pkt.data);
+      free(pkt.raw_1rtt);
       egress->packets_dropped++;
       if (egress->expired_counter)
         (*egress->expired_counter)++;
@@ -237,6 +276,8 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
   if (!egress || path_token < 0)
     return false;
   reap_expired_egress_packets(egress);
+  uint64_t flush_now_ns =
+      egress->now_ns_fn ? egress->now_ns_fn(egress->now_ns_context) : 0U;
   bool success = true;
   size_t budget = TRANSPORT_EGRESS_BATCH;
   while (egress->count > 0 && budget > 0) {
@@ -256,6 +297,8 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
           memcmp(&packet->source, &first->source, sizeof(first->source)) != 0 ||
           packet->ifindex != first->ifindex)
         break;
+      if (packet->raw_1rtt && egress->restamp_fn)
+        egress->restamp_fn(egress->now_ns_context, packet, flush_now_ns);
       datagrams[compatible].iov_base = packet->data;
       datagrams[compatible].iov_len = packet->size;
       compatible++;
@@ -274,6 +317,7 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
       egress->packets_dropped++;
       egress->bytes -= first->size;
       free(first->data);
+      free(first->raw_1rtt);
       memset(first, 0, sizeof(*first));
       egress->head = (egress->head + 1U) % egress->capacity;
       egress->count--;
@@ -291,6 +335,7 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
       egress->bytes_sent += packet->size;
       egress->bytes -= packet->size;
       free(packet->data);
+      free(packet->raw_1rtt);
       memset(packet, 0, sizeof(*packet));
       egress->head = (egress->head + 1U) % egress->capacity;
       egress->count--;

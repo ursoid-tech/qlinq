@@ -170,21 +170,36 @@ uint32_t transport_path_rtt_ms(const quicly_path_stats_t *stats);
 uint64_t transport_path_min_rtt_us(const quicly_path_stats_t *stats);
 uint64_t transport_path_smoothed_rtt_us(const quicly_path_stats_t *stats);
 uint64_t transport_path_rtt_var_us(const quicly_path_stats_t *stats);
+uint64_t transport_path_rtt_inflation_ns(const quicly_path_stats_t *stats);
 
 #define QLINQ_OWD_MIN_BUCKETS 4U
 #define QLINQ_OWD_MIN_BUCKET_NS UINT64_C(2500000000)
 #define QLINQ_OWD_MIN_WINDOW_NS                                                \
   (QLINQ_OWD_MIN_BUCKET_NS * (uint64_t)QLINQ_OWD_MIN_BUCKETS)
+/* 200 ppm physical oscillator drift bound (1 ns per 5000 ns) */
+#define QLINQ_OWD_DRIFT_SLEW_INV_PPM UINT64_C(5000)
 
 typedef struct {
   int64_t delta_ns[QLINQ_OWD_MIN_BUCKETS];
+  uint64_t rtt_inf_ns[QLINQ_OWD_MIN_BUCKETS];
   uint64_t epoch[QLINQ_OWD_MIN_BUCKETS];
   bool valid[QLINQ_OWD_MIN_BUCKETS];
+  int64_t ref_delta_ns;
+  uint64_t ref_rtt_inf_ns;
+  uint64_t ref_epoch;
+  bool ref_valid;
+  int64_t base_ns;
+  uint64_t base_time_ns;
+  bool base_initialized;
 } transport_owd_min_filter_t;
 
 int64_t transport_owd_min_filter_observe(transport_owd_min_filter_t *filter,
                                          int64_t delta_ns,
                                          uint64_t sample_time_ns);
+int64_t transport_owd_min_filter_observe_ex(transport_owd_min_filter_t *filter,
+                                            int64_t delta_ns,
+                                            uint64_t sample_time_ns,
+                                            uint64_t rtt_inflation_ns);
 bool transport_owd_min_filter_current(const transport_owd_min_filter_t *filter,
                                       uint64_t now_ns, int64_t *out_min_ns);
 
@@ -202,6 +217,10 @@ uint64_t transport_rx_owd_filter_deduct_us(transport_owd_min_filter_t *filter,
                                            uint64_t rtt_min_us,
                                            uint8_t owd_deduction_mode,
                                            uint64_t *out_relative_owd_us);
+uint64_t transport_rx_owd_filter_deduct_ex_us(
+    transport_owd_min_filter_t *filter, uint64_t send_time_ns,
+    uint64_t recv_time_ns, uint64_t rtt_min_us, uint64_t rtt_inflation_ns,
+    uint8_t owd_deduction_mode, uint64_t *out_relative_owd_us);
 
 /* Rates are symbol-equivalents/second, latency is seconds, and q counts
  * unsent symbol-equivalents. Missing measurements use independent defaults.

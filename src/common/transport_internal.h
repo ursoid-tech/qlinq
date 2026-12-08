@@ -49,6 +49,7 @@ typedef struct {
 #define QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES 8U
 #define QLINQ_DEFAULT_SUBBLOCK_MAX_SYMBOLS 64U
 #define QLINQ_PENDING_FRONTIER_SLOTS 64U
+#define QLINQ_DEFERRED_RETIRE_SLOTS 64U
 #define QLINQ_TRACK_GROUP_HISTORY 2U
 #define QLINQ_GROUP_FLUSH_MS 3U
 #define QLINQ_DEADLINE_DECODE_MARGIN_US UINT64_C(500)
@@ -69,6 +70,12 @@ typedef struct {
   bool explicit_unlimited;
   uint64_t expires_at_ns;
 } transport_pending_frontier_t;
+
+typedef struct {
+  uint64_t group_id;
+  uint64_t first_object_id;
+  uint64_t final_object_id;
+} transport_deferred_retire_range_t;
 
 typedef struct {
   bool active;
@@ -111,6 +118,10 @@ typedef struct {
   transport_pending_frontier_t pending_frontiers[QLINQ_PENDING_FRONTIER_SLOTS];
   uint8_t pending_frontier_head;
   uint8_t pending_frontier_count;
+  transport_deferred_retire_range_t
+      deferred_retires[QLINQ_DEFERRED_RETIRE_SLOTS];
+  uint8_t deferred_retire_head;
+  uint8_t deferred_retire_count;
   transport_track_group_cursor_t group_cursors[QLINQ_TRACK_GROUP_HISTORY];
   uint64_t group_cursor_seq;
   uint64_t max_seen_group_id;
@@ -374,6 +385,15 @@ struct transport_t {
   uint8_t simulated_flexicast_feedback_loss_rate;
   arena_t arena;
   uint8_t send_buffer[64 * 1500];
+  transport_conn_t *capture_1rtt_conn;
+  uint8_t captured_1rtt_raw[1536];
+  uint16_t captured_1rtt_len;
+  uint16_t captured_1rtt_payload_from;
+  uint64_t captured_1rtt_pn;
+  void *captured_1rtt_hp;
+  void *captured_1rtt_aead;
+  uint64_t captured_1rtt_cipher_gen;
+  bool captured_1rtt_valid;
 
   transport_pending_group_t pending_group;
   transport_fec_track_state_t fec_tracks[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
@@ -420,6 +440,7 @@ typedef struct {
   uint16_t len;
   uint64_t expires_at_ns;
   bool is_fec;
+  bool has_finite_subrecord;
   bool untracked;
 } transport_native_dgram_entry_t;
 
@@ -458,6 +479,7 @@ struct transport_conn_t {
   uint64_t telemetry_reply_at_ns[TRANSPORT_MAX_QUIC_PATHS];
   transport_owd_min_filter_t rx_owd_filter[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t rx_latest_rel_owd_us[TRANSPORT_MAX_QUIC_PATHS];
+  uint64_t rx_owd_rtt_probe_ns[TRANSPORT_MAX_QUIC_PATHS];
   transport_owd_min_filter_t rx_flexicast_owd_filter;
   bool active_rx_valid;
   size_t active_rx_quic_path;
@@ -494,7 +516,14 @@ struct transport_conn_t {
   uint16_t dgram_stage_path_counts[TRANSPORT_MAX_QUIC_PATHS];
   transport_native_dgram_ring_t *native_dgram_mirror;
   uint64_t batch_dgram_cutoffs_ns[64];
+  uint8_t *batch_dgram_plain[64];
+  uint16_t batch_dgram_plain_lens[64];
+  uint8_t batch_dgram_paths[64];
+  uint64_t batch_dgram_exp_ns[64];
+  bool batch_dgram_has_finite_sub[64];
   size_t batch_dgram_count;
+  uint64_t cipher_gen;
+  bool suppress_stream_in_dgram_pkt;
   transport_repair_limiter_t nack_request_limiter;
 };
 

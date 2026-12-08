@@ -8,6 +8,22 @@
 #include <sys/uio.h>
 
 typedef struct {
+  const uint8_t *raw_1rtt;
+  uint16_t raw_len;
+  uint16_t payload_from;
+  uint16_t fec_offset;
+  uint16_t fec_len;
+  uint64_t packet_number;
+  uint64_t conn_id;
+  uint64_t cipher_gen;
+  uint8_t quic_path;
+  void *hp_ctx;
+  void *aead_ctx;
+  uint64_t fec_expires_ns;
+  uint64_t queued_at_ns;
+} transport_egress_fec_meta_t;
+
+typedef struct {
   struct sockaddr_storage destination;
   socklen_t destination_len;
   struct sockaddr_storage source;
@@ -17,6 +33,18 @@ typedef struct {
   uint64_t cutoff_ns;
   uint8_t *data;
   size_t size;
+  uint8_t *raw_1rtt;
+  uint16_t payload_from;
+  uint16_t fec_offset;
+  uint16_t fec_len;
+  uint64_t packet_number;
+  uint64_t conn_id;
+  uint64_t cipher_gen;
+  uint8_t quic_path;
+  void *hp_ctx;
+  void *aead_ctx;
+  uint64_t fec_expires_ns;
+  uint64_t queued_at_ns;
 } transport_egress_packet_t;
 
 typedef ssize_t (*transport_egress_sender_t)(void *, int,
@@ -30,6 +58,7 @@ typedef struct {
   void *sender_context;
   uint64_t (*now_ns_fn)(void *);
   void *now_ns_context;
+  void (*restamp_fn)(void *, transport_egress_packet_t *, uint64_t);
   uint64_t *expired_counter;
   transport_egress_packet_t *packets;
   size_t capacity;
@@ -79,6 +108,13 @@ bool transport_egress_submit_pktinfo_ex(
     const struct sockaddr *source, uint32_t ifindex,
     const struct iovec *datagrams, size_t count, size_t max_gso_segments,
     uint8_t ecn, const uint64_t *cutoffs_ns);
+bool transport_egress_submit_pktinfo_fec(
+    transport_egress_t *egress, int path_token,
+    const struct sockaddr *destination, socklen_t destination_len,
+    const struct sockaddr *source, uint32_t ifindex,
+    const struct iovec *datagrams, size_t count, size_t max_gso_segments,
+    uint8_t ecn, const uint64_t *cutoffs_ns,
+    const transport_egress_fec_meta_t *fec_meta);
 bool transport_egress_flush(transport_egress_t *egress, int path_token);
 
 #endif
