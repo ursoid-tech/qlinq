@@ -150,6 +150,15 @@ typedef struct {
 } transport_group_sent_watermark_t;
 
 typedef struct {
+  uint64_t group_id;
+  uint64_t start_object_id;
+  uint64_t end_object_id;
+  uint64_t expires_at_ns;
+  uint64_t retire_next_object_id;
+  bool retired;
+} transport_pending_window_t;
+
+typedef struct {
   bool participating;
   bool baseline_pending;
   bool join_initialized;
@@ -166,12 +175,7 @@ typedef struct {
   bool retired_initialized;
   uint64_t retired_group_id;
   uint64_t retired_object_id;
-  uint64_t pending_window_groups[QLINQ_RECOVERY_MAX_WINDOWS];
-  uint64_t pending_window_starts[QLINQ_RECOVERY_MAX_WINDOWS];
-  uint64_t pending_window_ends[QLINQ_RECOVERY_MAX_WINDOWS];
-  uint64_t pending_window_expires_ns[QLINQ_RECOVERY_MAX_WINDOWS];
-  uint64_t pending_window_retire_next[QLINQ_RECOVERY_MAX_WINDOWS];
-  bool pending_window_retired[QLINQ_RECOVERY_MAX_WINDOWS];
+  transport_pending_window_t pending_windows[QLINQ_RECOVERY_MAX_WINDOWS];
   size_t pending_window_head, pending_window_count;
   bool frontier_sent_initialized;
   bool frontier_group_end_sent;

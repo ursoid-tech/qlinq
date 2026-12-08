@@ -1825,10 +1825,11 @@ bool transport_publish_checkpoint_acked(
           (ack->group_id == state->retired_group_id &&
            ack->final_object_id <= state->retired_object_id)));
     for (size_t w = 0; !valid_lower && w < state->pending_window_count; w++) {
-      size_t idx =
-          (state->pending_window_head + w) % QLINQ_RECOVERY_MAX_WINDOWS;
-      if (state->pending_window_groups[idx] == ack->group_id &&
-          ack->final_object_id <= state->pending_window_ends[idx])
+      const transport_pending_window_t *pw =
+          &state->pending_windows[(state->pending_window_head + w) %
+                                  QLINQ_RECOVERY_MAX_WINDOWS];
+      if (pw->group_id == ack->group_id &&
+          ack->final_object_id <= pw->end_object_id)
         valid_lower = true;
     }
     const transport_fec_track_state_t *ts =
@@ -1853,31 +1854,23 @@ bool transport_publish_checkpoint_acked(
   size_t kept = 0;
   for (size_t w = 0; w < state->pending_window_count; w++) {
     size_t idx = (state->pending_window_head + w) % QLINQ_RECOVERY_MAX_WINDOWS;
-    uint64_t wg = state->pending_window_groups[idx];
-    uint64_t we = state->pending_window_ends[idx];
-    bool covered =
-        (wg == ack->group_id && we <= ack->final_object_id) ||
-        (advanced && (wg < ack->group_id ||
-                      (wg == ack->group_id && we <= ack->final_object_id)));
+    transport_pending_window_t pw = state->pending_windows[idx];
+    bool covered = (pw.group_id == ack->group_id &&
+                    pw.end_object_id <= ack->final_object_id) ||
+                   (advanced && (pw.group_id < ack->group_id ||
+                                 (pw.group_id == ack->group_id &&
+                                  pw.end_object_id <= ack->final_object_id)));
     if (!covered) {
+      if (pw.group_id == ack->group_id &&
+          ack->final_object_id >= pw.start_object_id &&
+          ack->final_object_id < pw.end_object_id) {
+        pw.start_object_id = ack->final_object_id + 1U;
+        if (pw.retire_next_object_id < pw.start_object_id)
+          pw.retire_next_object_id = pw.start_object_id;
+      }
       size_t dst =
           (state->pending_window_head + kept) % QLINQ_RECOVERY_MAX_WINDOWS;
-      uint64_t ws = state->pending_window_starts[idx];
-      uint64_t wexp = state->pending_window_expires_ns[idx];
-      uint64_t wrn = state->pending_window_retire_next[idx];
-      bool wret = state->pending_window_retired[idx];
-      if (wg == ack->group_id && ack->final_object_id >= ws &&
-          ack->final_object_id < we) {
-        ws = ack->final_object_id + 1U;
-        if (wrn < ws)
-          wrn = ws;
-      }
-      state->pending_window_groups[dst] = wg;
-      state->pending_window_starts[dst] = ws;
-      state->pending_window_ends[dst] = we;
-      state->pending_window_expires_ns[dst] = wexp;
-      state->pending_window_retire_next[dst] = wrn;
-      state->pending_window_retired[dst] = wret;
+      state->pending_windows[dst] = pw;
       kept++;
     }
   }
@@ -1943,28 +1936,45 @@ static bool checkpoint_cache_is_protected(transport_t *t,
   return found;
 }
 
+static void append_pending_window(transport_checkpoint_ack_state_t *ack,
+                                  uint64_t group_id, uint64_t start_object_id,
+                                  uint64_t end_object_id,
+                                  uint64_t expires_at_ns) {
+  size_t slot = (ack->pending_window_head + ack->pending_window_count) %
+                QLINQ_RECOVERY_MAX_WINDOWS;
+  ack->pending_windows[slot] =
+      (transport_pending_window_t){.group_id = group_id,
+                                   .start_object_id = start_object_id,
+                                   .end_object_id = end_object_id,
+                                   .expires_at_ns = expires_at_ns,
+                                   .retire_next_object_id = start_object_id,
+                                   .retired = false};
+  ack->pending_window_count++;
+}
+
 static void
 pop_retired_head_pending_windows(transport_t *t, const moq_track_id_t *track_id,
                                  transport_checkpoint_ack_state_t *ack) {
   if (!ack)
     return;
   while (ack->pending_window_count > 0 &&
-         ack->pending_window_retired[ack->pending_window_head]) {
-    size_t head = ack->pending_window_head;
-    uint64_t wg = ack->pending_window_groups[head];
-    uint64_t we = ack->pending_window_ends[head];
-    if (!ack->retired_initialized || wg > ack->retired_group_id ||
-        (wg == ack->retired_group_id && we > ack->retired_object_id)) {
+         ack->pending_windows[ack->pending_window_head].retired) {
+    const transport_pending_window_t *hw =
+        &ack->pending_windows[ack->pending_window_head];
+    if (!ack->retired_initialized || hw->group_id > ack->retired_group_id ||
+        (hw->group_id == ack->retired_group_id &&
+         hw->end_object_id > ack->retired_object_id)) {
       ack->retired_initialized = true;
-      ack->retired_group_id = wg;
-      ack->retired_object_id = we;
+      ack->retired_group_id = hw->group_id;
+      ack->retired_object_id = hw->end_object_id;
     }
     if (t && track_id && transport_connection_count(t) == 1U) {
       t->stats.ep.recovery_cache_releases +=
-          transport_sent_cache_release_through(&t->sent_cache, track_id, wg,
-                                               we);
+          transport_sent_cache_release_through(&t->sent_cache, track_id,
+                                               hw->group_id, hw->end_object_id);
     }
-    ack->pending_window_head = (head + 1U) % QLINQ_RECOVERY_MAX_WINDOWS;
+    ack->pending_window_head =
+        (ack->pending_window_head + 1U) % QLINQ_RECOVERY_MAX_WINDOWS;
     ack->pending_window_count--;
   }
 }
@@ -1977,16 +1987,15 @@ can_merge_pending_window_tail(const transport_checkpoint_ack_state_t *ack,
   if (!ack || ack->pending_window_count == 0 || window_exp_ns == 0 ||
       first_object_id > final_object_id)
     return false;
-  size_t tail = (ack->pending_window_head + ack->pending_window_count - 1U) %
-                QLINQ_RECOVERY_MAX_WINDOWS;
-  return !ack->pending_window_retired[tail] &&
-         ack->pending_window_expires_ns[tail] != 0 &&
-         ack->pending_window_groups[tail] == group_id &&
-         ack->pending_window_ends[tail] + 1U == first_object_id &&
-         ack->pending_window_starts[tail] / QLINQ_RECOVERY_WINDOW_OBJECTS ==
+  const transport_pending_window_t *tw =
+      &ack->pending_windows[(ack->pending_window_head +
+                             ack->pending_window_count - 1U) %
+                            QLINQ_RECOVERY_MAX_WINDOWS];
+  return !tw->retired && tw->expires_at_ns != 0 && tw->group_id == group_id &&
+         tw->end_object_id + 1U == first_object_id &&
+         tw->start_object_id / QLINQ_RECOVERY_WINDOW_OBJECTS ==
              final_object_id / QLINQ_RECOVERY_WINDOW_OBJECTS &&
-         final_object_id - ack->pending_window_starts[tail] <
-             QLINQ_RECOVERY_WINDOW_OBJECTS;
+         final_object_id - tw->start_object_id < QLINQ_RECOVERY_WINDOW_OBJECTS;
 }
 
 static bool pending_group_is_finite_deadline(const transport_t *t) {
@@ -2035,33 +2044,33 @@ static bool can_retire_head_finite_pending_window(
       ack->pending_window_count == 0 ||
       (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0)
     return false;
-  size_t head = ack->pending_window_head;
-  if (ack->pending_window_retired[head])
+  const transport_pending_window_t *hw =
+      &ack->pending_windows[ack->pending_window_head];
+  if (hw->retired)
     return true;
-  uint64_t hexp = ack->pending_window_expires_ns[head];
-  if (hexp == 0)
+  if (hw->expires_at_ns == 0)
     return false;
-  uint64_t wg = ack->pending_window_groups[head];
-  uint64_t we = ack->pending_window_ends[head];
-  uint64_t cur = ack->pending_window_retire_next[head];
+  uint64_t cur = hw->retire_next_object_id;
   if (ack->acked_initialized) {
-    if (wg < ack->acked_group_id ||
-        (wg == ack->acked_group_id && ack->acked_object_id >= we))
+    if (hw->group_id < ack->acked_group_id ||
+        (hw->group_id == ack->acked_group_id &&
+         ack->acked_object_id >= hw->end_object_id))
       return true;
-    if (wg == ack->acked_group_id && ack->acked_object_id >= cur)
+    if (hw->group_id == ack->acked_group_id && ack->acked_object_id >= cur)
       cur = ack->acked_object_id + 1U;
   }
   /* keep unexpired finite windows while unacked source remains in sent_cache */
-  if (now_ns < hexp) {
-    for (uint64_t oid = cur; oid <= we; oid++) {
+  if (now_ns < hw->expires_at_ns) {
+    for (uint64_t oid = cur; oid <= hw->end_object_id; oid++) {
       if (transport_sent_cache_find((transport_sent_cache_t *)&t->sent_cache,
-                                    track_id, wg, oid) != NULL)
+                                    track_id, hw->group_id, oid) != NULL)
         return false;
       if (oid == UINT64_MAX)
         break;
     }
   }
-  uint64_t count = we >= cur ? (we - cur + 1U) : 0U;
+  uint64_t count =
+      hw->end_object_id >= cur ? (hw->end_object_id - cur + 1U) : 0U;
   size_t retire_bytes = (size_t)count * (QLINQ_WIRE_FRAME_HEADER_SIZE +
                                          QLINQ_WIRE_OBJECT_RETIRE_SIZE);
   size_t ckpt_bytes =
@@ -2075,44 +2084,31 @@ static bool retire_head_finite_pending_window(
     uint8_t alias, transport_checkpoint_ack_state_t *ack, uint64_t now_ns) {
   if (!can_retire_head_finite_pending_window(t, conn, track_id, ack, now_ns))
     return false;
-  size_t head = ack->pending_window_head;
-  if (!ack->pending_window_retired[head]) {
-    uint64_t wg = ack->pending_window_groups[head];
-    uint64_t we = ack->pending_window_ends[head];
-    uint64_t cur = ack->pending_window_retire_next[head];
+  transport_pending_window_t *hw =
+      &ack->pending_windows[ack->pending_window_head];
+  if (!hw->retired) {
+    uint64_t cur = hw->retire_next_object_id;
     if (ack->acked_initialized) {
-      if (wg < ack->acked_group_id ||
-          (wg == ack->acked_group_id && ack->acked_object_id >= we)) {
-        ack->pending_window_retired[head] = true;
-      } else {
-        if (wg == ack->acked_group_id && ack->acked_object_id >= cur)
-          cur = ack->acked_object_id + 1U;
-        while (cur <= we) {
-          if (!transport_recovery_send_retire(conn, alias, wg, cur)) {
-            ack->pending_window_retire_next[head] = cur;
-            return false;
-          }
-          if (cur == we) {
-            ack->pending_window_retire_next[head] = cur;
-            ack->pending_window_retired[head] = true;
-            break;
-          }
-          cur++;
-        }
+      if (hw->group_id < ack->acked_group_id ||
+          (hw->group_id == ack->acked_group_id &&
+           ack->acked_object_id >= hw->end_object_id)) {
+        hw->retired = true;
+      } else if (hw->group_id == ack->acked_group_id &&
+                 ack->acked_object_id >= cur) {
+        cur = ack->acked_object_id + 1U;
       }
-    } else {
-      while (cur <= we) {
-        if (!transport_recovery_send_retire(conn, alias, wg, cur)) {
-          ack->pending_window_retire_next[head] = cur;
-          return false;
-        }
-        if (cur == we) {
-          ack->pending_window_retire_next[head] = cur;
-          ack->pending_window_retired[head] = true;
-          break;
-        }
-        cur++;
+    }
+    while (!hw->retired && cur <= hw->end_object_id) {
+      if (!transport_recovery_send_retire(conn, alias, hw->group_id, cur)) {
+        hw->retire_next_object_id = cur;
+        return false;
       }
+      if (cur == hw->end_object_id) {
+        hw->retire_next_object_id = cur;
+        hw->retired = true;
+        break;
+      }
+      cur++;
     }
   }
   pop_retired_head_pending_windows(t, track_id, ack);
@@ -2128,44 +2124,43 @@ static void service_expired_pending_windows(
   pop_retired_head_pending_windows(t, track_id, ack);
   size_t budget = 32U;
   for (size_t w = 0; w < ack->pending_window_count && budget > 0; w++) {
-    size_t idx = (ack->pending_window_head + w) % QLINQ_RECOVERY_MAX_WINDOWS;
-    uint64_t hexp = ack->pending_window_expires_ns[idx];
-    if (hexp == 0 || now_ns < hexp)
+    transport_pending_window_t *pw =
+        &ack->pending_windows[(ack->pending_window_head + w) %
+                              QLINQ_RECOVERY_MAX_WINDOWS];
+    if (pw->expires_at_ns == 0 || now_ns < pw->expires_at_ns)
       break;
-    if (ack->pending_window_retired[idx])
+    if (pw->retired)
       continue;
-    uint64_t wg = ack->pending_window_groups[idx];
-    uint64_t we = ack->pending_window_ends[idx];
-    uint64_t cur = ack->pending_window_retire_next[idx];
+    uint64_t cur = pw->retire_next_object_id;
     if (ack->acked_initialized) {
-      if (wg < ack->acked_group_id) {
-        ack->pending_window_retired[idx] = true;
+      if (pw->group_id < ack->acked_group_id) {
+        pw->retired = true;
         continue;
       }
-      if (wg == ack->acked_group_id && ack->acked_object_id >= cur) {
-        if (ack->acked_object_id >= we) {
-          ack->pending_window_retired[idx] = true;
+      if (pw->group_id == ack->acked_group_id && ack->acked_object_id >= cur) {
+        if (ack->acked_object_id >= pw->end_object_id) {
+          pw->retired = true;
           continue;
         }
         cur = ack->acked_object_id + 1U;
       }
     }
-    while (cur <= we && budget > 0) {
-      if (!transport_recovery_send_retire(conn, alias, wg, cur)) {
-        ack->pending_window_retire_next[idx] = cur;
+    while (cur <= pw->end_object_id && budget > 0) {
+      if (!transport_recovery_send_retire(conn, alias, pw->group_id, cur)) {
+        pw->retire_next_object_id = cur;
         pop_retired_head_pending_windows(t, track_id, ack);
         return;
       }
       budget--;
-      if (cur == we) {
-        ack->pending_window_retire_next[idx] = cur;
-        ack->pending_window_retired[idx] = true;
+      if (cur == pw->end_object_id) {
+        pw->retire_next_object_id = cur;
+        pw->retired = true;
         break;
       }
       cur++;
     }
-    if (!ack->pending_window_retired[idx])
-      ack->pending_window_retire_next[idx] = cur;
+    if (!pw->retired)
+      pw->retire_next_object_id = cur;
   }
   pop_retired_head_pending_windows(t, track_id, ack);
 }
@@ -2375,24 +2370,18 @@ static bool emit_rolling_checkpoint_chunk(transport_t *t,
     }
     checkpoint_mark_sent(t, ack, group_id, final_object_id);
     if (merge_tail) {
-      size_t tail =
-          (ack->pending_window_head + ack->pending_window_count - 1U) %
-          QLINQ_RECOVERY_MAX_WINDOWS;
-      ack->pending_window_ends[tail] = final_object_id;
-      if (ack->pending_window_expires_ns[tail] == 0 || window_exp_ns == 0)
-        ack->pending_window_expires_ns[tail] = 0;
-      else if (window_exp_ns > ack->pending_window_expires_ns[tail])
-        ack->pending_window_expires_ns[tail] = window_exp_ns;
+      transport_pending_window_t *tw =
+          &ack->pending_windows[(ack->pending_window_head +
+                                 ack->pending_window_count - 1U) %
+                                QLINQ_RECOVERY_MAX_WINDOWS];
+      tw->end_object_id = final_object_id;
+      if (tw->expires_at_ns == 0 || window_exp_ns == 0)
+        tw->expires_at_ns = 0;
+      else if (window_exp_ns > tw->expires_at_ns)
+        tw->expires_at_ns = window_exp_ns;
     } else {
-      size_t win_slot = (ack->pending_window_head + ack->pending_window_count) %
-                        QLINQ_RECOVERY_MAX_WINDOWS;
-      ack->pending_window_groups[win_slot] = group_id;
-      ack->pending_window_starts[win_slot] = recipient_first_object_id;
-      ack->pending_window_ends[win_slot] = final_object_id;
-      ack->pending_window_expires_ns[win_slot] = window_exp_ns;
-      ack->pending_window_retire_next[win_slot] = recipient_first_object_id;
-      ack->pending_window_retired[win_slot] = false;
-      ack->pending_window_count++;
+      append_pending_window(ack, group_id, recipient_first_object_id,
+                            final_object_id, window_exp_ns);
     }
     t->stats.ep.recovery_checkpoints_sent++;
   }
@@ -5646,16 +5635,8 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
              !fgs->window_has_unlimited)
                 ? fgs->window_max_expires_ns
                 : 0U;
-        size_t win_slot =
-            (ack->pending_window_head + ack->pending_window_count) %
-            QLINQ_RECOVERY_MAX_WINDOWS;
-        ack->pending_window_groups[win_slot] = final_group_id;
-        ack->pending_window_starts[win_slot] = tail_first;
-        ack->pending_window_ends[win_slot] = final_object_id;
-        ack->pending_window_expires_ns[win_slot] = tail_exp;
-        ack->pending_window_retire_next[win_slot] = tail_first;
-        ack->pending_window_retired[win_slot] = false;
-        ack->pending_window_count++;
+        append_pending_window(ack, final_group_id, tail_first, final_object_id,
+                              tail_exp);
       }
     }
   }
