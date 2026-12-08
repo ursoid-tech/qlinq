@@ -1392,6 +1392,9 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
       symbol_size = 1200;
   }
 
+  bool multi_scheduled =
+      transport_path_mask_has_multiple(&conn->scheduler_paths);
+
   for (size_t path = transport_path_mask_next(&conn->scheduler_paths, 0);
        path != SIZE_MAX;
        path = transport_path_mask_next(&conn->scheduler_paths, path + 1U)) {
@@ -1404,7 +1407,7 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
       continue;
     quicly_path_stats_t stats;
     bool have_stats = quicly_get_path_stats(quic, path, &stats) == 0;
-    if (have_stats && transport_path_is_suspect(&stats))
+    if (multi_scheduled && have_stats && transport_path_is_suspect(&stats))
       continue;
     /* Feedback uses round-robin selection, so congestion-derived scores do
      * not influence its ordering. Keep the same owned, available, healthy

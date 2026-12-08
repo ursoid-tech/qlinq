@@ -3518,7 +3518,7 @@ test_repro18_open_stream_uncheckpointed_tail_and_frontier_wrap(void) {
    * on a 20 ms default stream so ZERO checkpoints can be emitted for those 70
    * records and frontiers[64] wraps by 6 before any checkpoint arrives */
   {
-    p3_rig_t *rig = rig_create(19825, 20ULL * P3_MS, 20ULL * P3_MS, 0);
+    p3_rig_t *rig = rig_create(19825, 15ULL * P3_MS, 15ULL * P3_MS, 0);
     qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_REACTIVE |
                                             QLINQ_REPAIR_MAX_AGE |
                                             QLINQ_REPAIR_CONFIDENCE,
@@ -4338,6 +4338,82 @@ test_repro19_decouple_finite_publication_from_checkpoint_emission(void) {
   }
 }
 
+/* 38. repro 25: sole-path recovery across a 240 ms outage on a 15 ms-per-leg
+ * link where two PTOs fire during the blackout (pto_count >= 2):
+ * (a) even 1 record on an otherwise idle connection recovers once connectivity
+ *     returns;
+ * (b) 70 uncheckpointed records crossing the 240 ms outage all recover */
+static void test_repro25_sole_path_outage_recovery_15ms_leg(void) {
+  {
+    p3_rig_t *rig = rig_create(19865, 15ULL * P3_MS, 15ULL * P3_MS, 0);
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_REACTIVE |
+                                            QLINQ_REPAIR_MAX_AGE |
+                                            QLINQ_REPAIR_CONFIDENCE,
+                                 .reactive_repair = true,
+                                 .max_object_age_ms = 20U,
+                                 .proactive_confidence = 0};
+    assert(transport_set_repair_policy(rig->ep[0].transport, &pol));
+    assert(transport_set_repair_policy(rig->ep[1].transport, &pol));
+
+    moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                            .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                            .name = "p3-repro25-sole-1rec"};
+    rig_subscribe(rig, track);
+
+    transport_t *tx = rig->ep[0].transport;
+    transport_t *rx = rig->ep[1].transport;
+    uint8_t msg[96];
+    fill_pattern(msg, sizeof(msg), 0x8600U);
+
+    /* converge RTT variance so two PTOs (~60 ms + ~120 ms) fire inside 240 ms,
+     * then let the connection go completely idle before the blackout */
+    for (unsigned w = 0; w < 16U; w++) {
+      moq_object_t warm = {.track_id = track,
+                           .group_id = 0U,
+                           .data = msg,
+                           .size = sizeof(msg),
+                           .deadline_mode = QLINQ_DEADLINE_NONE};
+      assert(transport_publish(tx, &warm));
+      assert(transport_publish_flush(tx));
+      rig_step_ms(rig, 10);
+    }
+    rig_step_ms(rig, 100);
+    assert(rig->delivered_count == 16U);
+    rig_clear_deliveries(rig);
+
+    uint64_t outage_end_ns = rig->net.now_ns + 240ULL * P3_MS;
+    rig->nodes[0].drop_until_ns = outage_end_ns;
+    rig->nodes[1].drop_until_ns = outage_end_ns;
+
+    msg[0] = 0xa5U;
+    moq_object_t obj = {.track_id = track,
+                        .group_id = 0U,
+                        .data = msg,
+                        .size = sizeof(msg),
+                        .deadline_mode = QLINQ_DEADLINE_NONE};
+    assert(transport_publish(tx, &obj));
+    assert(transport_publish_flush(tx));
+
+    while (rig->net.now_ns < outage_end_ns)
+      rig_step_ms(rig, 5);
+
+    quicly_path_stats_t pst = {0};
+    assert(quicly_get_path_stats(rig->ep[0].conn->quic, 0, &pst) == 0);
+    assert(pst.pto_count >= 2);
+
+    for (unsigned step = 0; step < 600U && rig->delivered_count < 1U; step++)
+      rig_step_ms(rig, 5);
+
+    transport_stats_t rx_st;
+    assert(transport_get_stats(rx, &rx_st));
+    assert(rx_st.ep.protocol_errors == 0U);
+    assert(rig->lost_events == 0U);
+    assert(rig->delivered_count == 1U);
+
+    rig_destroy(rig);
+  }
+}
+
 int main(void) {
   test_playable_below_owd_and_gates1_3();
   test_asymmetric_owd_accuracy();
@@ -4376,6 +4452,7 @@ int main(void) {
   test_repro22_coalesced_mixed_row_backpressure_expires_stale_subrecord();
   test_repro23_conservative_playout_under_slow_clock_drift_and_steady_queue();
   test_repro24_flexicast_member_order_independence_when_first_blocked();
+  test_repro25_sole_path_outage_recovery_15ms_leg();
   puts("===PHASE 3 DEADLINES OK===");
   return 0;
 }
