@@ -25,6 +25,7 @@ typedef struct {
 } transport_recovery_window_t;
 
 #define QLINQ_CHECKPOINT_GROUP_HISTORY 2U
+#define QLINQ_GAP_GROUP_SLOTS 2U
 
 typedef struct {
   bool active;
@@ -36,6 +37,7 @@ typedef struct {
 } transport_group_checkpoint_t;
 
 typedef struct {
+  bool active;
   uint64_t last_seen;
   bool seen_initialized;
   uint64_t pending_base;
@@ -61,30 +63,8 @@ typedef struct {
 } transport_group_gap_slot_t;
 
 typedef struct {
-  uint64_t last_seen;
-  bool seen_initialized;
-  uint64_t pending_base;
-  uint32_t pending_mask;
-  uint32_t pending_has_deadline_mask;
-  uint32_t pending_unlimited_mask;
-  uint64_t pending_expires_ns[32];
-  uint8_t pending_cursor;
-  bool pending_datagram_gap;
-  bool frontier_seen_initialized;
-  uint64_t max_frontier_object_id;
-  uint64_t frontier_scan_next;
-  int64_t frontier_unqueued_since_ms;
-  uint64_t group_id;
-  int64_t detected_at_ms;
-  int64_t first_missing_at_ms;
-  uint64_t largest_delivered;
-  uint64_t delivered_mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U];
-  bool delivered_initialized;
-  uint64_t largest_retired;
-  uint64_t retired_mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U];
-  bool retired_initialized;
-  bool prev_active;
-  transport_group_gap_slot_t prev;
+  transport_group_gap_slot_t groups[QLINQ_GAP_GROUP_SLOTS];
+  uint8_t active_slot;
   bool checkpoint_initialized;
   uint64_t checkpoint_group_id;
   uint64_t last_checkpoint_object_id;
@@ -103,6 +83,65 @@ typedef struct {
   uint64_t pending_ack_object_id;
   transport_recovery_window_t recovery_windows[QLINQ_RECOVERY_MAX_WINDOWS];
 } transport_object_gap_state_t;
+
+static inline bool
+transport_gap_slot_in_use(const transport_group_gap_slot_t *slot) {
+  return slot && (slot->active || slot->seen_initialized ||
+                  slot->delivered_initialized || slot->retired_initialized ||
+                  slot->frontier_seen_initialized || slot->pending_mask != 0);
+}
+
+static inline transport_group_gap_slot_t *
+transport_gap_active_slot(transport_object_gap_state_t *state) {
+  return state ? &state->groups[state->active_slot & 1U] : NULL;
+}
+
+static inline const transport_group_gap_slot_t *
+transport_gap_active_slot_const(const transport_object_gap_state_t *state) {
+  return state ? &state->groups[state->active_slot & 1U] : NULL;
+}
+
+static inline transport_group_gap_slot_t *
+transport_gap_find_slot(transport_object_gap_state_t *state,
+                        uint64_t group_id) {
+  if (!state)
+    return NULL;
+  for (uint8_t pass = 0; pass < QLINQ_GAP_GROUP_SLOTS; pass++) {
+    transport_group_gap_slot_t *s =
+        &state->groups[(state->active_slot + pass) & 1U];
+    if (transport_gap_slot_in_use(s) && s->group_id == group_id)
+      return s;
+  }
+  return NULL;
+}
+
+static inline const transport_group_gap_slot_t *
+transport_gap_find_slot_const(const transport_object_gap_state_t *state,
+                              uint64_t group_id) {
+  if (!state)
+    return NULL;
+  for (uint8_t pass = 0; pass < QLINQ_GAP_GROUP_SLOTS; pass++) {
+    const transport_group_gap_slot_t *s =
+        &state->groups[(state->active_slot + pass) & 1U];
+    if (transport_gap_slot_in_use(s) && s->group_id == group_id)
+      return s;
+  }
+  return NULL;
+}
+
+static inline bool
+transport_gap_has_pending(const transport_object_gap_state_t *state) {
+  return state && (state->groups[0].pending_mask != 0 ||
+                   state->groups[1].pending_mask != 0);
+}
+
+static inline bool
+transport_gap_group_has_pending(const transport_object_gap_state_t *state,
+                                uint64_t group_id) {
+  const transport_group_gap_slot_t *s =
+      transport_gap_find_slot_const(state, group_id);
+  return s && s->pending_mask != 0;
+}
 
 typedef struct {
   bool participating;

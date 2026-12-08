@@ -471,8 +471,9 @@ static void retired_gap_reobservation(bool receiver_disabled) {
       transport_subscriptions_find(&conn->receive_subscriptions, &f->track);
   assert(sub);
   transport_object_gap_state_t *gap = transport_object_gap(conn, sub->alias);
+  transport_group_gap_slot_t *gslot = transport_gap_active_slot(gap);
   assert(f->endpoint[1].received == 1 && f->endpoint[1].lost == 1);
-  assert(gap->last_seen == 0 && gap->pending_mask == 0);
+  assert(gslot->last_seen == 0 && gslot->pending_mask == 0);
   assert(transport_recovery_was_retired(gap, 1) &&
          !transport_recovery_was_delivered(gap, 1));
   uint64_t nacks = receiver->stats.ep.repair_requests_sent;
@@ -483,11 +484,11 @@ static void retired_gap_reobservation(bool receiver_disabled) {
   assert(send_record(f, 2, 512));
   advance(f, 1000);
   assert(f->endpoint[1].received == 2 && f->endpoint[1].lost == 1);
-  assert(gap->last_seen == 2 && gap->pending_mask == 0);
+  assert(gslot->last_seen == 2 && gslot->pending_mask == 0);
   assert(receiver->stats.ep.repair_requests_sent == nacks);
   assert(transport_recovery_deadline(conn) == INT64_MAX);
   advance(f, 2000);
-  assert(gap->pending_mask == 0 && f->endpoint[1].lost == 1);
+  assert(gslot->pending_mask == 0 && f->endpoint[1].lost == 1);
   assert(receiver->stats.ep.repair_requests_sent == nacks);
   assert(transport_recovery_deadline(conn) == INT64_MAX);
 
@@ -495,21 +496,22 @@ static void retired_gap_reobservation(bool receiver_disabled) {
    * object in each window to ensure terminal cleanup never ACKs across it. */
   transport_recovery_window_t *window = &gap->recovery_windows[0];
   assert(!window->active);
-  uint64_t pending_base = gap->pending_base;
+  uint64_t pending_base = gslot->pending_base;
   size_t frames = receiver->stats.ep.stream_egress_frames;
   uint64_t checkpoint_acks = receiver->stats.ep.recovery_checkpoint_acks_sent;
   for (uint64_t object_id = 1; object_id <= 2; object_id++) {
-    gap->pending_base = object_id;
-    gap->pending_mask = 1U | (1U << (3U - object_id));
-    *window = (transport_recovery_window_t){.active = true,
-                                            .group_id = gap->group_id,
-                                            .first_object_id = object_id,
-                                            .final_object_id = 3,
-                                            .missing_mask = gap->pending_mask};
-    assert(
-        transport_recovery_retire(conn, sub->alias, gap->group_id, object_id));
-    assert(gap->pending_mask == (1U << (3U - object_id)));
-    assert(window->active && window->missing_mask == gap->pending_mask);
+    gslot->pending_base = object_id;
+    gslot->pending_mask = 1U | (1U << (3U - object_id));
+    *window =
+        (transport_recovery_window_t){.active = true,
+                                      .group_id = gslot->group_id,
+                                      .first_object_id = object_id,
+                                      .final_object_id = 3,
+                                      .missing_mask = gslot->pending_mask};
+    assert(transport_recovery_retire(conn, sub->alias, gslot->group_id,
+                                     object_id));
+    assert(gslot->pending_mask == (1U << (3U - object_id)));
+    assert(window->active && window->missing_mask == gslot->pending_mask);
     assert(receiver->stats.ep.stream_egress_frames == frames);
     assert(receiver->stats.ep.recovery_checkpoint_acks_sent == checkpoint_acks);
     assert(f->endpoint[1].lost == 1);
@@ -519,8 +521,8 @@ static void retired_gap_reobservation(bool receiver_disabled) {
   assert(transport_recovery_was_delivered(gap, 2) &&
          !transport_recovery_was_retired(gap, 2));
   memset(window, 0, sizeof(*window));
-  gap->pending_base = pending_base;
-  gap->pending_mask = 0;
+  gslot->pending_base = pending_base;
+  gslot->pending_mask = 0;
   destroy(f);
 }
 
@@ -628,15 +630,17 @@ static void beyond_history_and_group_advance(void) {
       transport_subscriptions_find(&conn->receive_subscriptions, &f->track);
   assert(sub);
   transport_object_gap_state_t *gap = transport_object_gap(conn, sub->alias);
+  transport_group_gap_slot_t *gslot = transport_gap_active_slot(gap);
   /* model an unacknowledged recovery window whose missing object falls beyond
    * the 4096-object sliding bitmap while later objects advance
    * largest_delivered */
-  gap->group_id = 0;
-  gap->seen_initialized = true;
-  gap->last_seen = QLINQ_RECOVERY_HISTORY_OBJECTS + 10U;
-  gap->delivered_initialized = true;
-  gap->largest_delivered = QLINQ_RECOVERY_HISTORY_OBJECTS + 10U;
-  gap->delivered_mask[0] = 1U;
+  gslot->active = true;
+  gslot->group_id = 0;
+  gslot->seen_initialized = true;
+  gslot->last_seen = QLINQ_RECOVERY_HISTORY_OBJECTS + 10U;
+  gslot->delivered_initialized = true;
+  gslot->largest_delivered = QLINQ_RECOVERY_HISTORY_OBJECTS + 10U;
+  gslot->delivered_mask[0] = 1U;
   gap->checkpoint_initialized = true;
   gap->last_checkpoint_object_id = 31;
   gap->recovery_windows[0] = (transport_recovery_window_t){
@@ -683,7 +687,8 @@ static void beyond_history_and_group_advance(void) {
          QLINQ_WIRE_OK);
   receiver->receive_datagram.cb(&receiver->receive_datagram, conn->quic,
                                 ptls_iovec_init(datagram, sizeof(datagram)));
-  assert(f->seen[0] && gap->group_id == 1 && gap->largest_delivered == 0);
+  assert(f->seen[0] && transport_gap_active_slot(gap)->group_id == 1 &&
+         transport_gap_active_slot(gap)->largest_delivered == 0);
   destroy(f);
 }
 

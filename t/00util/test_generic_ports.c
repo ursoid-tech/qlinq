@@ -288,11 +288,13 @@ static void transport_regressions(void) {
   /* Only one fresh request can be admitted per refill; the second peer gets
    * the next turn even while the first peer still has missing objects. */
   for (size_t i = 0; i < 2; i++) {
-    transport_object_gap_state_t *gap = transport_object_gap(t->conns[i], 8);
-    assert(gap);
-    gap->pending_mask = 1;
-    gap->pending_base = 200;
-    gap->detected_at_ms = transport_get_time_ms() - 1000;
+    transport_group_gap_slot_t *gslot =
+        transport_gap_active_slot(transport_object_gap(t->conns[i], 8));
+    assert(gslot);
+    gslot->active = true;
+    gslot->pending_mask = 1;
+    gslot->pending_base = 200;
+    gslot->detected_at_ms = transport_get_time_ms() - 1000;
   }
   for (size_t turn = 0; turn < 2; turn++) {
     t->aggregate_nack_limiter.last_refill_ms = transport_get_time_ms() - 1000;
@@ -301,7 +303,8 @@ static void transport_regressions(void) {
     assert(t->recovery_conn_cursor == (turn + 1) % 2);
     assert(t->aggregate_nack_retry_at_ms > transport_get_time_ms());
     assert(transport_get_first_timeout(t) <= t->aggregate_nack_retry_at_ms);
-    transport_object_gap(a, 8)->detected_at_ms = transport_get_time_ms() - 1000;
+    transport_gap_active_slot(transport_object_gap(a, 8))->detected_at_ms =
+        transport_get_time_ms() - 1000;
   }
 
   /* Receive an incomplete object and expire it despite an empty NACK bucket. */

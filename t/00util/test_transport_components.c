@@ -423,16 +423,16 @@ static int test_subscription_state_lifetime(void) {
   CHECK(state != NULL, "active state exists");
   CHECK(transport_subscriptions_next_alias(&table, 8) == 9,
         "active alias is unavailable");
-  state->object_gap.pending_mask = 3;
+  transport_gap_active_slot(&state->object_gap)->pending_mask = 3;
   CHECK(!transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "other", 8) &&
             transport_subscriptions_get_state(&table, 8) == state &&
-            state->object_gap.pending_mask == 3,
+            transport_gap_active_slot(&state->object_gap)->pending_mask == 3,
         "alias collision preserves incumbent recovery state");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
                                     MOQ_TRACK_FLAG_FEC_RATELESS, "one", 9) &&
             !transport_subscriptions_get_state(&table, 8) &&
-            transport_subscriptions_get_state(&table, 9)
-                    ->object_gap.pending_mask == 0,
+            !transport_gap_has_pending(
+                &transport_subscriptions_get_state(&table, 9)->object_gap),
         "alias remap retires obsolete recovery state");
   CHECK(transport_subscriptions_next_alias(&table, 8) == 8 &&
             transport_subscriptions_next_alias(&table, 9) == 10,
@@ -450,8 +450,8 @@ static int test_subscription_state_lifetime(void) {
             transport_subscriptions_allocate_alias(&table, 8) == 10,
         "unsubscribe releases recovery state");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "two", 9) &&
-            transport_subscriptions_get_state(&table, 9)
-                    ->object_gap.pending_mask == 0,
+            !transport_gap_has_pending(
+                &transport_subscriptions_get_state(&table, 9)->object_gap),
         "reused alias starts without obsolete gaps");
   CHECK(transport_subscriptions_init(&table, 1) &&
             !transport_subscriptions_get_state(&table, 9),

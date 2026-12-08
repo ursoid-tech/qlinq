@@ -102,7 +102,7 @@ static int check_lazy_receive_state(void) {
   conn->negotiated_limits.max_fec_record_bytes = 1024;
 
   transport_object_gap_state_t *gap = transport_object_gap(conn, 8);
-  REQUIRE(gap && !gap->seen_initialized);
+  REQUIRE(gap && !transport_gap_active_slot(gap)->seen_initialized);
   uint64_t refusals_before = t->stats.ep.resource_limit_errors;
   size_t attempts_before = receive_allocation_attempts;
   fail_receive_allocation = true;
@@ -111,8 +111,8 @@ static int check_lazy_receive_state(void) {
   REQUIRE(!conn->receive &&
           receive_allocation_attempts == attempts_before + 1U &&
           t->stats.ep.resource_limit_errors == refusals_before + 1U &&
-          !gap->seen_initialized && !records && !t->assembler_memory_bytes &&
-          !t->assembler_pool_bytes);
+          !transport_gap_active_slot(gap)->seen_initialized && !records &&
+          !t->assembler_memory_bytes && !t->assembler_pool_bytes);
 
   receive_symbol(conn, 8, 0, 0, 2); /* retry the same valid symbol */
   transport_receive_state_t *receive = conn->receive;
