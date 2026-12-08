@@ -94,7 +94,6 @@ typedef struct {
   uint64_t last_closed_expires_ns;
   bool group_closed;
   bool subblocked_group;
-  uint64_t last_used_seq;
 } transport_track_group_slot_t;
 
 typedef struct {
@@ -103,7 +102,6 @@ typedef struct {
   bool finished;
   transport_track_group_slot_t groups[QLINQ_TRACK_GROUP_HISTORY];
   uint8_t active_group_slot;
-  uint64_t group_slot_seq;
   uint64_t max_seen_group_id;
   bool max_group_initialized;
   bool idle_frontier_pending;
@@ -146,11 +144,9 @@ transport_fec_track_find_group(transport_fec_track_state_t *ts,
                                uint64_t group_id) {
   if (!ts)
     return NULL;
-  for (size_t i = 0; i < QLINQ_TRACK_GROUP_HISTORY; i++) {
-    if (ts->groups[i].active && ts->groups[i].group_id == group_id)
-      return &ts->groups[i];
-  }
-  return NULL;
+  transport_track_group_slot_t *s =
+      &ts->groups[group_id % QLINQ_TRACK_GROUP_HISTORY];
+  return (s->active && s->group_id == group_id) ? s : NULL;
 }
 
 static inline const transport_track_group_slot_t *
@@ -158,11 +154,9 @@ transport_fec_track_find_group_const(const transport_fec_track_state_t *ts,
                                      uint64_t group_id) {
   if (!ts)
     return NULL;
-  for (size_t i = 0; i < QLINQ_TRACK_GROUP_HISTORY; i++) {
-    if (ts->groups[i].active && ts->groups[i].group_id == group_id)
-      return &ts->groups[i];
-  }
-  return NULL;
+  const transport_track_group_slot_t *s =
+      &ts->groups[group_id % QLINQ_TRACK_GROUP_HISTORY];
+  return (s->active && s->group_id == group_id) ? s : NULL;
 }
 
 typedef struct {

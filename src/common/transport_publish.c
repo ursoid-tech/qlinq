@@ -2745,18 +2745,6 @@ select_fec_track_group_slot(transport_fec_track_state_t *track,
   if (!cur->active || cur->group_id != group_id)
     track->idle_frontier_pending = false;
 
-  transport_track_group_slot_t *existing =
-      transport_fec_track_find_group(track, group_id);
-  if (existing) {
-    if (!track->max_group_initialized || group_id > track->max_seen_group_id) {
-      track->max_group_initialized = true;
-      track->max_seen_group_id = group_id;
-    }
-    existing->last_used_seq = ++track->group_slot_seq;
-    track->active_group_slot = (uint8_t)(existing - track->groups);
-    return existing;
-  }
-
   if (!track->max_group_initialized || group_id > track->max_seen_group_id) {
     track->max_group_initialized = true;
     track->max_seen_group_id = group_id;
@@ -2768,23 +2756,12 @@ select_fec_track_group_slot(transport_fec_track_state_t *track,
       memset(&track->groups[i], 0, sizeof(track->groups[i]));
   }
 
-  size_t slot = SIZE_MAX;
-  size_t lru = 0;
-  for (size_t i = 0; i < QLINQ_TRACK_GROUP_HISTORY; i++) {
-    if (!track->groups[i].active && slot == SIZE_MAX)
-      slot = i;
-    if (track->groups[i].active &&
-        (!track->groups[lru].active ||
-         track->groups[i].last_used_seq < track->groups[lru].last_used_seq))
-      lru = i;
+  uint8_t slot = (uint8_t)(group_id % QLINQ_TRACK_GROUP_HISTORY);
+  if (!track->groups[slot].active || track->groups[slot].group_id != group_id) {
+    track->groups[slot] =
+        (transport_track_group_slot_t){.active = true, .group_id = group_id};
   }
-  if (slot == SIZE_MAX)
-    slot = lru;
-  track->groups[slot] =
-      (transport_track_group_slot_t){.active = true,
-                                     .group_id = group_id,
-                                     .last_used_seq = ++track->group_slot_seq};
-  track->active_group_slot = (uint8_t)slot;
+  track->active_group_slot = slot;
   return &track->groups[slot];
 }
 
@@ -4768,7 +4745,6 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
   transport_track_group_slot_t saved_groups[QLINQ_TRACK_GROUP_HISTORY];
   memcpy(saved_groups, track_state->groups, sizeof(saved_groups));
   uint8_t saved_active_slot = track_state->active_group_slot;
-  uint64_t saved_slot_seq = track_state->group_slot_seq;
   bool saved_max_init = track_state->max_group_initialized;
   uint64_t saved_max_gid = track_state->max_seen_group_id;
   bool saved_idle_pending = track_state->idle_frontier_pending;
@@ -4982,7 +4958,6 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
       if (b == 0 && !resuming) {
         memcpy(track_state->groups, saved_groups, sizeof(saved_groups));
         track_state->active_group_slot = saved_active_slot;
-        track_state->group_slot_seq = saved_slot_seq;
         track_state->max_group_initialized = saved_max_init;
         track_state->max_seen_group_id = saved_max_gid;
         track_state->idle_frontier_pending = saved_idle_pending;
@@ -5013,7 +4988,6 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
     if (b == 0 && !resuming) {
       memcpy(track_state->groups, saved_groups, sizeof(saved_groups));
       track_state->active_group_slot = saved_active_slot;
-      track_state->group_slot_seq = saved_slot_seq;
       track_state->max_group_initialized = saved_max_init;
       track_state->max_seen_group_id = saved_max_gid;
       track_state->idle_frontier_pending = saved_idle_pending;
