@@ -45,7 +45,9 @@ typedef enum {
   QLINQ_REORDER_NO_MEMORY,
 } qlinq_reorder_result_t;
 
-typedef struct qlinq_reorder_staged {
+#define QLINQ_REORDER_GROUP_SLOTS 2U
+
+typedef struct qlinq_reorder_group {
   qlinq_reorder_slot_t *slots;
   size_t active_count;
   uint64_t group_id;
@@ -54,32 +56,44 @@ typedef struct qlinq_reorder_staged {
   int64_t staged_at_ms;
   bool initialized;
   bool startup;
-} qlinq_reorder_staged_t;
+} qlinq_reorder_group_t;
 
 typedef struct qlinq_reorder {
-  qlinq_reorder_slot_t *slots;
+  qlinq_reorder_group_t groups[QLINQ_REORDER_GROUP_SLOTS];
+  uint8_t head_slot;
   size_t capacity;
   size_t max_bytes;
   size_t bytes;
-  size_t active_count;
-  uint64_t group_id;
-  uint64_t next_object_id;
-  int64_t startup_at_ms;
-  bool initialized;
   bool awaiting_baseline;
-  bool startup;
   bool speculative_head;
   bool head_emitted;
   bool past_first_group;
   bool checkpoint_recovery;
   bool allow_fixedrate_heuristics;
   bool flush_on_group_change;
-  qlinq_reorder_staged_t staged;
   qlinq_reorder_emit_fn emit;
   void *emit_ctx;
   uint64_t *objects_lost;
   const transport_t *last_transport;
 } qlinq_reorder_t;
+
+static inline qlinq_reorder_group_t *qlinq_reorder_head(qlinq_reorder_t *r) {
+  return r ? &r->groups[r->head_slot & 1U] : NULL;
+}
+
+static inline const qlinq_reorder_group_t *
+qlinq_reorder_head_const(const qlinq_reorder_t *r) {
+  return r ? &r->groups[r->head_slot & 1U] : NULL;
+}
+
+static inline qlinq_reorder_group_t *qlinq_reorder_staged(qlinq_reorder_t *r) {
+  return r ? &r->groups[(r->head_slot ^ 1U) & 1U] : NULL;
+}
+
+static inline const qlinq_reorder_group_t *
+qlinq_reorder_staged_const(const qlinq_reorder_t *r) {
+  return r ? &r->groups[(r->head_slot ^ 1U) & 1U] : NULL;
+}
 
 bool qlinq_reorder_init(qlinq_reorder_t *r, size_t capacity, size_t max_bytes,
                         bool checkpoint_recovery,
