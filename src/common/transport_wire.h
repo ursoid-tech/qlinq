@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define QLINQ_WIRE_VERSION 2U
+#define QLINQ_WIRE_VERSION 3U
 #define QLINQ_WIRE_FRAME_HEADER_SIZE 8U
 #define QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE 20U
 #define QLINQ_WIRE_FEC_HEADER_SIZE 58U

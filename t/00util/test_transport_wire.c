@@ -118,11 +118,16 @@ int main(void) {
         "zero Flexicast key epoch");
 
   uint8_t corrupted[8192];
+  CHECK(QLINQ_WIRE_VERSION == 3U, "phase 3 incompatible wire layout versioned");
   memcpy(corrupted, frame_buf, frame_len);
   corrupted[2] = QLINQ_WIRE_VERSION + 1;
   CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
                                 &frame) == QLINQ_WIRE_UNSUPPORTED_VERSION,
         "version rejection");
+  corrupted[2] = 2U;
+  CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
+                                &frame) == QLINQ_WIRE_UNSUPPORTED_VERSION,
+        "legacy v2 stream frame rejection");
   memcpy(corrupted, frame_buf, frame_len);
   corrupted[0] ^= 0xff;
   CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
@@ -289,6 +294,12 @@ int main(void) {
             decoded_fec.original_size == fec.original_size &&
             decoded_fec.send_time_ns == fec.send_time_ns,
         "FEC roundtrip");
+  payload[2] = 2U;
+  CHECK(qlinq_wire_decode_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
+                                     &decoded_fec) ==
+            QLINQ_WIRE_UNSUPPORTED_VERSION,
+        "legacy v2 FEC datagram rejection");
+  payload[2] = QLINQ_WIRE_VERSION;
   payload[5] = 0x80;
   CHECK(qlinq_wire_decode_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
                                      &decoded_fec) == QLINQ_WIRE_INVALID,

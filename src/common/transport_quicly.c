@@ -2377,19 +2377,6 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
                               uint32_t ifindex, uint8_t ecn) {
   t->sockets[fd_idx].bytes_received += len;
 
-  transport_conn_t *flexicast_source = NULL;
-  ptls_iovec_t flexicast_payload = ptls_iovec_init(NULL, 0);
-  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
-  if (fc &&
-      fc->receive_unicast_ecn(t, buf, len, (struct sockaddr *)source,
-                              &flexicast_source, &flexicast_payload, ecn)) {
-    if (flexicast_source && flexicast_payload.base &&
-        !(flexicast_source->authenticated &&
-          transport_simulated_loss(t, t->simulated_loss_rate)))
-      transport_protocol_receive_datagram(flexicast_source, flexicast_payload,
-                                          false);
-    return;
-  }
   struct sockaddr *psa = (struct sockaddr *)source;
 
   struct sockaddr_storage effective_dest = t->sockets[fd_idx].local_addr;
@@ -2407,6 +2394,38 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
       ((struct sockaddr_in *)&effective_dest)->sin_port = port;
     else if (effective_dest.ss_family == AF_INET6)
       ((struct sockaddr_in6 *)&effective_dest)->sin6_port = port;
+  }
+
+  transport_conn_t *flexicast_source = NULL;
+  ptls_iovec_t flexicast_payload = ptls_iovec_init(NULL, 0);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc && fc->receive_unicast_ecn(t, buf, len, psa, &flexicast_source,
+                                    &flexicast_payload, ecn)) {
+    if (flexicast_source && flexicast_payload.base &&
+        !(flexicast_source->authenticated &&
+          transport_simulated_loss(t, t->simulated_loss_rate))) {
+      struct sockaddr *fc_dest = (struct sockaddr *)&effective_dest;
+      if (!t->is_server &&
+          transport_address_is_wildcard(
+              (const struct sockaddr *)&t->sockets[fd_idx].local_addr) &&
+          transport_path_find_by_addresses(
+              flexicast_source->quic,
+              (const struct sockaddr *)&t->sockets[fd_idx].local_addr,
+              psa) != SIZE_MAX)
+        fc_dest = (struct sockaddr *)&t->sockets[fd_idx].local_addr;
+      flexicast_source->active_rx_valid = true;
+      flexicast_source->active_rx_quic_path = transport_path_find_by_addresses(
+          flexicast_source->quic, fc_dest, psa);
+      flexicast_source->active_rx_local = fc_dest;
+      flexicast_source->active_rx_remote = psa;
+      transport_protocol_receive_datagram(flexicast_source, flexicast_payload,
+                                          false);
+      flexicast_source->active_rx_valid = false;
+      flexicast_source->active_rx_quic_path = SIZE_MAX;
+      flexicast_source->active_rx_local = NULL;
+      flexicast_source->active_rx_remote = NULL;
+    }
+    return;
   }
 
   quicly_decoded_packet_t decoded;
@@ -2507,8 +2526,17 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
               (const struct sockaddr *)&t->sockets[fd_idx].local_addr,
               psa) != SIZE_MAX)
         receive_dest = (struct sockaddr *)&t->sockets[fd_idx].local_addr;
+      target->active_rx_valid = true;
+      target->active_rx_quic_path =
+          transport_path_find_by_addresses(target->quic, receive_dest, psa);
+      target->active_rx_local = receive_dest;
+      target->active_rx_remote = psa;
       quicly_error_t ret =
           quicly_receive(target->quic, receive_dest, psa, &decoded);
+      target->active_rx_valid = false;
+      target->active_rx_quic_path = SIZE_MAX;
+      target->active_rx_local = NULL;
+      target->active_rx_remote = NULL;
       transport_tls_observe(target);
       if (ret != 0 && ret != QUICLY_ERROR_PACKET_IGNORED &&
           (ret != QUICLY_ERROR_STATE_EXHAUSTION ||

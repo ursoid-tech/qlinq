@@ -19,16 +19,27 @@
 #include <stdlib.h>
 #include <string.h>
 
+static size_t conn_rx_ingress_quic_path(const transport_conn_t *tconn) {
+  if (!tconn || !tconn->quic || !tconn->active_rx_valid)
+    return SIZE_MAX;
+  if (tconn->active_rx_quic_path < TRANSPORT_MAX_QUIC_PATHS)
+    return tconn->active_rx_quic_path;
+  if (tconn->active_rx_local && tconn->active_rx_remote)
+    return transport_path_find_by_addresses(tconn->quic, tconn->active_rx_local,
+                                            tconn->active_rx_remote);
+  return SIZE_MAX;
+}
+
 static void conn_rx_rtt_metrics_us(const transport_conn_t *tconn,
-                                   size_t wire_path, uint64_t *out_min_us,
+                                   size_t rx_quic_path, uint64_t *out_min_us,
                                    uint64_t *out_smooth_us) {
   uint64_t best_min = UINT64_MAX;
   uint64_t best_smooth = UINT64_MAX;
   if (tconn && tconn->quic) {
-    if (wire_path < TRANSPORT_MAX_SEND_PATHS &&
-        quicly_is_path_available(tconn->quic, wire_path)) {
+    if (rx_quic_path < TRANSPORT_MAX_QUIC_PATHS) {
       quicly_path_stats_t ws;
-      if (quicly_get_path_stats(tconn->quic, wire_path, &ws) == 0) {
+      if (quicly_get_path_stats(tconn->quic, rx_quic_path, &ws) == 0 &&
+          !ws.abandoned) {
         uint64_t m = transport_path_min_rtt_us(&ws);
         uint64_t s = transport_path_smoothed_rtt_us(&ws);
         if (m > 0)
@@ -2067,25 +2078,33 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
   bool rateless_data = profile.checkpoint_recovery;
 
   uint64_t f_now_ns = transport_now_ns(t);
+  size_t f_rx_path = conn_rx_ingress_quic_path(conn);
   uint64_t f_rtt_min_us = 0, f_srtt_us = 0;
-  conn_rx_rtt_metrics_us(conn, SIZE_MAX, &f_rtt_min_us, &f_srtt_us);
+  conn_rx_rtt_metrics_us(conn, f_rx_path, &f_rtt_min_us, &f_srtt_us);
   uint8_t f_owd_mode =
       profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
-  int64_t f_min_delta = 0;
-  bool f_delta_init = false;
-  for (size_t p = 0; p < TRANSPORT_MAX_QUIC_PATHS; p++) {
-    if (conn->rx_owd_delta_initialized[p] &&
-        (!f_delta_init || conn->rx_min_owd_delta_ns[p] < f_min_delta)) {
-      f_min_delta = conn->rx_min_owd_delta_ns[p];
-      f_delta_init = true;
+  uint64_t f_owd_us = 0;
+  if (frontier.send_time_ns != 0 && f_rx_path < TRANSPORT_MAX_QUIC_PATHS) {
+    f_owd_us = transport_rx_owd_deduct_us(
+        &conn->rx_min_owd_delta_ns[f_rx_path],
+        &conn->rx_owd_delta_initialized[f_rx_path], frontier.send_time_ns,
+        f_now_ns, f_rtt_min_us, f_owd_mode, NULL);
+  } else {
+    int64_t f_min_delta = 0;
+    bool f_delta_init = false;
+    for (size_t p = 0; p < TRANSPORT_MAX_QUIC_PATHS; p++) {
+      if (conn->rx_owd_delta_initialized[p] &&
+          (!f_delta_init || conn->rx_min_owd_delta_ns[p] < f_min_delta)) {
+        f_min_delta = conn->rx_min_owd_delta_ns[p];
+        f_delta_init = true;
+      }
     }
+    f_owd_us = frontier.send_time_ns != 0
+                   ? transport_rx_owd_deduct_us(&f_min_delta, &f_delta_init,
+                                                frontier.send_time_ns, f_now_ns,
+                                                f_rtt_min_us, f_owd_mode, NULL)
+                   : (f_owd_mode != 0 ? f_rtt_min_us : (f_rtt_min_us / 2U));
   }
-  uint64_t f_owd_us =
-      frontier.send_time_ns != 0
-          ? transport_rx_owd_deduct_us(&f_min_delta, &f_delta_init,
-                                       frontier.send_time_ns, f_now_ns,
-                                       f_rtt_min_us, f_owd_mode, NULL)
-          : (f_owd_mode != 0 ? f_rtt_min_us : (f_rtt_min_us / 2U));
   bool f_has_dl_info = false;
   bool f_unlimited = false;
   uint64_t f_expires_ns = 0;
@@ -2383,19 +2402,22 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   bool rateless = profile.fec_rateless;
   bool rateless_data = profile.checkpoint_recovery;
   uint64_t rx_rtt_min_us = 0;
-  conn_rx_rtt_metrics_us(tconn, wire_path, &rx_rtt_min_us, NULL);
+  size_t rx_path = conn_rx_ingress_quic_path(tconn);
+  conn_rx_rtt_metrics_us(tconn, rx_path, &rx_rtt_min_us, NULL);
   uint8_t owd_mode =
       profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
   uint64_t rx_rel_owd_us = 0;
-  uint64_t rx_owd_deduct_us =
-      wire_path < TRANSPORT_MAX_QUIC_PATHS
-          ? transport_rx_owd_deduct_us(
-                &tconn->rx_min_owd_delta_ns[wire_path],
-                &tconn->rx_owd_delta_initialized[wire_path], hdr.send_time_ns,
-                now_ns, rx_rtt_min_us, owd_mode, &rx_rel_owd_us)
-          : (owd_mode != 0 ? rx_rtt_min_us : (rx_rtt_min_us / 2U));
-  if (wire_path < TRANSPORT_MAX_QUIC_PATHS)
-    tconn->rx_latest_rel_owd_us[wire_path] = rx_rel_owd_us;
+  int64_t *owd_min_delta_ptr = rx_path < TRANSPORT_MAX_QUIC_PATHS
+                                   ? &tconn->rx_min_owd_delta_ns[rx_path]
+                                   : &tconn->rx_flexicast_min_owd_delta_ns;
+  bool *owd_init_ptr = rx_path < TRANSPORT_MAX_QUIC_PATHS
+                           ? &tconn->rx_owd_delta_initialized[rx_path]
+                           : &tconn->rx_flexicast_owd_delta_initialized;
+  uint64_t rx_owd_deduct_us = transport_rx_owd_deduct_us(
+      owd_min_delta_ptr, owd_init_ptr, hdr.send_time_ns, now_ns, rx_rtt_min_us,
+      owd_mode, &rx_rel_owd_us);
+  if (rx_path < TRANSPORT_MAX_QUIC_PATHS)
+    tconn->rx_latest_rel_owd_us[rx_path] = rx_rel_owd_us;
   transport_subscription_state_t *subscription_state =
       transport_subscriptions_get_state(&tconn->receive_subscriptions,
                                         track_id);

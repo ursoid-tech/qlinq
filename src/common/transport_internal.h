@@ -76,6 +76,9 @@ typedef struct {
   uint64_t next_object_id;
   bool checkpoint_initialized;
   uint64_t last_checkpoint_object_id;
+  bool window_deadline_tracked;
+  bool window_has_unlimited;
+  uint64_t window_max_expires_ns;
   bool has_closed_block;
   uint64_t last_closed_object_id;
   uint16_t last_closed_k;
@@ -96,6 +99,9 @@ typedef struct {
   bool current_group_closed;
   bool checkpoint_initialized;
   uint64_t last_checkpoint_object_id;
+  bool window_deadline_tracked;
+  bool window_has_unlimited;
+  uint64_t window_max_expires_ns;
   bool has_closed_block;
   uint64_t last_closed_group_id;
   uint64_t last_closed_object_id;
@@ -451,6 +457,12 @@ struct transport_conn_t {
   int64_t rx_min_owd_delta_ns[TRANSPORT_MAX_QUIC_PATHS];
   bool rx_owd_delta_initialized[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t rx_latest_rel_owd_us[TRANSPORT_MAX_QUIC_PATHS];
+  int64_t rx_flexicast_min_owd_delta_ns;
+  bool rx_flexicast_owd_delta_initialized;
+  bool active_rx_valid;
+  size_t active_rx_quic_path;
+  const struct sockaddr *active_rx_local;
+  const struct sockaddr *active_rx_remote;
 
   quicly_stream_t *stream;
   transport_receive_state_t *receive;

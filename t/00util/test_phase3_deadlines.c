@@ -1597,6 +1597,527 @@ static void test_repro6_long_and_short_finite_budgets(void) {
   rig_destroy(rig);
 }
 
+typedef struct {
+  sim_network_t net;
+  sim_node_t nodes[2];
+  fixture_endpoint_t ep[2];
+  quicly_receive_datagram_frame_t rx_hook;
+  quicly_receive_datagram_frame_t *orig_rx_cb;
+  bool rewrite_next;
+  size_t deliveries;
+} p3_mp_rig_t;
+
+static ssize_t p3_mp_sim_send(void *context, const transport_drive_path_t *path,
+                              const struct sockaddr *source,
+                              const struct sockaddr *destination, socklen_t len,
+                              uint32_t ifindex, uint8_t ecn, size_t gso,
+                              const struct iovec *datagrams, size_t count) {
+  sim_node_t *node = context;
+  p3_mp_rig_t *rig =
+      (p3_mp_rig_t *)((uint8_t *)node->network - offsetof(p3_mp_rig_t, net));
+  bool slow_link = false;
+  if (source->sa_family == AF_INET &&
+      ntohl(((const struct sockaddr_in *)source)->sin_addr.s_addr) ==
+          0x7f000003U)
+    slow_link = true;
+  if (destination->sa_family == AF_INET &&
+      ntohl(((const struct sockaddr_in *)destination)->sin_addr.s_addr) ==
+          0x7f000003U)
+    slow_link = true;
+  rig->net.delay_ns = slow_link ? (40ULL * P3_MS) : (5ULL * P3_MS);
+  return sim_send(context, path, source, destination, len, ifindex, ecn, gso,
+                  datagrams, count);
+}
+
+static void p3_mp_step_ms(p3_mp_rig_t *rig, unsigned ms) {
+  sim_network_t *net = &rig->net;
+  for (unsigned step = 0; step < ms; step++) {
+    net->now_ns += P3_MS;
+    for (size_t n = 0; n < net->nodes_count; n++)
+      assert(transport_drive_time(net->nodes[n]->transport, net->now_ns));
+    for (size_t serviced = 0; serviced < SIM_PACKETS; serviced++) {
+      size_t slot = SIM_PACKETS;
+      uint64_t order = UINT64_MAX;
+      for (size_t i = 0; i < SIM_PACKETS; i++) {
+        if (net->packets[i].active && net->packets[i].due_ns <= net->now_ns &&
+            net->packets[i].sequence < order) {
+          slot = i;
+          order = net->packets[i].sequence;
+        }
+      }
+      if (slot == SIM_PACKETS)
+        break;
+      sim_packet_t *p = &net->packets[slot];
+      (void)transport_drive_receive(p->target->transport, p->path_id, p->data,
+                                    p->size, &p->source, &p->destination,
+                                    p->interface_index, p->ecn);
+      net->count--;
+      net->bytes -= p->size;
+      memset(p, 0, sizeof(*p));
+    }
+    for (size_t n = 0; n < net->nodes_count; n++)
+      assert(transport_drive_tick(net->nodes[n]->transport, net->now_ns));
+  }
+}
+
+static void on_mp_event(void *user_data, const transport_event_t *event) {
+  fixture_endpoint_t *ep = user_data;
+  fixture_event(user_data, event);
+  if (!ep->server && event->type == TRANSPORT_EVENT_OBJECT) {
+    p3_mp_rig_t *rig =
+        (p3_mp_rig_t *)((uint8_t *)ep - offsetof(p3_mp_rig_t, ep[1]));
+    rig->deliveries++;
+  }
+}
+
+static void on_mp_rx_dgram(quicly_receive_datagram_frame_t *self,
+                           quicly_conn_t *quic, ptls_iovec_t payload) {
+  p3_mp_rig_t *rig =
+      (p3_mp_rig_t *)((uint8_t *)self - offsetof(p3_mp_rig_t, rx_hook));
+  transport_conn_t *tconn = *quicly_get_data(quic);
+  size_t ingress_path =
+      (tconn && tconn->active_rx_valid && tconn->active_rx_local &&
+       tconn->active_rx_remote)
+          ? transport_path_find_by_addresses(quic, tconn->active_rx_local,
+                                             tconn->active_rx_remote)
+          : SIZE_MAX;
+  qlinq_wire_fec_header_t hdr;
+  if (rig->rewrite_next && ingress_path == 1U &&
+      payload.len >= QLINQ_WIRE_FEC_HEADER_SIZE &&
+      qlinq_wire_decode_fec_header(payload.base, payload.len, &hdr) ==
+          QLINQ_WIRE_OK) {
+    /* force sender wire_path=0 (which maps to receiver's 10 ms RTT path 0)
+     * while the packet actually arrived on receiver's 80 ms RTT path 1 */
+    uint8_t copy[P3_MAX_PKT];
+    assert(payload.len <= sizeof(copy));
+    memcpy(copy, payload.base, payload.len);
+    hdr.path_id = 0U;
+    hdr.remaining_budget_us = 25000U;
+    assert(qlinq_wire_encode_fec_header(copy, payload.len, &hdr) ==
+           QLINQ_WIRE_OK);
+    rig->rewrite_next = false;
+    rig->orig_rx_cb->cb(rig->orig_rx_cb, quic,
+                        ptls_iovec_init(copy, payload.len));
+    return;
+  }
+  rig->orig_rx_cb->cb(rig->orig_rx_cb, quic, payload);
+}
+
+/* review 2: receiver must sample RTT from the actual ingress QUIC path rather
+ * than indexing its local path table with the sender's echoed wire path_id */
+static void test_review2_ingress_path_rtt_mismatch(void) {
+  p3_mp_rig_t *rig = calloc(1, sizeof(*rig));
+  assert(rig != NULL);
+  rig->net.now_ns = 1000ULL * P3_MS;
+  rig->ep[0].server = true;
+
+  transport_drive_host_t hosts[2] = {sim_host(&rig->nodes[0], &rig->net),
+                                     sim_host(&rig->nodes[1], &rig->net)};
+  hosts[0].send = p3_mp_sim_send;
+  hosts[1].send = p3_mp_sim_send;
+
+  transport_config_t srv_cfg = transport_test_multipath_config(
+      true, 19731, "127.0.0.1", NULL, NULL, NULL, on_mp_event, &rig->ep[0]);
+  srv_cfg.drive_host = &hosts[0];
+  rig->nodes[0].transport = rig->ep[0].transport =
+      transport_drive_create(&srv_cfg);
+  assert(rig->ep[0].transport != NULL);
+
+  transport_config_t cli_cfg = transport_test_multipath_config(
+      false, 19731, "127.0.0.2", "127.0.0.3", "127.0.0.1", NULL, on_mp_event,
+      &rig->ep[1]);
+  cli_cfg.drive_host = &hosts[1];
+  rig->nodes[1].transport = rig->ep[1].transport =
+      transport_drive_create(&cli_cfg);
+  assert(rig->ep[1].transport != NULL);
+
+  rig->rx_hook.cb = on_mp_rx_dgram;
+  rig->orig_rx_cb = rig->ep[1].transport->quic_ctx.receive_datagram_frame;
+  rig->ep[1].transport->quic_ctx.receive_datagram_frame = &rig->rx_hook;
+
+  for (unsigned i = 0; i < 3000 && !rig->ep[1].authenticated; i++)
+    p3_mp_step_ms(rig, 1);
+  assert(rig->ep[0].authenticated && rig->ep[1].authenticated);
+  p3_mp_step_ms(rig, 400);
+
+  transport_conn_t *rx_conn = rig->ep[1].transport->client_conn;
+  assert(rx_conn != NULL && rx_conn->quic != NULL);
+  quicly_path_stats_t ps0, ps1;
+  assert(quicly_get_path_stats(rx_conn->quic, 0, &ps0) == 0);
+  assert(quicly_get_path_stats(rx_conn->quic, 1, &ps1) == 0);
+  assert(transport_path_min_rtt_us(&ps0) < 25000U);
+  assert(transport_path_min_rtt_us(&ps1) >= 70000U);
+
+  moq_track_id_t track = {.type = MOQ_TRACK_AUDIO, .name = "p3-rev2-mp"};
+  assert(transport_subscribe(rig->ep[1].transport, track));
+  for (unsigned i = 0; i < 1000 && rig->ep[0].subscriptions == 0; i++)
+    p3_mp_step_ms(rig, 1);
+  assert(rig->ep[0].subscriptions == 1U);
+
+  p3_mp_step_ms(rig, 80);
+
+  /* override native sender path states so server transmits on slow 127.0.0.3
+   * path (path 1) while rx_hook rewrites wire hdr.path_id=0 and budget=25 ms */
+  transport_conn_t *tx_conn = rig->ep[0].transport->conns[0];
+  assert(tx_conn != NULL);
+  transport_publication_path_t pub_paths[TRANSPORT_POLICY_PATHS];
+  for (unsigned i = 0; i < 1000; i++) {
+    if (transport_publish_collect_paths(rig->ep[0].transport, tx_conn, 1200, 0,
+                                        rig->net.now_ns, pub_paths) == 2U)
+      break;
+    p3_mp_step_ms(rig, 2);
+  }
+  assert(transport_publish_collect_paths(rig->ep[0].transport, tx_conn, 1200, 0,
+                                         rig->net.now_ns, pub_paths) == 2U);
+  assert(transport_mock_native_path_state(rig->ep[0].transport, tx_conn, 0, 10,
+                                          500.0, 0.0));
+  assert(transport_mock_native_path_state(rig->ep[0].transport, tx_conn, 1,
+                                          2000, 10.0, 0.0));
+
+  rig->rewrite_next = true;
+  uint8_t rec[160];
+  fill_pattern(rec, sizeof(rec), 0x2201U);
+  moq_object_t obj = {.track_id = track,
+                      .group_id = 0,
+                      .object_id = 0,
+                      .data = rec,
+                      .size = sizeof(rec),
+                      .deadline_mode = QLINQ_DEADLINE_FINITE,
+                      .deadline_budget_us = 60000U};
+  assert(transport_publish(rig->ep[0].transport, &obj));
+  p3_mp_step_ms(rig, 120);
+
+  transport_stats_t rx_st;
+  assert(transport_get_stats(rig->ep[1].transport, &rx_st));
+  assert(!rig->rewrite_next);
+  assert(rig->deliveries == 0U);
+  assert(rx_st.ep.records_expired_at_playout == 1U);
+
+  transport_destroy(rig->ep[1].transport);
+  transport_destroy(rig->ep[0].transport);
+  free(rig);
+}
+
+typedef struct {
+  bool drop_oid0;
+} p3_rev3_ctx_t;
+
+static bool filter_rev3_drop_oid0(p3_rig_t *rig,
+                                  const qlinq_wire_fec_header_t *hdr,
+                                  ptls_iovec_t payload) {
+  (void)payload;
+  p3_rev3_ctx_t *ctx = rig->filter_ctx;
+  if (ctx->drop_oid0 && hdr->object_id == 0U)
+    return false;
+  return true;
+}
+
+/* review 3: explicit QLINQ_DEADLINE_NONE records on a finite-default
+ * checkpoint_recovery track must stay recovery_protected against cache eviction
+ * and rolling-checkpoint window expiry until acknowledged */
+static void test_review3_preserve_unacked_unlimited_records(void) {
+  p3_rig_t *rig = rig_create(19732, 4ULL * P3_MS, 4ULL * P3_MS, 0);
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "p3-rev3-unlim"};
+  qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MAX_AGE,
+                               .max_object_age_ms = 12};
+  assert(transport_set_repair_policy(rig->ep[0].transport, &pol));
+  assert(transport_set_repair_policy(rig->ep[1].transport, &pol));
+  rig_subscribe(rig, track);
+
+  /* tighten recovery cache byte budget so 48 subsequent finite objects force
+   * cache eviction scans while object 0 remains unacknowledged */
+  transport_t *tx = rig->ep[0].transport;
+  tx->sent_cache.max_payload_bytes = 8192U;
+
+  p3_rev3_ctx_t fctx = {.drop_oid0 = true};
+  rig->filter_ctx = &fctx;
+  rig->filter = filter_rev3_drop_oid0;
+
+  uint8_t unlim_rec[500];
+  fill_pattern(unlim_rec, sizeof(unlim_rec), 0x3300U);
+  moq_object_t o0 = {.track_id = track,
+                     .group_id = 0,
+                     .data = unlim_rec,
+                     .size = sizeof(unlim_rec),
+                     .deadline_mode = QLINQ_DEADLINE_NONE};
+  assert(transport_publish_ex(tx, &o0) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_flush_grouped(tx));
+
+  sent_object_cache_t *e0 =
+      transport_sent_cache_find(&tx->sent_cache, &track, 0, 0);
+  assert(e0 != NULL && e0->recovery_protected);
+
+  /* publish 40 finite-default objects (exceeding 8192 B cache budget and
+   * crossing the 32-object rolling checkpoint boundary), wait 40 ms (> 12 ms
+   * finite default), and cross a second 32-object checkpoint boundary */
+  uint8_t fin_rec[400];
+  for (unsigned i = 1; i <= 40; i++) {
+    fill_pattern(fin_rec, sizeof(fin_rec), 0x3300U + i);
+    moq_object_t oi = {.track_id = track,
+                       .group_id = 0,
+                       .data = fin_rec,
+                       .size = sizeof(fin_rec)};
+    assert(transport_publish_ex(tx, &oi) == QLINQ_SEND_BUFFERED);
+    assert(transport_publish_flush_grouped(tx));
+    rig_step_ms(rig, 1);
+  }
+  rig_step_ms(rig, 40);
+
+  for (unsigned i = 41; i <= 72; i++) {
+    fill_pattern(fin_rec, sizeof(fin_rec), 0x3300U + i);
+    moq_object_t oi = {.track_id = track,
+                       .group_id = 0,
+                       .data = fin_rec,
+                       .size = sizeof(fin_rec)};
+    assert(transport_publish_ex(tx, &oi) == QLINQ_SEND_BUFFERED);
+    assert(transport_publish_flush_grouped(tx));
+    rig_step_ms(rig, 1);
+  }
+  assert(transport_publish_flush(tx));
+
+  /* object 0 is still unacknowledged and MUST remain protected in sent_cache */
+  e0 = transport_sent_cache_find(&tx->sent_cache, &track, 0, 0);
+  assert(e0 != NULL && e0->recovery_protected);
+
+  /* allow repairs for object 0 to arrive and verify recovery completes */
+  fctx.drop_oid0 = false;
+  rig_step_ms(rig, 60);
+
+  bool found_unlim = false;
+  for (size_t i = 0; i < rig->delivered_count; i++) {
+    if (rig->delivered_sizes[i] == sizeof(unlim_rec) &&
+        memcmp(rig->delivered_copy[i], unlim_rec, sizeof(unlim_rec)) == 0) {
+      found_unlim = true;
+      break;
+    }
+  }
+  assert(found_unlim);
+
+  rig_destroy(rig);
+}
+
+static bool filter_rev4_drop_g1_initial(p3_rig_t *rig,
+                                        const qlinq_wire_fec_header_t *hdr,
+                                        ptls_iovec_t payload) {
+  (void)payload;
+  bool *seen = rig->filter_ctx;
+  if (hdr->group_id == 1U && hdr->object_id < 2U && !seen[hdr->object_id]) {
+    seen[hdr->object_id] = true;
+    return false;
+  }
+  return true;
+}
+
+/* review 4: do not freeze/seal pending_group rows when OPEN_BLOCK emission is
+ * blocked, and close an emitted default-NONE OPEN_BLOCK before admitting an
+ * explicit QLINQ_DEADLINE_NONE record */
+static void
+test_review4_defer_row_freeze_and_explicit_unlimited_open_block(void) {
+  p3_rig_t *rig = rig_create(19733, 10ULL * P3_MS, 10ULL * P3_MS, 0);
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "p3-rev4-open"};
+  rig_subscribe(rig, track);
+
+  transport_t *tx = rig->ep[0].transport;
+  transport_conn_t *tx_conn = tx->conns[0];
+  assert(tx_conn != NULL && tx_conn->stream != NULL);
+
+  /* 4a. queue a control frame so transport_stream_control_pending is true;
+   * service_open_blocks must neither stamp nor seal the buffered tail row */
+  uint8_t r0[24], r1[24];
+  fill_pattern(r0, sizeof(r0), 0x4401U);
+  fill_pattern(r1, sizeof(r1), 0x4402U);
+  moq_object_t o0 = {.track_id = track,
+                     .group_id = 0,
+                     .data = r0,
+                     .size = sizeof(r0),
+                     .deadline_mode = QLINQ_DEADLINE_FINITE,
+                     .deadline_budget_us = 60000U};
+  assert(transport_publish_ex(tx, &o0) == QLINQ_SEND_BUFFERED);
+  assert(tx->pending_group.symbol_count == 1U &&
+         tx->pending_group.sealed_symbols == 0U &&
+         !tx->pending_group.row_stamped[0]);
+
+  moq_track_id_t ctrl_probe = {.type = MOQ_TRACK_AUDIO, .name = "p3-rev4-ctrl"};
+  assert(transport_subscribe(tx, ctrl_probe));
+  assert(transport_stream_control_pending(tx_conn->stream));
+  transport_publish_service_open_blocks(tx);
+  assert(!tx->pending_group.open_emitted);
+  assert(!tx->pending_group.row_stamped[0]);
+  assert(tx->pending_group.sealed_symbols == 0U);
+
+  /* a second tiny record still coalesces into row 0 before control drains */
+  moq_object_t o1 = {.track_id = track,
+                     .group_id = 0,
+                     .data = r1,
+                     .size = sizeof(r1),
+                     .deadline_mode = QLINQ_DEADLINE_FINITE,
+                     .deadline_budget_us = 90000U};
+  assert(transport_publish_ex(tx, &o1) == QLINQ_SEND_BUFFERED);
+  assert(tx->pending_group.symbol_count == 1U &&
+         tx->pending_group.row_subrecords[0] == 2U &&
+         !tx->pending_group.row_stamped[0]);
+
+  rig_step_ms(rig, 10);
+  assert(transport_publish_flush(tx));
+  rig_step_ms(rig, 35);
+  assert(rig->delivered_count == 2U);
+  rig_clear_deliveries(rig);
+
+  /* 4b. receiver configures an 8 ms local receive default (< 20 ms RTT) while
+   * sender has no default policy. Emit Record A as OPEN_BLOCK with default
+   * NONE, then publish Record B with explicit QLINQ_DEADLINE_NONE and drop the
+   * initial datagram of each block: Record B must flush into a new block so
+   * Record A honors receiver's 8 ms local retirement while Record B overrides
+   * it via EXPLICIT_NONE and recovers */
+  qlinq_repair_policy_t rx_pol = {.present = QLINQ_REPAIR_MAX_AGE,
+                                  .max_object_age_ms = 8};
+  assert(transport_set_repair_policy(rig->ep[1].transport, &rx_pol));
+  bool dropped_first[2] = {false, false};
+  rig->filter_ctx = dropped_first;
+  rig->filter = filter_rev4_drop_g1_initial;
+
+  uint8_t ra[300], rb[300];
+  fill_pattern(ra, sizeof(ra), 0x4410U);
+  fill_pattern(rb, sizeof(rb), 0x4411U);
+  moq_object_t oa = {
+      .track_id = track, .group_id = 1, .data = ra, .size = sizeof(ra)};
+  assert(transport_publish_ex(tx, &oa) == QLINQ_SEND_BUFFERED);
+  transport_publish_service_open_blocks(tx);
+  assert(tx->pending_group.open_emitted);
+  assert(tx->pending_group.has_unlimited_record &&
+         !tx->pending_group.has_explicit_unlimited_record);
+  rig_step_ms(rig, 1);
+
+  moq_object_t ob = {.track_id = track,
+                     .group_id = 1,
+                     .data = rb,
+                     .size = sizeof(rb),
+                     .deadline_mode = QLINQ_DEADLINE_NONE};
+  assert(transport_publish_ex(tx, &ob) == QLINQ_SEND_BUFFERED);
+  assert(tx->pending_group.has_explicit_unlimited_record &&
+         tx->pending_group.record_count == 1U);
+  assert(transport_publish_flush(tx));
+  rig_step_ms(rig, 60);
+
+  transport_stats_t rx_st;
+  assert(transport_get_stats(rig->ep[1].transport, &rx_st));
+  assert(rx_st.ep.fec_objects_lost == 1U && rig->lost_events == 1U);
+  assert(rig->delivered_count == 1U);
+  assert(rig->delivered_sizes[0] == sizeof(rb) &&
+         memcmp(rig->delivered_copy[0], rb, sizeof(rb)) == 0);
+
+  rig_destroy(rig);
+}
+
+/* review 5: flexicast must apply Gate 2's stage-specific repair regime so a
+ * finite-deadline rateless flexicast track emits proactive parity */
+static void test_review5_flexicast_repair_regime(void) {
+#if QUICLY_HAVE_FLEXICAST
+  p3_rig_t *rig = calloc(1, sizeof(*rig));
+  assert(rig != NULL);
+  rig->net.now_ns = 1000ULL * P3_MS;
+  rig->fwd_delay_ns = 8ULL * P3_MS;
+  rig->rev_delay_ns = 8ULL * P3_MS;
+  rig->ep[0].server = true;
+
+  transport_drive_host_t hosts[2] = {sim_host(&rig->nodes[0], &rig->net),
+                                     sim_host(&rig->nodes[1], &rig->net)};
+  hosts[0].send = p3_sim_send;
+  hosts[1].send = p3_sim_send;
+
+  for (size_t i = 0; i < 2; i++) {
+    transport_config_t cfg = transport_test_multipath_config(
+        i == 0, 19734, i == 0 ? "127.0.0.1" : "127.0.0.2", NULL,
+        i == 0 ? NULL : "127.0.0.1", NULL, on_rig_event, &rig->ep[i]);
+    cfg.drive_host = &hosts[i];
+    cfg.ep.group_delivery.enabled = true;
+    if (i == 0) {
+      cfg.ep.group_delivery.startup_rate_bytes_per_second = 10000000U;
+      cfg.ep.group_delivery.maximum_rate_bytes_per_second = 10000000U;
+    }
+    cfg.ep.limits.max_udp_payload_bytes = 1472U;
+    cfg.ep.limits.max_fec_record_bytes = 65535U;
+    rig->nodes[i].transport = rig->ep[i].transport =
+        transport_drive_create(&cfg);
+    assert(rig->nodes[i].transport != NULL);
+  }
+
+  for (unsigned i = 0; i < 3000 && !rig->ep[1].authenticated; i++)
+    rig_step_ms(rig, 1);
+  assert(rig->ep[0].authenticated && rig->ep[1].authenticated);
+
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "p3-rev5-fc-rateless"};
+  assert(transport_subscribe(rig->ep[1].transport, track));
+  transport_stats_t srv_st = {0};
+  for (unsigned i = 0; i < 1000; i++) {
+    rig_step_ms(rig, 2);
+    assert(transport_get_stats(rig->ep[0].transport, &srv_st));
+    if (rig->ep[0].subscriptions == 1U && srv_st.ep.active_group_flows == 1U &&
+        srv_st.ep.active_group_members == 1U)
+      break;
+  }
+  assert(srv_st.ep.active_group_flows == 1U &&
+         srv_st.ep.active_group_members == 1U);
+
+  transport_t *tx = rig->ep[0].transport;
+  assert(transport_mock_path_state(tx, 0, 2000, 8.0, 0.20));
+
+  /* unbounded rateless flexicast retains zero proactive parity */
+  uint8_t frame_unlim[3600];
+  fill_pattern(frame_unlim, sizeof(frame_unlim), 0x5501U);
+  moq_object_t obj_unlim = {.track_id = track,
+                            .group_id = 0,
+                            .object_id = 0,
+                            .data = frame_unlim,
+                            .size = sizeof(frame_unlim),
+                            .deadline_mode = QLINQ_DEADLINE_NONE};
+  assert(transport_publish(tx, &obj_unlim));
+  rig_step_ms(rig, 25);
+  assert(rig->delivered_count == 1U);
+  sent_object_cache_t *c_unlim =
+      transport_sent_cache_find(&tx->sent_cache, &track, 0, 0);
+  assert(c_unlim != NULL && c_unlim->total_symbols == c_unlim->data_symbols);
+  rig_clear_deliveries(rig);
+
+  /* tight 22 ms deadline (< 8 ms OWD + 1 ms detect + 16 ms RTT + margin) shifts
+   * rateless flexicast into Gate 2 proactive parity and recovers a lost
+   * systematic datagram while Gate 4 suppresses futile NACKs */
+  uint8_t frame_fin[3600];
+  fill_pattern(frame_fin, sizeof(frame_fin), 0x5502U);
+  moq_object_t obj_fin = {.track_id = track,
+                          .group_id = 1,
+                          .object_id = 0,
+                          .data = frame_fin,
+                          .size = sizeof(frame_fin),
+                          .deadline_mode = QLINQ_DEADLINE_FINITE,
+                          .deadline_budget_us = 22000U};
+  rig->nodes[0].drop_next = 1U;
+  assert(transport_publish(tx, &obj_fin));
+  sent_object_cache_t *c_fin =
+      transport_sent_cache_find(&tx->sent_cache, &track, 1, 0);
+  assert(c_fin != NULL && c_fin->total_symbols > c_fin->data_symbols);
+
+  rig_step_ms(rig, 25);
+  transport_stats_t tx_fc_st, rx_fc_st;
+  assert(transport_get_stats(tx, &tx_fc_st));
+  assert(transport_get_stats(rig->ep[1].transport, &rx_fc_st));
+  assert(rx_fc_st.ep.repair_requests_sent == 0U);
+  assert(tx_fc_st.ep.repair_symbols_sent == 0U);
+  assert(rx_fc_st.ep.fec_objects_decoded >= 1U);
+  assert(rig->delivered_count == 1U);
+  assert(rig->delivered_sizes[0] == sizeof(frame_fin) &&
+         memcmp(rig->delivered_copy[0], frame_fin, sizeof(frame_fin)) == 0);
+
+  rig_destroy(rig);
+#endif
+}
+
 int main(void) {
   test_playable_below_owd_and_gates1_3();
   test_asymmetric_owd_accuracy();
@@ -1611,6 +2132,10 @@ int main(void) {
   test_repro4_frontier_only_recovery_override();
   test_repro5_partially_sent_video_terminal_expiry();
   test_repro6_long_and_short_finite_budgets();
+  test_review2_ingress_path_rtt_mismatch();
+  test_review3_preserve_unacked_unlimited_records();
+  test_review4_defer_row_freeze_and_explicit_unlimited_open_block();
+  test_review5_flexicast_repair_regime();
   puts("===PHASE 3 DEADLINES OK===");
   return 0;
 }
