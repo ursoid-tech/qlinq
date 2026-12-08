@@ -140,9 +140,8 @@ static void check_constrained_multipath(void) {
 
   sent_object_cache_t *deadline_cached =
       transport_sent_cache_find(&t->sent_cache, &track, 2, 0);
-  assert(deadline_cached && deadline_cached->expires_at_ms > 0);
-  deadline_cached->expires_at_ms =
-      (int64_t)(transport_get_monotonic_ns() / 1000000ULL) + 20;
+  assert(deadline_cached && deadline_cached->expires_at_ns > 0);
+  deadline_cached->expires_at_ns = transport_now_ns(t) + UINT64_C(20000000);
   uint32_t budget_before = deadline_cached->remaining_repair_symbols;
   assert(budget_before >= 2U);
 
@@ -159,8 +158,7 @@ static void check_constrained_multipath(void) {
   assert(deadline_cached->remaining_repair_symbols == budget_before);
 
   /* cap repair burst to the 1 symbol that can finish before deadline */
-  deadline_cached->expires_at_ms =
-      (int64_t)(transport_get_monotonic_ns() / 1000000ULL) + 20;
+  deadline_cached->expires_at_ns = transport_now_ns(t) + UINT64_C(20000000);
   conn->paths[1].state.b_ewma = FP_FROM_INT(100);
   conn->paths[1].state.l_ewma = FP_FROM_FLOAT(0.005f);
   conn->paths[1].state.p_ewma = 0;
@@ -226,7 +224,7 @@ static void check_shared_socket_repair_deadline(void) {
   sent_object_cache_t *cached =
       transport_sent_cache_find(&t->sent_cache, &track, 1, 0);
   assert(cached && transport_sent_recipient_store(cached, conn->id, 2));
-  cached->expires_at_ms = transport_now_ms(t) + 1000;
+  cached->expires_at_ns = transport_now_ns(t) + UINT64_C(1000000000);
   cached->remaining_repair_symbols = 3;
   uint8_t alias;
   assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,

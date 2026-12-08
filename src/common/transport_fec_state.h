@@ -40,8 +40,6 @@ typedef struct {
   uint16_t next_repair_symbol;
   uint16_t next_systematic_repair_symbol;
   uint32_t remaining_repair_symbols;
-  int64_t expires_at_ms;
-  int64_t synced_expires_at_ms;
   uint64_t expires_at_ns;
   uint64_t origin_time_ns;
   bool has_finite_record;
@@ -155,7 +153,10 @@ typedef struct {
   const uint8_t *symbol_bytes;
 } transport_fec_symbol_spec_t;
 
-uint64_t transport_sent_cache_expires_ns(const sent_object_cache_t *cached);
+static inline uint64_t
+transport_sent_cache_expires_ns(const sent_object_cache_t *cached) {
+  return cached ? cached->expires_at_ns : 0U;
+}
 uint64_t transport_fec_wire_budget_us(uint64_t expires_at_ns,
                                       bool explicit_unlimited, uint64_t now_ns);
 bool transport_fec_build_symbol_packet(const transport_fec_symbol_spec_t *spec,

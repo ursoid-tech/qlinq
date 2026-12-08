@@ -383,7 +383,10 @@ bool transport_sent_cache_store(transport_sent_cache_t *cache,
   entry->next_repair_symbol = total_symbols;
   entry->next_systematic_repair_symbol = 0;
   entry->remaining_repair_symbols = UINT32_MAX;
-  entry->expires_at_ms = 0;
+  entry->expires_at_ns = 0;
+  entry->origin_time_ns = 0;
+  entry->has_finite_record = false;
+  entry->explicit_unlimited = false;
   entry->policy_initialized = false;
   entry->recovery_protected = !allow_evict;
   entry->data = copy;
@@ -547,21 +550,6 @@ void transport_fec_cache_destroy(transport_fec_cache_t *cache) {
   for (size_t i = 0; i < TRANSPORT_FEC_CACHE_SIZE; i++)
     fec_destroy(cache->entries[i].fec);
   memset(cache, 0, sizeof(*cache));
-}
-
-uint64_t transport_sent_cache_expires_ns(const sent_object_cache_t *cached) {
-  if (!cached)
-    return 0;
-  if (cached->expires_at_ms != cached->synced_expires_at_ms) {
-    return cached->expires_at_ms > 0
-               ? (uint64_t)cached->expires_at_ms * UINT64_C(1000000)
-               : 0U;
-  }
-  if (cached->expires_at_ns != 0)
-    return cached->expires_at_ns;
-  return cached->expires_at_ms > 0
-             ? (uint64_t)cached->expires_at_ms * UINT64_C(1000000)
-             : 0U;
 }
 
 uint64_t transport_fec_wire_budget_us(uint64_t expires_at_ns,

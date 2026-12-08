@@ -3737,17 +3737,7 @@ static void init_expired_group_cache_entry(sent_object_cache_t *ce,
   ce->policy_initialized = true;
   ce->has_finite_record = group_exp_ns != 0 || has_finite;
   ce->explicit_unlimited = group_exp_ns == 0 && explicit_unlim;
-  if (group_exp_ns != 0) {
-    ce->expires_at_ns = group_exp_ns;
-    uint64_t exp_ms = (group_exp_ns + UINT64_C(999999)) / UINT64_C(1000000);
-    ce->expires_at_ms =
-        exp_ms > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)exp_ms;
-    ce->synced_expires_at_ms = ce->expires_at_ms;
-  } else {
-    ce->expires_at_ns = 0;
-    ce->expires_at_ms = 0;
-    ce->synced_expires_at_ms = 0;
-  }
+  ce->expires_at_ns = group_exp_ns;
 }
 
 static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
@@ -5403,18 +5393,7 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
                   ? (uint32_t)(max_extra - initial_parity)
                   : 0U;
         }
-        if (pub_expires_ns != 0) {
-          cached_entry->expires_at_ns = pub_expires_ns;
-          uint64_t exp_ms =
-              (pub_expires_ns + UINT64_C(999999)) / UINT64_C(1000000);
-          cached_entry->expires_at_ms =
-              exp_ms > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)exp_ms;
-          cached_entry->synced_expires_at_ms = cached_entry->expires_at_ms;
-        } else {
-          cached_entry->expires_at_ns = 0;
-          cached_entry->expires_at_ms = 0;
-          cached_entry->synced_expires_at_ms = 0;
-        }
+        cached_entry->expires_at_ns = pub_expires_ns;
       }
     }
   }
