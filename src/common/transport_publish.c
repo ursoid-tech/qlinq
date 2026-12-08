@@ -1845,9 +1845,13 @@ bool transport_publish_checkpoint_acked(
       size_t dst =
           (state->pending_window_head + kept) % QLINQ_RECOVERY_MAX_WINDOWS;
       uint64_t wexp = state->pending_window_expires_ns[idx];
+      uint64_t wrn = state->pending_window_retire_next[idx];
+      bool wret = state->pending_window_retired[idx];
       state->pending_window_groups[dst] = wg;
       state->pending_window_ends[dst] = we;
       state->pending_window_expires_ns[dst] = wexp;
+      state->pending_window_retire_next[dst] = wrn;
+      state->pending_window_retired[dst] = wret;
       kept++;
     }
   }
@@ -1913,12 +1917,95 @@ static bool checkpoint_cache_is_protected(transport_t *t,
   return found;
 }
 
+static void
+service_expired_pending_windows(transport_conn_t *conn, uint8_t alias,
+                                transport_checkpoint_ack_state_t *ack,
+                                uint64_t now_ns) {
+  if (!conn || !ack ||
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0)
+    return;
+  size_t budget = 32U;
+  for (size_t w = 0; w < ack->pending_window_count && budget > 0; w++) {
+    size_t idx = (ack->pending_window_head + w) % QLINQ_RECOVERY_MAX_WINDOWS;
+    uint64_t hexp = ack->pending_window_expires_ns[idx];
+    if (hexp == 0 || now_ns < hexp)
+      break;
+    if (ack->pending_window_retired[idx])
+      continue;
+    uint64_t wg = ack->pending_window_groups[idx];
+    uint64_t we = ack->pending_window_ends[idx];
+    uint64_t cur = ack->pending_window_retire_next[idx];
+    if (ack->acked_initialized) {
+      if (wg < ack->acked_group_id) {
+        ack->pending_window_retired[idx] = true;
+        continue;
+      }
+      if (wg == ack->acked_group_id && ack->acked_object_id >= cur) {
+        if (ack->acked_object_id >= we) {
+          ack->pending_window_retired[idx] = true;
+          continue;
+        }
+        cur = ack->acked_object_id + 1U;
+      }
+    }
+    while (cur <= we && budget > 0) {
+      if (!transport_recovery_send_retire(conn, alias, wg, cur)) {
+        ack->pending_window_retire_next[idx] = cur;
+        return;
+      }
+      budget--;
+      if (cur == we) {
+        ack->pending_window_retire_next[idx] = cur;
+        ack->pending_window_retired[idx] = true;
+        break;
+      }
+      cur++;
+    }
+    if (!ack->pending_window_retired[idx])
+      ack->pending_window_retire_next[idx] = cur;
+  }
+}
+
+static bool checkpoint_windows_saturated(transport_t *t,
+                                         const moq_track_id_t *track_id) {
+  const transport_fec_track_state_t *ts =
+      find_fec_track_state(t, track_id, false);
+  if (!ts || !ts->has_objects || ts->next_object_id == 0 ||
+      ts->next_object_id % QLINQ_RECOVERY_WINDOW_OBJECTS != 0)
+    return false;
+  uint64_t final_oid = ts->next_object_id - 1U;
+  if (ts->checkpoint_initialized && ts->last_checkpoint_object_id >= final_oid)
+    return false;
+  uint64_t now_ns = transport_now_ns(t);
+  size_t active_count = transport_connection_count(t);
+  for (size_t i = 0; i < active_count; i++) {
+    transport_conn_t *conn = transport_connection_at(t, i);
+    const track_subscription_t *sub =
+        matching_send_subscription(conn, track_id);
+    if (!sub || !conn->quic || !conn->protocol_ready || !conn->authenticated ||
+        !conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate) ||
+        quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING ||
+        (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0)
+      continue;
+    transport_checkpoint_ack_state_t *ack =
+        transport_checkpoint_ack(conn, sub->alias);
+    if (!ack)
+      continue;
+    service_expired_pending_windows(conn, sub->alias, ack, now_ns);
+    if (ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS)
+      return true;
+  }
+  return false;
+}
+
 bool transport_publish_recovery_ready(transport_t *t,
                                       const moq_track_id_t *track_id) {
   if (!t || !track_id)
     return false;
   if (!transport_get_track_profile(t, track_id).checkpoint_recovery)
     return true;
+  if (checkpoint_windows_saturated(t, track_id))
+    return false;
   const transport_sent_cache_t *cache = &t->sent_cache;
   size_t needed =
       t->pending_group.size != 0
@@ -2013,42 +2100,10 @@ static bool emit_rolling_checkpoint(transport_t *t,
         continue;
       recipient_first_object_id = ack->sent_object_id + 1U;
     }
-    while (ack->pending_window_count > 0) {
-      size_t h = ack->pending_window_head;
-      uint64_t hexp = ack->pending_window_expires_ns[h];
-      if (hexp == 0 || now_ns < hexp)
-        break;
-      if (!ack->acked_initialized ||
-          ack->pending_window_groups[h] > ack->acked_group_id ||
-          (ack->pending_window_groups[h] == ack->acked_group_id &&
-           ack->pending_window_ends[h] > ack->acked_object_id)) {
-        ack->acked_initialized = true;
-        ack->acked_group_id = ack->pending_window_groups[h];
-        ack->acked_object_id = ack->pending_window_ends[h];
-      }
-      ack->pending_window_head = (h + 1U) % QLINQ_RECOVERY_MAX_WINDOWS;
-      ack->pending_window_count--;
-      release_acked_checkpoints(t, &track->track_id);
-    }
-    if (ack->pending_window_count == QLINQ_RECOVERY_MAX_WINDOWS) {
-      size_t h = ack->pending_window_head;
-      if (ack->pending_window_expires_ns[h] != 0) {
-        /* decouple finite-deadline windows from 128-window checkpoint stalls */
-        if (!ack->acked_initialized ||
-            ack->pending_window_groups[h] > ack->acked_group_id ||
-            (ack->pending_window_groups[h] == ack->acked_group_id &&
-             ack->pending_window_ends[h] > ack->acked_object_id)) {
-          ack->acked_initialized = true;
-          ack->acked_group_id = ack->pending_window_groups[h];
-          ack->acked_object_id = ack->pending_window_ends[h];
-        }
-        ack->pending_window_head = (h + 1U) % QLINQ_RECOVERY_MAX_WINDOWS;
-        ack->pending_window_count--;
-        release_acked_checkpoints(t, &track->track_id);
-      } else {
-        succeeded = false;
-        continue;
-      }
+    service_expired_pending_windows(conn, alias, ack, now_ns);
+    if (ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS) {
+      succeeded = false;
+      continue;
     }
     if (!transport_stream_can_accept(conn->stream,
                                      QLINQ_WIRE_FRAME_HEADER_SIZE +
@@ -2066,6 +2121,8 @@ static bool emit_rolling_checkpoint(transport_t *t,
     ack->pending_window_groups[win_slot] = group_id;
     ack->pending_window_ends[win_slot] = final_object_id;
     ack->pending_window_expires_ns[win_slot] = window_exp_ns;
+    ack->pending_window_retire_next[win_slot] = recipient_first_object_id;
+    ack->pending_window_retired[win_slot] = false;
     ack->pending_window_count++;
     t->stats.ep.recovery_checkpoints_sent++;
   }
@@ -3195,6 +3252,25 @@ void transport_publish_service_open_blocks(transport_t *t) {
   for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
     if (t->fec_tracks[i].active && t->fec_tracks[i].pending_frontier_count != 0)
       (void)drain_pending_frontiers(t, &t->fec_tracks[i]);
+  }
+  uint64_t now_ns = transport_now_ns(t);
+  size_t active_count = transport_connection_count(t);
+  for (size_t i = 0; i < active_count; i++) {
+    transport_conn_t *conn = transport_connection_at(t, i);
+    if (!conn || !conn->quic || !conn->protocol_ready || !conn->authenticated ||
+        !conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate) ||
+        quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING ||
+        (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0)
+      continue;
+    for (size_t s = 0; s < conn->send_subscriptions.capacity; s++) {
+      const track_subscription_t *sub = &conn->send_subscriptions.entries[s];
+      if (!sub->active)
+        continue;
+      transport_checkpoint_ack_state_t *ack =
+          transport_checkpoint_ack(conn, sub->alias);
+      if (ack && ack->pending_window_count > 0)
+        service_expired_pending_windows(conn, sub->alias, ack, now_ns);
+    }
   }
 }
 
@@ -4932,6 +5008,19 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
           transport_checkpoint_ack(conn, alias);
       if (!ack->participating)
         transport_publish_checkpoint_member_added(t, conn, &track_id, alias);
+      service_expired_pending_windows(conn, alias, ack, transport_now_ns(t));
+      const transport_fec_track_state_t *fstate =
+          find_fec_track_state(t, &track_id, false);
+      bool opens_tail_window =
+          has_objects &&
+          (!fstate || !fstate->checkpoint_initialized ||
+           final_object_id > fstate->last_checkpoint_object_id) &&
+          (!ack->sent_initialized ||
+           (fstate && fstate->current_group_id > ack->sent_group_id) ||
+           final_object_id > ack->sent_object_id);
+      if (opens_tail_window &&
+          ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS)
+        return false;
       if (!has_objects && !ack->sent_initialized && !ack->baseline_pending) {
         ack->baseline_pending = true;
         ack->acked_initialized = true;
@@ -4982,8 +5071,34 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
       continue;
     }
     t->stats.ep.track_ends_sent++;
-    if (ack && has_objects)
+    if (ack && has_objects) {
+      bool had_sent = ack->sent_initialized;
+      uint64_t prev_sent_gid = ack->sent_group_id;
+      uint64_t prev_sent_oid = ack->sent_object_id;
       checkpoint_mark_sent(t, ack, final_group_id, final_object_id);
+      bool opened_tail = (!had_sent || final_group_id > prev_sent_gid ||
+                          (final_group_id == prev_sent_gid &&
+                           final_object_id > prev_sent_oid)) &&
+                         ack->pending_window_count < QLINQ_RECOVERY_MAX_WINDOWS;
+      if (opened_tail) {
+        uint64_t tail_first = (had_sent && prev_sent_gid == final_group_id)
+                                  ? prev_sent_oid + 1U
+                                  : 0U;
+        uint64_t tail_exp = (fstate && fstate->window_deadline_tracked &&
+                             !fstate->window_has_unlimited)
+                                ? fstate->window_max_expires_ns
+                                : 0U;
+        size_t win_slot =
+            (ack->pending_window_head + ack->pending_window_count) %
+            QLINQ_RECOVERY_MAX_WINDOWS;
+        ack->pending_window_groups[win_slot] = final_group_id;
+        ack->pending_window_ends[win_slot] = final_object_id;
+        ack->pending_window_expires_ns[win_slot] = tail_exp;
+        ack->pending_window_retire_next[win_slot] = tail_first;
+        ack->pending_window_retired[win_slot] = false;
+        ack->pending_window_count++;
+      }
+    }
   }
   transport_fec_track_state_t *state =
       find_fec_track_state(t, &track_id, false);

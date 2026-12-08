@@ -410,7 +410,10 @@ static bool emit_or_expire_record(qlinq_reorder_t *r, uint64_t group_id,
                                   uint64_t object_id, const uint8_t *data,
                                   size_t size, bool keyframe, uint8_t priority,
                                   bool has_playout_deadline,
-                                  uint64_t playout_expires_ns) {
+                                  uint64_t playout_expires_ns,
+                                  bool expired_placeholder) {
+  if (expired_placeholder)
+    return true;
   if (has_playout_deadline && r->last_transport &&
       transport_now_ns(r->last_transport) >= playout_expires_ns) {
     ((transport_t *)r->last_transport)->stats.ep.records_expired_at_playout++;
@@ -434,13 +437,16 @@ static bool drain_head_only(qlinq_reorder_t *r, transport_conn_t *conn,
       uint64_t object_id = entry->object_id;
       while (entry->records) {
         qlinq_reorder_record_t *rec = pop_slot_record(r, entry);
-        bool ok = emit_or_expire_record(
-            r, r->group_id, object_id, rec->data, rec->size, rec->keyframe,
-            rec->priority, rec->has_playout_deadline, rec->playout_expires_ns);
+        bool placeholder = rec->expired_placeholder;
+        bool ok = emit_or_expire_record(r, r->group_id, object_id, rec->data,
+                                        rec->size, rec->keyframe, rec->priority,
+                                        rec->has_playout_deadline,
+                                        rec->playout_expires_ns, placeholder);
         free(rec);
         if (!ok)
           return false;
-        r->head_emitted = true;
+        if (!placeholder)
+          r->head_emitted = true;
       }
       release_slot(r, entry);
       r->next_object_id++;
@@ -451,6 +457,7 @@ static bool drain_head_only(qlinq_reorder_t *r, transport_conn_t *conn,
            entry->records->symbol_index == entry->next_symbol) {
       qlinq_reorder_record_t *rec = pop_slot_record(r, entry);
       uint64_t object_id = entry->object_id;
+      bool placeholder = rec->expired_placeholder;
       entry->next_symbol = (uint16_t)(entry->next_symbol + rec->symbol_span);
       bool done = entry->records == NULL &&
                   ((entry->data_symbols > 0 &&
@@ -460,13 +467,15 @@ static bool drain_head_only(qlinq_reorder_t *r, transport_conn_t *conn,
         release_slot(r, entry);
         r->next_object_id++;
       }
-      bool ok = emit_or_expire_record(
-          r, r->group_id, object_id, rec->data, rec->size, rec->keyframe,
-          rec->priority, rec->has_playout_deadline, rec->playout_expires_ns);
+      bool ok = emit_or_expire_record(r, r->group_id, object_id, rec->data,
+                                      rec->size, rec->keyframe, rec->priority,
+                                      rec->has_playout_deadline,
+                                      rec->playout_expires_ns, placeholder);
       free(rec);
       if (!ok)
         return false;
-      r->head_emitted = true;
+      if (!placeholder)
+        r->head_emitted = true;
       if (done)
         break;
     }
@@ -719,12 +728,13 @@ static qlinq_reorder_result_t buffer_into_staged(qlinq_reorder_t *r,
   if (ev->object.object_id < r->staged.next_object_id)
     return QLINQ_REORDER_OK;
 
+  bool is_expired = ev->type == TRANSPORT_EVENT_OBJECT_EXPIRED;
   bool symbol_framed = ev->block_symbol_framed;
   uint16_t sym_idx = symbol_framed ? ev->block_symbol_index : 0U;
   uint16_t sym_span = symbol_framed ? ev->block_symbol_span : 1U;
   uint16_t data_syms = symbol_framed ? ev->block_data_symbols : 1U;
-  size_t charge =
-      ev->object.size <= SIZE_MAX - 2U ? ev->object.size + 2U : SIZE_MAX;
+  size_t obj_size = is_expired ? 0U : ev->object.size;
+  size_t charge = obj_size <= SIZE_MAX - 2U ? obj_size + 2U : SIZE_MAX;
 
   uint64_t distance = ev->object.object_id - r->staged.next_object_id;
   if (distance >= r->capacity)
@@ -747,24 +757,25 @@ static qlinq_reorder_result_t buffer_into_staged(qlinq_reorder_t *r,
   }
 
   if (charge > r->max_bytes - r->bytes ||
-      ev->object.size > SIZE_MAX - sizeof(qlinq_reorder_record_t))
+      obj_size > SIZE_MAX - sizeof(qlinq_reorder_record_t))
     return QLINQ_REORDER_LIMIT;
 
   qlinq_reorder_record_t *rec =
-      malloc(sizeof(qlinq_reorder_record_t) + ev->object.size);
+      malloc(sizeof(qlinq_reorder_record_t) + obj_size);
   if (!rec)
     return QLINQ_REORDER_NO_MEMORY;
   rec->next = NULL;
-  rec->size = ev->object.size;
+  rec->size = obj_size;
   rec->charge = charge;
   rec->symbol_index = sym_idx;
   rec->symbol_span = sym_span;
   rec->keyframe = ev->object.is_keyframe;
   rec->has_playout_deadline = ev->has_playout_deadline;
+  rec->expired_placeholder = is_expired;
   rec->priority = ev->object.priority;
   rec->playout_expires_ns = ev->playout_expires_ns;
-  if (ev->object.size != 0)
-    memcpy(rec->data, ev->object.data, ev->object.size);
+  if (obj_size != 0)
+    memcpy(rec->data, ev->object.data, obj_size);
 
   if (!entry->active) {
     entry->object_id = ev->object.object_id;
@@ -1348,12 +1359,13 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
     r->next_object_id = 0;
   }
 
+  bool is_expired = ev->type == TRANSPORT_EVENT_OBJECT_EXPIRED;
   bool symbol_framed = ev->block_symbol_framed;
   uint16_t sym_idx = symbol_framed ? ev->block_symbol_index : 0U;
   uint16_t sym_span = symbol_framed ? ev->block_symbol_span : 1U;
   uint16_t data_syms = symbol_framed ? ev->block_data_symbols : 1U;
-  size_t charge =
-      ev->object.size <= SIZE_MAX - 2U ? ev->object.size + 2U : SIZE_MAX;
+  size_t obj_size = is_expired ? 0U : ev->object.size;
+  size_t charge = obj_size <= SIZE_MAX - 2U ? obj_size + 2U : SIZE_MAX;
 
   if (ev->object.object_id - r->next_object_id < r->capacity) {
     const qlinq_reorder_slot_t *dup =
@@ -1403,10 +1415,11 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
       }
       if (!emit_or_expire_record(
               r, ev->object.group_id, ev->object.object_id, ev->object.data,
-              ev->object.size, ev->object.is_keyframe, ev->object.priority,
-              ev->has_playout_deadline, ev->playout_expires_ns))
+              obj_size, ev->object.is_keyframe, ev->object.priority,
+              ev->has_playout_deadline, ev->playout_expires_ns, is_expired))
         return QLINQ_REORDER_EMIT_FAILED;
-      r->head_emitted = true;
+      if (!is_expired)
+        r->head_emitted = true;
       return drain_reorder(r, t, conn, track) ? QLINQ_REORDER_OK
                                               : QLINQ_REORDER_EMIT_FAILED;
     }
@@ -1485,10 +1498,11 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
       }
       if (!emit_or_expire_record(
               r, ev->object.group_id, ev->object.object_id, ev->object.data,
-              ev->object.size, ev->object.is_keyframe, ev->object.priority,
-              ev->has_playout_deadline, ev->playout_expires_ns))
+              obj_size, ev->object.is_keyframe, ev->object.priority,
+              ev->has_playout_deadline, ev->playout_expires_ns, is_expired))
         return QLINQ_REORDER_EMIT_FAILED;
-      r->head_emitted = true;
+      if (!is_expired)
+        r->head_emitted = true;
       return drain_reorder(r, t, conn, track) ? QLINQ_REORDER_OK
                                               : QLINQ_REORDER_EMIT_FAILED;
     }
@@ -1496,24 +1510,25 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
 
   uint64_t distance = ev->object.object_id - r->next_object_id;
   if (distance >= r->capacity || charge > r->max_bytes - r->bytes ||
-      ev->object.size > SIZE_MAX - sizeof(qlinq_reorder_record_t))
+      obj_size > SIZE_MAX - sizeof(qlinq_reorder_record_t))
     return QLINQ_REORDER_LIMIT;
 
   qlinq_reorder_record_t *rec =
-      malloc(sizeof(qlinq_reorder_record_t) + ev->object.size);
+      malloc(sizeof(qlinq_reorder_record_t) + obj_size);
   if (!rec)
     return QLINQ_REORDER_NO_MEMORY;
   rec->next = NULL;
-  rec->size = ev->object.size;
+  rec->size = obj_size;
   rec->charge = charge;
   rec->symbol_index = sym_idx;
   rec->symbol_span = sym_span;
   rec->keyframe = ev->object.is_keyframe;
   rec->has_playout_deadline = ev->has_playout_deadline;
+  rec->expired_placeholder = is_expired;
   rec->priority = ev->object.priority;
   rec->playout_expires_ns = ev->playout_expires_ns;
-  if (ev->object.size != 0)
-    memcpy(rec->data, ev->object.data, ev->object.size);
+  if (obj_size != 0)
+    memcpy(rec->data, ev->object.data, obj_size);
 
   if (!entry->active) {
     entry->object_id = ev->object.object_id;

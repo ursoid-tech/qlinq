@@ -1151,6 +1151,79 @@ static void record_group_checkpoint(transport_object_gap_state_t *state,
                                      .seq = ++state->group_checkpoint_seq};
 }
 
+static int64_t assembler_deadline_ms(const transport_t *t,
+                                     const frame_assembler_t *assembler);
+static bool assembler_retirement_due(const transport_track_profile_t *profile,
+                                     const frame_assembler_t *assembler,
+                                     bool playout_expired, int64_t now_ms);
+static bool missing_object_retirement_due(
+    const transport_dedup_horizon_t *dedup,
+    const transport_track_profile_t *profile, uint64_t group_id,
+    uint64_t object_id, int64_t first_ms, int64_t now_ms, uint64_t now_ns);
+static bool recovery_subscription_current(transport_conn_t *conn, uint8_t alias,
+                                          uint64_t generation);
+
+static bool reclaim_expired_recovery_windows(transport_conn_t *conn,
+                                             uint8_t alias, bool *out_alive) {
+  if (out_alive)
+    *out_alive = true;
+  if (!conn || !conn->transport ||
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0)
+    return false;
+  moq_track_id_t track_id;
+  if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions, alias,
+                                            &track_id) != 0)
+    return false;
+  transport_subscription_state_t *sub_state =
+      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+  if (!sub_state)
+    return false;
+  transport_track_profile_t profile =
+      transport_get_receive_track_profile(conn->transport, &track_id);
+  if (!profile.checkpoint_recovery)
+    return false;
+  uint64_t generation = sub_state->generation;
+  int64_t now_ms = transport_now_ms(conn->transport);
+  uint64_t now_ns = transport_now_ns(conn->transport);
+  transport_object_gap_state_t *gap = &sub_state->object_gap;
+  bool retired_any = false;
+  for (size_t j = 0; j < QLINQ_RECOVERY_MAX_WINDOWS; j++) {
+    transport_recovery_window_t *w = &gap->recovery_windows[j];
+    if (!w->active || w->missing_mask == 0)
+      continue;
+    for (unsigned bit = 0; bit < QLINQ_RECOVERY_WINDOW_OBJECTS; bit++) {
+      if (!(w->missing_mask & (UINT32_C(1) << bit)))
+        continue;
+      uint64_t oid = w->first_object_id + bit;
+      bool due = false;
+      frame_assembler_t *a =
+          transport_find_assembler(conn, alias, w->group_id, oid);
+      if (a) {
+        bool p_exp = a->has_playout_deadline && !a->playout_unlimited &&
+                     now_ns >= a->playout_expires_ns;
+        if ((p_exp || now_ms >= assembler_deadline_ms(conn->transport, a)) &&
+            assembler_retirement_due(&profile, a, p_exp, now_ms))
+          due = true;
+      } else if (missing_object_retirement_due(
+                     &sub_state->dedup, &profile, w->group_id, oid,
+                     w->created_at_ms, now_ms, now_ns)) {
+        due = true;
+      }
+      if (!due)
+        continue;
+      if (!transport_recovery_retire(conn, alias, w->group_id, oid))
+        return retired_any;
+      retired_any = true;
+      if (!recovery_subscription_current(conn, alias, generation)) {
+        if (out_alive)
+          *out_alive = false;
+        return true;
+      }
+    }
+  }
+  return retired_any;
+}
+
 static bool receive_recovery_checkpoint(transport_conn_t *conn, uint8_t alias,
                                         uint64_t group_id,
                                         uint64_t first_object_id,
@@ -1195,11 +1268,27 @@ static bool receive_recovery_checkpoint(transport_conn_t *conn, uint8_t alias,
     }
   }
 
+  if (acknowledge)
+    (void)acknowledge_completed_recovery_windows(conn, alias);
   transport_recovery_window_t *window = NULL;
   for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
     if (!state->recovery_windows[i].active) {
       window = &state->recovery_windows[i];
       break;
+    }
+  }
+  if (!window) {
+    bool alive = true;
+    (void)reclaim_expired_recovery_windows(conn, alias, &alive);
+    if (!alive)
+      return true;
+    if (acknowledge)
+      (void)acknowledge_completed_recovery_windows(conn, alias);
+    for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
+      if (!state->recovery_windows[i].active) {
+        window = &state->recovery_windows[i];
+        break;
+      }
     }
   }
   if (!window)

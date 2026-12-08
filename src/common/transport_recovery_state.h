@@ -81,6 +81,8 @@ typedef struct {
   uint64_t pending_window_groups[QLINQ_RECOVERY_MAX_WINDOWS];
   uint64_t pending_window_ends[QLINQ_RECOVERY_MAX_WINDOWS];
   uint64_t pending_window_expires_ns[QLINQ_RECOVERY_MAX_WINDOWS];
+  uint64_t pending_window_retire_next[QLINQ_RECOVERY_MAX_WINDOWS];
+  bool pending_window_retired[QLINQ_RECOVERY_MAX_WINDOWS];
   size_t pending_window_head, pending_window_count;
   bool frontier_sent_initialized;
   bool frontier_group_end_sent;

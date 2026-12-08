@@ -96,6 +96,14 @@ static void on_rig_event(void *user_data, const transport_event_t *ev) {
     }
     return;
   }
+  if (!ep->server && ev->type == TRANSPORT_EVENT_OBJECT_EXPIRED) {
+    if (rig->use_reorder) {
+      qlinq_reorder_result_t rc = qlinq_reorder_receive(
+          &rig->reorder, rig->ep[1].transport, ev->conn, &ev->track_id, ev);
+      assert(rc == QLINQ_REORDER_OK);
+    }
+    return;
+  }
   if (!ep->server && ev->type == TRANSPORT_EVENT_OBJECT_LOST) {
     rig->lost_events++;
     rig->last_loss_terminal = ev->loss_terminal;

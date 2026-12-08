@@ -1457,6 +1457,17 @@ static void deliver_subblock_slice(
 
   if (sb_has_dl && transport_now_ns(t) >= sb_exp_ns) {
     t->stats.ep.records_expired_at_playout++;
+    transport_event_t exp_ev = {.type = TRANSPORT_EVENT_OBJECT_EXPIRED,
+                                .conn = tconn,
+                                .track_id = *resolved_track,
+                                .block_symbol_index = 0,
+                                .block_symbol_span = 1U,
+                                .block_data_symbols = 1U,
+                                .block_symbol_framed = false,
+                                .object = {.track_id = *resolved_track,
+                                           .group_id = group_id,
+                                           .object_id = frame_id}};
+    transport_emit_event(t, &exp_ev);
     return;
   }
 
@@ -1611,6 +1622,25 @@ static bool scan_and_deliver_framed_symbols(
       if (sym_has_dl && transport_now_ns(t) >= sym_exp_ns) {
         asm_slot->delivered_mask[s] = true;
         t->stats.ep.records_expired_at_playout++;
+        uint16_t known_k = asm_slot->k_known ? asm_slot->data_symbols : 0;
+        transport_event_t exp_ev = {.type = TRANSPORT_EVENT_OBJECT_EXPIRED,
+                                    .conn = tconn,
+                                    .track_id = *resolved_track,
+                                    .block_symbol_index = s,
+                                    .block_symbol_span = 1U,
+                                    .block_data_symbols = known_k,
+                                    .block_symbol_framed = true,
+                                    .object = {.track_id = *resolved_track,
+                                               .group_id = group_id,
+                                               .object_id = object_id}};
+        transport_emit_event(t, &exp_ev);
+        if (!receive_subscription_alive(tconn, alias, generation))
+          return true;
+        if (asm_slot->total_symbols == 0 || asm_slot->track_id != alias ||
+            asm_slot->group_id != group_id || asm_slot->object_id != object_id)
+          return true;
+        scan_limit = asm_slot->k_known ? asm_slot->data_symbols
+                                       : asm_slot->total_symbols;
         s++;
         continue;
       }
@@ -1694,6 +1724,21 @@ static bool scan_and_deliver_framed_symbols(
       }
       asm_slot->delivered_mask[s] = true;
       uint16_t known_k = asm_slot->k_known ? asm_slot->data_symbols : 0;
+      if (last_live_idx == SIZE_MAX) {
+        transport_event_t exp_ev = {.type = TRANSPORT_EVENT_OBJECT_EXPIRED,
+                                    .conn = tconn,
+                                    .track_id = *resolved_track,
+                                    .block_symbol_index = s,
+                                    .block_symbol_span = 1U,
+                                    .block_data_symbols = known_k,
+                                    .block_symbol_framed = true,
+                                    .object = {.track_id = *resolved_track,
+                                               .group_id = group_id,
+                                               .object_id = object_id}};
+        transport_emit_event(t, &exp_ev);
+        if (!receive_subscription_alive(tconn, alias, generation))
+          return true;
+      }
       bool kf = asm_slot->is_keyframe;
       uint8_t prio = asm_slot->priority;
       qlinq_wire_cursor_t cur = {multi_copy, sf.content_len};
@@ -1782,9 +1827,29 @@ static bool scan_and_deliver_framed_symbols(
       resolve_symbol_playout_ns(asm_slot, sf.budget_delta_us, &frag_has_dl,
                                 &frag_exp_ns);
       if (frag_has_dl && transport_now_ns(t) >= frag_exp_ns) {
+        uint16_t span = (uint16_t)(end_s - s + 1U);
+        uint16_t known_k = asm_slot->k_known ? asm_slot->data_symbols : 0;
         for (uint16_t j = s; j <= end_s; j++)
           asm_slot->delivered_mask[j] = true;
         t->stats.ep.records_expired_at_playout++;
+        transport_event_t exp_ev = {.type = TRANSPORT_EVENT_OBJECT_EXPIRED,
+                                    .conn = tconn,
+                                    .track_id = *resolved_track,
+                                    .block_symbol_index = s,
+                                    .block_symbol_span = span,
+                                    .block_data_symbols = known_k,
+                                    .block_symbol_framed = true,
+                                    .object = {.track_id = *resolved_track,
+                                               .group_id = group_id,
+                                               .object_id = object_id}};
+        transport_emit_event(t, &exp_ev);
+        if (!receive_subscription_alive(tconn, alias, generation))
+          return true;
+        if (asm_slot->total_symbols == 0 || asm_slot->track_id != alias ||
+            asm_slot->group_id != group_id || asm_slot->object_id != object_id)
+          return true;
+        scan_limit = asm_slot->k_known ? asm_slot->data_symbols
+                                       : asm_slot->total_symbols;
         s = (uint16_t)(end_s + 1U);
         continue;
       }
@@ -1943,6 +2008,19 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
     if (rateless_data)
       transport_recovery_delivered(tconn, track_id, group_id, object_id);
     t->stats.ep.records_expired_at_playout++;
+    bool grouped =
+        transport_get_receive_track_profile(t, resolved_track).grouped_records;
+    transport_event_t exp_ev = {.type = TRANSPORT_EVENT_OBJECT_EXPIRED,
+                                .conn = tconn,
+                                .track_id = *resolved_track,
+                                .block_symbol_index = 0,
+                                .block_symbol_span = 1U,
+                                .block_data_symbols = 1U,
+                                .block_symbol_framed = grouped,
+                                .object = {.track_id = *resolved_track,
+                                           .group_id = group_id,
+                                           .object_id = object_id}};
+    transport_emit_event(t, &exp_ev);
     return true;
   }
 

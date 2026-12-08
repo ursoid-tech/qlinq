@@ -191,6 +191,14 @@ static void on_rig_event(void *user_data, const transport_event_t *ev) {
                     ev->object.data, ev->object.size);
     return;
   }
+  if (!ep->server && ev->type == TRANSPORT_EVENT_OBJECT_EXPIRED) {
+    if (rig->reorder) {
+      assert(qlinq_reorder_receive(rig->reorder, ep->transport, ev->conn,
+                                   &rig->reorder_track,
+                                   ev) == QLINQ_REORDER_OK);
+    }
+    return;
+  }
   if (!ep->server && ev->type == TRANSPORT_EVENT_OBJECT_LOST) {
     rig->lost_events++;
     if (rig->reorder)
@@ -2118,6 +2126,304 @@ static void test_review5_flexicast_repair_regime(void) {
 #endif
 }
 
+typedef struct {
+  bool block_oid0;
+} drop_oid0_ctx_t;
+
+static bool filter_drop_oid0_all(p3_rig_t *rig,
+                                 const qlinq_wire_fec_header_t *hdr,
+                                 ptls_iovec_t payload) {
+  (void)payload;
+  drop_oid0_ctx_t *ctx = rig->filter_ctx;
+  if (ctx->block_oid0 && hdr->object_id == 0U)
+    return false;
+  return true;
+}
+
+/* 18. P1 #1: one missing 10-second rateless object (object 0 + its repairs
+ * dropped) followed by 130+ objects and checkpoints must never desynchronize
+ * live checkpoint windows or close the connection; sender backpressures at 128
+ * live windows and resumes once object 0 recovers or expires */
+static void test_p1_checkpoint_window_sync_10s_missing_oid0(void) {
+  p3_rig_t *rig = rig_create(19773, 3ULL * P3_MS, 3ULL * P3_MS, 0);
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "p3-p1-ckpt-sync"};
+  rig_subscribe(rig, track);
+
+  drop_oid0_ctx_t dctx = {.block_oid0 = true};
+  rig->filter_ctx = &dctx;
+  rig->filter = filter_drop_oid0_all;
+
+  transport_t *tx = rig->ep[0].transport;
+  transport_t *rx = rig->ep[1].transport;
+  uint8_t msg[96];
+  fill_pattern(msg, sizeof(msg), 0x6100U);
+
+  /* publish 128 1-object checkpoint windows over 256 ms (10 s deadline);
+   * object 0 and its repairs are dropped while objects 1..127 arrive */
+  for (unsigned i = 0; i < 128U; i++) {
+    msg[0] = (uint8_t)(i & 0xffU);
+    moq_object_t obj = {.track_id = track,
+                        .group_id = 0,
+                        .data = msg,
+                        .size = sizeof(msg),
+                        .deadline_mode = QLINQ_DEADLINE_FINITE,
+                        .deadline_budget_us = QLINQ_DEADLINE_MS(10000)};
+    assert(transport_publish(tx, &obj));
+    assert(transport_publish_flush(tx));
+    rig_step_ms(rig, 2);
+  }
+
+  /* attempt object 128 + checkpoint 129 at ~258 ms: object 128 flushes onto
+   * the wire, checkpoint 129 backpressures cleanly (flush returns false), and
+   * the connection remains completely healthy with zero protocol errors */
+  msg[0] = 128U;
+  moq_object_t obj128 = {.track_id = track,
+                         .group_id = 0,
+                         .data = msg,
+                         .size = sizeof(msg),
+                         .deadline_mode = QLINQ_DEADLINE_FINITE,
+                         .deadline_budget_us = QLINQ_DEADLINE_MS(10000)};
+  assert(transport_publish(tx, &obj128));
+  assert(!transport_publish_flush(tx));
+  rig_step_ms(rig, 20);
+
+  transport_stats_t tx_st, rx_st;
+  assert(transport_get_stats(tx, &tx_st));
+  assert(transport_get_stats(rx, &rx_st));
+  assert(rx_st.ep.protocol_errors == 0U);
+  assert(tx_st.ep.protocol_errors == 0U);
+  assert(!rig->ep[0].disconnected && !rig->ep[1].disconnected);
+  /* objects 1..128 (128 objects) all delivered while object 0 awaits repair */
+  assert(rig->delivered_count == 128U);
+
+  /* allow object 0 repair through: receiver completes all 128 windows, ACKs
+   * cumulatively, and checkpoint 129 + object 129 flush cleanly */
+  dctx.block_oid0 = false;
+  for (unsigned step = 0; step < 250 && rig->delivered_count < 129U; step++)
+    rig_step_ms(rig, 4);
+  assert(rig->delivered_count == 129U);
+  /* let cumulative TRACK_CHECKPOINT_ACK cross the 3 ms return path to tx */
+  rig_step_ms(rig, 6);
+  assert(transport_publish_flush(tx));
+  rig_step_ms(rig, 2);
+
+  msg[0] = 129U;
+  moq_object_t obj129 = {.track_id = track,
+                         .group_id = 0,
+                         .data = msg,
+                         .size = sizeof(msg),
+                         .deadline_mode = QLINQ_DEADLINE_FINITE,
+                         .deadline_budget_us = QLINQ_DEADLINE_MS(10000)};
+  assert(transport_publish(tx, &obj129));
+  assert(transport_publish_flush(tx));
+  rig_step_ms(rig, 20);
+
+  assert(transport_get_stats(rx, &rx_st));
+  assert(rx_st.ep.protocol_errors == 0U);
+  assert(!rig->ep[0].disconnected && !rig->ep[1].disconnected);
+  assert(rig->delivered_count == 130U);
+
+  /* also verify permanent loss of an expired object: on group 1, permanently
+   * drop object 0 with a 40 ms deadline across 130 checkpoints -> once 40 ms
+   * elapses, sender OBJECT_RETIRE retires window 0 so checkpoint 129+ advances
+   * cleanly without ever recovering object 0 or closing the connection */
+  rig_clear_deliveries(rig);
+  dctx.block_oid0 = true;
+  for (unsigned i = 0; i < 130U; i++) {
+    msg[0] = (uint8_t)(i & 0xffU);
+    moq_object_t obj = {.track_id = track,
+                        .group_id = 1,
+                        .data = msg,
+                        .size = sizeof(msg),
+                        .deadline_mode = QLINQ_DEADLINE_FINITE,
+                        .deadline_budget_us = QLINQ_DEADLINE_MS(40)};
+    assert(transport_publish(tx, &obj));
+    while (!transport_publish_flush(tx))
+      rig_step_ms(rig, 2);
+    rig_step_ms(rig, 2);
+  }
+  rig_step_ms(rig, 25);
+  assert(transport_get_stats(rx, &rx_st));
+  assert(rx_st.ep.protocol_errors == 0U);
+  assert(!rig->ep[0].disconnected && !rig->ep[1].disconnected);
+  assert(rig->delivered_count == 129U);
+  assert(rig->lost_events >= 1U);
+
+  rig_destroy(rig);
+}
+
+/* 19. P1 #2: on a 6 ms path without packet loss, an expired middle row
+ * (NONE, 1.5 ms, NONE), an all-expired coalesced MULTI_RECORD row, an expired
+ * multi-symbol FRAG_START..FRAG_END span, and an out-of-order expired row
+ * ahead of a repaired predecessor must all advance the ordered cursor so later
+ * unlimited rows and subsequent objects deliver promptly */
+static void test_p1_ordered_expired_span_advances_cursor(void) {
+  p3_rig_t *rig = rig_create(19777, 6ULL * P3_MS, 6ULL * P3_MS, 0);
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "p3-p1-ordered-span"};
+
+  qlinq_reorder_t reorder;
+  uint64_t lost_counter = 0;
+  assert(qlinq_reorder_init(&reorder, 64U, 1024U * 1024U, true, false, true,
+                            on_repro3_reorder_emit, rig, &lost_counter));
+  rig->reorder = &reorder;
+  rig->reorder_track = track;
+  rig_subscribe(rig, track);
+
+  transport_t *tx = rig->ep[0].transport;
+  transport_t *rx = rig->ep[1].transport;
+
+  uint8_t row0[800], row1_exp[800], row2[800], obj1_buf[300], obj2_buf[300];
+  fill_pattern(row0, sizeof(row0), 0x6200U);
+  fill_pattern(row1_exp, sizeof(row1_exp), 0x6201U);
+  fill_pattern(row2, sizeof(row2), 0x6202U);
+  fill_pattern(obj1_buf, sizeof(obj1_buf), 0x6203U);
+  fill_pattern(obj2_buf, sizeof(obj2_buf), 0x6204U);
+
+  /* block 0: three separate rows (NONE, 1.5 ms, NONE) on a 6 ms OWD path */
+  moq_object_t r0 = {.track_id = track,
+                     .group_id = 0,
+                     .data = row0,
+                     .size = sizeof(row0),
+                     .deadline_mode = QLINQ_DEADLINE_NONE};
+  moq_object_t r1 = {.track_id = track,
+                     .group_id = 0,
+                     .data = row1_exp,
+                     .size = sizeof(row1_exp),
+                     .deadline_mode = QLINQ_DEADLINE_FINITE,
+                     .deadline_budget_us = 1500U};
+  moq_object_t r2 = {.track_id = track,
+                     .group_id = 0,
+                     .data = row2,
+                     .size = sizeof(row2),
+                     .deadline_mode = QLINQ_DEADLINE_NONE};
+  assert(transport_publish_ex(tx, &r0) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_ex(tx, &r1) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_ex(tx, &r2) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_flush(tx));
+  rig_step_ms(rig, 2);
+
+  /* two subsequent unlimited objects */
+  moq_object_t o1 = {.track_id = track,
+                     .group_id = 0,
+                     .data = obj1_buf,
+                     .size = sizeof(obj1_buf),
+                     .deadline_mode = QLINQ_DEADLINE_NONE};
+  moq_object_t o2 = {.track_id = track,
+                     .group_id = 0,
+                     .data = obj2_buf,
+                     .size = sizeof(obj2_buf),
+                     .deadline_mode = QLINQ_DEADLINE_NONE};
+  assert(transport_publish(tx, &o1));
+  assert(transport_publish_flush(tx));
+  rig_step_ms(rig, 2);
+  assert(transport_publish(tx, &o2));
+  assert(transport_publish_flush(tx));
+
+  rig_step_ms(rig, 25);
+
+  transport_stats_t rx_st;
+  assert(transport_get_stats(rx, &rx_st));
+  assert(rx_st.ep.records_expired_at_playout == 1U);
+  assert(qlinq_reorder_pending_records(&reorder) == 0U);
+  assert(rig->delivered_count == 4U);
+  assert(rig->delivered_sizes[0] == sizeof(row0) &&
+         memcmp(rig->delivered_copy[0], row0, sizeof(row0)) == 0);
+  assert(rig->delivered_sizes[1] == sizeof(row2) &&
+         memcmp(rig->delivered_copy[1], row2, sizeof(row2)) == 0);
+  assert(rig->delivered_sizes[2] == sizeof(obj1_buf) &&
+         memcmp(rig->delivered_copy[2], obj1_buf, sizeof(obj1_buf)) == 0);
+  assert(rig->delivered_sizes[3] == sizeof(obj2_buf) &&
+         memcmp(rig->delivered_copy[3], obj2_buf, sizeof(obj2_buf)) == 0);
+  rig_clear_deliveries(rig);
+
+  /* also cover an all-expired MULTI_RECORD row + expired 2-symbol FRAG span
+   * followed by an unlimited tail row in the same block */
+  uint8_t lead_ok[1050], sub_a[64], sub_b[64], big_frag[2200], tail_ok[400];
+  fill_pattern(lead_ok, sizeof(lead_ok), 0x620fU);
+  fill_pattern(sub_a, sizeof(sub_a), 0x6210U);
+  fill_pattern(sub_b, sizeof(sub_b), 0x6211U);
+  fill_pattern(big_frag, sizeof(big_frag), 0x6212U);
+  fill_pattern(tail_ok, sizeof(tail_ok), 0x6213U);
+
+  moq_object_t ml = {.track_id = track,
+                     .group_id = 0,
+                     .data = lead_ok,
+                     .size = sizeof(lead_ok),
+                     .deadline_mode = QLINQ_DEADLINE_NONE};
+  moq_object_t ma = {.track_id = track,
+                     .group_id = 0,
+                     .data = sub_a,
+                     .size = sizeof(sub_a),
+                     .deadline_mode = QLINQ_DEADLINE_FINITE,
+                     .deadline_budget_us = 1500U};
+  moq_object_t mb = {.track_id = track,
+                     .group_id = 0,
+                     .data = sub_b,
+                     .size = sizeof(sub_b),
+                     .deadline_mode = QLINQ_DEADLINE_FINITE,
+                     .deadline_budget_us = 1500U};
+  moq_object_t mf = {.track_id = track,
+                     .group_id = 0,
+                     .data = big_frag,
+                     .size = sizeof(big_frag),
+                     .deadline_mode = QLINQ_DEADLINE_FINITE,
+                     .deadline_budget_us = 1500U};
+  moq_object_t mt = {.track_id = track,
+                     .group_id = 0,
+                     .data = tail_ok,
+                     .size = sizeof(tail_ok),
+                     .deadline_mode = QLINQ_DEADLINE_NONE};
+  assert(transport_publish(tx, &ml));
+  assert(transport_publish(tx, &ma));
+  assert(transport_publish(tx, &mb));
+  assert(transport_publish(tx, &mf));
+  assert(transport_publish(tx, &mt));
+  assert(transport_publish_flush(tx));
+  rig_step_ms(rig, 25);
+
+  assert(transport_get_stats(rx, &rx_st));
+  assert(rx_st.ep.records_expired_at_playout == 4U);
+  assert(qlinq_reorder_pending_records(&reorder) == 0U);
+  assert(rig->delivered_count == 2U);
+  assert(rig->delivered_sizes[0] == sizeof(lead_ok) &&
+         memcmp(rig->delivered_copy[0], lead_ok, sizeof(lead_ok)) == 0);
+  assert(rig->delivered_sizes[1] == sizeof(tail_ok) &&
+         memcmp(rig->delivered_copy[1], tail_ok, sizeof(tail_ok)) == 0);
+  rig_clear_deliveries(rig);
+
+  /* also cover out-of-order expired row 1 arriving while row 0 is missing */
+  gap_nack_filter_t gctx = {.drop_first_sym0 = true, .drop_parity = true};
+  rig->filter_ctx = &gctx;
+  rig->filter = filter_drop_sym0_once;
+  assert(transport_publish_ex(tx, &r0) == QLINQ_SEND_BUFFERED);
+  rig_advance_ns(rig, P3_MS);
+  assert(transport_publish_ex(tx, &r1) == QLINQ_SEND_BUFFERED);
+  rig_advance_ns(rig, P3_MS);
+  assert(transport_publish_ex(tx, &r2) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_flush(tx));
+  rig_step_ms(rig, 8);
+  gctx.drop_parity = false;
+  rig_step_ms(rig, 35);
+  rig->filter = NULL;
+
+  assert(transport_get_stats(rx, &rx_st));
+  assert(rx_st.ep.records_expired_at_playout == 5U);
+  assert(qlinq_reorder_pending_records(&reorder) == 0U);
+  assert(rig->delivered_count == 2U);
+  assert(rig->delivered_sizes[0] == sizeof(row0) &&
+         memcmp(rig->delivered_copy[0], row0, sizeof(row0)) == 0);
+  assert(rig->delivered_sizes[1] == sizeof(row2) &&
+         memcmp(rig->delivered_copy[1], row2, sizeof(row2)) == 0);
+
+  rig->reorder = NULL;
+  qlinq_reorder_destroy(&reorder);
+  rig_destroy(rig);
+}
+
 int main(void) {
   test_playable_below_owd_and_gates1_3();
   test_asymmetric_owd_accuracy();
@@ -2136,6 +2442,8 @@ int main(void) {
   test_review3_preserve_unacked_unlimited_records();
   test_review4_defer_row_freeze_and_explicit_unlimited_open_block();
   test_review5_flexicast_repair_regime();
+  test_p1_checkpoint_window_sync_10s_missing_oid0();
+  test_p1_ordered_expired_span_advances_cursor();
   puts("===PHASE 3 DEADLINES OK===");
   return 0;
 }

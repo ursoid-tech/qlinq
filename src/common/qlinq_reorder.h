@@ -14,6 +14,7 @@ typedef struct qlinq_reorder_record {
   uint16_t symbol_span;
   bool keyframe;
   bool has_playout_deadline;
+  bool expired_placeholder;
   uint8_t priority;
   uint64_t playout_expires_ns;
   uint8_t data[];

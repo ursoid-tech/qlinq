@@ -590,10 +590,13 @@ static void destroy_stream_reorders(qlinq_stream_t *stream) {
 
 static void queue_received_object(qlinq_endpoint_t *endpoint,
                                   const transport_event_t *source) {
+  bool is_expired = source->type == TRANSPORT_EVENT_OBJECT_EXPIRED;
   bool grouped_data = transport_get_receive_track_profile(endpoint->transport,
                                                           &source->track_id)
                           .grouped_records;
   if (!grouped_data) {
+    if (is_expired)
+      return;
     if (!deliver_record(endpoint, source->conn, &source->track_id,
                         &source->object, source->object.data,
                         source->object.size))
@@ -625,6 +628,8 @@ static void queue_received_object(qlinq_endpoint_t *endpoint,
     return;
   }
 
+  if (is_expired)
+    return;
   (void)deliver_grouped_payload(endpoint, source->conn, &source->track_id,
                                 &source->object, source->object.data,
                                 source->object.size, source);
@@ -810,6 +815,7 @@ static void on_transport_event(void *user_data,
     break;
   }
   case TRANSPORT_EVENT_OBJECT:
+  case TRANSPORT_EVENT_OBJECT_EXPIRED:
     queue_received_object(endpoint, source);
     break;
   case TRANSPORT_EVENT_OBJECT_LOST: {
