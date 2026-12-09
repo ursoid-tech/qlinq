@@ -2927,6 +2927,14 @@ static bool drain_deferred_retires(transport_t *t,
             transport_checkpoint_ack(conn, sub->alias);
         if (checkpoint_member_precedes_join(ack, gid, oid))
           continue;
+        if (ack && ack->acked_initialized &&
+            (ack->acked_group_id > gid ||
+             (ack->acked_group_id == gid && ack->acked_object_id >= oid)))
+          continue;
+        if (ack && ack->retired_initialized &&
+            (ack->retired_group_id > gid ||
+             (ack->retired_group_id == gid && ack->retired_object_id >= oid)))
+          continue;
         const transport_group_sent_watermark_t *gs =
             ack ? &ack->sent_groups[gid & 1U] : NULL;
         bool covered =
@@ -2934,12 +2942,19 @@ static bool drain_deferred_retires(transport_t *t,
             ((gs->initialized && gs->group_id == gid && gs->object_id >= oid) ||
              (!gs->initialized && ack->sent_initialized &&
               ack->sent_group_id == gid && ack->sent_object_id >= oid));
-        if (!covered)
+        for (size_t w = 0; !covered && ack && w < ack->pending_window_count;
+             w++) {
+          const transport_pending_window_t *pw =
+              &ack->pending_windows[(ack->pending_window_head + w) %
+                                    QLINQ_RECOVERY_MAX_WINDOWS];
+          if (pw->group_id == gid && oid <= pw->end_object_id)
+            covered = true;
+        }
+        if (!covered) {
+          if (!transport_fec_track_find_group_const(track, gid))
+            continue;
           return false;
-        if (ack->acked_initialized &&
-            (ack->acked_group_id > gid ||
-             (ack->acked_group_id == gid && ack->acked_object_id >= oid)))
-          continue;
+        }
       }
       if (!transport_recovery_send_retire(conn, sub->alias, gid, oid))
         return false;

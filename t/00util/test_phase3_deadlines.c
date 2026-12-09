@@ -2931,6 +2931,23 @@ test_repro32_native_multicast_socket_retry_expires_stale_subrecord(void) {
 #endif
 }
 
+static const transport_group_checkpoint_t *
+p3_find_receiver_group_checkpoint(transport_conn_t *conn, moq_track_id_t track,
+                                  uint64_t group_id) {
+  const track_subscription_t *sub =
+      transport_subscriptions_find(&conn->receive_subscriptions, &track);
+  assert(sub != NULL);
+  const transport_object_gap_state_t *gap =
+      transport_object_gap(conn, sub->alias);
+  assert(gap != NULL);
+  for (size_t i = 0; i < QLINQ_CHECKPOINT_GROUP_HISTORY; i++) {
+    if (gap->group_checkpoints[i].active &&
+        gap->group_checkpoints[i].group_id == group_id)
+      return &gap->group_checkpoints[i];
+  }
+  return NULL;
+}
+
 /* 45. repro 33: late subscriber joining in group 1 survives deferred group 0
  * checkpoint catchup */
 static void test_repro33_late_subscriber_join_after_group_rollover(void) {
@@ -2991,7 +3008,67 @@ static void test_repro33_late_subscriber_join_after_group_rollover(void) {
   assert(transport_connection_count(tx) == 2U);
   assert(rig->delivered_count == 131U);
 
+  const transport_group_checkpoint_t *orig_gc0 =
+      p3_find_receiver_group_checkpoint(rig->ep[1].conn, track, 0U);
+  const transport_group_checkpoint_t *orig_gc1 =
+      p3_find_receiver_group_checkpoint(rig->ep[1].conn, track, 1U);
+  assert(orig_gc0 && orig_gc0->last_object_id == 128U &&
+         orig_gc0->acked_initialized && orig_gc0->acked_object_id == 128U);
+  assert(orig_gc1 && orig_gc1->last_object_id == 1U);
+
+  const transport_group_checkpoint_t *late_gc0 =
+      p3_find_receiver_group_checkpoint(late.conn, track, 0U);
+  const transport_group_checkpoint_t *late_gc1 =
+      p3_find_receiver_group_checkpoint(late.conn, track, 1U);
+  assert(late_gc0 == NULL);
+  assert(late_gc1 && late_gc1->last_object_id == 1U);
+
   transport_destroy(late.transport);
+  media_rig_destroy(rig);
+}
+
+/* 46. repro 34: deferred retirement drains cleanly across two group rollovers
+ */
+static void test_repro34_deferred_retire_across_two_group_rollovers(void) {
+  media_sim_rig_t *rig =
+      media_rig_create_p3(19925U, 3ULL * MEDIA_MS, 3ULL * MEDIA_MS, 0);
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "p3-repro34-two-rollovers");
+  p3_subscribe(rig, track);
+
+  media_drop_target_filter_t drop;
+  p3_saturate_128_windows_missing_oid0(rig, track, &drop, 0xddU,
+                                       QLINQ_DEADLINE_NONE, 0U, 2U);
+  media_rig_step_ms(rig, 20);
+  assert(rig->delivered_count == 127U);
+
+  transport_t *tx = rig->ep[0].transport;
+  uint8_t record[88] = {0};
+  assert(media_pub_ex(tx, track, 0U, 0, record, sizeof(record),
+                      QLINQ_DEADLINE_FINITE,
+                      QLINQ_DEADLINE_MS(2)) == QLINQ_SEND_BUFFERED);
+  rig->net.now_ns += 5ULL * MEDIA_MS;
+  assert(transport_drive_time(tx, media_rig_node_time_ns(rig, 0)));
+  assert(transport_drive_time(rig->ep[1].transport,
+                              media_rig_node_time_ns(rig, 1)));
+
+  for (uint64_t group = 1U; group <= 2U; group++) {
+    media_pub(tx, track, group, 0, record, sizeof(record),
+              QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(4000));
+    media_rig_step_ms(rig, 5);
+  }
+  media_rig_step_ms(rig, 25);
+
+  drop.active = false;
+  media_rig_step_ms(rig, 5000);
+  assert(transport_publish_flush(tx));
+  assert(transport_finish_track(tx, track));
+
+  media_rig_step_ms(rig, 6000);
+  assert(transport_publish_flush(tx));
+  assert(transport_finish_track(tx, track));
+  assert(transport_connection_count(tx) == 1U);
+
   media_rig_destroy(rig);
 }
 
@@ -3042,6 +3119,7 @@ int main(void) {
   test_repro31_flexicast_newer_expiry_preserves_older_unlimited_record();
   test_repro32_native_multicast_socket_retry_expires_stale_subrecord();
   test_repro33_late_subscriber_join_after_group_rollover();
+  test_repro34_deferred_retire_across_two_group_rollovers();
   puts("===PHASE 3 DEADLINES OK===");
   return 0;
 }
