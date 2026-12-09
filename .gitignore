@@ -33,6 +33,7 @@ t/assets/
 /t/00util/test_path_probe
 /t/00util/test_phase2_delivery
 /t/00util/test_phase3_deadlines
+/t/00util/test_phase4_rs_baseline
 /t/00util/test_publication_deadlines
 /t/00util/test_publication_limits
 /t/00util/test_qlinq_api

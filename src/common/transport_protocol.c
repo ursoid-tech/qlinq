@@ -42,6 +42,11 @@ static void conn_rx_rtt_metrics_us(const transport_conn_t *tconn,
           !ws.abandoned) {
         uint64_t m = transport_path_min_rtt_us(&ws);
         uint64_t s = transport_path_smoothed_rtt_us(&ws);
+        if (m > 0 && tconn->rx_owd_filter[rx_quic_path].base_initialized) {
+          uint64_t owd_rtt = m + tconn->rx_latest_rel_owd_us[rx_quic_path];
+          if (owd_rtt < s)
+            s = owd_rtt;
+        }
         if (m > 0)
           best_min = m;
         if (s > 0)
@@ -56,6 +61,12 @@ static void conn_rx_rtt_metrics_us(const transport_conn_t *tconn,
           continue;
         uint64_t m = transport_path_min_rtt_us(&ps);
         uint64_t s = transport_path_smoothed_rtt_us(&ps);
+        if (m > 0 && p < TRANSPORT_MAX_QUIC_PATHS &&
+            tconn->rx_owd_filter[p].base_initialized) {
+          uint64_t owd_rtt = m + tconn->rx_latest_rel_owd_us[p];
+          if (owd_rtt < s)
+            s = owd_rtt;
+        }
         if (m > 0 && m < best_min)
           best_min = m;
         if (s > 0 && s < best_smooth)
@@ -385,12 +396,36 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
   return best == SIZE_MAX && horizon == FP_MAX ? fallback : best;
 }
 
+static uint16_t cached_max_framed_row_len(const sent_object_cache_t *cached) {
+  if (!cached || !cached->symbol_framed || !cached->data ||
+      cached->symbol_size == 0)
+    return 0U;
+  uint16_t max_row_len = 0U;
+  for (uint16_t s = 0; s < cached->data_symbols; s++) {
+    qlinq_wire_symbol_frame_t sf;
+    size_t hlen = 0;
+    if (qlinq_wire_decode_symbol_frame(
+            cached->data + (size_t)s * cached->symbol_size, cached->symbol_size,
+            &sf, NULL, &hlen) != QLINQ_WIRE_OK)
+      return 0U;
+    if (hlen + sf.content_len > max_row_len)
+      max_row_len = (uint16_t)(hlen + sf.content_len);
+  }
+  return max_row_len;
+}
+
 static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
                             const sent_object_cache_t *cached,
                             const transport_repair_batch_t *repair,
-                            repair_placement_t *plan, fp_t horizon) {
+                            repair_placement_t *plan, fp_t horizon,
+                            uint16_t max_framed_row) {
   size_t queued = 0;
   uint64_t exp_ns = transport_sent_cache_expires_ns(cached);
+  bool rs_trimmed_parity =
+      cached->symbol_framed && max_framed_row > 0 &&
+      fec_select_type((cached->track_id.flags & MOQ_TRACK_FLAG_FEC_RATELESS) !=
+                          0,
+                      repair->total_symbols) == FEC_REED_SOLOMON;
   for (size_t i = 0; i < repair->count; i++) {
     size_t slot = select_repair_path(plan, horizon);
     if (slot == SIZE_MAX)
@@ -398,6 +433,7 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
     size_t path = plan->native[slot].quic;
     uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_FEC_MAX_SYMBOL_SIZE];
     const uint8_t *sym_bytes = repair->symbols + i * repair->symbol_size;
+    bool is_parity = repair->indices[i] >= cached->data_symbols;
     transport_fec_symbol_spec_t spec = {
         .alias = alias,
         .is_keyframe = cached->is_keyframe,
@@ -411,9 +447,10 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
         .symbol_size = repair->symbol_size,
         .original_size = (uint32_t)cached->size,
         .prev_block_k = cached->symbol_framed ? cached->prev_block_k : 0U,
+        .framed_row_len =
+            (rs_trimmed_parity && is_parity) ? max_framed_row : 0U,
         .symbol_framed = cached->symbol_framed,
-        .decode_framed_len =
-            cached->symbol_framed && repair->indices[i] < cached->data_symbols,
+        .decode_framed_len = cached->symbol_framed && !is_parity,
         .send_time_ns = transport_now_ns(conn->transport),
         .origin_time_ns = cached->origin_time_ns,
         .expires_at_ns = exp_ns,
@@ -538,7 +575,11 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   }
   /* gate 5: sender NACK-response deadline check (B_rem > OWD_fwd + q + margin)
    */
+  uint16_t max_framed_row = cached_max_framed_row_len(cached);
   size_t packet_len = QLINQ_WIRE_FEC_HEADER_SIZE + cached->symbol_size;
+  if (!rateless && max_framed_row > 0 && max_framed_row < cached->symbol_size &&
+      cached->total_symbols <= 255U)
+    packet_len = QLINQ_WIRE_FEC_HEADER_SIZE + max_framed_row;
   fp_t horizon = transport_policy_remaining_horizon_ns(
       cached_exp_ns, now_ns, QLINQ_DEADLINE_DECODE_MARGIN_US);
   repair_placement_t plan = {0};
@@ -548,28 +589,13 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
     can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
   }
   bool mtu_systematic_only = false;
-  if (!can_queue && horizon > 0 && cached->symbol_framed) {
-    uint16_t max_row_len = 0;
-    bool rows_ok = true;
-    for (uint16_t s = 0; s < cached->data_symbols; s++) {
-      qlinq_wire_symbol_frame_t sf;
-      size_t hlen = 0;
-      if (qlinq_wire_decode_symbol_frame(
-              cached->data + (size_t)s * cached->symbol_size,
-              cached->symbol_size, &sf, NULL, &hlen) != QLINQ_WIRE_OK) {
-        rows_ok = false;
-        break;
-      }
-      if (hlen + sf.content_len > max_row_len)
-        max_row_len = (uint16_t)(hlen + sf.content_len);
-    }
-    if (rows_ok && max_row_len > 0 && max_row_len < cached->symbol_size) {
-      collect_repair_paths(conn, QLINQ_WIRE_FEC_HEADER_SIZE + max_row_len,
-                           horizon, &plan);
-      if (select_repair_path(&plan, horizon) != SIZE_MAX) {
-        can_queue = true;
-        mtu_systematic_only = true;
-      }
+  if (!can_queue && horizon > 0 && cached->symbol_framed &&
+      max_framed_row > 0 && max_framed_row < cached->symbol_size) {
+    collect_repair_paths(conn, QLINQ_WIRE_FEC_HEADER_SIZE + max_framed_row,
+                         horizon, &plan);
+    if (select_repair_path(&plan, horizon) != SIZE_MAX) {
+      can_queue = true;
+      mtu_systematic_only = true;
     }
   }
   if (indices_valid && missing_count != 0 && !can_queue) {
@@ -630,8 +656,8 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   if (repair.count > cached->remaining_repair_symbols)
     repair.count = cached->remaining_repair_symbols;
 
-  size_t queued =
-      queue_repairs(conn, nack.alias, cached, &repair, &plan, horizon);
+  size_t queued = queue_repairs(conn, nack.alias, cached, &repair, &plan,
+                                horizon, max_framed_row);
   if (queued < repair.count)
     t->stats.ep.repair_queue_failures++;
   if (cached->remaining_repair_symbols != UINT32_MAX) {
@@ -2868,6 +2894,32 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     }
     if (is_keyframe != 0)
       asm_slot->is_keyframe = true;
+    /* extend outer assembler deadline when later open-block or parity symbols
+     * carry a looser member deadline; inner rows keep exact per-row cutoffs */
+    if (hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPLICIT_NONE) {
+      asm_slot->playout_unlimited = true;
+      asm_slot->has_playout_deadline = false;
+      asm_slot->playout_expires_ns = 0;
+      transport_recovery_note_object_deadline(subscription_state, group_id,
+                                              object_id, true, 0);
+    } else if (!asm_slot->playout_unlimited &&
+               hdr.remaining_budget_us != QLINQ_WIRE_BUDGET_NONE &&
+               hdr.remaining_budget_us != QLINQ_WIRE_BUDGET_EXPIRED &&
+               hdr.remaining_budget_us > rx_owd_deduct_us) {
+      uint64_t rem_us = hdr.remaining_budget_us - rx_owd_deduct_us;
+      uint64_t rem_ns = rem_us > UINT64_MAX / UINT64_C(1000)
+                            ? UINT64_MAX
+                            : rem_us * UINT64_C(1000);
+      uint64_t cand_exp_ns =
+          now_ns > UINT64_MAX - rem_ns ? UINT64_MAX : now_ns + rem_ns;
+      if (!asm_slot->has_playout_deadline ||
+          cand_exp_ns > asm_slot->playout_expires_ns) {
+        asm_slot->has_playout_deadline = true;
+        asm_slot->playout_expires_ns = cand_exp_ns;
+        transport_recovery_note_object_deadline(subscription_state, group_id,
+                                                object_id, false, cand_exp_ns);
+      }
+    }
     if (open_block) {
       if (!asm_slot->k_known && symbol_index + 1U > asm_slot->total_symbols) {
         uint16_t needed_syms = (uint16_t)(symbol_index + 1U);

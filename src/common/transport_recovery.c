@@ -23,6 +23,13 @@ static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
           transport_path_is_suspect(&stats))
         continue;
       uint64_t srtt = transport_path_smoothed_rtt_us(&stats);
+      uint64_t min_rtt = transport_path_min_rtt_us(&stats);
+      if (min_rtt > 0 && p < TRANSPORT_MAX_QUIC_PATHS &&
+          conn->rx_owd_filter[p].base_initialized) {
+        uint64_t owd_rtt = min_rtt + conn->rx_latest_rel_owd_us[p];
+        if (owd_rtt < srtt)
+          srtt = owd_rtt;
+      }
       uint64_t rvar = transport_path_rtt_var_us(&stats);
       if (srtt > 0 && (best_srtt == 0 || srtt < best_srtt)) {
         best_srtt = srtt;

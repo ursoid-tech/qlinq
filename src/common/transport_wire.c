@@ -399,10 +399,12 @@ size_t qlinq_wire_fec_payload_size(const qlinq_wire_fec_header_t *header) {
         (parity_flag || header->symbol_index + 1U != header->data_symbols))
       return 0;
     if (header->symbol_index >= header->data_symbols) {
-      if (header->wire_payload_size != 0 &&
-          header->wire_payload_size != header->symbol_size)
+      if (header->wire_payload_size == 0)
+        return header->symbol_size;
+      if (header->wire_payload_size < QLINQ_WIRE_SYMBOL_FRAME_SIZE ||
+          header->wire_payload_size > header->symbol_size)
         return 0;
-      return header->symbol_size;
+      return header->wire_payload_size;
     }
     if (parity_flag ||
         header->wire_payload_size < QLINQ_WIRE_SYMBOL_FRAME_SIZE ||

@@ -44,6 +44,7 @@ typedef struct {
 #define QLINQ_MIN_ASSEMBLER_WINDOW 8U
 #define QLINQ_MAX_PENDING_GROUP_SYMBOLS 64U
 #define QLINQ_MAX_PENDING_GROUP_RECORDS 4U
+#define QLINQ_MAX_PENDING_GROUP_RECORDS_CAP 12U
 #define QLINQ_COALESCE_TINY_MAX_BYTES 160U
 #define QLINQ_MAX_SUBBLOCKS_PER_FRAME 64U
 #define QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES 8U
@@ -127,6 +128,11 @@ typedef struct {
     uint64_t origin_time_ns;
     uint64_t expires_at_ns;
   } subblock_resume;
+  uint16_t parity_credit_bp;
+  uint64_t parity_credit_gid;
+  uint64_t parity_credit_oid;
+  bool parity_credit_valid;
+  bool parity_credit_granted;
 } transport_fec_track_state_t;
 
 static inline transport_track_group_slot_t *
@@ -159,15 +165,34 @@ transport_fec_track_find_group_const(const transport_fec_track_state_t *ts,
   return (s->active && s->group_id == group_id) ? s : NULL;
 }
 
+static inline uint32_t
+transport_pending_group_target_records(const transport_track_profile_t *prof) {
+  if (!prof || !prof->fec_enabled || prof->fec_rateless ||
+      !prof->proactive_fec || !prof->policy.enabled ||
+      (prof->policy.present & QLINQ_REPAIR_MAX_INITIAL_EXTRA) == 0 ||
+      (prof->policy.present & QLINQ_REPAIR_MIN_INITIAL) != 0 ||
+      prof->policy.proactive_confidence == 0)
+    return QLINQ_MAX_PENDING_GROUP_RECORDS;
+  uint32_t pct = prof->policy.max_initial_extra_percent;
+  if (pct == 0 || pct >= 25U)
+    return QLINQ_MAX_PENDING_GROUP_RECORDS;
+  uint32_t need = (100U + pct - 1U) / pct;
+  if (need < QLINQ_MAX_PENDING_GROUP_RECORDS)
+    need = QLINQ_MAX_PENDING_GROUP_RECORDS;
+  if (need > QLINQ_MAX_PENDING_GROUP_RECORDS_CAP)
+    need = QLINQ_MAX_PENDING_GROUP_RECORDS_CAP;
+  return need;
+}
+
 typedef struct {
   uint8_t *data;
   size_t size, capacity;
   uint8_t *raw_data;
   size_t raw_size, raw_capacity;
-  size_t raw_offsets[QLINQ_MAX_PENDING_GROUP_RECORDS];
-  size_t raw_lengths[QLINQ_MAX_PENDING_GROUP_RECORDS];
-  uint64_t raw_expires_ns[QLINQ_MAX_PENDING_GROUP_RECORDS];
-  bool raw_explicit_unlimited[QLINQ_MAX_PENDING_GROUP_RECORDS];
+  size_t raw_offsets[QLINQ_MAX_PENDING_GROUP_RECORDS_CAP];
+  size_t raw_lengths[QLINQ_MAX_PENDING_GROUP_RECORDS_CAP];
+  uint64_t raw_expires_ns[QLINQ_MAX_PENDING_GROUP_RECORDS_CAP];
+  bool raw_explicit_unlimited[QLINQ_MAX_PENDING_GROUP_RECORDS_CAP];
   uint16_t row_lens[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   uint8_t row_subrecords[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   uint64_t row_expires_ns[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
@@ -185,6 +210,7 @@ typedef struct {
   uint64_t started_at_ms;
   uint64_t started_at_ns;
   uint64_t origin_time_ns;
+  uint64_t min_expires_ns;
   uint64_t max_expires_ns;
   bool has_unlimited_record;
   bool has_explicit_unlimited_record;

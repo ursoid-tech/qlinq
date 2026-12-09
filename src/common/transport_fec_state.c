@@ -598,7 +598,10 @@ bool transport_fec_build_symbol_packet(
         flags |= QLINQ_WIRE_FEC_FLAG_EOB;
     } else {
       flags |= QLINQ_WIRE_FEC_FLAG_PARITY;
-      wire_payload = spec->symbol_size;
+      wire_payload = (spec->framed_row_len >= QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
+                      spec->framed_row_len <= spec->symbol_size)
+                         ? spec->framed_row_len
+                         : spec->symbol_size;
     }
   }
 

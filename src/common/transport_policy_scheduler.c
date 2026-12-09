@@ -226,7 +226,9 @@ bool transport_policy_build_schedule_ex(
   memset(schedule, 0, sizeof(*schedule));
 
   path_t defaults = transport_path_default_sample();
-  uint64_t min_owd_us = UINT64_MAX;
+  uint64_t min_owd_us = 0;
+  fp_t active_rate_sum = 0;
+  fp_t min_start_fp = FP_MAX;
   for (size_t i = 0; i < num_paths; i++) {
     schedule->paths[i].b = states[i].b_ewma > 0 ? states[i].b_ewma : defaults.b;
     schedule->paths[i].l =
@@ -235,17 +237,22 @@ bool transport_policy_build_schedule_ex(
         states[i].initialized ? states[i].p_ewma : defaults.p;
     schedule->paths[i].q = states[i].q_ewma;
     if (schedule->paths[i].b > 0 && schedule->paths[i].p < FP_ONE) {
-      uint64_t owd_us = schedule->paths[i].l > 0
-                            ? (uint64_t)(((fp_wide_t)schedule->paths[i].l *
-                                          UINT64_C(1000000)) /
-                                         FP_ONE)
-                            : 0U;
-      if (owd_us < min_owd_us)
-        min_owd_us = owd_us;
+      fp_t start_fp = schedule->paths[i].l > 0 ? schedule->paths[i].l : 0;
+      if (schedule->paths[i].q > 0)
+        start_fp = FP_ADD(start_fp, FP_DIV(FP_FROM_INT(schedule->paths[i].q),
+                                           schedule->paths[i].b));
+      if (start_fp < min_start_fp)
+        min_start_fp = start_fp;
+      active_rate_sum = FP_ADD(active_rate_sum, schedule->paths[i].b);
     }
   }
-  if (min_owd_us == UINT64_MAX)
-    min_owd_us = 0;
+  if (min_start_fp != FP_MAX && active_rate_sum > 0) {
+    fp_t block_arr_fp = FP_ADD(
+        min_start_fp, FP_DIV(FP_FROM_INT(data_symbols), active_rate_sum));
+    if (block_arr_fp > 0)
+      min_owd_us =
+          (uint64_t)(((fp_wide_t)block_arr_fp * UINT64_C(1000000)) / FP_ONE);
+  }
 
   bool use_fec = profile->fec_enabled || profile->fec_rateless;
   bool effective_proactive = profile->proactive_fec;

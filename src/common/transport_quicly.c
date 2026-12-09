@@ -3436,13 +3436,58 @@ static void service_connections(transport_t *t, uint64_t now) {
   }
 }
 
+static int64_t pending_group_timer_deadline_ms(const transport_t *t) {
+  const transport_pending_group_t *group = &t->pending_group;
+  int64_t hold_ms = QLINQ_GROUP_FLUSH_MS;
+  if (group->open_emitted) {
+    transport_track_profile_t prof =
+        transport_get_track_profile(t, &group->track_id);
+    uint32_t target_recs = transport_pending_group_target_records(&prof);
+    if (target_recs > QLINQ_MAX_PENDING_GROUP_RECORDS &&
+        (int64_t)target_recs > hold_ms)
+      hold_ms = (int64_t)target_recs;
+  }
+  int64_t deadline = (int64_t)group->started_at_ms + hold_ms;
+  if (group->min_expires_ns != 0) {
+    uint64_t reserve_ns = QLINQ_DEADLINE_DECODE_MARGIN_US * UINT64_C(1000);
+    uint64_t max_owd_ns = 0;
+    size_t count = transport_connection_count(t);
+    for (size_t c = 0; c < count; c++) {
+      transport_conn_t *conn = transport_connection_at((transport_t *)t, c);
+      if (!conn || !conn->quic ||
+          !transport_publish_recipient_eligible(t, conn, &group->track_id))
+        continue;
+      for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+        quicly_path_stats_t st;
+        if (quicly_is_path_available(conn->quic, p) &&
+            quicly_get_path_stats(conn->quic, p, &st) == 0) {
+          uint64_t owd_ns =
+              (transport_path_min_rtt_us(&st) / 2U) * UINT64_C(1000);
+          if (owd_ns > max_owd_ns)
+            max_owd_ns = owd_ns;
+        }
+      }
+    }
+    reserve_ns += max_owd_ns;
+    uint64_t dep_ns = group->min_expires_ns > reserve_ns
+                          ? group->min_expires_ns - reserve_ns
+                          : 0U;
+    int64_t clamp_ms = (int64_t)(dep_ns / UINT64_C(1000000));
+    if (clamp_ms < (int64_t)group->started_at_ms)
+      clamp_ms = (int64_t)group->started_at_ms;
+    if (clamp_ms < deadline)
+      deadline = clamp_ms;
+  }
+  return deadline;
+}
+
 static int64_t group_flush_deadline(const transport_t *t) {
   int64_t idle_frontier = transport_publish_idle_frontier_deadline(t);
   const transport_pending_group_t *group = &t->pending_group;
   if (group->size == 0 ||
-      group->started_at_ms > INT64_MAX - QLINQ_GROUP_FLUSH_MS)
+      group->started_at_ms > INT64_MAX - QLINQ_MAX_PENDING_GROUP_RECORDS_CAP)
     return idle_frontier;
-  int64_t deadline = (int64_t)group->started_at_ms + QLINQ_GROUP_FLUSH_MS;
+  int64_t deadline = pending_group_timer_deadline_ms(t);
   /* a checkpoint ACK can make room before the retry timer; only actual cache
    * releases bypass backoff, not repeated readiness or timeout queries */
   if (group->flush_retry_cache_releases ==
@@ -3457,9 +3502,9 @@ static void flush_group_on_timer(transport_t *t) {
   transport_publish_flush_idle_frontiers(t, now);
   const transport_pending_group_t *group = &t->pending_group;
   if (group->size == 0 ||
-      group->started_at_ms > INT64_MAX - QLINQ_GROUP_FLUSH_MS)
+      group->started_at_ms > INT64_MAX - QLINQ_MAX_PENDING_GROUP_RECORDS_CAP)
     return;
-  int64_t deadline = (int64_t)group->started_at_ms + QLINQ_GROUP_FLUSH_MS;
+  int64_t deadline = pending_group_timer_deadline_ms(t);
   if (group->flush_retry_cache_releases ==
           t->stats.ep.recovery_cache_releases &&
       group->flush_retry_at_ms > deadline)
