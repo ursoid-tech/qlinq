@@ -248,8 +248,10 @@ typedef struct {
   size_t remote_address_count;
   uint16_t port;
   uint64_t idle_timeout_ms;
-  /* Probe idle usable QUIC paths after this interval; zero disables. Native
-   * traffic and PTO recovery suppress extra probes. */
+  /* probe idle active QUIC paths after this interval; zero disables idle
+   * probing on active paths while standby or SBD-cooled candidate paths still
+   * rotate background probes at 200 ms (+/-20%). native traffic and PTO
+   * recovery suppress extra probes. */
   uint32_t path_probe_interval_ms;
   /* Incomplete FEC object idle timeout; zero selects 2,000 ms. Increase for
    * slow TDMA links so repair traffic can arrive before assembly expires. */

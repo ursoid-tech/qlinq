@@ -38,6 +38,8 @@ typedef struct {
   uint32_t prev_cwnd;
   uint64_t prev_sent;
   uint64_t prev_acked;
+  uint64_t sbd_prev_acked;
+  uint64_t sbd_prev_owd_seq;
   uint64_t prev_lost;
   uint64_t probe_rtt_us;
   uint64_t probe_rtt_at_ns;
@@ -282,6 +284,7 @@ typedef struct {
   bool owd_initialized;
   size_t telemetry_path;
   fp_t latest_owd_fp;
+  uint64_t owd_sample_seq;
   uint64_t last_telemetry_s_ns;
   uint64_t next_telemetry_pong_ns;
   uint64_t true_rtt_us;
@@ -440,6 +443,7 @@ struct transport_t {
   uint64_t next_subblock_cohort_id;
   uint8_t simulated_loss_rate;
   uint8_t max_active_paths;
+  bool sbd_disabled;
   uint8_t simulated_flexicast_feedback_loss_rate;
   arena_t arena;
   uint8_t send_buffer[64 * 1500];
@@ -506,6 +510,7 @@ typedef struct {
   transport_deadline_meta_t deadline;
   bool is_fec;
   bool untracked;
+  bool fairness_protected;
 } transport_native_dgram_entry_t;
 
 typedef struct {
@@ -597,6 +602,8 @@ struct transport_conn_t {
   transport_phase5_path_t phase5_paths[TRANSPORT_MAX_SEND_PATHS];
   uint8_t sbd_pair_score[TRANSPORT_MAX_SEND_PATHS][TRANSPORT_MAX_SEND_PATHS];
   uint64_t sbd_pair_last_ms[TRANSPORT_MAX_SEND_PATHS][TRANSPORT_MAX_SEND_PATHS];
+  uint64_t sbd_pair_consumed_ms[TRANSPORT_MAX_SEND_PATHS]
+                               [TRANSPORT_MAX_SEND_PATHS];
   transport_native_dgram_ring_t *native_dgram_mirror;
   uint64_t batch_dgram_cutoffs_ns[64];
   uint8_t *batch_dgram_plain[64];
@@ -898,6 +905,10 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
                                     uint64_t now_ms, bool periodic_sample);
 bool transport_phase5_path_is_schedulable(const transport_conn_t *conn,
                                           size_t quic_path, uint64_t now_ms);
+bool transport_phase5_path_is_schedulable_query(const transport_t *t,
+                                                const transport_conn_t *conn,
+                                                size_t quic_path,
+                                                uint64_t now_ms);
 bool transport_phase5_path_is_sbd_cooled(const transport_conn_t *conn,
                                          size_t quic_path, uint64_t now_ms);
 size_t transport_connection_datagram_symbol_size(transport_conn_t *conn);

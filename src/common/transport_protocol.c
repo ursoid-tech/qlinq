@@ -2451,6 +2451,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     physical->owd_initialized = true;
     physical->telemetry_path = telemetry.path_id;
     physical->latest_owd_fp = FP_FROM_INT(relative / 1000U) / 1000000;
+    physical->owd_sample_seq++;
     physical->last_telemetry_s_ns = s_ns;
     bool rtt_changed_sharply = false;
     if (s_ns >= UINT64_C(1000000) && tel_now_ns >= s_ns &&

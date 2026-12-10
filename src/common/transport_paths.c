@@ -786,7 +786,8 @@ uint32_t transport_jitter_interval_ms(uint32_t base_ms, uint32_t rand_u32,
                                       uint32_t *antithetic_next_ms) {
   if (base_ms == 0)
     return 0;
-  uint32_t span = base_ms / 5U;
+  uint64_t base64 = base_ms;
+  uint64_t span = base64 / 5U;
   if (span == 0)
     return base_ms;
   if (antithetic_pending && antithetic_next_ms) {
@@ -794,15 +795,28 @@ uint32_t transport_jitter_interval_ms(uint32_t base_ms, uint32_t rand_u32,
       *antithetic_pending = false;
       return *antithetic_next_ms;
     }
-    uint32_t delta = (rand_u32 & UINT32_C(0x7fffffff)) % (span + 1U);
+    uint64_t delta = (uint64_t)(rand_u32 & UINT32_C(0x7fffffff)) % (span + 1U);
     bool add_first = (rand_u32 & UINT32_C(0x80000000)) != 0;
-    uint32_t first = add_first ? (base_ms + delta) : (base_ms - delta);
-    uint32_t second = add_first ? (base_ms - delta) : (base_ms + delta);
+    uint64_t first64 = add_first ? (base64 + delta) : (base64 - delta);
+    uint64_t second64 = add_first ? (base64 - delta) : (base64 + delta);
+    if (first64 > UINT32_MAX)
+      first64 = UINT32_MAX;
+    if (second64 > UINT32_MAX)
+      second64 = UINT32_MAX;
+    if (first64 == 0)
+      first64 = 1U;
+    if (second64 == 0)
+      second64 = 1U;
     *antithetic_pending = true;
-    *antithetic_next_ms = second;
-    return first;
+    *antithetic_next_ms = (uint32_t)second64;
+    return (uint32_t)first64;
   }
-  return (base_ms - span) + (rand_u32 % (2U * span + 1U));
+  uint64_t val64 = (base64 - span) + ((uint64_t)rand_u32 % (2U * span + 1U));
+  if (val64 > UINT32_MAX)
+    val64 = UINT32_MAX;
+  if (val64 == 0)
+    val64 = 1U;
+  return (uint32_t)val64;
 }
 
 static bool sockaddr_share_subnet_prefix(const struct sockaddr *a,
