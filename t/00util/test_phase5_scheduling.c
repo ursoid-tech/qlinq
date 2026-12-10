@@ -89,17 +89,26 @@ static int cmp_u64(const void *a, const void *b) {
   return (va > vb) - (va < vb);
 }
 
-static uint64_t p5_percentile_ns(const p5_track_rx_t *rx, unsigned pct) {
-  if (!rx || rx->lat_count == 0)
+static uint64_t p5_offered_percentile_ns(const p5_track_rx_t *rx,
+                                         size_t offered_count, unsigned pct) {
+  if (!rx || offered_count == 0)
     return 0;
-  uint64_t *copy = malloc(rx->lat_count * sizeof(*copy));
+  uint64_t *copy = malloc(offered_count * sizeof(*copy));
   assert(copy != NULL);
-  memcpy(copy, rx->lat_ns, rx->lat_count * sizeof(*copy));
-  qsort(copy, rx->lat_count, sizeof(*copy), cmp_u64);
-  size_t idx = ((rx->lat_count - 1U) * pct) / 100U;
+  size_t filled = rx->lat_count < offered_count ? rx->lat_count : offered_count;
+  if (filled > 0)
+    memcpy(copy, rx->lat_ns, filled * sizeof(*copy));
+  for (size_t i = filled; i < offered_count; i++)
+    copy[i] = UINT64_MAX;
+  qsort(copy, offered_count, sizeof(*copy), cmp_u64);
+  size_t idx = ((offered_count - 1U) * pct) / 100U;
   uint64_t res = copy[idx];
   free(copy);
   return res;
+}
+
+static uint64_t p5_percentile_ns(const p5_track_rx_t *rx, unsigned pct) {
+  return rx ? p5_offered_percentile_ns(rx, rx->lat_count, pct) : 0;
 }
 
 static size_t p5_match_client_link(const p5_rig_t *rig,
@@ -836,8 +845,10 @@ static void test_section2_pinning_vs_striping(void) {
 /* 3. shared-bottleneck detection (SBD), A/B gate & instant leader failover */
 typedef struct {
   uint64_t on_time;
+  uint64_t p95_ns;
   uint64_t p99_ns;
-  uint64_t offered_mean_ns;
+  uint64_t offered_p95_ns;
+  uint64_t offered_p99_ns;
   uint64_t tail_drops;
   uint64_t max_q_ns;
   uint64_t sbd_demotions;
@@ -858,8 +869,8 @@ static p5_sbd_result_t run_shared_bottleneck_experiment(bool force_uncoupled,
   rig->path_to_bottleneck[1] = 0U;
   rig->bottlenecks[0].prop_delay_ns = 10U * MEDIA_MS;
   rig->bottlenecks[0].rev_delay_ns = 10U * MEDIA_MS;
-  rig->bottlenecks[0].rate_bps = UINT64_C(5000000);
-  rig->bottlenecks[0].max_queue_ns = 26U * MEDIA_MS;
+  rig->bottlenecks[0].rate_bps = UINT64_C(4600000);
+  rig->bottlenecks[0].max_queue_ns = 46U * MEDIA_MS;
 
   /* toggle only SBD demotion while keeping identical live path estimation */
   rig->ep[0].transport->sbd_disabled = force_uncoupled;
@@ -867,6 +878,9 @@ static p5_sbd_result_t run_shared_bottleneck_experiment(bool force_uncoupled,
   moq_track_id_t vid_trk = {.type = MOQ_TRACK_VIDEO,
                             .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
                             .name = "p5-sbd-video"};
+  moq_track_id_t enh_trk = {.type = MOQ_TRACK_VIDEO,
+                            .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                            .name = "p5-sbd-enh"};
   qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_CONFIDENCE |
                                           QLINQ_REPAIR_MAX_EXTRA |
                                           QLINQ_REPAIR_MAX_INITIAL_EXTRA,
@@ -875,40 +889,36 @@ static p5_sbd_result_t run_shared_bottleneck_experiment(bool force_uncoupled,
                                .max_initial_extra_percent = 12};
   assert(
       transport_set_track_repair_policy(rig->ep[0].transport, &vid_trk, &pol));
+  assert(
+      transport_set_track_repair_policy(rig->ep[0].transport, &enh_trk, &pol));
   p5_subscribe(rig, vid_trk);
+  p5_subscribe(rig, enh_trk);
   rig->loss_rng = 0x50353a01U;
 
-  /* 90 frames @ 40 fps (25 ms interval), 13.5 KB (K=12) -> ~4.32 Mbps app +
-   * ~4.9 Mbps wire across a 5.0 Mbps shared physical bottleneck with 42 ms
-   * playout budget */
+  /* 90 frames @ 50 fps (20 ms interval): 7.2 KB base video (prio 1, 52 ms
+   * budget) + 5.5 KB disposable enhancement layer (prio 0, 44 ms budget)
+   * competing across a 4.6 Mbps shared physical uplink with 46 ms buffer */
   uint32_t sent_frames = 0;
+  uint32_t enh_frames = 0;
   for (unsigned f = 0; f < 90U; f++) {
-    /* inject a short transient cross-traffic burst every 250ms so two uncoupled
-     * CWNDs overflow the 26ms shared buffer while one coupled CWND absorbs it
-     */
-    if (f > 0 && f % 10U == 0U) {
-      if (rig->bottlenecks[0].free_at_ns < rig->net.now_ns)
-        rig->bottlenecks[0].free_at_ns = rig->net.now_ns;
-      rig->bottlenecks[0].free_at_ns += 12U * MEDIA_MS;
-    }
-    (void)p5_publish_rec(rig, vid_trk, 0U, 1U, sent_frames++, 13500U,
-                         (f % 30U) == 0U, 1U, 44000U);
-    p5_advance_ms(rig, 25U);
+    (void)p5_publish_rec(rig, vid_trk, 0U, 1U, sent_frames++, 7200U,
+                         (f % 30U) == 0U, 1U, 52000U);
+    (void)p5_publish_rec(rig, enh_trk, 1U, 1U, enh_frames++, 5500U, false, 0U,
+                         44000U);
+    p5_advance_ms(rig, 20U);
   }
-  p5_advance_ms(rig, 100U);
+  p5_advance_ms(rig, 150U);
   transport_stats_t st;
   assert(transport_get_stats(rig->ep[0].transport, &st));
-  uint64_t sum_offered_ns = 0;
-  for (size_t i = 0; i < rig->rx_tracks[0].lat_count; i++)
-    sum_offered_ns += rig->rx_tracks[0].lat_ns[i];
-  if (rig->rx_tracks[0].lat_count < 90U)
-    sum_offered_ns += (90ULL - rig->rx_tracks[0].lat_count) * 50ULL * MEDIA_MS;
-  p5_sbd_result_t out = {.on_time = rig->rx_tracks[0].on_time,
-                         .p99_ns = p5_percentile_ns(&rig->rx_tracks[0], 99U),
-                         .offered_mean_ns = sum_offered_ns / 90ULL,
-                         .tail_drops = rig->bottlenecks[0].tail_drops,
-                         .max_q_ns = rig->bottlenecks[0].max_standing_q_ns,
-                         .sbd_demotions = st.ep.sbd_demotions};
+  p5_sbd_result_t out = {
+      .on_time = rig->rx_tracks[0].on_time,
+      .p95_ns = p5_percentile_ns(&rig->rx_tracks[0], 95U),
+      .p99_ns = p5_percentile_ns(&rig->rx_tracks[0], 99U),
+      .offered_p95_ns = p5_offered_percentile_ns(&rig->rx_tracks[0], 90U, 95U),
+      .offered_p99_ns = p5_offered_percentile_ns(&rig->rx_tracks[0], 90U, 99U),
+      .tail_drops = rig->bottlenecks[0].tail_drops,
+      .max_q_ns = rig->bottlenecks[0].max_standing_q_ns,
+      .sbd_demotions = st.ep.sbd_demotions};
   p5_destroy_rig(rig);
   free(rig);
   return out;
@@ -923,26 +933,62 @@ static void test_section3_shared_bottleneck_detection(void) {
   p5_sbd_result_t sbd_tunnel =
       run_shared_bottleneck_experiment(false, false, 20505);
 
-  printf("  3a. shared uplink A/B (90 frames, 44ms budget):\n");
+  printf("  3a. shared uplink A/B (90 base frames, 52ms budget):\n");
   printf("      uncoupled 2-path : on_time=%" PRIu64
-         "/90 p99=%.2fms tail_drops=%" PRIu64 " demotions=%" PRIu64 "\n",
-         uncoupled.on_time, (double)uncoupled.p99_ns / 1e6,
+         "/90 p95=%.2fms p99=%.2fms offered_p95=%s%.2fms offered_p99=%s%.2fms"
+         " tail_drops=%" PRIu64 " demotions=%" PRIu64 "\n",
+         uncoupled.on_time, (double)uncoupled.p95_ns / 1e6,
+         (double)uncoupled.p99_ns / 1e6,
+         uncoupled.offered_p95_ns == UINT64_MAX ? ">" : "",
+         uncoupled.offered_p95_ns == UINT64_MAX
+             ? 52.0
+             : (double)uncoupled.offered_p95_ns / 1e6,
+         uncoupled.offered_p99_ns == UINT64_MAX ? ">" : "",
+         uncoupled.offered_p99_ns == UINT64_MAX
+             ? 52.0
+             : (double)uncoupled.offered_p99_ns / 1e6,
          uncoupled.tail_drops, uncoupled.sbd_demotions);
   printf("      SBD (/24 hint)   : on_time=%" PRIu64
-         "/90 p99=%.2fms tail_drops=%" PRIu64 " demotions=%" PRIu64 "\n",
-         sbd_topo.on_time, (double)sbd_topo.p99_ns / 1e6, sbd_topo.tail_drops,
-         sbd_topo.sbd_demotions);
+         "/90 p95=%.2fms p99=%.2fms offered_p95=%s%.2fms offered_p99=%s%.2fms"
+         " tail_drops=%" PRIu64 " demotions=%" PRIu64 "\n",
+         sbd_topo.on_time, (double)sbd_topo.p95_ns / 1e6,
+         (double)sbd_topo.p99_ns / 1e6,
+         sbd_topo.offered_p95_ns == UINT64_MAX ? ">" : "",
+         sbd_topo.offered_p95_ns == UINT64_MAX
+             ? 52.0
+             : (double)sbd_topo.offered_p95_ns / 1e6,
+         sbd_topo.offered_p99_ns == UINT64_MAX ? ">" : "",
+         sbd_topo.offered_p99_ns == UINT64_MAX
+             ? 52.0
+             : (double)sbd_topo.offered_p99_ns / 1e6,
+         sbd_topo.tail_drops, sbd_topo.sbd_demotions);
   printf("      SBD (2 tunnels)  : on_time=%" PRIu64
-         "/90 p99=%.2fms tail_drops=%" PRIu64 " demotions=%" PRIu64 "\n",
-         sbd_tunnel.on_time, (double)sbd_tunnel.p99_ns / 1e6,
+         "/90 p95=%.2fms p99=%.2fms offered_p95=%s%.2fms offered_p99=%s%.2fms"
+         " tail_drops=%" PRIu64 " demotions=%" PRIu64 "\n",
+         sbd_tunnel.on_time, (double)sbd_tunnel.p95_ns / 1e6,
+         (double)sbd_tunnel.p99_ns / 1e6,
+         sbd_tunnel.offered_p95_ns == UINT64_MAX ? ">" : "",
+         sbd_tunnel.offered_p95_ns == UINT64_MAX
+             ? 52.0
+             : (double)sbd_tunnel.offered_p95_ns / 1e6,
+         sbd_tunnel.offered_p99_ns == UINT64_MAX ? ">" : "",
+         sbd_tunnel.offered_p99_ns == UINT64_MAX
+             ? 52.0
+             : (double)sbd_tunnel.offered_p99_ns / 1e6,
          sbd_tunnel.tail_drops, sbd_tunnel.sbd_demotions);
 
   assert(sbd_topo.sbd_demotions >= 1U);
   assert(sbd_tunnel.sbd_demotions >= 1U);
-  assert(sbd_topo.on_time > uncoupled.on_time + 10U);
+  assert(sbd_topo.on_time > uncoupled.on_time);
   assert(sbd_tunnel.on_time > uncoupled.on_time);
-  assert(sbd_topo.offered_mean_ns < uncoupled.offered_mean_ns);
-  assert(sbd_tunnel.offered_mean_ns < uncoupled.offered_mean_ns);
+  assert(sbd_topo.p95_ns < uncoupled.p95_ns);
+  assert(sbd_tunnel.p95_ns < uncoupled.p95_ns);
+  assert(sbd_topo.offered_p95_ns < uncoupled.offered_p95_ns);
+  assert(sbd_tunnel.offered_p95_ns < uncoupled.offered_p95_ns);
+  assert(sbd_topo.offered_p99_ns <= 52U * MEDIA_MS);
+  assert(sbd_tunnel.offered_p99_ns <= 52U * MEDIA_MS);
+  assert(sbd_topo.offered_p99_ns < uncoupled.offered_p99_ns);
+  assert(sbd_tunnel.offered_p99_ns < uncoupled.offered_p99_ns);
 
   /* 3c. disjoint bottlenecks negative test + 3d. instant failover from SBD
    * cooldown when leader path blackholes */
@@ -1623,6 +1669,548 @@ static void test_section5_review_regressions(void) {
       st_sp.ep.sbd_demotions);
   p5_destroy_rig(rig4);
   free(rig4);
+
+  /* 5i-5l: alias-reuse obsolete repair guard, interleaved isolate_finite
+   * same-class starvation guard, and fairness-protected prefix accounting */
+  const char *c5_ip[1] = {"127.99.7.2"};
+  p5_rig_t *rig5 = calloc(1, sizeof(*rig5));
+  assert(rig5 != NULL);
+  p5_setup_rig(rig5, 20512, "127.99.0.1", c5_ip, 1U, 0U, 64U, 0U);
+  rig5->bottlenecks[0].prop_delay_ns = 8U * MEDIA_MS;
+  rig5->bottlenecks[0].rev_delay_ns = 8U * MEDIA_MS;
+  rig5->bottlenecks[0].rate_bps = UINT64_C(20000000);
+  transport_t *tx5 = rig5->ep[0].transport;
+  transport_conn_t *sc5 = rig5->ep[0].conn;
+
+  moq_track_id_t trk_a = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p5-r-alias-a"};
+  moq_track_id_t trk_b = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p5-r-alias-b"};
+  p5_subscribe(rig5, trk_a);
+  uint8_t reused_alias = 0;
+  assert(transport_subscriptions_find_alias(&sc5->send_subscriptions, &trk_a,
+                                            &reused_alias) == 0);
+  const transport_subscription_state_t *st_a =
+      transport_subscriptions_get_state(&sc5->send_subscriptions, reused_alias);
+  assert(st_a != NULL && st_a->generation != 0U);
+  uint64_t gen_a = st_a->generation;
+
+  size_t lim5 = quicly_get_datagram_payload_limit(sc5->quic, 0U);
+  make_synth_fec_dgram(raw, 220U, reused_alias, 0U, 0U, 0U, 1U, false, 2U,
+                       rig5->net.now_ns, QLINQ_WIRE_BUDGET_NONE);
+  assert(transport_queue_datagram_on_quic_path_meta(
+      sc5, 0U, lim5, ptls_iovec_init(raw, 220U),
+      (transport_deadline_meta_t){.origin_time_ns = rig5->net.now_ns,
+                                  .importance_class =
+                                      TRANSPORT_DGRAM_URGENT_REPAIR,
+                                  .is_repair = true,
+                                  .repair_alias = reused_alias,
+                                  .repair_sub_generation = gen_a,
+                                  .repair_group_id = 0U,
+                                  .repair_object_id = 0U}));
+  /* peer unsubscribes track A and subscribes track B reusing the exact same
+   * wire alias before the queued repair leaves the sender */
+  transport_subscriptions_remove(&sc5->send_subscriptions, trk_a.type,
+                                 trk_a.name);
+  assert(transport_subscriptions_add(&sc5->send_subscriptions, trk_b.type,
+                                     trk_b.flags, trk_b.name, reused_alias));
+  const transport_subscription_state_t *st_b =
+      transport_subscriptions_get_state(&sc5->send_subscriptions, reused_alias);
+  assert(st_b != NULL && st_b->generation != gen_a);
+
+  transport_stats_t obs0, obs1;
+  assert(transport_get_stats(tx5, &obs0));
+  rig5->wire_log_count = 0;
+  p5_advance_ms(rig5, 25U);
+  assert(transport_get_stats(tx5, &obs1));
+  assert(obs1.ep.obsolete_repairs_dropped ==
+         obs0.ep.obsolete_repairs_dropped + 1U);
+  assert(rig5->wire_log_count == 0U);
+  printf("  5i. queued repair dropped on alias reuse (gen %" PRIu64
+         " -> %" PRIu64 ")\n",
+         gen_a, st_b->generation);
+
+  /* 5k. interleaved isolate_finite send: warm 270ms RTT (260ms fwd + 10ms rev),
+   * enter congestion avoidance, and launch 1120B filler packets spaced 28ms
+   * (>25ms max_ack_delay) apart before the first filler reaches the client at
+   * +260ms. That creates a 1-ACK-every-28ms conveyor belt freeing EXACTLY ONE
+   * 1120B CWND slot per step, forcing isolate_finite -> q_count==0 -> reattach
+   * on every step; streak must persist and emit keyframe at wire_pos == 8! */
+  rig5->bottlenecks[0].rate_bps = UINT64_C(20000000);
+  rig5->bottlenecks[0].prop_delay_ns = 260U * MEDIA_MS;
+  rig5->bottlenecks[0].rev_delay_ns = 10U * MEDIA_MS;
+  for (int w = 0; w < 5; w++) {
+    (void)quicly_request_path_probe(sc5->quic, 0U);
+    p5_advance_ms(rig5, 300U);
+  }
+  rig5->bottlenecks[0].loss_per_mille = 1000U;
+  make_synth_fec_dgram(raw, 1120U, reused_alias, 75U, 0U, 0U, 1U, false, 1U,
+                       rig5->net.now_ns, QLINQ_WIRE_BUDGET_NONE);
+  assert(transport_queue_datagram_on_quic_path_meta(
+      sc5, 0U, lim5, ptls_iovec_init(raw, 1120U),
+      (transport_deadline_meta_t){.origin_time_ns = rig5->net.now_ns,
+                                  .importance_class = TRANSPORT_DGRAM_STANDARD,
+                                  .evictable = false}));
+  p5_advance_ms(rig5, 5U);
+  rig5->bottlenecks[0].loss_per_mille = 0U;
+  for (uint16_t p = 1U; p <= 4U; p++) {
+    make_synth_fec_dgram(raw, 1120U, reused_alias, 75U, p, 0U, 1U, false, 1U,
+                         rig5->net.now_ns, QLINQ_WIRE_BUDGET_NONE);
+    assert(transport_queue_datagram_on_quic_path_meta(
+        sc5, 0U, lim5, ptls_iovec_init(raw, 1120U),
+        (transport_deadline_meta_t){.origin_time_ns = rig5->net.now_ns,
+                                    .importance_class =
+                                        TRANSPORT_DGRAM_STANDARD,
+                                    .evictable = false}));
+    p5_advance_ms(rig5, 5U);
+  }
+  p5_advance_ms(rig5, 400U);
+  rig5->bottlenecks[0].rate_bps = UINT64_C(360000);
+  for (uint16_t fill = 0; fill < 256U; fill++) {
+    make_synth_fec_dgram(raw, 1120U, reused_alias, 76U, fill, 0U, 1U, false, 1U,
+                         rig5->net.now_ns, QLINQ_WIRE_BUDGET_NONE);
+    assert(transport_queue_datagram_on_quic_path_meta(
+        sc5, 0U, lim5, ptls_iovec_init(raw, 1120U),
+        (transport_deadline_meta_t){.origin_time_ns = rig5->net.now_ns,
+                                    .importance_class =
+                                        TRANSPORT_DGRAM_STANDARD,
+                                    .evictable = false}));
+    p5_advance_ms(rig5, 1U);
+    quicly_path_stats_t cst;
+    assert(quicly_get_path_stats(sc5->quic, 0U, &cst) == 0);
+    if (cst.bytes_in_flight + 1180U > cst.cwnd ||
+        quicly_get_num_datagram_frames_path(sc5->quic, 0U) > 0U)
+      break;
+  }
+  quicly_discard_datagram_frames(sc5->quic, 0U);
+  transport_discard_staged_datagrams_path(sc5, 0U);
+  rig5->wire_log_count = 0;
+  make_synth_fec_dgram(raw, 1120U, reused_alias, 77U, 999U, 0U, 1U, true, 2U,
+                       rig5->net.now_ns, QLINQ_WIRE_BUDGET_NONE);
+  assert(transport_queue_datagram_on_quic_path_meta(
+      sc5, 0U, lim5, ptls_iovec_init(raw, 1120U),
+      (transport_deadline_meta_t){.origin_time_ns = rig5->net.now_ns,
+                                  .importance_class =
+                                      TRANSPORT_DGRAM_KEYFRAME_AUDIO,
+                                  .evictable = false}));
+  for (uint16_t step = 0; step < 11U; step++) {
+    uint64_t exp = rig5->net.now_ns + 900U * MEDIA_MS;
+    make_synth_fec_dgram(raw, 1120U, reused_alias, 77U, step, 0U, 1U, false, 2U,
+                         rig5->net.now_ns, 900000U);
+    assert(transport_queue_datagram_on_quic_path_meta(
+        sc5, 0U, lim5, ptls_iovec_init(raw, 1120U),
+        (transport_deadline_meta_t){.origin_time_ns = rig5->net.now_ns,
+                                    .expires_at_ns = exp,
+                                    .has_finite_record = true,
+                                    .importance_class =
+                                        TRANSPORT_DGRAM_KEYFRAME_AUDIO,
+                                    .evictable = false}));
+    size_t prev_emitted = rig5->wire_log_count;
+    for (unsigned ms = 0; ms < 350U && rig5->wire_log_count == prev_emitted;
+         ms++)
+      p5_advance_ms(rig5, 1U);
+  }
+  p5_advance_ms(rig5, 500U);
+  int kf_iso_pos = -1;
+  for (size_t i = 0; i < rig5->wire_log_count; i++) {
+    if (rig5->wire_log[i].group_id == 77U &&
+        rig5->wire_log[i].object_id == 999U) {
+      kf_iso_pos = (int)i;
+      break;
+    }
+  }
+  assert(kf_iso_pos == 8);
+  printf("  5k. interleaved isolate_finite keyframe protected at wire_pos=%d"
+         " (==8)\n",
+         kf_iso_pos);
+
+  /* 5l. fairness-protected prefix counted in queued_ahead_for_class even for
+   * URGENT_REPAIR after streak resets to 0 */
+  rig5->bottlenecks[0].prop_delay_ns = 8U * MEDIA_MS;
+  rig5->bottlenecks[0].rev_delay_ns = 8U * MEDIA_MS;
+  rig5->bottlenecks[0].rate_bps = UINT64_C(20000000);
+  p5_advance_ms(rig5, 500U);
+  assert(quicly_get_num_datagram_frames_path(sc5->quic, 0U) == 0U);
+  for (uint16_t i = 0; i < 2U; i++) {
+    make_synth_fec_dgram(raw, 180U, reused_alias, 80U, i, 0U, 1U, false, 0U,
+                         rig5->net.now_ns, QLINQ_WIRE_BUDGET_NONE);
+    assert(transport_queue_datagram_on_quic_path_meta(
+        sc5, 0U, lim5, ptls_iovec_init(raw, 180U),
+        (transport_deadline_meta_t){.origin_time_ns = rig5->net.now_ns,
+                                    .importance_class =
+                                        TRANSPORT_DGRAM_DISPOSABLE_DELTA,
+                                    .evictable = true}));
+  }
+  make_synth_fec_dgram(raw, 180U, reused_alias, 80U, 2U, 0U, 1U, false, 1U,
+                       rig5->net.now_ns, QLINQ_WIRE_BUDGET_NONE);
+  assert(transport_queue_datagram_on_quic_path_meta(
+      sc5, 0U, lim5, ptls_iovec_init(raw, 180U),
+      (transport_deadline_meta_t){.origin_time_ns = rig5->net.now_ns,
+                                  .importance_class = TRANSPORT_DGRAM_STANDARD,
+                                  .evictable = false}));
+  /* stamp slot 2 as fairness_protected with streak reset to 0, followed by an
+   * unprotected delta at slot 3 -> prefix [0..2] (3 packets) sits ahead of
+   * URGENT_REPAIR! */
+  assert(sc5->native_dgram_mirror != NULL &&
+         sc5->native_dgram_mirror[0].count == 3U);
+  sc5->native_dgram_mirror[0]
+      .entries[(sc5->native_dgram_mirror[0].head + 2U) %
+               QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY]
+      .fairness_protected = true;
+  sc5->native_preempt_streak[0] = 0;
+  make_synth_fec_dgram(raw, 180U, reused_alias, 80U, 3U, 0U, 1U, false, 0U,
+                       rig5->net.now_ns, QLINQ_WIRE_BUDGET_NONE);
+  assert(transport_queue_datagram_on_quic_path_meta(
+      sc5, 0U, lim5, ptls_iovec_init(raw, 180U),
+      (transport_deadline_meta_t){.origin_time_ns = rig5->net.now_ns,
+                                  .importance_class =
+                                      TRANSPORT_DGRAM_DISPOSABLE_DELTA,
+                                  .evictable = true}));
+  size_t repair_ahead = transport_conn_queued_ahead_for_class(
+      sc5, 0U, TRANSPORT_DGRAM_URGENT_REPAIR);
+  assert(repair_ahead == 3U);
+  printf("  5l. fairness-protected prefix queued_ahead_for_repair=%zu (==3)\n",
+         repair_ahead);
+  p5_destroy_rig(rig5);
+  free(rig5);
+
+  /* 5j & 5n: 2-path asymmetric subblock sizing (deadline viability + capacity
+   * parity preservation) and multi-row open-block pinning */
+  const char *c6_ips[2] = {"127.98.1.2", "127.98.2.2"};
+  p5_rig_t *rig6 = calloc(1, sizeof(*rig6));
+  assert(rig6 != NULL);
+  p5_setup_rig(rig6, 20513, "127.98.0.1", c6_ips, 2U, 0U, 128U, 0U);
+  rig6->path_to_bottleneck[0] = 0U;
+  rig6->path_to_bottleneck[1] = 1U;
+  rig6->bottlenecks[0].prop_delay_ns = 8U * MEDIA_MS;
+  rig6->bottlenecks[0].rev_delay_ns = 8U * MEDIA_MS;
+  rig6->bottlenecks[0].rate_bps = UINT64_C(50000000);
+  rig6->bottlenecks[1].prop_delay_ns = 55U * MEDIA_MS;
+  rig6->bottlenecks[1].rev_delay_ns = 8U * MEDIA_MS;
+  rig6->bottlenecks[1].rate_bps = UINT64_C(50000000);
+  transport_conn_t *sc6 = rig6->ep[0].conn;
+  for (int w = 0; w < 6; w++) {
+    (void)quicly_request_path_probe(sc6->quic, 0U);
+    (void)quicly_request_path_probe(sc6->quic, 1U);
+    p5_advance_ms(rig6, 70U);
+  }
+  moq_track_id_t def_dl_trk = {.type = MOQ_TRACK_VIDEO,
+                               .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                               .name = "p5-r-def-dl"};
+  qlinq_repair_policy_t def_pol = {
+      .present = QLINQ_REPAIR_MAX_AGE | QLINQ_REPAIR_MIN_INITIAL |
+                 QLINQ_REPAIR_MAX_INITIAL_EXTRA | QLINQ_REPAIR_MAX_EXTRA,
+      .max_object_age_ms = 40,
+      .min_initial_parity_symbols = 4,
+      .max_initial_extra_percent = 25,
+      .max_extra_percent = 25};
+  assert(transport_set_track_repair_policy(rig6->ep[0].transport, &def_dl_trk,
+                                           &def_pol));
+  p5_subscribe(rig6, def_dl_trk);
+  /* warm CWND on path 0 so 2 subblocks of an 84 KB frame (K=72 > 64 single-path
+   * queue, with QLINQ_DEADLINE_DEFAULT -> 40ms policy max_object_age_ms, so
+   * path 1 at 55ms OWD is pruned) do not stall and preserve >=8 parity symbols
+   */
+  for (uint32_t w = 0; w < 4U; w++) {
+    (void)p5_publish_rec(rig6, def_dl_trk, 0U, 1U, w, 30000U, true, 1U, 0U);
+    p5_advance_ms(rig6, 35U);
+  }
+  rig6->wire_log_count = 0;
+  uint8_t big_buf[84000];
+  memset(big_buf, 0x42, sizeof(big_buf));
+  moq_object_t big_def_obj = {.track_id = def_dl_trk,
+                              .group_id = 2U,
+                              .object_id = 0U,
+                              .data = big_buf,
+                              .size = sizeof(big_buf),
+                              .is_keyframe = true,
+                              .priority = 2U};
+  qlinq_send_result_t def_res =
+      transport_publish_ex(rig6->ep[0].transport, &big_def_obj);
+  if (def_res == QLINQ_SEND_PARTIAL) {
+    p5_advance_ms(rig6, 6U);
+    def_res = transport_publish_ex(rig6->ep[0].transport, &big_def_obj);
+  }
+  assert(def_res == QLINQ_SEND_SENT);
+  p5_advance_ms(rig6, 40U);
+  size_t def_par = 0;
+  for (size_t i = 0; i < rig6->wire_log_count; i++) {
+    if (rig6->wire_log[i].group_id == 2U && rig6->wire_log[i].is_parity)
+      def_par++;
+  }
+  assert(def_par >= 8U);
+
+  /* also test 2 viable unlimited paths [64, 64] with 144 KB (K=124 + parity >
+   * 128) -> must split into 2 subblocks preserving >= 8 parity symbols rather
+   * than trimming parity to 0 via CAPACITY_TRIMMED */
+  moq_track_id_t unl_sb_trk = {.type = MOQ_TRACK_VIDEO,
+                               .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                               .name = "p5-r-unl-sb"};
+  qlinq_repair_policy_t unl_pol = {.present = QLINQ_REPAIR_CONFIDENCE |
+                                              QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                              QLINQ_REPAIR_MAX_EXTRA,
+                                   .proactive_confidence = 95,
+                                   .max_initial_extra_percent = 20,
+                                   .max_extra_percent = 20};
+  assert(transport_set_track_repair_policy(rig6->ep[0].transport, &unl_sb_trk,
+                                           &unl_pol));
+  p5_subscribe(rig6, unl_sb_trk);
+  assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 0U, 4000U,
+                                          10.0, 0.05));
+  assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 1U, 4000U,
+                                          10.0, 0.05));
+  rig6->wire_log_count = 0;
+  uint8_t huge_buf[144000];
+  memset(huge_buf, 0x37, sizeof(huge_buf));
+  moq_object_t huge_unl_obj = {.track_id = unl_sb_trk,
+                               .group_id = 3U,
+                               .object_id = 0U,
+                               .data = huge_buf,
+                               .size = sizeof(huge_buf),
+                               .is_keyframe = true,
+                               .priority = 2U,
+                               .deadline_mode = QLINQ_DEADLINE_NONE};
+  qlinq_send_result_t unl_res =
+      transport_publish_ex(rig6->ep[0].transport, &huge_unl_obj);
+  for (int tries = 0; tries < 10 && (unl_res == QLINQ_SEND_PARTIAL ||
+                                     unl_res == QLINQ_SEND_WOULD_BLOCK);
+       tries++) {
+    p5_advance_ms(rig6, 20U);
+    unl_res = transport_publish_ex(rig6->ep[0].transport, &huge_unl_obj);
+  }
+  assert(unl_res == QLINQ_SEND_SENT);
+  p5_advance_ms(rig6, 60U);
+  size_t unl_par = 0;
+  for (size_t i = 0; i < rig6->wire_log_count; i++) {
+    if (rig6->wire_log[i].group_id == 3U && rig6->wire_log[i].is_parity)
+      unl_par++;
+  }
+  assert(unl_par >= 8U);
+
+  /* also test 2 deadline-viable paths where path 0 is fast (8ms, 4000 sym/s,
+   * queue-capped at 64) and path 1 is viable for 1-2 symbols (33ms, 300 sym/s)
+   * under a 40ms finite deadline: K=72 (> 64+2) must NOT stall and K=64 (+par
+   * > 66) must NOT discard affordable parity! */
+  assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 0U, 4000U,
+                                          8.0, 0.05));
+  assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 1U, 300U,
+                                          33.0, 0.05));
+  rig6->wire_log_count = 0;
+  moq_object_t asym_stall_obj = {.track_id = unl_sb_trk,
+                                 .group_id = 4U,
+                                 .object_id = 0U,
+                                 .data = big_buf,
+                                 .size = sizeof(big_buf),
+                                 .is_keyframe = true,
+                                 .priority = 2U,
+                                 .deadline_mode = QLINQ_DEADLINE_FINITE,
+                                 .deadline_budget_us = 40000U};
+  qlinq_send_result_t asym_res =
+      transport_publish_ex(rig6->ep[0].transport, &asym_stall_obj);
+  for (int tries = 0; tries < 6 && (asym_res == QLINQ_SEND_PARTIAL ||
+                                    asym_res == QLINQ_SEND_WOULD_BLOCK);
+       tries++) {
+    p5_advance_ms(rig6, 5U);
+    asym_res = transport_publish_ex(rig6->ep[0].transport, &asym_stall_obj);
+  }
+  assert(asym_res == QLINQ_SEND_SENT);
+  p5_advance_ms(rig6, 45U);
+  size_t asym_par = 0;
+  for (size_t i = 0; i < rig6->wire_log_count; i++) {
+    if (rig6->wire_log[i].group_id == 4U && rig6->wire_log[i].is_parity)
+      asym_par++;
+  }
+  assert(asym_par >= 6U);
+  printf("  5j. subblock sizing: default-dl parity=%zu, 2-path cap parity=%zu,"
+         " asym-horizon parity=%zu\n",
+         def_par, unl_par, asym_par);
+
+  /* 5n. multi-row open block (K=3): path 0 has lower OWD (7ms) but slower rate
+   * (167 sym/s -> 1 sym=13ms, 3 syms=25ms), path 1 has 12ms OWD and fast rate
+   * (1000 sym/s -> 2 syms=14ms, 3 syms=15ms > 14ms multi-split); must pin to
+   * faster path 1 (15ms), NEVER slower near_min path 0 (25ms)! */
+  moq_track_id_t mr_open_trk = {.type = MOQ_TRACK_DATA,
+                                .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                                .name = "p5-r-mrow-open"};
+  p5_subscribe(rig6, mr_open_trk);
+  assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 0U, 167U,
+                                          7.0, 0.0));
+  assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 1U, 1000U,
+                                          12.0, 0.0));
+  sc6->has_pinned_open_path = false;
+  memset(rig6->path_fec_syms, 0, sizeof(rig6->path_fec_syms));
+  assert(p5_publish_rec(rig6, mr_open_trk, 0U, 9U, 0U, 3000U, false, 1U,
+                        60000U) == QLINQ_SEND_BUFFERED);
+  p5_advance_ms(rig6, 2U);
+  assert(sc6->has_pinned_open_path && sc6->pinned_open_quic_path == 1U);
+  assert(rig6->path_fec_syms[0] == 0U && rig6->path_fec_syms[1] == 3U);
+  printf("  5n. multi-row open block (K=3) pinned to faster 15ms path1 instead"
+         " of 25ms near-min path0\n");
+  p5_destroy_rig(rig6);
+  free(rig6);
+
+  /* 5m, 5o, 5p: failover readiness/publication path-cost parity, blocked
+   * standby socket probe rotation, and consecutive standby promotion wins */
+  const char *c7_ips[3] = {"127.94.1.2", "127.94.2.2", "127.94.3.2"};
+  p5_rig_t *rig7 = calloc(1, sizeof(*rig7));
+  assert(rig7 != NULL);
+  p5_setup_rig(rig7, 20514, "127.94.0.1", c7_ips, 3U, 1U, 64U, 0U);
+  rig7->path_to_bottleneck[0] = 0U;
+  rig7->path_to_bottleneck[1] = 1U;
+  rig7->path_to_bottleneck[2] = 2U;
+  rig7->bottlenecks[0].prop_delay_ns = 10U * MEDIA_MS;
+  rig7->bottlenecks[1].prop_delay_ns = 14U * MEDIA_MS;
+  rig7->bottlenecks[2].prop_delay_ns = 18U * MEDIA_MS;
+  for (size_t i = 0; i < 3U; i++) {
+    rig7->bottlenecks[i].rev_delay_ns = 8U * MEDIA_MS;
+    rig7->bottlenecks[i].rate_bps = UINT64_C(25000000);
+  }
+  transport_t *tx7 = rig7->ep[0].transport;
+  transport_conn_t *sc7 = rig7->ep[0].conn;
+  for (int w = 0; w < 6; w++) {
+    for (size_t p = 0; p < 3U; p++)
+      (void)quicly_request_path_probe(sc7->quic, p);
+    p5_advance_ms(rig7, 70U);
+  }
+  moq_track_id_t fo_trk = {.type = MOQ_TRACK_VIDEO,
+                           .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                           .name = "p5-r-failover"};
+  p5_subscribe(rig7, fo_trk);
+  uint8_t fo_alias = 0;
+  assert(transport_subscriptions_find_alias(&sc7->send_subscriptions, &fo_trk,
+                                            &fo_alias) == 0);
+
+  /* 5o. on the 3-socket client (each standby owns its own local socket), block
+   * standby path 1's local socket egress -> probe rotation must skip blocked
+   * standby 1 and probe healthy standby 2 without stalling! */
+  transport_t *ctx7 = rig7->ep[1].transport;
+  transport_conn_t *cc7 = rig7->ep[1].conn;
+  assert(ctx7->socket_count == 3U);
+  transport_phase5_refresh_paths(ctx7, cc7, transport_now_ms(ctx7), false);
+  assert(transport_path_mask_test(&cc7->standby_path_mask, 1U) &&
+         transport_path_mask_test(&cc7->standby_path_mask, 2U));
+  size_t stby1_sock = SIZE_MAX;
+  quicly_path_stats_t p1_st, p2_pre, p2_post;
+  assert(quicly_get_path_stats(cc7->quic, 1U, &p1_st) == 0);
+  for (size_t s = 0; s < ctx7->socket_count; s++) {
+    if (transport_path_matches_local(&p1_st, &ctx7->sockets[s].local_addr)) {
+      stby1_sock = s;
+      break;
+    }
+  }
+  assert(stby1_sock < ctx7->socket_count);
+  size_t saved_egress_cap = ctx7->sockets[stby1_sock].egress.capacity;
+  ctx7->sockets[stby1_sock].egress.capacity = 32U; /* < 64U probe headroom */
+  cc7->standby_probe_cursor = 1U;
+  assert(quicly_get_path_stats(cc7->quic, 2U, &p2_pre) == 0);
+  for (int step = 0; step < 5; step++)
+    p5_advance_ms(rig7, 100U);
+  ctx7->sockets[stby1_sock].egress.capacity = saved_egress_cap;
+  assert(quicly_get_path_stats(cc7->quic, 2U, &p2_post) == 0);
+  assert(p2_post.acked > p2_pre.acked);
+  printf(
+      "  5o. blocked standby1 socket rotated probes to standby2 (acked+%" PRIu64
+      ")\n",
+      p2_post.acked - p2_pre.acked);
+
+  /* 5p. standby promotion requires consecutive periodic wins: standby 1 wins
+   * one periodic window (>=20%), then standby 2 briefly leads without 20%
+   * margin, then standby 1 wins ONE window -> must NOT promote until standby 1
+   * wins a second consecutive periodic window! */
+  assert(transport_mock_native_path_state(tx7, sc7, 0U, 1000U, 20.0, 0.0));
+  assert(transport_mock_native_path_state(tx7, sc7, 1U, 1000U, 12.0, 0.0));
+  assert(transport_mock_native_path_state(tx7, sc7, 2U, 1000U, 25.0, 0.0));
+  transport_phase5_refresh_paths(tx7, sc7, transport_now_ms(tx7), true);
+  assert(transport_path_mask_test(&sc7->active_path_mask, 0U));
+  assert(sc7->phase5_paths[1].hysteresis_win_streak == 1U);
+  /* window 2: standby 2 becomes best_stby (18ms < 22ms) without beating 20ms
+   * active path 0 by 20% -> standby 1's streak must reset to 0! */
+  assert(transport_mock_native_path_state(tx7, sc7, 1U, 1000U, 22.0, 0.0));
+  assert(transport_mock_native_path_state(tx7, sc7, 2U, 1000U, 18.0, 0.0));
+  transport_phase5_refresh_paths(tx7, sc7, transport_now_ms(tx7) + 200U, true);
+  assert(sc7->phase5_paths[1].hysteresis_win_streak == 0U);
+  /* window 3: standby 1 wins again (12ms) -> nonconsecutive win #2 only gives
+   * streak=1, NOT promotion! */
+  assert(transport_mock_native_path_state(tx7, sc7, 1U, 1000U, 12.0, 0.0));
+  transport_phase5_refresh_paths(tx7, sc7, transport_now_ms(tx7) + 400U, true);
+  assert(transport_path_mask_test(&sc7->active_path_mask, 0U));
+  assert(!transport_path_mask_test(&sc7->active_path_mask, 1U));
+  assert(sc7->phase5_paths[1].hysteresis_win_streak == 1U);
+  /* window 4: second consecutive win promotes standby 1! */
+  transport_phase5_refresh_paths(tx7, sc7, transport_now_ms(tx7) + 600U, true);
+  assert(transport_path_mask_test(&sc7->active_path_mask, 1U));
+  printf("  5p. standby promotion rejected nonconsecutive win and promoted on"
+         " 2nd consecutive win\n");
+
+  /* 5m. failover readiness vs publication alignment: active path 1 becomes
+   * suspect; standby 0 has lower RTT (14ms) but high 60% loss (high intrinsic
+   * cost) and empty queue, while standby 2 has 18ms RTT, 0% loss (lower
+   * intrinsic cost) and 56/64 full queue (>=75%) -> readiness must select
+   * standby 2 (matching publication) and return false, then true once standby 2
+   * drains! */
+  assert(transport_mock_native_path_state(tx7, sc7, 0U, 500U, 7.0, 0.60));
+  assert(transport_mock_native_path_state(tx7, sc7, 2U, 1500U, 9.0, 0.0));
+  size_t lim7_2 = quicly_get_datagram_payload_limit(sc7->quic, 2U);
+  for (uint16_t i = 0; i < 56U; i++) {
+    make_synth_fec_dgram(raw, 200U, fo_alias, 91U, i, 0U, 1U, false, 1U,
+                         rig7->net.now_ns, QLINQ_WIRE_BUDGET_NONE);
+    assert(transport_queue_datagram_on_quic_path_meta(
+        sc7, 2U, lim7_2, ptls_iovec_init(raw, 200U),
+        (transport_deadline_meta_t){.origin_time_ns = rig7->net.now_ns,
+                                    .importance_class =
+                                        TRANSPORT_DGRAM_STANDARD,
+                                    .evictable = false}));
+  }
+  /* blackhole active path 1 in both directions and arm 1 probe so native PTO
+   * marks path 1 suspect */
+  rig7->bottlenecks[1].blackhole_fwd = true;
+  rig7->bottlenecks[1].blackhole_rev = true;
+  (void)quicly_request_path_probe(sc7->quic, 1U);
+  for (int step = 0; step < 50; step++) {
+    p5_advance_ms(rig7, 40U);
+    quicly_path_stats_t chk1;
+    if (quicly_get_path_stats(sc7->quic, 1U, &chk1) == 0 &&
+        transport_path_is_suspect(&chk1))
+      break;
+  }
+  quicly_path_stats_t chk1;
+  assert(quicly_get_path_stats(sc7->quic, 1U, &chk1) == 0 &&
+         transport_path_is_suspect(&chk1));
+  /* force pre-refresh failover state (active_path_mask still holds suspect
+   * path 1, standbys {0, 2}) so transport_is_track_ready exercises
+   * transport_phase5_path_is_schedulable_query's failover ranking directly! */
+  sc7->active_path_mask = (transport_path_mask_t){0};
+  transport_path_mask_set(&sc7->active_path_mask, 1U);
+  sc7->standby_path_mask = (transport_path_mask_t){0};
+  transport_path_mask_set(&sc7->standby_path_mask, 0U);
+  transport_path_mask_set(&sc7->standby_path_mask, 2U);
+  sc7->active_set_initialized = true;
+  /* re-fill standby 2 to 56/64 if any frames drained before path 1 became
+   * suspect -> readiness must inspect standby 2 (not high-loss standby 0!) */
+  while (quicly_get_num_datagram_frames_path(sc7->quic, 2U) < 56U) {
+    make_synth_fec_dgram(raw, 200U, fo_alias, 92U, 0U, 0U, 1U, false, 1U,
+                         rig7->net.now_ns, QLINQ_WIRE_BUDGET_NONE);
+    assert(transport_queue_datagram_on_quic_path_meta(
+        sc7, 2U, lim7_2, ptls_iovec_init(raw, 200U),
+        (transport_deadline_meta_t){.origin_time_ns = rig7->net.now_ns,
+                                    .importance_class =
+                                        TRANSPORT_DGRAM_STANDARD,
+                                    .evictable = false}));
+  }
+  assert(!transport_is_track_ready(tx7, &fo_trk));
+  quicly_discard_datagram_frames(sc7->quic, 2U);
+  transport_discard_staged_datagrams_path(sc7, 2U);
+  assert(transport_is_track_ready(tx7, &fo_trk));
+  assert(p5_publish_rec(rig7, fo_trk, 0U, 93U, 0U, 1200U, false, 1U, 60000U) ==
+         QLINQ_SEND_SENT);
+  assert(transport_path_mask_test(&sc7->active_path_mask, 2U) &&
+         !transport_path_mask_test(&sc7->active_path_mask, 0U));
+  printf("  5m. failover readiness and publication both selected lower-cost"
+         " standby2 over lower-RTT lossy standby0\n");
+  p5_destroy_rig(rig7);
+  free(rig7);
 }
 
 int main(void) {

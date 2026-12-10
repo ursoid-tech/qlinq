@@ -16,8 +16,30 @@ static uint32_t sample_probe_interval(transport_t *t,
                                       &state->antithetic_next_ms);
 }
 
+static bool path_probe_has_socket_room(transport_t *t,
+                                       const quicly_path_stats_t *stats) {
+  size_t owner = SIZE_MAX;
+  for (size_t i = 0; i < t->socket_count; i++) {
+    if (transport_path_matches_local(stats, &t->sockets[i].local_addr)) {
+      owner = i;
+      break;
+    }
+  }
+  if (owner != SIZE_MAX)
+    return transport_egress_can_accept(&t->sockets[owner].egress, 64U,
+                                       64U * 1500U);
+  for (size_t i = 0; i < t->socket_count; i++) {
+    if (!transport_egress_can_accept(&t->sockets[i].egress, 64U, 64U * 1500U))
+      return false;
+  }
+  return true;
+}
+
 static size_t select_standby_probe_path(transport_conn_t *conn,
-                                        uint32_t interval, bool request) {
+                                        uint32_t interval, int64_t now,
+                                        bool request, bool *out_due_failover) {
+  if (out_due_failover)
+    *out_due_failover = false;
   if (!conn || !conn->quic ||
       transport_path_mask_empty(&conn->standby_path_mask))
     return SIZE_MAX;
@@ -26,6 +48,7 @@ static size_t select_standby_probe_path(transport_conn_t *conn,
   size_t start = (size_t)conn->standby_probe_cursor % TRANSPORT_MAX_SEND_PATHS;
   size_t busy_fallback = SIZE_MAX;
   bool seen_standby = false;
+  bool due_skipped = false;
   for (size_t off = 0; off < TRANSPORT_MAX_SEND_PATHS; off++) {
     size_t cand = (start + off) % TRANSPORT_MAX_SEND_PATHS;
     if (!transport_path_mask_test(&conn->standby_path_mask, cand))
@@ -59,8 +82,13 @@ static size_t select_standby_probe_path(transport_conn_t *conn,
         continue;
       }
     }
-    if (stats.bytes_in_flight != 0 || stats.pto_count > 0) {
-      state->next_at_ms = INT64_MAX;
+    bool blocked_socket = !path_probe_has_socket_room(t, &stats);
+    if (stats.bytes_in_flight != 0 || stats.pto_count > 0 || blocked_socket) {
+      if (blocked_socket && same_inc && state->next_at_ms != INT64_MAX &&
+          state->next_at_ms <= now)
+        due_skipped = true;
+      if (request || stats.bytes_in_flight != 0 || stats.pto_count > 0)
+        state->next_at_ms = INT64_MAX;
       if (busy_fallback == SIZE_MAX)
         busy_fallback = cand;
       if (request && is_head) {
@@ -70,6 +98,8 @@ static size_t select_standby_probe_path(transport_conn_t *conn,
       }
       continue;
     }
+    if (out_due_failover)
+      *out_due_failover = due_skipped;
     return cand;
   }
   return busy_fallback;
@@ -96,8 +126,9 @@ static int64_t probe_paths(transport_conn_t *conn, int64_t now, bool request) {
 
   uint32_t stby_interval =
       base_interval != 0 ? base_interval : QLINQ_STANDBY_PROBE_INTERVAL_MS;
-  size_t standby_target =
-      select_standby_probe_path(conn, stby_interval, request);
+  bool standby_due_failover = false;
+  size_t standby_target = select_standby_probe_path(
+      conn, stby_interval, now, request, &standby_due_failover);
   int64_t deadline = INT64_MAX;
   quicly_path_scheduler_t *scheduler = t->quic_ctx.path_scheduler;
   for (size_t path = 0; path < TRANSPORT_MAX_QUIC_PATHS; path++) {
@@ -163,7 +194,10 @@ static int64_t probe_paths(transport_conn_t *conn, int64_t now, bool request) {
                                          .antithetic_next_ms = pnext,
                                          .active = true};
       state->scheduled_interval_ms = sample_probe_interval(t, state, interval);
-      state->next_at_ms = next_probe_at(now, state->scheduled_interval_ms);
+      state->next_at_ms =
+          (is_standby && standby_due_failover)
+              ? now
+              : next_probe_at(now, state->scheduled_interval_ms);
     }
 
     /* Only ACK-eliciting packets consume native flight/ACKed bytes. Total
@@ -186,28 +220,12 @@ static int64_t probe_paths(transport_conn_t *conn, int64_t now, bool request) {
     if (request && state->next_at_ms <= now && now != INT64_MAX) {
       /* check only the owning local socket so a congested sibling uplink does
        * not suppress probes on healthy paths */
-      size_t owner = SIZE_MAX;
-      for (size_t i = 0; i < t->socket_count; i++) {
-        if (transport_path_matches_local(&stats, &t->sockets[i].local_addr)) {
-          owner = i;
-          break;
-        }
-      }
-      bool room = true;
-      if (owner != SIZE_MAX) {
-        room = transport_egress_can_accept(&t->sockets[owner].egress, 64U,
-                                           64U * 1500U);
-      } else {
-        for (size_t i = 0; i < t->socket_count && room; i++)
-          room = transport_egress_can_accept(&t->sockets[i].egress, 64U,
-                                             64U * 1500U);
-      }
-      if (room) {
+      bool room = path_probe_has_socket_room(t, &stats);
+      if (room)
         (void)quicly_request_path_probe(conn->quic, path);
-        if (is_standby)
-          conn->standby_probe_cursor =
-              (uint8_t)((path + 1U) % TRANSPORT_MAX_SEND_PATHS);
-      }
+      if (is_standby)
+        conn->standby_probe_cursor =
+            (uint8_t)((path + 1U) % TRANSPORT_MAX_SEND_PATHS);
       state->scheduled_interval_ms = sample_probe_interval(t, state, interval);
       state->next_at_ms = next_probe_at(now, state->scheduled_interval_ms);
     }

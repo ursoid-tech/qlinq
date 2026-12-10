@@ -20,6 +20,7 @@ typedef struct {
   uint64_t expires_at_ns;
   uint64_t repair_group_id;
   uint64_t repair_object_id;
+  uint64_t repair_sub_generation;
   uint8_t importance_class;
   uint8_t repair_alias;
   bool has_finite_record;

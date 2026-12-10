@@ -1349,7 +1349,6 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
    * the single deadline-viable path minimizing completion time */
   if (active_paths > 1U) {
     bool all_overridden = true;
-    fp_t min_l = FP_MAX;
     fp_t multi_finish = 0;
     size_t multi_used = 0;
     for (size_t i = 0; i < active_paths; i++) {
@@ -1357,9 +1356,6 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
           conn, paths[i].physical, paths[i].quic);
       if (!s_i || !s_i->state_overridden)
         all_overridden = false;
-      fp_t l_i = publication_deadline_latency(conn, &paths[i], horizon);
-      if (l_i < min_l)
-        min_l = l_i;
       if (plan->schedule.paths[i].x > 0) {
         multi_used++;
         fp_t f_i = schedule_path_finish(&plan->schedule.paths[i],
@@ -1413,6 +1409,9 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                                       false))
             continue;
         }
+        if (use_fec && !retained_total &&
+            cand_sched.parity_symbols < plan->schedule.parity_symbols)
+          continue;
         if (use_fec && retained_total &&
             !resize_schedule_parity(&cand_sched, 1U,
                                     retained_total - data_symbols, NULL,
@@ -1437,9 +1436,6 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
           continue;
         bool on_pinned_open = grouped && conn->has_pinned_open_path &&
                               paths[i].quic == conn->pinned_open_quic_path;
-        bool near_min_l = p_st.l_ewma <= FP_ADD(min_l, FP_FROM_FLOAT(0.002f));
-        if (!near_min_l && c_finish > multi_finish)
-          continue;
         fp_t c_goodput = p_st.p_ewma < FP_ONE
                              ? FP_MUL(p_st.b_ewma, FP_ONE - p_st.p_ewma)
                              : 0;
@@ -1461,7 +1457,9 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
           best_single = cand_sched;
         }
       }
-      if (best_pin != SIZE_MAX) {
+      if (best_pin != SIZE_MAX &&
+          (data_symbols == 1U ||
+           best_finish <= FP_ADD(multi_finish, FP_FROM_FLOAT(0.002f)))) {
         for (size_t i = 0; i < active_paths; i++) {
           if (i == best_pin) {
             plan->schedule.paths[i] = best_single.paths[0];
@@ -4220,12 +4218,9 @@ static void emit_open_systematic_symbols(transport_t *t) {
     path_state_t states[TRANSPORT_POLICY_PATHS];
     size_t capacities[TRANSPORT_POLICY_PATHS];
     bool multipath_budget = path_count > 1U;
-    fp_t open_min_l = FP_MAX;
     for (size_t i = 0; i < path_count; i++) {
       states[i] = paths[i].state;
       states[i].l_ewma = publication_deadline_latency(conn, &paths[i], horizon);
-      if (states[i].l_ewma < open_min_l)
-        open_min_l = states[i].l_ewma;
       capacities[i] =
           multipath_budget
               ? transport_publish_path_capacity(conn, &paths[i], admission_now)
@@ -4278,10 +4273,6 @@ static void emit_open_systematic_symbols(transport_t *t) {
         fp_t f_i = schedule_path_finish(&p_cand, count);
         if (horizon != FP_MAX && f_i > horizon)
           continue;
-        bool near_min =
-            states[i].l_ewma <= FP_ADD(open_min_l, FP_FROM_FLOAT(0.002f));
-        if (!near_min && f_i > open_multi_f)
-          continue;
         bool match_prev = conn->has_pinned_open_path &&
                           paths[i].quic == conn->pinned_open_quic_path;
         bool cur_is_prev = conn->has_pinned_open_path &&
@@ -4298,7 +4289,9 @@ static void emit_open_systematic_symbols(transport_t *t) {
           best_open_f = f_i;
         }
       }
-      if (best_open != SIZE_MAX) {
+      if (best_open != SIZE_MAX &&
+          (count == 1U ||
+           best_open_f <= FP_ADD(open_multi_f, FP_FROM_FLOAT(0.002f)))) {
         for (size_t i = 0; i < path_count; i++) {
           sched.paths[i].m = (i == best_open) ? count : 0U;
           sched.paths[i].x = (i == best_open) ? count : 0U;
@@ -5205,27 +5198,28 @@ static bool subblock_k_feasible(transport_t *t, const moq_object_t *obj,
 #endif
 
   size_t payload_needed = QLINQ_WIRE_FEC_HEADER_SIZE + estimate_symbol_size;
+  uint64_t now_ns = transport_now_ns(t);
   uint64_t measure_now = transport_now_ms(t);
-  fp_t req_horizon = (obj->deadline_mode == QLINQ_DEADLINE_FINITE &&
-                      obj->deadline_budget_us > QLINQ_DEADLINE_DECODE_MARGIN_US)
-                         ? FP_FROM_INT(obj->deadline_budget_us -
-                                       QLINQ_DEADLINE_DECODE_MARGIN_US) /
-                               1000000
-                         : FP_MAX;
-  bool pin_single = k == 1U || obj->track_id.type == MOQ_TRACK_AUDIO ||
-                    obj->track_id.type == MOQ_TRACK_INPUT ||
-                    obj->track_id.type == MOQ_TRACK_TEXT ||
-                    obj->track_id.type == MOQ_TRACK_TELEMETRY ||
-                    (k <= 4U && (req_horizon != FP_MAX ||
-                                 obj->track_id.type != MOQ_TRACK_VIDEO));
+  uint64_t expires_at_ns = 0;
+  if (!transport_repair_policy_record_expiry_ns(
+          &profile->policy, obj->deadline_mode, obj->deadline_budget_us, now_ns,
+          &expires_at_ns))
+    return false;
+  fp_t req_horizon = transport_policy_remaining_horizon_ns(
+      expires_at_ns, now_ns, QLINQ_DEADLINE_DECODE_MARGIN_US);
+  if (req_horizon <= 0)
+    return false;
+
   size_t conn_count = transport_connection_count(t);
   for (size_t c = 0; c < conn_count; c++) {
     transport_conn_t *conn = transport_connection_at(t, c);
     if (!transport_publish_recipient_eligible(t, conn, &obj->track_id))
       continue;
-    path_state_t states[TRANSPORT_POLICY_PATHS];
+    transport_publication_path_t pub_paths[TRANSPORT_POLICY_PATHS];
     size_t max_caps[TRANSPORT_POLICY_PATHS];
     size_t n = 0;
+    bool use_mp_cap =
+        t->socket_count > 1U || quicly_is_multipath(conn->quic) != 0;
     transport_path_mask_t seen = {0};
     for (size_t phys = 0; phys < t->socket_count; phys++) {
       for (size_t nat = 0; nat < TRANSPORT_MAX_SEND_PATHS; nat++) {
@@ -5259,6 +5253,13 @@ static bool subblock_k_feasible(transport_t *t, const moq_object_t *obj,
                                                 estimate_symbol_size, rel_owd);
         sample.p =
             transport_path_recent_loss(measured ? &slot->measurement : NULL);
+        if (!slot->state_overridden && use_mp_cap) {
+          fp_t cap = transport_path_probe_cap(
+              measured ? &slot->measurement : NULL, &stats,
+              estimate_symbol_size, measure_now);
+          if (sample.b > cap)
+            sample.b = cap;
+        }
         path_state_t st = slot->state_overridden || measured
                               ? slot->state
                               : (path_state_t){0};
@@ -5268,7 +5269,15 @@ static bool subblock_k_feasible(transport_t *t, const moq_object_t *obj,
           if (st.b_ewma > sample.b && sample.b > 0)
             st.b_ewma = sample.b;
         }
-        states[n] = st;
+        pub_paths[n] = (transport_publication_path_t){
+            .sample = sample,
+            .state = st,
+            .physical = phys,
+            .quic = nat,
+            .available = max_frames,
+            .payload_limit = dgram_lim,
+            .rate_known = stats.cwnd > 0 && isfinite(stats.rtt.smoothed) &&
+                          stats.rtt.smoothed > 0.0f};
         max_caps[n] = max_frames;
         transport_path_mask_set(&seen, nat);
         if (++n == TRANSPORT_POLICY_PATHS)
@@ -5277,65 +5286,177 @@ static bool subblock_k_feasible(transport_t *t, const moq_object_t *obj,
       if (n == TRANSPORT_POLICY_PATHS)
         break;
     }
-    if (n > 1 && req_horizon != FP_MAX) {
-      size_t viable_n = 0;
-      for (size_t i = 0; i < n; i++) {
-        if (states[i].l_ewma < req_horizon) {
-          states[viable_n] = states[i];
-          max_caps[viable_n] = max_caps[i];
-          viable_n++;
-        }
-      }
-      if (viable_n > 0)
-        n = viable_n;
-    }
-    if (n > 1 && pin_single) {
-      size_t best_idx = 0;
-      for (size_t i = 1; i < n; i++) {
-        if (states[i].l_ewma < states[best_idx].l_ewma ||
-            (states[i].l_ewma == states[best_idx].l_ewma &&
-             max_caps[i] > max_caps[best_idx]))
-          best_idx = i;
-      }
-      states[0] = states[best_idx];
-      max_caps[0] = max_caps[best_idx];
-      n = 1;
-    }
     if (n == 0) {
       /* all paths temporarily below payload_needed; cap by single-path queue */
       if (k > QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY)
         return false;
       continue;
     }
-    transport_schedule_t sched;
+    bool any_viable = true;
+    if (req_horizon != FP_MAX) {
+      if (n > 1U) {
+        size_t viable_n = 0;
+        for (size_t i = 0; i < n; i++) {
+          fp_t l_i =
+              publication_deadline_latency(conn, &pub_paths[i], req_horizon);
+          bool viable = l_i < req_horizon;
+          if (viable && pub_paths[i].state.b_ewma > 0 &&
+              pub_paths[i].state.p_ewma < FP_ONE) {
+            path_t tmp_p = {.b = pub_paths[i].state.b_ewma,
+                            .l = l_i,
+                            .p = pub_paths[i].state.p_ewma,
+                            .q = pub_paths[i].state.q_ewma};
+            viable = schedule_path_finish(&tmp_p, 1U) <= req_horizon;
+          }
+          if (viable) {
+            pub_paths[viable_n] = pub_paths[i];
+            max_caps[viable_n] = max_caps[i];
+            viable_n++;
+          }
+        }
+        if (viable_n > 0)
+          n = viable_n;
+        else
+          any_viable = false;
+      } else {
+        fp_t l_0 =
+            publication_deadline_latency(conn, &pub_paths[0], req_horizon);
+        if (l_0 >= req_horizon)
+          any_viable = false;
+      }
+    }
+
+    path_state_t states[TRANSPORT_POLICY_PATHS];
+    for (size_t i = 0; i < n; i++) {
+      states[i] = pub_paths[i].state;
+      states[i].l_ewma =
+          publication_deadline_latency(conn, &pub_paths[i], req_horizon);
+    }
+    const transport_conn_path_t *s0 =
+        n == 1U ? transport_conn_slot_for_native(conn, pub_paths[0].physical,
+                                                 pub_paths[0].quic)
+                : NULL;
+    fp_t eff_horizon = (any_viable && (n > 1U || (s0 && s0->state_overridden)))
+                           ? req_horizon
+                           : FP_MAX;
+
+    transport_regime_context_t regime;
+    build_regime_context(t, conn, &obj->track_id, profile, pub_paths, n, k,
+                         false, expires_at_ns, now_ns, &regime);
+    bool proactive_suppressed = transport_policy_proactive_suppressed(
+        profile, states, max_caps, n, k, codec_max, &regime);
+    bool use_credit = track_uses_parity_credit(profile, k, 0U);
+    bool credit_active = use_credit && !proactive_suppressed;
+    size_t credit_budget_par = 0;
+    if (credit_active) {
+      uint64_t accrual_cb = 0, cost_cb = 0;
+      bool peer_trimmed =
+          (conn->peer_capabilities & QLINQ_WIRE_CAP_TRIMMED_PARITY) != 0;
+      block_parity_credit_wire_bytes(NULL, profile, estimate_symbol_size, k,
+                                     NULL, peer_trimmed, &accrual_cb, &cost_cb);
+      credit_budget_par =
+          peek_parity_credit(conn_send_parity_credit(conn, &obj->track_id),
+                             UINT64_MAX, UINT64_MAX, accrual_cb, cost_cb);
+    }
+
+    uint32_t fatal =
+        TRANSPORT_PROTECTION_QUEUE_LIMIT | TRANSPORT_PROTECTION_MINIMUM_UNMET;
+    transport_schedule_t fp_sched;
     size_t rr = conn->round_robin_path;
-    bool ok = transport_policy_build_schedule(
-        profile, states, NULL, n, k, QLINQ_FEC_MAX_TOTAL_SYMBOLS, obj->priority,
-        FP_MAX, &rr, &sched);
-    if (ok && k + sched.parity_symbols <= codec_max) {
-      bool fits_all = true;
-      for (size_t i = 0; i < n; i++) {
-        if (sched.paths[i].x > max_caps[i]) {
-          fits_all = false;
-          break;
+    if (!transport_policy_build_schedule_ex(profile, states, NULL, n, k,
+                                            codec_max, obj->priority, FP_MAX,
+                                            &regime, &rr, &fp_sched))
+      return false;
+    size_t fp_credit_target = 0;
+    if (credit_active) {
+      size_t demand =
+          estimate_credit_demand_parity(&fp_sched, n, profile, codec_max, k);
+      fp_credit_target = cap_credit_target_by_policy(
+          profile, k, credit_budget_par < demand ? credit_budget_par : demand);
+      if (!apply_credit_parity_target(&fp_sched, n, fp_credit_target, NULL,
+                                      FP_MAX))
+        return false;
+    }
+    size_t fp_par = fp_sched.parity_symbols;
+    if (k + fp_par > codec_max)
+      return false;
+    bool fp_fits = true;
+    for (size_t i = 0; i < n; i++) {
+      if (fp_sched.paths[i].x > max_caps[i]) {
+        fp_fits = false;
+        break;
+      }
+    }
+    if (!fp_fits) {
+      if (n == 1U)
+        return false;
+      transport_schedule_t fp_csched;
+      size_t crr = conn->round_robin_path;
+      if (!transport_policy_build_schedule_ex(profile, states, max_caps, n, k,
+                                              codec_max, obj->priority, FP_MAX,
+                                              &regime, &crr, &fp_csched) ||
+          (fp_csched.reasons & fatal) != 0 ||
+          (credit_active &&
+           !apply_credit_parity_target(&fp_csched, n, fp_credit_target,
+                                       max_caps, FP_MAX)) ||
+          k + fp_csched.parity_symbols > codec_max ||
+          fp_csched.parity_symbols < fp_par)
+        return false;
+    }
+
+    if (eff_horizon != FP_MAX) {
+      transport_schedule_t hz_unb;
+      size_t hrr = conn->round_robin_path;
+      if (transport_policy_build_schedule_ex(
+              profile, states, NULL, n, k, codec_max, obj->priority,
+              eff_horizon, &regime, &hrr, &hz_unb)) {
+        size_t hz_credit_target = 0;
+        bool hz_ok = true;
+        if (credit_active) {
+          size_t demand =
+              estimate_credit_demand_parity(&hz_unb, n, profile, codec_max, k);
+          hz_credit_target = cap_credit_target_by_policy(
+              profile, k,
+              credit_budget_par < demand ? credit_budget_par : demand);
+          hz_ok = apply_credit_parity_target(&hz_unb, n, hz_credit_target, NULL,
+                                             eff_horizon);
+        }
+        if (hz_ok) {
+          size_t hz_par = hz_unb.parity_symbols;
+          bool hz_fits = k + hz_par <= codec_max;
+          for (size_t i = 0; i < n && hz_fits; i++) {
+            if (hz_unb.paths[i].x > max_caps[i] ||
+                (hz_unb.paths[i].x > 0 &&
+                 schedule_path_finish(&hz_unb.paths[i], hz_unb.paths[i].x) >
+                     eff_horizon))
+              hz_fits = false;
+          }
+          if (!hz_fits) {
+            if (n == 1U)
+              return false;
+            transport_schedule_t hz_csched;
+            size_t hcrr = conn->round_robin_path;
+            if (!transport_policy_build_schedule_ex(
+                    profile, states, max_caps, n, k, codec_max, obj->priority,
+                    eff_horizon, &regime, &hcrr, &hz_csched) ||
+                (hz_csched.reasons & fatal) != 0 ||
+                (credit_active &&
+                 !apply_credit_parity_target(&hz_csched, n, hz_credit_target,
+                                             max_caps, eff_horizon)) ||
+                k + hz_csched.parity_symbols > codec_max ||
+                hz_csched.parity_symbols < hz_par)
+              return false;
+            for (size_t i = 0; i < n; i++) {
+              if (hz_csched.paths[i].x > 0 &&
+                  schedule_path_finish(&hz_csched.paths[i],
+                                       hz_csched.paths[i].x) > eff_horizon)
+                return false;
+            }
+          }
         }
       }
-      if (fits_all)
-        continue;
     }
-    if (n > 1) {
-      transport_schedule_t csched;
-      size_t crr = conn->round_robin_path;
-      uint32_t fatal =
-          TRANSPORT_PROTECTION_QUEUE_LIMIT | TRANSPORT_PROTECTION_MINIMUM_UNMET;
-      if (transport_policy_build_schedule(
-              profile, states, max_caps, n, k, QLINQ_FEC_MAX_TOTAL_SYMBOLS,
-              obj->priority, FP_MAX, &crr, &csched) &&
-          (csched.reasons & fatal) == 0 &&
-          k + csched.parity_symbols <= codec_max)
-        continue;
-    }
-    return false;
+    continue;
   }
   return true;
 }
@@ -5376,9 +5497,10 @@ effective_subblock_max_source_symbols(transport_t *t, const moq_object_t *obj,
 }
 
 static bool conn_can_carry_subblock_stride(const transport_t *t,
-                                           const transport_conn_t *conn,
+                                           transport_conn_t *conn,
                                            size_t cand_symbol_size,
-                                           size_t max_rem_slice_bytes) {
+                                           size_t max_rem_slice_bytes,
+                                           uint64_t expires_at_ns) {
   if (!t || !conn || !conn->quic ||
       cand_symbol_size <= QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE ||
       cand_symbol_size > conn->negotiated_limits.max_fec_record_bytes)
@@ -5389,14 +5511,20 @@ static bool conn_can_carry_subblock_stride(const transport_t *t,
   if (need_k > QLINQ_MAX_PENDING_GROUP_SYMBOLS * 16U ||
       need_k > QLINQ_FEC_MAX_TOTAL_SYMBOLS)
     return false;
+  fp_t rem_horizon = transport_policy_remaining_horizon_ns(
+      expires_at_ns, transport_now_ns(t), QLINQ_DEADLINE_DECODE_MARGIN_US);
+  if (rem_horizon <= 0)
+    return false;
   size_t wire_needed = QLINQ_WIRE_FEC_HEADER_SIZE + cand_symbol_size;
   uint64_t measure_now = transport_now_ms(t);
   struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
   for (size_t i = 0; i < t->socket_count; i++)
     local_addrs[i] = t->sockets[i].local_addr;
   transport_path_mask_t seen = {0};
+  size_t path_caps[TRANSPORT_POLICY_PATHS];
+  bool path_viable[TRANSPORT_POLICY_PATHS];
   size_t path_cnt = 0;
-  size_t total_cap = 0;
+  size_t viable_cnt = 0;
   for (size_t phys = 0; phys < t->socket_count; phys++) {
     for (size_t nat = 0; nat < TRANSPORT_MAX_SEND_PATHS; nat++) {
       if (transport_path_mask_test(&seen, nat))
@@ -5417,7 +5545,27 @@ static bool conn_can_carry_subblock_stride(const transport_t *t,
         dgram_lim = conn->cached_dgram_limit[nat];
       if (max_frames == 0 || dgram_lim < wire_needed)
         continue;
-      total_cap += max_frames;
+      bool viable = true;
+      if (rem_horizon != FP_MAX) {
+        transport_conn_path_t *slot =
+            transport_conn_slot_for_native(conn, phys, nat);
+        fp_t rel_owd = slot->owd_initialized && slot->telemetry_path == nat
+                           ? slot->latest_owd_fp
+                           : 0;
+        path_t sample =
+            transport_path_estimate(&stats, 0, 0, cand_symbol_size, rel_owd);
+        fp_t l_i = slot->state_overridden
+                       ? slot->state.l_ewma
+                       : ((stats.cwnd > 0 && isfinite(stats.rtt.smoothed) &&
+                           stats.rtt.smoothed > 0.0f)
+                              ? sample.l
+                              : 0);
+        viable = l_i < rem_horizon;
+      }
+      path_caps[path_cnt] = max_frames;
+      path_viable[path_cnt] = viable;
+      if (viable)
+        viable_cnt++;
       transport_path_mask_set(&seen, nat);
       if (++path_cnt == TRANSPORT_POLICY_PATHS)
         break;
@@ -5425,12 +5573,19 @@ static bool conn_can_carry_subblock_stride(const transport_t *t,
     if (path_cnt == TRANSPORT_POLICY_PATHS)
       break;
   }
+  if (rem_horizon != FP_MAX && viable_cnt == 0)
+    return false;
+  size_t total_cap = 0;
+  for (size_t i = 0; i < path_cnt; i++) {
+    if (rem_horizon == FP_MAX || path_viable[i])
+      total_cap += path_caps[i];
+  }
   return total_cap >= need_k;
 }
 
 static size_t resolve_resumed_subblock_symbol_size(
     transport_t *t, const moq_track_id_t *track_id, uint64_t cohort_id,
-    size_t plan_symbol_size, size_t max_rem_slice_bytes,
+    size_t plan_symbol_size, size_t max_rem_slice_bytes, uint64_t expires_at_ns,
     uint8_t importance_class, bool *out_no_members, bool *out_stranded) {
   *out_no_members = false;
   *out_stranded = false;
@@ -5456,7 +5611,8 @@ static size_t resolve_resumed_subblock_symbol_size(
     if (cohort_min == 0 || lim < cohort_min)
       cohort_min = lim;
     size_t cand = lim < plan_symbol_size ? lim : plan_symbol_size;
-    if (conn_can_carry_subblock_stride(t, conn, cand, max_rem_slice_bytes) &&
+    if (conn_can_carry_subblock_stride(t, conn, cand, max_rem_slice_bytes,
+                                       expires_at_ns) &&
         (best_feasible == 0 || cand < best_feasible))
       best_feasible = cand;
   }
@@ -5479,7 +5635,7 @@ static size_t resolve_resumed_subblock_symbol_size(
               conn, importance_class) == 0)
         continue;
       if (!conn_can_carry_subblock_stride(t, conn, preferred,
-                                          max_rem_slice_bytes)) {
+                                          max_rem_slice_bytes, expires_at_ns)) {
         all_nonbusy_fit_preferred = false;
         break;
       }
@@ -5604,11 +5760,12 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
       if (sub && sub->track_id.flags == obj->track_id.flags)
         sub->subblock_cohort_id = cohort_id;
     }
-    size_t eff_max = effective_subblock_max_source_symbols(
-        t, obj, &profile, plan_symbol_size, subblock_max);
     size_t plan_chunk =
         plan_symbol_size - QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE;
     size_t plan_k = (obj->size + plan_chunk - 1U) / plan_chunk;
+    size_t cap_max = plan_k < subblock_max ? plan_k : subblock_max;
+    size_t eff_max = effective_subblock_max_source_symbols(
+        t, obj, &profile, plan_symbol_size, cap_max);
     size_t min_slice_k = (plan_k + QLINQ_MAX_SUBBLOCKS_PER_FRAME - 1U) /
                          QLINQ_MAX_SUBBLOCKS_PER_FRAME;
     if (eff_max < min_slice_k)
@@ -5666,7 +5823,8 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
         profile.checkpoint_recovery, sb_exp_hint, false, NULL);
     use_symbol_size = resolve_resumed_subblock_symbol_size(
         t, &obj->track_id, cohort_id, plan_symbol_size, max_rem_slice_bytes,
-        sb_imp_cls, &no_members, &stranded);
+        track_state->subblock_resume.expires_at_ns, sb_imp_cls, &no_members,
+        &stranded);
     if (no_members || stranded) {
       /* original frame cohort departed or remaining members have paths too
        * narrow to fit the frozen slices within empty queue bounds */

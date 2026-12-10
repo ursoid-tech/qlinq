@@ -480,11 +480,14 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
                                            &wire_len, &payload_size,
                                            &repair_dl))
       break;
+    const transport_subscription_state_t *sub_state =
+        transport_subscriptions_get_state(&conn->send_subscriptions, alias);
     repair_dl.importance_class = TRANSPORT_DGRAM_URGENT_REPAIR;
     repair_dl.is_repair = true;
     repair_dl.is_parity = is_parity;
     repair_dl.evictable = false;
     repair_dl.repair_alias = alias;
+    repair_dl.repair_sub_generation = sub_state ? sub_state->generation : 0U;
     repair_dl.repair_group_id = cached->group_id;
     repair_dl.repair_object_id = cached->object_id;
     if (!transport_queue_datagram_on_quic_path_meta(

@@ -501,6 +501,7 @@ typedef struct {
   uint8_t *data;
   uint16_t len;
   uint8_t quic_path;
+  bool fairness_protected;
   transport_deadline_meta_t deadline;
 } transport_staged_dgram_t;
 
