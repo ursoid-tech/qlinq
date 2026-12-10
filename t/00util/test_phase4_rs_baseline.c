@@ -142,19 +142,25 @@ static ssize_t p4_sim_send(void *context, const transport_drive_path_t *path,
 
   ssize_t total_accepted = 0;
   for (size_t i = 0; i < count; i++) {
+    if (node->blocked)
+      break;
+    bool drop_wire = !pr->loss_at_rx_fec_only && p4_should_drop_pkt(pr);
+    if (drop_wire)
+      node->drop_next = 1U;
+    ssize_t rc = sim_send(context, path, source, destination, len, ifindex, ecn,
+                          0U, &datagrams[i], 1U);
+    if (rc <= 0) {
+      node->drop_next = 0U;
+      break;
+    }
     if (pr->measure_active) {
       pr->fwd_udp_pkts++;
       pr->fwd_udp_bytes += datagrams[i].iov_len;
+      if (drop_wire) {
+        pr->fwd_udp_dropped_pkts++;
+        pr->fwd_udp_dropped_bytes += datagrams[i].iov_len;
+      }
     }
-    if (!pr->loss_at_rx_fec_only && p4_should_drop_pkt(pr)) {
-      node->drop_next = 1U;
-      pr->fwd_udp_dropped_pkts++;
-      pr->fwd_udp_dropped_bytes += datagrams[i].iov_len;
-    }
-    ssize_t rc = sim_send(context, path, source, destination, len, ifindex, ecn,
-                          0U, &datagrams[i], 1U);
-    if (rc <= 0)
-      break;
     total_accepted += rc;
   }
   return total_accepted;
@@ -1710,7 +1716,7 @@ static void test_review_regressions(void) {
     p4_rig_t *pr = p4_create_rig(19520, 15ULL * MEDIA_MS, 10U);
     qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MIN_INITIAL |
                                             QLINQ_REPAIR_MAX_INITIAL_EXTRA,
-                                 .min_initial_parity_symbols = 4U,
+                                 .min_initial_parity_symbols = 6U,
                                  .max_initial_extra_percent = 100U};
     media_set_policy_pair(&pr->base, &pol);
     moq_track_id_t trk = {.type = MOQ_TRACK_VIDEO,
@@ -1719,22 +1725,24 @@ static void test_review_regressions(void) {
     media_rig_subscribe_ex(&pr->base, trk, 60U);
     transport_t *tx = pr->base.ep[0].transport;
     size_t sym = transport_get_datagram_symbol_size(tx);
-    uint8_t *f0 = malloc(6U * sym);
-    uint8_t *f1 = malloc(3U * sym);
+    size_t row_cap = sym - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+    uint8_t *f0 = malloc(6U * row_cap);
+    uint8_t *f1 = malloc(2U * row_cap);
     assert(f0 && f1);
     pr->measure_active = true;
 
     uint64_t t0 = pr->base.net.now_ns;
-    p4_stamp_payload(f0, 6U * sym, 0U, t0, t0 + 24ULL * MEDIA_MS);
-    assert(media_pub_ex(tx, trk, 0U, 0U, f0, 6U * sym, QLINQ_DEADLINE_FINITE,
-                        24000U) == QLINQ_SEND_SENT);
+    p4_stamp_payload(f0, 6U * row_cap, 0U, t0, t0 + 24ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 0U, f0, 6U * row_cap,
+                        QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(&pr->base, 2U);
-    assert(pr->emitted_sys_syms == 6U && pr->emitted_par_syms == 0U);
+    assert(pr->emitted_sys_syms == 6U && pr->emitted_par_syms >= 1U &&
+           pr->emitted_par_syms < 6U);
 
     uint64_t t1 = pr->base.net.now_ns;
-    p4_stamp_payload(f1, 3U * sym, 1U, t1, t1 + 24ULL * MEDIA_MS);
-    assert(media_pub_ex(tx, trk, 0U, 1U, f1, 3U * sym, QLINQ_DEADLINE_FINITE,
-                        24000U) == QLINQ_SEND_SENT);
+    p4_stamp_payload(f1, 2U * row_cap, 1U, t1, t1 + 24ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 1U, f1, 2U * row_cap,
+                        QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(&pr->base, 24U);
     assert(pr->seen_seq[0] && pr->seen_seq[1]);
     assert(pr->on_time_count == 2U && pr->late_count == 0U);
@@ -1746,8 +1754,8 @@ static void test_review_regressions(void) {
     p4_destroy_rig(pr);
   }
   {
-    /* also verify K == free_cwnd with budget > OWD + RTT before first ACK does
-     * not queue CWND-blocked ack_fit parity ahead of frame 1 */
+    /* also verify K == free_cwnd with budget <= OWD + RTT does not queue
+     * CWND-blocked ack_fit parity ahead of frame 1 */
     p4_rig_t *pr = p4_create_rig(19521, 15ULL * MEDIA_MS, 10U);
     qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MIN_INITIAL |
                                             QLINQ_REPAIR_MAX_INITIAL_EXTRA,
@@ -1760,24 +1768,30 @@ static void test_review_regressions(void) {
     media_rig_subscribe_ex(&pr->base, trk, 60U);
     transport_t *tx = pr->base.ep[0].transport;
     transport_conn_t *conn = transport_connection_at(tx, 0);
+    quicly_path_stats_t qst;
+    assert(quicly_get_path_stats(conn->quic, 0, &qst) == 0);
     size_t sym = transport_get_datagram_symbol_size(tx);
-    uint8_t *f0 = malloc(9U * sym);
-    assert(f0 != NULL);
+    size_t row_cap = sym - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+    size_t k_full = (size_t)((qst.cwnd - qst.bytes_in_flight) /
+                             (sym + QLINQ_WIRE_FEC_HEADER_SIZE +
+                              QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES));
+    uint8_t *f0 = malloc(k_full * row_cap);
+    assert(f0 != NULL && k_full >= 9U);
     pr->measure_active = true;
 
     uint64_t t0 = pr->base.net.now_ns;
-    p4_stamp_payload(f0, 9U * sym, 0U, t0, t0 + 50ULL * MEDIA_MS);
-    assert(media_pub_ex(tx, trk, 0U, 0U, f0, 9U * sym, QLINQ_DEADLINE_FINITE,
-                        50000U) == QLINQ_SEND_SENT);
+    p4_stamp_payload(f0, k_full * row_cap, 0U, t0, t0 + 44ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 0U, f0, k_full * row_cap,
+                        QLINQ_DEADLINE_FINITE, 44000U) == QLINQ_SEND_SENT);
     media_rig_advance_ns(&pr->base, 0U);
     assert(transport_conn_num_datagrams_path(conn, 0) == 0U);
     assert(pr->emitted_par_syms == 0U);
 
     media_rig_step_ms(&pr->base, 20U);
     uint64_t t1 = pr->base.net.now_ns;
-    p4_stamp_payload(f0, 9U * sym, 1U, t1, t1 + 30ULL * MEDIA_MS);
-    assert(media_pub_ex(tx, trk, 0U, 1U, f0, 9U * sym, QLINQ_DEADLINE_FINITE,
-                        30000U) == QLINQ_SEND_SENT);
+    p4_stamp_payload(f0, 9U * row_cap, 1U, t1, t1 + 30ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 1U, f0, 9U * row_cap,
+                        QLINQ_DEADLINE_FINITE, 30000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(&pr->base, 30U);
     assert(pr->seen_seq[0] && pr->seen_seq[1] && pr->late_count == 0U);
     free(f0);
@@ -2086,6 +2100,326 @@ static void test_review_regressions(void) {
     printf("  6n. systematic reactive retransmission counted in repair wire: "
            "sys=%" PRIu64 " retx=%" PRIu64 " repair_ovh=%.2f%%\n",
            pr->emitted_sys_syms, pr->emitted_retx_syms, rep_pct);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6o (P1 #1 & P1 #2): both sides of CWND parity cap — earlier ACKs with
+   * sub-packet bytes in flight never close CWND ahead of the next frame, while
+   * an empty window emits affordable first-frame parity and recovers loss */
+  {
+    p4_rig_t *pr = p4_create_rig(19534, 10ULL * MEDIA_MS, 10U);
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                            QLINQ_REPAIR_CONFIDENCE,
+                                 .max_initial_extra_percent = 10U,
+                                 .proactive_confidence = 95U};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-warm-cwnd"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    transport_conn_t *conn = transport_connection_at(tx, 0);
+    size_t sym = transport_get_datagram_symbol_size(tx);
+
+    uint8_t small[100];
+    for (unsigned w = 0U; w < 4U; w++) {
+      uint64_t tw = pr->base.net.now_ns;
+      p4_stamp_payload(small, sizeof(small), w, tw, tw + 80ULL * MEDIA_MS);
+      assert(media_pub_ex(tx, trk, 0U, w, small, sizeof(small),
+                          QLINQ_DEADLINE_FINITE, 80000U) == QLINQ_SEND_SENT);
+      media_rig_step_ms(&pr->base, 25U);
+    }
+    /* put one small unacked packet in flight right before a 9-row frame */
+    uint64_t tp = pr->base.net.now_ns;
+    p4_stamp_payload(small, sizeof(small), 4U, tp, tp + 80ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 4U, small, sizeof(small),
+                        QLINQ_DEADLINE_FINITE, 80000U) == QLINQ_SEND_SENT);
+    media_rig_advance_ns(&pr->base, 0U);
+
+    quicly_path_stats_t qst;
+    assert(quicly_get_path_stats(conn->quic, 0, &qst) == 0);
+    assert(qst.bytes_acked > 0U && qst.bytes_in_flight > 0U);
+
+    size_t k_fill = (size_t)((qst.cwnd - qst.bytes_in_flight) /
+                             (sym + QLINQ_WIRE_FEC_HEADER_SIZE +
+                              QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES));
+    size_t row_cap = sym - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+    uint8_t *big = malloc(k_fill * row_cap);
+    assert(big != NULL);
+    memset(pr->seen_seq, 0, sizeof(pr->seen_seq));
+    pr->on_time_count = 0U;
+    pr->late_count = 0U;
+    pr->measure_active = true;
+
+    uint64_t t1 = pr->base.net.now_ns;
+    p4_stamp_payload(big, k_fill * row_cap, 10U, t1, t1 + 15ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 1U, 0U, big, k_fill * row_cap,
+                        QLINQ_DEADLINE_FINITE, 15000U) == QLINQ_SEND_SENT);
+    p4_stamp_payload(small, sizeof(small), 11U, t1, t1 + 15ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 1U, 1U, small, sizeof(small),
+                        QLINQ_DEADLINE_FINITE, 15000U) == QLINQ_SEND_SENT);
+    media_rig_step_ms(&pr->base, 20U);
+
+    assert(pr->emitted_par_syms == 0U);
+    assert(pr->seen_seq[4] && pr->seen_seq[10] && pr->seen_seq[11]);
+    assert(pr->on_time_count == 3U && pr->late_count == 0U);
+    free(big);
+    p4_destroy_rig(pr);
+  }
+  {
+    unsigned cold_cases = 0U;
+    for (unsigned k = 1U; k <= 4U; k++) {
+      for (uint32_t bud_us = 12000U; bud_us <= 20000U; bud_us += 4000U) {
+        p4_rig_t *pr = p4_create_rig((uint16_t)(19536U + cold_cases * 2U),
+                                     10ULL * MEDIA_MS, 10U);
+        qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MIN_INITIAL |
+                                                QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                                QLINQ_REPAIR_REACTIVE,
+                                     .min_initial_parity_symbols = 1U,
+                                     .max_initial_extra_percent = 100U,
+                                     .reactive_repair = false};
+        media_set_policy_pair(&pr->base, &pol);
+        moq_track_id_t trk = {.type = MOQ_TRACK_VIDEO,
+                              .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                              .name = "p4-reg-cold-cwnd"};
+        media_rig_subscribe_ex(&pr->base, trk, 60U);
+        transport_t *tx = pr->base.ep[0].transport;
+        size_t sym = transport_get_datagram_symbol_size(tx);
+        size_t row_cap = sym - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+        uint8_t *f0 = malloc((size_t)k * row_cap);
+        uint8_t f1[100];
+        assert(f0 != NULL);
+
+        pr->measure_active = true;
+        pr->drop_specific_seq_once = true;
+        pr->drop_target_seq = 0U;
+
+        uint64_t t0 = pr->base.net.now_ns;
+        uint64_t bud_ns = (uint64_t)bud_us * 1000ULL;
+        p4_stamp_payload(f0, (size_t)k * row_cap, 0U, t0, t0 + bud_ns);
+        assert(media_pub_ex(tx, trk, 0U, 0U, f0, (size_t)k * row_cap,
+                            QLINQ_DEADLINE_FINITE, bud_us) == QLINQ_SEND_SENT);
+        p4_stamp_payload(f1, sizeof(f1), 1U, t0, t0 + bud_ns);
+        assert(media_pub_ex(tx, trk, 0U, 1U, f1, sizeof(f1),
+                            QLINQ_DEADLINE_FINITE, bud_us) == QLINQ_SEND_SENT);
+        media_rig_step_ms(&pr->base, 25U);
+
+        assert(pr->dropped_specific_seq);
+        assert(pr->emitted_par_syms >= 1U);
+        assert(pr->seen_seq[0] && pr->seen_seq[1]);
+        assert(pr->on_time_count == 2U && pr->late_count == 0U);
+        free(f0);
+        p4_destroy_rig(pr);
+        cold_cases++;
+      }
+    }
+    printf("  6o. warm CWND headroom + cold empty-window parity (%u cases): "
+           "100%% on-time\n",
+           cold_cases);
+  }
+
+  /* 6p (P2 #1): newer, higher QUIC RTT sample within 250ms telemetry TTL
+   * overrides older lower rx_true_rtt_us and suppresses futile NACK */
+  {
+    p4_rig_t *pr = p4_create_rig(19562, 5ULL * MEDIA_MS, 64U);
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_CONFIDENCE |
+                                            QLINQ_REPAIR_MAX_EXTRA |
+                                            QLINQ_REPAIR_REACTIVE,
+                                 .proactive_confidence = 0U,
+                                 .max_extra_percent = 100U,
+                                 .reactive_repair = true};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-newer-high-rtt"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    transport_t *rx = pr->base.ep[1].transport;
+    transport_conn_t *rx_conn = transport_connection_at(rx, 0);
+
+    uint8_t warm[400];
+    for (unsigned w = 0U; w < 12U; w++) {
+      uint64_t tw = pr->base.net.now_ns;
+      p4_stamp_payload(warm, sizeof(warm), w, tw, tw + 200ULL * MEDIA_MS);
+      assert(media_pub_ex(tx, trk, 0U, w, warm, sizeof(warm),
+                          QLINQ_DEADLINE_FINITE, 200000U) == QLINQ_SEND_SENT);
+      media_rig_step_ms(&pr->base, 20U);
+    }
+    assert(rx_conn->rx_true_rtt_us[0] <= 12000U);
+
+    /* reverse path spikes to 40ms; QUIC path probes refresh native SRTT while
+     * telemetry sample age stays < 250ms */
+    pr->base.rev_delay_ns = 40ULL * MEDIA_MS;
+    for (unsigned p = 0U; p < 3U; p++) {
+      assert(quicly_request_path_probe(rx_conn->quic, 0) == 0);
+      media_rig_step_ms(&pr->base, 55U);
+    }
+    quicly_path_stats_t qst;
+    assert(quicly_get_path_stats(rx_conn->quic, 0, &qst) == 0);
+    assert(pr->base.net.now_ns - rx_conn->rx_true_rtt_at_ns[0] <
+           QLINQ_TRUE_RTT_MAX_AGE_NS);
+    assert(qst.acked > rx_conn->rx_true_rtt_acked[0]);
+    assert(transport_path_smoothed_rtt_us(&qst) > rx_conn->rx_true_rtt_us[0]);
+
+    transport_stats_t rx0, rx1;
+    assert(transport_get_stats(rx, &rx0));
+    pr->measure_active = true;
+    pr->drop_specific_seq_once = true;
+    pr->drop_target_seq = 88U;
+
+    uint8_t big[2800];
+    uint64_t tp = pr->base.net.now_ns;
+    p4_stamp_payload(big, sizeof(big), 88U, tp, tp + 30ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 1U, 0U, big, sizeof(big),
+                        QLINQ_DEADLINE_FINITE, 30000U) == QLINQ_SEND_SENT);
+    media_rig_step_ms(&pr->base, 80U);
+    assert(transport_get_stats(rx, &rx1));
+    uint64_t nacks_sent =
+        rx1.ep.repair_requests_sent - rx0.ep.repair_requests_sent;
+    uint64_t nacks_supp = rx1.ep.nacks_suppressed_by_deadline -
+                          rx0.ep.nacks_suppressed_by_deadline;
+    assert(pr->dropped_specific_seq);
+    assert(nacks_sent == 0U && nacks_supp >= 1U);
+    printf("  6p. newer higher QUIC RTT overrides older telemetry RTT: "
+           "nacks=%" PRIu64 " suppressed=%" PRIu64 "\n",
+           nacks_sent, nacks_supp);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6q (P2 #2): small blocks with floor(K*max_extra/100)==0 emit 0 parity on
+   * themselves while accruing credit for a later eligible K>=4 block */
+  {
+    p4_rig_t *pr = p4_create_rig(19564, 10ULL * MEDIA_MS, 64U);
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                            QLINQ_REPAIR_MAX_EXTRA |
+                                            QLINQ_REPAIR_CONFIDENCE,
+                                 .max_initial_extra_percent = 10U,
+                                 .max_extra_percent = 25U,
+                                 .proactive_confidence = 95U};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-small-accrual"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    size_t sym = transport_get_datagram_symbol_size(tx);
+    size_t row_cap = sym - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+    uint8_t *big = malloc(4U * row_cap);
+    assert(big != NULL);
+    pr->measure_active = true;
+
+    for (unsigned i = 0U; i < 16U; i++) {
+      uint64_t tp = pr->base.net.now_ns;
+      p4_stamp_payload(big, row_cap, i, tp, tp + 45ULL * MEDIA_MS);
+      assert(media_pub_ex(tx, trk, 0U, i, big, row_cap, QLINQ_DEADLINE_FINITE,
+                          45000U) == QLINQ_SEND_SENT);
+      media_rig_step_ms(&pr->base, 5U);
+    }
+    assert(pr->emitted_par_syms == 0U);
+
+    uint64_t tp = pr->base.net.now_ns;
+    p4_stamp_payload(big, 4U * row_cap, 20U, tp, tp + 45ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 20U, big, 4U * row_cap,
+                        QLINQ_DEADLINE_FINITE, 45000U) == QLINQ_SEND_SENT);
+    media_rig_step_ms(&pr->base, 25U);
+    assert(pr->emitted_par_syms == 1U && pr->on_time_count == 17U);
+    printf("  6q. small K=1 blocks accrue credit for eligible K=4 block: "
+           "k4_par=%" PRIu64 "\n",
+           pr->emitted_par_syms);
+    free(big);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6r (P2 #3): MTU reduction causing quicly_send to discard an oversized
+   * queued datagram does not report the discarded source in wire traces */
+  {
+    p4_rig_t *pr = p4_create_rig(19566, 10ULL * MEDIA_MS, 10U);
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_CONFIDENCE,
+                                 .proactive_confidence = 0U};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-mtu-discard"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    transport_conn_t *conn = transport_connection_at(tx, 0);
+    size_t sym = transport_get_datagram_symbol_size(tx);
+    size_t row_cap = sym - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+    uint8_t *fill = malloc(12U * row_cap);
+    uint8_t over[1220];
+    uint8_t fits[200];
+    assert(fill != NULL);
+
+    /* saturate 10-pkt CWND so next two frames sit in quicly's dgram queue */
+    p4_stamp_payload(fill, 12U * row_cap, 0U, pr->base.net.now_ns, 0U);
+    assert(media_pub_ex(tx, trk, 0U, 0U, fill, 12U * row_cap,
+                        QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
+    media_rig_advance_ns(&pr->base, 0U);
+
+    pr->measure_active = true;
+    p4_stamp_payload(over, sizeof(over), 1U, pr->base.net.now_ns, 0U);
+    assert(media_pub_ex(tx, trk, 0U, 1U, over, sizeof(over),
+                        QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
+    p4_stamp_payload(fits, sizeof(fits), 2U, pr->base.net.now_ns, 0U);
+    assert(media_pub_ex(tx, trk, 0U, 2U, fits, sizeof(fits),
+                        QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
+    /* push staged datagrams into quicly's native datagram queue while CWND full
+     */
+    media_rig_advance_ns(&pr->base, 0U);
+    assert(quicly_get_num_datagram_frames_path(conn->quic, 0) >= 2U);
+    assert(pr->emitted_sys_syms == 0U);
+
+    /* shrink QUIC MTU to 1200B before ACKs reopen CWND so quicly drops `over`
+     * and emits only `fits` */
+    assert(quicly_set_max_udp_payload_size(conn->quic, 1200U) == 0);
+    media_rig_step_ms(&pr->base, 35U);
+    assert(!pr->seen_seq[1] && pr->seen_seq[2]);
+    assert(pr->emitted_sys_syms == 1U);
+    printf("  6r. MTU-discarded source excluded from wire observer: "
+           "emitted_sys=%" PRIu64 "\n",
+           pr->emitted_sys_syms);
+    free(fill);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6s (P3 #1): blocked socket send attempts do not inflate total UDP counter
+   */
+  {
+    p4_rig_t *pr = p4_create_rig(19568, 10ULL * MEDIA_MS, 64U);
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_CONFIDENCE,
+                                 .proactive_confidence = 0U};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-udp-blocked"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    uint64_t pkts0 = tx->sockets[0].egress.packets_sent;
+    uint64_t bytes0 = tx->sockets[0].egress.bytes_sent;
+    pr->measure_active = true;
+
+    pr->base.nodes[0].blocked = true;
+    uint8_t pkt[500];
+    for (unsigned i = 0U; i < 3U; i++) {
+      uint64_t tp = pr->base.net.now_ns;
+      p4_stamp_payload(pkt, sizeof(pkt), i, tp, tp + 40ULL * MEDIA_MS);
+      assert(media_pub_ex(tx, trk, 0U, i, pkt, sizeof(pkt),
+                          QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_SENT);
+      media_rig_step_ms(&pr->base, 1U);
+    }
+    media_rig_step_ms(&pr->base, 2U);
+    assert(tx->sockets[0].egress.would_block >= 1U);
+    assert(pr->fwd_udp_pkts == 0U && pr->fwd_udp_bytes == 0U);
+
+    pr->base.nodes[0].blocked = false;
+    media_rig_step_ms(&pr->base, 25U);
+    uint64_t eg_pkts = tx->sockets[0].egress.packets_sent - pkts0;
+    uint64_t eg_bytes = tx->sockets[0].egress.bytes_sent - bytes0;
+    assert(pr->fwd_udp_pkts == eg_pkts && pr->fwd_udp_bytes == eg_bytes);
+    assert(pr->on_time_count == 3U);
+    printf("  6s. blocked UDP retries excluded from wire counter: "
+           "pkts=%" PRIu64 " bytes=%" PRIu64 "\n",
+           pr->fwd_udp_pkts, pr->fwd_udp_bytes);
     p4_destroy_rig(pr);
   }
 }

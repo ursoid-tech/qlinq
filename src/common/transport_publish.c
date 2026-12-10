@@ -236,12 +236,6 @@ static size_t collect_publication_paths(
                                              measure_now);
         memset(&path->state, 0, sizeof(path->state));
       }
-      if (!path->state_overridden &&
-          (!path->first_pub_recorded || path->measurement.quic_path != mapped ||
-           stats.bytes_acked < path->first_pub_bytes_acked)) {
-        path->first_pub_bytes_acked = stats.bytes_acked;
-        path->first_pub_recorded = true;
-      }
       bool measured = path->measurement.initialized &&
                       path->measurement.quic_path == mapped;
       fp_t relative_owd =
@@ -634,7 +628,7 @@ static bool track_uses_parity_credit(const transport_track_profile_t *profile,
       profile->policy.proactive_confidence == 0)
     return false;
   if ((profile->policy.present & QLINQ_REPAIR_MAX_EXTRA) != 0 &&
-      (data_symbols * (size_t)profile->policy.max_extra_percent) / 100U == 0U)
+      profile->policy.max_extra_percent == 0U)
     return false;
   return true;
 }
@@ -772,52 +766,72 @@ static size_t single_path_feasible_parity_cap(
   quicly_path_stats_t qst;
   bool have_qst = conn && conn->quic && estimate_symbol_size > 0 &&
                   quicly_get_path_stats(conn->quic, path->quic, &qst) == 0;
-  size_t free_cwnd =
-      (have_qst && qst.cwnd > qst.bytes_in_flight)
-          ? (qst.cwnd - qst.bytes_in_flight) / estimate_symbol_size
-          : 0U;
   const transport_conn_path_t *slot =
       conn ? transport_conn_slot_for_native(conn, path->physical, path->quic)
            : NULL;
-  bool ack_clocked = have_qst && slot && slot->first_pub_recorded &&
-                     qst.bytes_acked > slot->first_pub_bytes_acked;
+  uint64_t srtt_us = have_qst ? transport_path_smoothed_rtt_us(&qst) : 0U;
+  if (have_qst && slot && slot->owd_initialized &&
+      slot->telemetry_path == path->quic && conn->transport) {
+    srtt_us = transport_effective_tx_true_rtt_us(
+        slot->true_rtt_us, slot->true_rtt_at_ns,
+        transport_now_ns(conn->transport), &qst);
+  }
+  fp_t srtt_fp =
+      srtt_us > 0 ? (fp_t)(((fp_wide_t)srtt_us * FP_ONE) / UINT64_C(1000000))
+      : (have_qst && isfinite(qst.rtt.smoothed) && qst.rtt.smoothed > 0.0f)
+          ? FP_FROM_FLOAT(qst.rtt.smoothed / 1000.0f)
+          : (st->l_ewma > 0 ? st->l_ewma * 2 : FP_ONE / 10);
+  size_t sym_wire = estimate_symbol_size + QLINQ_WIRE_FEC_HEADER_SIZE +
+                    QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES;
+  uint64_t avail = (have_qst && qst.cwnd > qst.bytes_in_flight)
+                       ? (qst.cwnd - qst.bytes_in_flight)
+                       : 0U;
+  size_t cwnd_syms =
+      (have_qst && sym_wire > 0) ? (size_t)(qst.cwnd / sym_wire) : 0U;
+  size_t free_cwnd = (sym_wire > 0 && avail > 0)
+                         ? ((data_symbols > 0 && rem <= srtt_fp)
+                                ? (size_t)((avail - 1U) / sym_wire)
+                                : (size_t)(avail / sym_wire))
+                         : 0U;
   const fp_t min_open_step = FP_ONE / 10000; /* 100 us pacing floor */
   fp_t ack_step = FP_DIV(FP_ONE, st->b_ewma);
-  fp_t open_step =
-      (ack_clocked && min_open_step < ack_step) ? min_open_step : ack_step;
+  fp_t open_step = min_open_step < ack_step ? min_open_step : ack_step;
   if (open_step <= 0)
     open_step = 1;
   size_t open_fit = (size_t)(rem / open_step);
   size_t total_fit = 0;
   if (open_fit <= free_cwnd) {
     total_fit = open_fit;
-  } else if (!ack_clocked && data_symbols > 0) {
-    /* before the first post-publication ACK arrives, never queue CWND-blocked
-     * proactive parity past free_cwnd ahead of the next frame */
-    total_fit = free_cwnd;
-  } else {
+  } else if (data_symbols == 0U) {
     fp_t wait_before_ack = (fp_t)(free_cwnd * (size_t)open_step);
-    if (!ack_clocked || !have_qst || qst.bytes_in_flight == 0) {
-      uint64_t srtt_us = have_qst ? transport_path_smoothed_rtt_us(&qst) : 0U;
-      if (have_qst && slot && slot->owd_initialized &&
-          slot->telemetry_path == path->quic && conn->transport) {
-        srtt_us = transport_effective_tx_true_rtt_us(
-            slot->true_rtt_us, slot->true_rtt_at_ns,
-            transport_now_ns(conn->transport), &qst);
-      }
-      fp_t srtt_fp =
-          srtt_us > 0
-              ? (fp_t)(((fp_wide_t)srtt_us * FP_ONE) / UINT64_C(1000000))
-          : (have_qst && isfinite(qst.rtt.smoothed) && qst.rtt.smoothed > 0.0f)
-              ? FP_FROM_FLOAT(qst.rtt.smoothed / 1000.0f)
-              : (st->l_ewma > 0 ? st->l_ewma * 2 : FP_ONE / 10);
-      if (srtt_fp > wait_before_ack)
-        wait_before_ack = srtt_fp;
-    }
+    if ((!have_qst || qst.bytes_in_flight == 0) && srtt_fp > wait_before_ack)
+      wait_before_ack = srtt_fp;
     fp_t rem_after = rem - wait_before_ack;
     size_t ack_fit =
         rem_after > 0 ? (size_t)FP_TO_INT(FP_MUL(rem_after, st->b_ewma)) : 0U;
     total_fit = free_cwnd + ack_fit;
+  } else if (rem <= srtt_fp) {
+    /* in-flight bytes may have just departed; never count unguaranteed sub-RTT
+     * ACKs or close CWND with proactive parity under a sub-RTT budget */
+    total_fit = free_cwnd;
+  } else {
+    fp_t t_open = (fp_t)(free_cwnd * (size_t)open_step);
+    size_t pre_rtt_ack = 0U;
+    if (have_qst && qst.bytes_in_flight > 0 && cwnd_syms > free_cwnd) {
+      fp_t pre_end = rem < srtt_fp ? rem : srtt_fp;
+      if (pre_end > t_open) {
+        size_t rate_syms =
+            (size_t)FP_TO_INT(FP_MUL(pre_end - t_open, st->b_ewma));
+        size_t flight_syms = cwnd_syms - free_cwnd;
+        pre_rtt_ack = rate_syms < flight_syms ? rate_syms : flight_syms;
+      }
+    }
+    fp_t post_start = srtt_fp > t_open ? srtt_fp : t_open;
+    size_t post_rtt_ack =
+        rem > post_start
+            ? (size_t)FP_TO_INT(FP_MUL(rem - post_start, st->b_ewma))
+            : 0U;
+    total_fit = free_cwnd + pre_rtt_ack + post_rtt_ack;
   }
   size_t q_syms = st->q_ewma > 0 ? st->q_ewma : 0U;
   if (total_fit <= q_syms + data_symbols)

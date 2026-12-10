@@ -46,7 +46,8 @@ static void conn_rx_rtt_metrics_us(const transport_conn_t *tconn,
         uint64_t s = transport_effective_rx_true_rtt_us(
             tconn->rx_true_rtt_us[rx_quic_path],
             tconn->rx_true_rtt_at_ns[rx_quic_path],
-            tconn->rx_true_rtt_acked[rx_quic_path], now_ns, &ws);
+            tconn->rx_true_rtt_acked[rx_quic_path],
+            tconn->rx_true_rtt_base_srtt_us[rx_quic_path], now_ns, &ws);
         if (m > 0)
           best_min = m;
         if (s > 0)
@@ -64,7 +65,8 @@ static void conn_rx_rtt_metrics_us(const transport_conn_t *tconn,
             p < TRANSPORT_MAX_QUIC_PATHS
                 ? transport_effective_rx_true_rtt_us(
                       tconn->rx_true_rtt_us[p], tconn->rx_true_rtt_at_ns[p],
-                      tconn->rx_true_rtt_acked[p], now_ns, &ps)
+                      tconn->rx_true_rtt_acked[p],
+                      tconn->rx_true_rtt_base_srtt_us[p], now_ns, &ps)
                 : transport_path_smoothed_rtt_us(&ps);
         if (m > 0 && m < best_min)
           best_min = m;
@@ -2383,8 +2385,11 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
         tconn->rx_true_rtt_at_ns[rx_p] = tel_now_ns;
         quicly_path_stats_t rx_ws;
         if (tconn->quic &&
-            quicly_get_path_stats(tconn->quic, rx_p, &rx_ws) == 0)
+            quicly_get_path_stats(tconn->quic, rx_p, &rx_ws) == 0) {
           tconn->rx_true_rtt_acked[rx_p] = rx_ws.acked;
+          tconn->rx_true_rtt_base_srtt_us[rx_p] =
+              transport_path_smoothed_rtt_us(&rx_ws);
+        }
       }
       return;
     }
@@ -2440,22 +2445,23 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     physical->telemetry_path = telemetry.path_id;
     physical->latest_owd_fp = FP_FROM_INT(relative / 1000U) / 1000000;
     physical->last_telemetry_s_ns = s_ns;
-    bool rtt_dropped_sharply = false;
+    bool rtt_changed_sharply = false;
     if (s_ns >= UINT64_C(1000000) && tel_now_ns >= s_ns &&
         tel_now_ns - s_ns < QLINQ_OWD_MIN_WINDOW_NS) {
       uint64_t tx_rtt_us = (tel_now_ns - s_ns) / UINT64_C(1000);
       if (tx_rtt_us == 0)
         tx_rtt_us = 1U;
       if (physical->true_rtt_us > 0 &&
-          tx_rtt_us * 4U <= physical->true_rtt_us * 3U)
-        rtt_dropped_sharply = true;
+          (tx_rtt_us * 4U <= physical->true_rtt_us * 3U ||
+           tx_rtt_us * 3U >= physical->true_rtt_us * 4U))
+        rtt_changed_sharply = true;
       physical->true_rtt_us = transport_update_true_rtt_ewma(
           physical->true_rtt_us, physical->true_rtt_at_ns, tx_rtt_us,
           tel_now_ns);
       physical->true_rtt_at_ns = tel_now_ns;
     }
     if (allow_telemetry && r_ns >= UINT64_C(1000000) &&
-        (rtt_dropped_sharply ||
+        (rtt_changed_sharply ||
          tel_now_ns >= physical->next_telemetry_pong_ns) &&
         quicly_get_num_datagram_frames_path(tconn->quic, telemetry_path) <
             quicly_get_max_datagram_frames_path(tconn->quic, telemetry_path) /

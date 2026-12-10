@@ -1835,20 +1835,21 @@ static void build_batch_fec_traces(const transport_t *t,
         }
       }
     }
-  }
-  for (size_t d = 0; d < conn->batch_dgram_count; d++) {
-    if (matched[d] || !conn->batch_dgram_plain[d])
-      continue;
-    size_t b = d < num_dgrams ? d : (num_dgrams - 1U);
-    uint16_t flen = conn->batch_dgram_plain_lens[d];
-    size_t dg_hdr = 1U + (flen < 64U ? 1U : 2U);
-    size_t wb = 11U + 16U + dg_hdr + flen;
-    if (wb > dgrams[b].iov_len)
-      wb = dgrams[b].iov_len;
-    if (wb > UINT16_MAX)
-      wb = UINT16_MAX;
-    (void)append_fec_trace_item(&traces[b], conn->id,
-                                conn->batch_dgram_plain[d], flen, (uint16_t)wb);
+  } else {
+    for (size_t d = 0; d < conn->batch_dgram_count; d++) {
+      if (matched[d] || !conn->batch_dgram_plain[d])
+        continue;
+      size_t b = d < num_dgrams ? d : (num_dgrams - 1U);
+      uint16_t flen = conn->batch_dgram_plain_lens[d];
+      size_t dg_hdr = 1U + (flen < 64U ? 1U : 2U);
+      size_t wb = 11U + 16U + dg_hdr + flen;
+      if (wb > dgrams[b].iov_len)
+        wb = dgrams[b].iov_len;
+      if (wb > UINT16_MAX)
+        wb = UINT16_MAX;
+      (void)append_fec_trace_item(
+          &traces[b], conn->id, conn->batch_dgram_plain[d], flen, (uint16_t)wb);
+    }
   }
 }
 

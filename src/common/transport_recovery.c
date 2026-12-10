@@ -26,7 +26,8 @@ static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
         continue;
       uint64_t srtt = transport_effective_rx_true_rtt_us(
           conn->rx_true_rtt_us[p], conn->rx_true_rtt_at_ns[p],
-          conn->rx_true_rtt_acked[p], now_ns, &stats);
+          conn->rx_true_rtt_acked[p], conn->rx_true_rtt_base_srtt_us[p], now_ns,
+          &stats);
       uint64_t rvar = transport_path_rtt_var_us(&stats);
       if (srtt > 0 && (best_srtt == 0 || srtt < best_srtt)) {
         best_srtt = srtt;
