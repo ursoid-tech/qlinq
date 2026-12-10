@@ -381,6 +381,52 @@ cleanup:
   return failed;
 }
 
+static int unsent_bql_and_scaled_vectors(void) {
+  int failed = 0;
+  transport_config_t config = transport_test_loopback_config(
+      false, 19869, transport_test_ignore_event, NULL);
+  config.ep.limits = (qlinq_limits_t){
+      .max_reliable_record_bytes = 64U * 1024U,
+      .max_stream_egress_bytes = 16U * 1024U * 1024U,
+      .max_total_stream_egress_bytes = 32U * 1024U * 1024U,
+      .max_stream_unsent_bytes = 4096U,
+  };
+  transport_t *t = transport_create(&config);
+  CHECK(t && t->client_conn && t->client_conn->stream);
+  quicly_stream_t *stream;
+  CHECK(quicly_open_stream(t->client_conn->quic, &stream, 1) == 0);
+  /* single frame larger than unsent cap is still admitted when unsent == 0 */
+  uint8_t big[8192] = {0};
+  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, big,
+                                     sizeof(big)));
+  CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
+  /* control stream is never throttled by data-stream unsent BQL */
+  CHECK(transport_stream_write_track_checkpoint_frame(t->client_conn->stream, 1,
+                                                      0, 0, 0, false));
+  /* emitting onto the wire frees unsent BQL before cumulative peer ACK */
+  quicly_sendbuf_t *sb =
+      &((transport_stream_ctx_t *)stream->data)->streambuf.egress;
+  stream->sendstate.size_inflight = sb->bytes_written;
+  uint8_t chunk[2048] = {0};
+  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, chunk,
+                                     sizeof(chunk)));
+  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, chunk,
+                                     sizeof(chunk)));
+  CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, chunk,
+                                      sizeof(chunk)));
+  /* verify 32 MiB total budget scales endpoint vector capacity above 8192 */
+  t->limits.max_stream_unsent_bytes = 0U;
+  size_t accepted = 0;
+  while (accepted < 12000U &&
+         transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1))
+    accepted++;
+  CHECK(accepted == 12000U);
+cleanup:
+  if (t && !dispose(t))
+    failed = 1;
+  return failed;
+}
+
 /* Tiny frames should scale with the configured byte budget, rather than
  * stopping at the old 256-frame cap. These sizes reach the frame bound before
  * either the retained-byte or endpoint-vector budget is exhausted. */
@@ -1408,7 +1454,8 @@ int main(void) {
       checkpoint_repair_batch(1024, 3) || entry_limit_and_control_failure() ||
       byte_limits_and_recovery() || endpoint_vector_limit() ||
       single_stream_vector_headroom() || vector_capacity_compaction() ||
-      configurable_limits() || configured_frame_capacity(128U * 1024U, 2048) ||
+      configurable_limits() || unsent_bql_and_scaled_vectors() ||
+      configured_frame_capacity(128U * 1024U, 2048) ||
       configured_frame_capacity(256U * 1024U, 4096) ||
       retained_nack_retries(false) || retained_nack_retries(true) ||
       retained_nack_ack_gap(false) || retained_nack_ack_gap(true) ||

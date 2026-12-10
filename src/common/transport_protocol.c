@@ -1022,6 +1022,8 @@ static void release_deferred(transport_conn_t *conn, quicly_stream_t *stream) {
 static void on_stream_destroy(quicly_stream_t *stream, quicly_error_t err) {
   transport_conn_t *conn = *quicly_get_data(stream->conn);
   if (conn) {
+    if (conn->stream == stream)
+      conn->stream = NULL;
     transport_stream_ctx_t *ctx = stream->data;
     if (ctx)
       release_deferred(conn, stream);

@@ -133,6 +133,8 @@ typedef struct {
   size_t max_recovery_cache_bytes;
   size_t max_stream_egress_bytes;
   size_t max_total_stream_egress_bytes;
+  /* optional stream BQL cap on unsent data-stream bytes (0 = disabled) */
+  size_t max_stream_unsent_bytes;
   size_t max_reliable_record_bytes;
   size_t max_fec_record_bytes;
   /* UDP send/receive ceiling (default 1280, range 1200..1500); native path
