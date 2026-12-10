@@ -6,6 +6,37 @@
 
 #define TRANSPORT_EGRESS_BATCH 64U
 
+static void free_fec_traces_range(transport_egress_fec_trace_t *traces,
+                                  size_t from, size_t to) {
+  if (!traces)
+    return;
+  for (size_t i = from; i < to; i++) {
+    free(traces[i].data);
+    memset(&traces[i], 0, sizeof(traces[i]));
+  }
+}
+
+static void emit_fec_trace(const transport_egress_t *egress,
+                           const transport_egress_fec_trace_t *trace) {
+  if (!egress || !egress->fec_emit_fn || !trace || !trace->data ||
+      trace->count == 0)
+    return;
+  size_t off = 0;
+  for (uint16_t k = 0; k < trace->count; k++) {
+    if (off + 4U > trace->size)
+      break;
+    uint16_t flen = 0, wb = 0;
+    memcpy(&flen, trace->data + off, 2U);
+    memcpy(&wb, trace->data + off + 2U, 2U);
+    off += 4U;
+    if (off + flen > trace->size)
+      break;
+    egress->fec_emit_fn(egress->now_ns_context, trace->conn_id,
+                        trace->data + off, flen, wb);
+    off += flen;
+  }
+}
+
 bool transport_egress_init(transport_egress_t *egress, size_t max_packets,
                            size_t max_bytes) {
   if (!egress || max_packets == 0 || max_bytes == 0)
@@ -26,6 +57,7 @@ void transport_egress_destroy(transport_egress_t *egress) {
     size_t slot = (egress->head + i) % egress->capacity;
     free(egress->packets[slot].data);
     free(egress->packets[slot].raw_1rtt);
+    free(egress->packets[slot].fec_trace.data);
   }
   egress->packets_dropped += egress->count;
   free(egress->packets);
@@ -45,7 +77,8 @@ static bool queue_remaining(transport_egress_t *egress,
                             const struct iovec *datagrams, size_t first,
                             size_t count, uint8_t max_gso_segments, uint8_t ecn,
                             const uint64_t *cutoffs_ns,
-                            const transport_egress_fec_meta_t *fec_meta) {
+                            const transport_egress_fec_meta_t *fec_meta,
+                            transport_egress_fec_trace_t *fec_traces) {
   uint64_t now_ns = ((cutoffs_ns || fec_meta) && egress->now_ns_fn)
                         ? egress->now_ns_fn(egress->now_ns_context)
                         : 0U;
@@ -54,12 +87,15 @@ static bool queue_remaining(transport_egress_t *egress,
   for (size_t i = first; i < count; i++) {
     if (cutoffs_ns && cutoffs_ns[i] != 0 && now_ns >= cutoffs_ns[i])
       continue;
-    if (datagrams[i].iov_len > SIZE_MAX - bytes)
+    if (datagrams[i].iov_len > SIZE_MAX - bytes) {
+      free_fec_traces_range(fec_traces, first, count);
       return false;
+    }
     bytes += datagrams[i].iov_len;
     live_count++;
   }
   if (!transport_egress_can_accept(egress, live_count, bytes)) {
+    free_fec_traces_range(fec_traces, first, count);
     egress->packets_dropped += count - first;
     return false;
   }
@@ -67,6 +103,10 @@ static bool queue_remaining(transport_egress_t *egress,
   size_t queued = 0;
   for (size_t i = first; i < count; i++) {
     if (cutoffs_ns && cutoffs_ns[i] != 0 && now_ns >= cutoffs_ns[i]) {
+      if (fec_traces) {
+        free(fec_traces[i].data);
+        memset(&fec_traces[i], 0, sizeof(fec_traces[i]));
+      }
       egress->packets_dropped++;
       if (egress->expired_counter)
         (*egress->expired_counter)++;
@@ -86,10 +126,12 @@ static bool queue_remaining(transport_egress_t *egress,
         egress->bytes -= egress->packets[tail].size;
         free(egress->packets[tail].data);
         free(egress->packets[tail].raw_1rtt);
+        free(egress->packets[tail].fec_trace.data);
         memset(&egress->packets[tail], 0, sizeof(egress->packets[tail]));
         egress->count--;
         queued--;
       }
+      free_fec_traces_range(fec_traces, i, count);
       egress->packets_dropped += count - first;
       return false;
     }
@@ -128,6 +170,10 @@ static bool queue_remaining(transport_egress_t *egress,
           fec_meta->queued_at_ns != 0 ? fec_meta->queued_at_ns : now_ns;
       packet->last_stamped_ns = packet->queued_at_ns;
     }
+    if (fec_traces) {
+      packet->fec_trace = fec_traces[i];
+      memset(&fec_traces[i], 0, sizeof(fec_traces[i]));
+    }
     egress->count++;
     egress->bytes += packet->size;
     queued++;
@@ -164,11 +210,14 @@ bool transport_egress_submit_pktinfo_fec(
     const struct sockaddr *source, uint32_t ifindex,
     const struct iovec *datagrams, size_t count, size_t max_gso_segments,
     uint8_t ecn, const uint64_t *cutoffs_ns,
-    const transport_egress_fec_meta_t *fec_meta) {
+    const transport_egress_fec_meta_t *fec_meta,
+    transport_egress_fec_trace_t *fec_traces) {
   if (!egress || path_token < 0 || !destination || (!datagrams && count > 0) ||
       destination_len > sizeof(struct sockaddr_storage) ||
-      max_gso_segments > TRANSPORT_EGRESS_BATCH || ecn > 3)
+      max_gso_segments > TRANSPORT_EGRESS_BATCH || ecn > 3) {
+    free_fec_traces_range(fec_traces, 0, count);
     return false;
+  }
   if (count == 0)
     return true;
 
@@ -178,11 +227,17 @@ bool transport_egress_submit_pktinfo_fec(
         send_batch(egress, path_token, destination, destination_len, source,
                    ifindex, datagrams, count, max_gso_segments, ecn);
     if (sent < 0) {
+      free_fec_traces_range(fec_traces, 0, count);
       egress->send_errors++;
       return false;
     } else {
       first = (size_t)sent;
       for (size_t i = 0; i < first; i++) {
+        if (fec_traces) {
+          emit_fec_trace(egress, &fec_traces[i]);
+          free(fec_traces[i].data);
+          memset(&fec_traces[i], 0, sizeof(fec_traces[i]));
+        }
         egress->packets_sent++;
         egress->bytes_sent += datagrams[i].iov_len;
       }
@@ -193,7 +248,7 @@ bool transport_egress_submit_pktinfo_fec(
   return first == count ||
          queue_remaining(egress, destination, destination_len, source, ifindex,
                          datagrams, first, count, (uint8_t)max_gso_segments,
-                         ecn, cutoffs_ns, fec_meta);
+                         ecn, cutoffs_ns, fec_meta, fec_traces);
 }
 
 bool transport_egress_submit_pktinfo_ex(
@@ -204,7 +259,7 @@ bool transport_egress_submit_pktinfo_ex(
     uint8_t ecn, const uint64_t *cutoffs_ns) {
   return transport_egress_submit_pktinfo_fec(
       egress, path_token, destination, destination_len, source, ifindex,
-      datagrams, count, max_gso_segments, ecn, cutoffs_ns, NULL);
+      datagrams, count, max_gso_segments, ecn, cutoffs_ns, NULL, NULL);
 }
 
 bool transport_egress_submit_pktinfo(transport_egress_t *egress, int path_token,
@@ -253,6 +308,7 @@ static void reap_expired_egress_packets(transport_egress_t *egress) {
       egress->bytes -= pkt.size;
       free(pkt.data);
       free(pkt.raw_1rtt);
+      free(pkt.fec_trace.data);
       egress->packets_dropped++;
       if (egress->expired_counter)
         (*egress->expired_counter)++;
@@ -319,6 +375,7 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
       egress->bytes -= first->size;
       free(first->data);
       free(first->raw_1rtt);
+      free(first->fec_trace.data);
       memset(first, 0, sizeof(*first));
       egress->head = (egress->head + 1U) % egress->capacity;
       egress->count--;
@@ -340,15 +397,18 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
         size_t wire_b = (size_t)packet->payload_from + dg_hdr + fec_len + 16U;
         if (wire_b > packet->size)
           wire_b = packet->size;
-        egress->fec_emit_fn(egress->now_ns_context,
+        egress->fec_emit_fn(egress->now_ns_context, (uint32_t)packet->conn_id,
                             packet->raw_1rtt + packet->fec_offset, fec_len,
                             wire_b);
+      } else if (packet->fec_trace.count > 0) {
+        emit_fec_trace(egress, &packet->fec_trace);
       }
       egress->packets_sent++;
       egress->bytes_sent += packet->size;
       egress->bytes -= packet->size;
       free(packet->data);
       free(packet->raw_1rtt);
+      free(packet->fec_trace.data);
       memset(packet, 0, sizeof(*packet));
       egress->head = (egress->head + 1U) % egress->capacity;
       egress->count--;

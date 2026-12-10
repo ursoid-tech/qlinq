@@ -15,6 +15,13 @@ typedef struct {
 } transport_deadline_meta_t;
 
 typedef struct {
+  uint8_t *data;
+  uint32_t size;
+  uint32_t conn_id;
+  uint16_t count;
+} transport_egress_fec_trace_t;
+
+typedef struct {
   const uint8_t *raw_1rtt;
   uint16_t raw_len;
   uint16_t payload_from;
@@ -53,6 +60,7 @@ typedef struct {
   transport_deadline_meta_t deadline;
   uint64_t queued_at_ns;
   uint64_t last_stamped_ns;
+  transport_egress_fec_trace_t fec_trace;
 } transport_egress_packet_t;
 
 typedef ssize_t (*transport_egress_sender_t)(void *, int,
@@ -67,7 +75,7 @@ typedef struct {
   uint64_t (*now_ns_fn)(void *);
   void *now_ns_context;
   void (*restamp_fn)(void *, transport_egress_packet_t *, uint64_t);
-  void (*fec_emit_fn)(void *, const uint8_t *, size_t, size_t);
+  void (*fec_emit_fn)(void *, uint32_t, const uint8_t *, size_t, size_t);
   uint64_t *expired_counter;
   transport_egress_packet_t *packets;
   size_t capacity;
@@ -123,7 +131,8 @@ bool transport_egress_submit_pktinfo_fec(
     const struct sockaddr *source, uint32_t ifindex,
     const struct iovec *datagrams, size_t count, size_t max_gso_segments,
     uint8_t ecn, const uint64_t *cutoffs_ns,
-    const transport_egress_fec_meta_t *fec_meta);
+    const transport_egress_fec_meta_t *fec_meta,
+    transport_egress_fec_trace_t *fec_traces);
 bool transport_egress_flush(transport_egress_t *egress, int path_token);
 
 #endif

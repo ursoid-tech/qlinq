@@ -240,10 +240,19 @@ typedef struct {
 } transport_dedup_horizon_t;
 
 typedef struct {
+  uint64_t credit_cb;
+  uint64_t last_gid;
+  uint64_t last_oid;
+  uint8_t last_granted;
+  bool valid;
+} transport_parity_credit_t;
+
+typedef struct {
   uint64_t generation;
   transport_object_gap_state_t object_gap;
   transport_checkpoint_ack_state_t checkpoint_ack;
   transport_dedup_horizon_t dedup;
+  transport_parity_credit_t parity_credit;
 } transport_subscription_state_t;
 
 #endif

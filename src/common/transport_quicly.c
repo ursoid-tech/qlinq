@@ -1013,7 +1013,13 @@ static uint64_t staged_path_owd_us(const transport_t *t, transport_conn_t *conn,
                                                FP_ONE)
                                   : 0U;
   }
-  uint64_t owd_us = transport_path_smoothed_rtt_us(stats) / 2U;
+  uint64_t srtt_us =
+      (slot && slot->owd_initialized && slot->telemetry_path == quic_path)
+          ? transport_effective_tx_true_rtt_us(slot->true_rtt_us,
+                                               slot->true_rtt_at_ns,
+                                               transport_now_ns(t), stats)
+          : transport_path_smoothed_rtt_us(stats);
+  uint64_t owd_us = srtt_us / 2U;
   if (slot && slot->owd_initialized && slot->telemetry_path == quic_path &&
       slot->latest_owd_fp > 0) {
     owd_us += (uint64_t)(((fp_wide_t)slot->latest_owd_fp * UINT64_C(1000000)) /
@@ -1541,21 +1547,33 @@ static void qlinq_crypto_engine_encrypt_packet(
     ptls_cipher_context_t *hp_ctx, ptls_aead_context_t *aead_ctx,
     ptls_iovec_t datagram, size_t first_byte_at, size_t payload_from,
     uint64_t packet_number, int coalesced) {
-  if (qconn && first_byte_at == 0 && !coalesced &&
-      datagram.len > payload_from && (datagram.base[0] & 0x80U) == 0) {
+  if (qconn && datagram.len > payload_from && first_byte_at < datagram.len &&
+      (datagram.base[first_byte_at] & 0x80U) == 0) {
     void **data = quicly_get_data(qconn);
     transport_conn_t *conn = data ? *(transport_conn_t **)data : NULL;
-    if (conn && conn->transport && conn->transport->capture_1rtt_conn == conn &&
-        datagram.len <= sizeof(conn->transport->captured_1rtt_raw)) {
+    if (conn && conn->transport) {
       transport_t *t = conn->transport;
-      memcpy(t->captured_1rtt_raw, datagram.base, datagram.len);
-      t->captured_1rtt_len = (uint16_t)datagram.len;
-      t->captured_1rtt_payload_from = (uint16_t)payload_from;
-      t->captured_1rtt_pn = packet_number;
-      t->captured_1rtt_hp = hp_ctx;
-      t->captured_1rtt_aead = aead_ctx;
-      t->captured_1rtt_cipher_gen = conn->cipher_gen;
-      t->captured_1rtt_valid = true;
+      if (first_byte_at == 0 && !coalesced && t->capture_1rtt_conn == conn &&
+          datagram.len <= sizeof(t->captured_1rtt_raw)) {
+        memcpy(t->captured_1rtt_raw, datagram.base, datagram.len);
+        t->captured_1rtt_len = (uint16_t)datagram.len;
+        t->captured_1rtt_payload_from = (uint16_t)payload_from;
+        t->captured_1rtt_pn = packet_number;
+        t->captured_1rtt_hp = hp_ctx;
+        t->captured_1rtt_aead = aead_ctx;
+        t->captured_1rtt_cipher_gen = conn->cipher_gen;
+        t->captured_1rtt_valid = true;
+      }
+      if (t->capture_batch_conn == conn && t->captured_batch &&
+          datagram.len > payload_from + 16U &&
+          datagram.len <= sizeof(t->captured_batch->pkts[0].raw) &&
+          t->captured_batch->count < 64U) {
+        size_t idx = t->captured_batch->count++;
+        t->captured_batch->pkts[idx].base = datagram.base;
+        t->captured_batch->pkts[idx].len = (uint16_t)datagram.len;
+        t->captured_batch->pkts[idx].payload_from = (uint16_t)payload_from;
+        memcpy(t->captured_batch->pkts[idx].raw, datagram.base, datagram.len);
+      }
     }
   }
   quicly_default_crypto_engine.encrypt_packet(
@@ -1712,8 +1730,9 @@ static void egress_restamp_fec_packet(void *ctx,
   packet->last_stamped_ns = now_ns;
 }
 
-static void egress_emit_fec_packet(void *ctx, const uint8_t *fec_plain,
-                                   size_t fec_len, size_t wire_bytes) {
+static void egress_emit_fec_packet(void *ctx, uint32_t conn_id,
+                                   const uint8_t *fec_plain, size_t fec_len,
+                                   size_t wire_bytes) {
   transport_t *t = (transport_t *)ctx;
   if (!t || !t->fec_wire_emit_cb || !fec_plain ||
       fec_len < QLINQ_WIRE_FEC_HEADER_SIZE)
@@ -1721,8 +1740,116 @@ static void egress_emit_fec_packet(void *ctx, const uint8_t *fec_plain,
   qlinq_wire_fec_header_t hdr;
   if (qlinq_wire_decode_fec_header(fec_plain, fec_len, &hdr) != QLINQ_WIRE_OK)
     return;
-  t->fec_wire_emit_cb(t->fec_wire_emit_user_data, &hdr, fec_plain, fec_len,
-                      wire_bytes, transport_now_ns(t));
+  t->fec_wire_emit_cb(t->fec_wire_emit_user_data, conn_id, &hdr, fec_plain,
+                      fec_len, wire_bytes, transport_now_ns(t));
+}
+
+static bool append_fec_trace_item(transport_egress_fec_trace_t *tr,
+                                  uint32_t conn_id, const uint8_t *plain,
+                                  uint16_t flen, uint16_t wb) {
+  if (!tr || !plain || flen == 0)
+    return false;
+  uint32_t need = tr->size + 4U + (uint32_t)flen;
+  uint8_t *nb = realloc(tr->data, need);
+  if (!nb)
+    return false;
+  memcpy(nb + tr->size, &flen, 2U);
+  memcpy(nb + tr->size + 2U, &wb, 2U);
+  memcpy(nb + tr->size + 4U, plain, flen);
+  tr->data = nb;
+  tr->size = need;
+  tr->conn_id = conn_id;
+  tr->count++;
+  return true;
+}
+
+static void build_batch_fec_traces(const transport_t *t,
+                                   const transport_conn_t *conn,
+                                   const struct iovec *dgrams,
+                                   size_t num_dgrams,
+                                   transport_egress_fec_trace_t traces[64]) {
+  if (!t || !conn || !dgrams || num_dgrams == 0 || num_dgrams > 64U ||
+      conn->batch_dgram_count == 0)
+    return;
+  bool matched[64] = {0};
+  const transport_captured_batch_t *cb = t->captured_batch;
+  if (cb) {
+    size_t c_hint = 0;
+    for (size_t b = 0; b < num_dgrams; b++) {
+      size_t c_found = SIZE_MAX;
+      for (size_t step = 0; step < cb->count; step++) {
+        size_t c = (c_hint + step) % cb->count;
+        if (cb->pkts[c].base == dgrams[b].iov_base &&
+            cb->pkts[c].len == dgrams[b].iov_len) {
+          c_found = c;
+          c_hint = (c + 1U) % (cb->count ? cb->count : 1U);
+          break;
+        }
+      }
+      if (c_found == SIZE_MAX)
+        continue;
+      const uint8_t *raw = cb->pkts[c_found].raw;
+      size_t pfrom = cb->pkts[c_found].payload_from;
+      size_t rlen = cb->pkts[c_found].len;
+      if (rlen <= pfrom + 16U)
+        continue;
+      size_t tag_floor = rlen - 16U;
+      size_t pkt_items[64];
+      size_t pkt_item_count = 0;
+      size_t pos = pfrom;
+      while (pos < tag_floor && pkt_item_count < 64U) {
+        size_t hit_d = SIZE_MAX;
+        for (size_t d = 0; d < conn->batch_dgram_count; d++) {
+          if (matched[d] || !conn->batch_dgram_plain[d])
+            continue;
+          size_t flen = conn->batch_dgram_plain_lens[d];
+          if (flen > 0 && flen <= tag_floor - pos &&
+              memcmp(raw + pos, conn->batch_dgram_plain[d], flen) == 0) {
+            hit_d = d;
+            break;
+          }
+        }
+        if (hit_d != SIZE_MAX) {
+          matched[hit_d] = true;
+          pkt_items[pkt_item_count++] = hit_d;
+          pos += conn->batch_dgram_plain_lens[hit_d];
+        } else {
+          pos++;
+        }
+      }
+      if (pkt_item_count > 0) {
+        size_t outer_tot = pfrom + 16U;
+        for (size_t j = 0; j < pkt_item_count; j++) {
+          size_t d = pkt_items[j];
+          uint16_t flen = conn->batch_dgram_plain_lens[d];
+          size_t dg_hdr = 1U + (flen < 64U ? 1U : 2U);
+          size_t outer_j = (outer_tot + j) / pkt_item_count;
+          size_t wb = outer_j + dg_hdr + flen;
+          if (wb > dgrams[b].iov_len)
+            wb = dgrams[b].iov_len;
+          if (wb > UINT16_MAX)
+            wb = UINT16_MAX;
+          (void)append_fec_trace_item(&traces[b], conn->id,
+                                      conn->batch_dgram_plain[d], flen,
+                                      (uint16_t)wb);
+        }
+      }
+    }
+  }
+  for (size_t d = 0; d < conn->batch_dgram_count; d++) {
+    if (matched[d] || !conn->batch_dgram_plain[d])
+      continue;
+    size_t b = d < num_dgrams ? d : (num_dgrams - 1U);
+    uint16_t flen = conn->batch_dgram_plain_lens[d];
+    size_t dg_hdr = 1U + (flen < 64U ? 1U : 2U);
+    size_t wb = 11U + 16U + dg_hdr + flen;
+    if (wb > dgrams[b].iov_len)
+      wb = dgrams[b].iov_len;
+    if (wb > UINT16_MAX)
+      wb = UINT16_MAX;
+    (void)append_fec_trace_item(&traces[b], conn->id,
+                                conn->batch_dgram_plain[d], flen, (uint16_t)wb);
+  }
 }
 
 /* install logical path after host open and egress allocation succeed */
@@ -2572,6 +2699,7 @@ void transport_destroy(transport_t *t) {
   }
   free(t->pending_group.raw_data);
   free(t->delivery_buffer);
+  free(t->captured_batch);
 
   if (t->verifier_initialized) {
     ptls_openssl_dispose_verify_certificate(&t->verifier);
@@ -3223,6 +3351,14 @@ static void service_connections(transport_t *t, uint64_t now) {
               ? conn
               : NULL;
       t->captured_1rtt_valid = false;
+      if (t->fec_wire_emit_cb != NULL) {
+        if (!t->captured_batch)
+          t->captured_batch = calloc(1, sizeof(*t->captured_batch));
+        if (t->captured_batch) {
+          t->captured_batch->count = 0;
+          t->capture_batch_conn = conn;
+        }
+      }
       /* Save this classification: quicly_send may drain queued DATAGRAMs.
        * Stream-only output uses smaller UDP aggregates independently of the
        * native batch size; retained egress must carry the same limit. */
@@ -3230,6 +3366,7 @@ static void service_connections(transport_t *t, uint64_t now) {
           quicly_send(conn->quic, &dest, &src, dgrams, &num_dgrams,
                       t->send_buffer, sizeof(t->send_buffer));
       t->capture_1rtt_conn = NULL;
+      t->capture_batch_conn = NULL;
       if (send_res != QUICLY_ERROR_FREE_CONNECTION)
         observe_quic_cc_state(t, conn);
       if (send_res == 0) {
@@ -3416,51 +3553,19 @@ static void service_connections(transport_t *t, uint64_t now) {
             }
           }
         }
-        uint64_t sent_pkts_before =
-            t->sockets[out_fd_index].egress.packets_sent;
+        transport_egress_fec_trace_t pkt_traces[64] = {0};
+        transport_egress_fec_trace_t *traces_arg = NULL;
+        if (t->fec_wire_emit_cb != NULL && conn->batch_dgram_count > 0 &&
+            num_dgrams <= 64U) {
+          build_batch_fec_traces(t, conn, dgrams, num_dgrams, pkt_traces);
+          traces_arg = pkt_traces;
+        }
         bool submitted = transport_egress_submit_pktinfo_fec(
             &t->sockets[out_fd_index].egress,
             t->sockets[out_fd_index].egress_id, &dest.sa,
             quicly_get_socklen(&dest.sa), egress_source, egress_ifindex, dgrams,
             num_dgrams, gso_segments, quicly_send_get_ecn_bits(conn->quic),
-            cutoffs_arg, fec_meta_arg);
-        uint64_t imm_sent =
-            t->sockets[out_fd_index].egress.packets_sent - sent_pkts_before;
-        if (t->fec_wire_emit_cb && imm_sent > 0 &&
-            conn->batch_dgram_count > 0) {
-          uint16_t pfrom =
-              t->captured_1rtt_valid ? t->captured_1rtt_payload_from : 11U;
-          if (conn->batch_dgram_count == num_dgrams) {
-            size_t lim = imm_sent < num_dgrams ? (size_t)imm_sent : num_dgrams;
-            for (size_t b = 0; b < lim; b++) {
-              if (!conn->batch_dgram_plain[b])
-                continue;
-              size_t flen = conn->batch_dgram_plain_lens[b];
-              size_t dg_hdr = 1U + (flen < 64U ? 1U : 2U);
-              size_t wb = (size_t)pfrom + dg_hdr + flen + 16U;
-              if (wb > dgrams[b].iov_len)
-                wb = dgrams[b].iov_len;
-              egress_emit_fec_packet(t, conn->batch_dgram_plain[b], flen, wb);
-            }
-          } else if (imm_sent == num_dgrams) {
-            size_t total_udp = 0;
-            for (size_t b = 0; b < num_dgrams; b++)
-              total_udp += dgrams[b].iov_len;
-            size_t outer_each =
-                ((size_t)pfrom + 16U + conn->batch_dgram_count - 1U) /
-                conn->batch_dgram_count;
-            for (size_t b = 0; b < conn->batch_dgram_count; b++) {
-              if (!conn->batch_dgram_plain[b])
-                continue;
-              size_t flen = conn->batch_dgram_plain_lens[b];
-              size_t dg_hdr = 1U + (flen < 64U ? 1U : 2U);
-              size_t wb = outer_each + dg_hdr + flen;
-              if (wb > total_udp)
-                wb = total_udp;
-              egress_emit_fec_packet(t, conn->batch_dgram_plain[b], flen, wb);
-            }
-          }
-        }
+            cutoffs_arg, fec_meta_arg, traces_arg);
         clear_conn_batch_dgrams(conn);
         if (!submitted)
           transport_log(t, QLINQ_LOG_WARNING, "udp", conn->id, out_fd_index,

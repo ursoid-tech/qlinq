@@ -127,11 +127,6 @@ typedef struct {
     uint64_t origin_time_ns;
     uint64_t expires_at_ns;
   } subblock_resume;
-  uint64_t parity_credit_cb;
-  uint64_t parity_credit_gid;
-  uint64_t parity_credit_oid;
-  uint8_t parity_credit_granted;
-  bool parity_credit_valid;
 } transport_fec_track_state_t;
 
 static inline transport_track_group_slot_t *
@@ -261,6 +256,9 @@ typedef struct {
   uint64_t last_telemetry_s_ns;
   uint64_t next_telemetry_pong_ns;
   uint64_t true_rtt_us;
+  uint64_t true_rtt_at_ns;
+  uint64_t first_pub_bytes_acked;
+  bool first_pub_recorded;
   bool state_overridden;
 } transport_conn_path_t;
 
@@ -310,6 +308,16 @@ typedef struct {
   } completed_frames[64];
   size_t completed_frame_cursor;
 } transport_receive_state_t;
+
+typedef struct {
+  struct {
+    const uint8_t *base;
+    uint16_t len;
+    uint16_t payload_from;
+    uint8_t raw[1536];
+  } pkts[64];
+  size_t count;
+} transport_captured_batch_t;
 
 struct transport_t {
   transport_drive_host_t drive_host;
@@ -416,7 +424,10 @@ struct transport_t {
   void *captured_1rtt_aead;
   uint64_t captured_1rtt_cipher_gen;
   bool captured_1rtt_valid;
-  void (*fec_wire_emit_cb)(void *user_data, const qlinq_wire_fec_header_t *hdr,
+  transport_conn_t *capture_batch_conn;
+  transport_captured_batch_t *captured_batch;
+  void (*fec_wire_emit_cb)(void *user_data, uint32_t conn_id,
+                           const qlinq_wire_fec_header_t *hdr,
                            const uint8_t *fec_plain, size_t fec_len,
                            size_t fec_wire_bytes, uint64_t now_ns);
   void *fec_wire_emit_user_data;
@@ -506,6 +517,8 @@ struct transport_conn_t {
   uint64_t rx_latest_rel_owd_us[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t rx_owd_rtt_probe_ns[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t rx_true_rtt_us[TRANSPORT_MAX_QUIC_PATHS];
+  uint64_t rx_true_rtt_at_ns[TRANSPORT_MAX_QUIC_PATHS];
+  uint64_t rx_true_rtt_acked[TRANSPORT_MAX_QUIC_PATHS];
   transport_owd_min_filter_t rx_flexicast_owd_filter;
   bool active_rx_valid;
   size_t active_rx_quic_path;
@@ -712,6 +725,49 @@ transport_checkpoint_ack(const transport_conn_t *conn, uint8_t alias) {
   transport_subscription_state_t *state =
       transport_subscriptions_get_state(&conn->send_subscriptions, alias);
   return state ? &state->checkpoint_ack : NULL;
+}
+
+#define QLINQ_TRUE_RTT_MAX_AGE_NS UINT64_C(250000000)
+
+static inline uint64_t transport_update_true_rtt_ewma(uint64_t prev_us,
+                                                      uint64_t prev_at_ns,
+                                                      uint64_t sample_us,
+                                                      uint64_t now_ns) {
+  if (prev_us == 0 || prev_at_ns == 0 || now_ns < prev_at_ns ||
+      now_ns - prev_at_ns > QLINQ_TRUE_RTT_MAX_AGE_NS)
+    return sample_us;
+  if (sample_us * 4U <= prev_us * 3U)
+    return sample_us;
+  if (sample_us < prev_us)
+    return (prev_us + sample_us) / 2U;
+  return (prev_us * 3U + sample_us) / 4U;
+}
+
+static inline uint64_t
+transport_effective_rx_true_rtt_us(uint64_t true_rtt_us, uint64_t sample_at_ns,
+                                   uint64_t sample_acked, uint64_t now_ns,
+                                   const quicly_path_stats_t *stats) {
+  uint64_t quic_srtt_us = stats ? transport_path_smoothed_rtt_us(stats) : 0U;
+  if (true_rtt_us == 0 || sample_at_ns == 0 || now_ns < sample_at_ns ||
+      now_ns - sample_at_ns > QLINQ_TRUE_RTT_MAX_AGE_NS)
+    return quic_srtt_us;
+  if (stats && stats->acked > sample_acked && quic_srtt_us > 0 &&
+      quic_srtt_us < true_rtt_us)
+    return quic_srtt_us;
+  return true_rtt_us;
+}
+
+static inline uint64_t
+transport_effective_tx_true_rtt_us(uint64_t true_rtt_us, uint64_t sample_at_ns,
+                                   uint64_t now_ns,
+                                   const quicly_path_stats_t *stats) {
+  uint64_t quic_srtt_us = stats ? transport_path_smoothed_rtt_us(stats) : 0U;
+  if (true_rtt_us == 0 || sample_at_ns == 0 || now_ns < sample_at_ns ||
+      now_ns - sample_at_ns > QLINQ_TRUE_RTT_MAX_AGE_NS)
+    return quic_srtt_us;
+  if (quic_srtt_us > 0 && quic_srtt_us < true_rtt_us)
+    return quic_srtt_us;
+  return true_rtt_us;
 }
 
 static inline bool transport_simulated_loss(transport_t *t, uint8_t rate) {

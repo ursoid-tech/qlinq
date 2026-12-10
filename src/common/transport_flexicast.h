@@ -3,6 +3,7 @@
 
 #include "transport.h"
 #include "transport_egress.h"
+#include "transport_recovery_state.h"
 #include "transport_tracks.h"
 #include "transport_wire.h"
 
@@ -144,6 +145,7 @@ typedef struct transport_flexicast_flow_t {
   bool rekey_pending;
   int64_t rekey_ready_at_ms;
   uint64_t delivery_epoch;
+  transport_parity_credit_t parity_credit;
   struct transport_flexicast_flow_t *hash_next;
 } transport_flexicast_flow_t;
 

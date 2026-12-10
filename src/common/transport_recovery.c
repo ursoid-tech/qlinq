@@ -15,6 +15,8 @@ static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
                                      uint64_t *out_rtt_var_us) {
   uint64_t best_srtt = 0;
   uint64_t best_var = 0;
+  uint64_t now_ns =
+      (conn && conn->transport) ? transport_now_ns(conn->transport) : 0U;
   if (conn && conn->quic) {
     for (size_t p = 0; p < TRANSPORT_MAX_QUIC_PATHS; p++) {
       quicly_path_stats_t stats;
@@ -22,10 +24,9 @@ static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
           quicly_get_path_stats(conn->quic, p, &stats) != 0 ||
           transport_path_is_suspect(&stats))
         continue;
-      uint64_t srtt =
-          (p < TRANSPORT_MAX_QUIC_PATHS && conn->rx_true_rtt_us[p] > 0)
-              ? conn->rx_true_rtt_us[p]
-              : transport_path_smoothed_rtt_us(&stats);
+      uint64_t srtt = transport_effective_rx_true_rtt_us(
+          conn->rx_true_rtt_us[p], conn->rx_true_rtt_at_ns[p],
+          conn->rx_true_rtt_acked[p], now_ns, &stats);
       uint64_t rvar = transport_path_rtt_var_us(&stats);
       if (srtt > 0 && (best_srtt == 0 || srtt < best_srtt)) {
         best_srtt = srtt;

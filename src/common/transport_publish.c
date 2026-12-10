@@ -236,6 +236,12 @@ static size_t collect_publication_paths(
                                              measure_now);
         memset(&path->state, 0, sizeof(path->state));
       }
+      if (!path->state_overridden &&
+          (!path->first_pub_recorded || path->measurement.quic_path != mapped ||
+           stats.bytes_acked < path->first_pub_bytes_acked)) {
+        path->first_pub_bytes_acked = stats.bytes_acked;
+        path->first_pub_recorded = true;
+      }
       bool measured = path->measurement.initialized &&
                       path->measurement.quic_path == mapped;
       fp_t relative_owd =
@@ -531,8 +537,9 @@ static void build_regime_context(const transport_t *t, transport_conn_t *conn,
       if (quicly_get_path_stats(conn->quic, paths[i].quic, &qstats) == 0) {
         uint64_t srtt =
             (slot && slot->owd_initialized &&
-             slot->telemetry_path == paths[i].quic && slot->true_rtt_us > 0)
-                ? slot->true_rtt_us
+             slot->telemetry_path == paths[i].quic)
+                ? transport_effective_tx_true_rtt_us(
+                      slot->true_rtt_us, slot->true_rtt_at_ns, now_ns, &qstats)
                 : transport_path_smoothed_rtt_us(&qstats);
         uint64_t rvar = transport_path_rtt_var_us(&qstats);
         if (srtt > 0 && srtt < best_rtt_us)
@@ -617,14 +624,43 @@ find_fec_track_state(transport_t *t, const moq_track_id_t *track_id,
 static bool track_uses_parity_credit(const transport_track_profile_t *profile,
                                      size_t data_symbols,
                                      uint16_t retained_total) {
-  return profile && profile->fec_enabled && !profile->fec_rateless &&
-         profile->proactive_fec && retained_total == 0 && data_symbols > 0 &&
-         profile->policy.enabled &&
-         (profile->policy.present & QLINQ_REPAIR_MAX_INITIAL_EXTRA) != 0 &&
-         (profile->policy.present & QLINQ_REPAIR_MIN_INITIAL) == 0 &&
-         profile->policy.max_initial_extra_percent > 0 &&
-         profile->policy.max_initial_extra_percent < 100U &&
-         profile->policy.proactive_confidence > 0;
+  if (!profile || !profile->fec_enabled || profile->fec_rateless ||
+      !profile->proactive_fec || retained_total != 0 || data_symbols == 0 ||
+      !profile->policy.enabled ||
+      (profile->policy.present & QLINQ_REPAIR_MAX_INITIAL_EXTRA) == 0 ||
+      (profile->policy.present & QLINQ_REPAIR_MIN_INITIAL) != 0 ||
+      profile->policy.max_initial_extra_percent == 0 ||
+      profile->policy.max_initial_extra_percent >= 100U ||
+      profile->policy.proactive_confidence == 0)
+    return false;
+  if ((profile->policy.present & QLINQ_REPAIR_MAX_EXTRA) != 0 &&
+      (data_symbols * (size_t)profile->policy.max_extra_percent) / 100U == 0U)
+    return false;
+  return true;
+}
+
+static size_t
+cap_credit_target_by_policy(const transport_track_profile_t *profile,
+                            size_t data_symbols, size_t target) {
+  if (profile && profile->policy.enabled &&
+      (profile->policy.present & QLINQ_REPAIR_MAX_EXTRA) != 0) {
+    size_t max_extra =
+        (data_symbols * (size_t)profile->policy.max_extra_percent) / 100U;
+    if (target > max_extra)
+      target = max_extra;
+  }
+  return target;
+}
+
+static transport_parity_credit_t *
+conn_send_parity_credit(const transport_conn_t *conn,
+                        const moq_track_id_t *track_id) {
+  const track_subscription_t *sub = matching_send_subscription(conn, track_id);
+  if (!sub)
+    return NULL;
+  transport_subscription_state_t *st =
+      transport_subscriptions_get_state(&conn->send_subscriptions, sub->alias);
+  return st ? &st->parity_credit : NULL;
 }
 
 static void block_parity_credit_wire_bytes(
@@ -657,19 +693,16 @@ static void block_parity_credit_wire_bytes(
   *out_cost_cb = par_wire * UINT64_C(100);
 }
 
-static size_t peek_block_parity_credit(transport_t *t,
-                                       const moq_track_id_t *track_id,
-                                       uint64_t gid, uint64_t oid,
-                                       uint64_t accrual_cb, uint64_t cost_cb) {
-  transport_fec_track_state_t *ts = find_fec_track_state(t, track_id, true);
-  if (!ts || cost_cb == 0)
+static size_t peek_parity_credit(const transport_parity_credit_t *pc,
+                                 uint64_t gid, uint64_t oid,
+                                 uint64_t accrual_cb, uint64_t cost_cb) {
+  if (!pc || cost_cb == 0)
     return 0;
-  if (ts->parity_credit_valid && ts->parity_credit_gid == gid &&
-      ts->parity_credit_oid == oid)
-    return ts->parity_credit_granted;
-  uint64_t avail_cb = ts->parity_credit_cb > UINT64_MAX - accrual_cb
+  if (pc->valid && pc->last_gid == gid && pc->last_oid == oid)
+    return pc->last_granted;
+  uint64_t avail_cb = pc->credit_cb > UINT64_MAX - accrual_cb
                           ? UINT64_MAX
-                          : ts->parity_credit_cb + accrual_cb;
+                          : pc->credit_cb + accrual_cb;
   size_t max_affordable = (size_t)(avail_cb / cost_cb);
   size_t base_par = (size_t)(accrual_cb / cost_cb);
   size_t target =
@@ -677,20 +710,16 @@ static size_t peek_block_parity_credit(transport_t *t,
   return target > UINT8_MAX ? UINT8_MAX : target;
 }
 
-static void commit_block_parity_credit(transport_t *t,
-                                       const moq_track_id_t *track_id,
-                                       uint64_t gid, uint64_t oid,
-                                       uint64_t accrual_cb, uint64_t cost_cb,
-                                       size_t emitted_parity) {
-  transport_fec_track_state_t *ts = find_fec_track_state(t, track_id, true);
-  if (!ts || cost_cb == 0)
+static void commit_parity_credit(transport_parity_credit_t *pc, uint64_t gid,
+                                 uint64_t oid, uint64_t accrual_cb,
+                                 uint64_t cost_cb, size_t emitted_parity) {
+  if (!pc || cost_cb == 0)
     return;
-  if (ts->parity_credit_valid && ts->parity_credit_gid == gid &&
-      ts->parity_credit_oid == oid)
+  if (pc->valid && pc->last_gid == gid && pc->last_oid == oid)
     return;
-  uint64_t next_cb = ts->parity_credit_cb > UINT64_MAX - accrual_cb
+  uint64_t next_cb = pc->credit_cb > UINT64_MAX - accrual_cb
                          ? UINT64_MAX
-                         : ts->parity_credit_cb + accrual_cb;
+                         : pc->credit_cb + accrual_cb;
   uint64_t spent_cb = emitted_parity > UINT64_MAX / cost_cb
                           ? UINT64_MAX
                           : (uint64_t)emitted_parity * cost_cb;
@@ -701,12 +730,12 @@ static void commit_block_parity_credit(transport_t *t,
       UINT64_C(100);
   if (next_cb > max_carry_cb)
     next_cb = max_carry_cb;
-  ts->parity_credit_cb = next_cb;
-  ts->parity_credit_gid = gid;
-  ts->parity_credit_oid = oid;
-  ts->parity_credit_granted =
+  pc->credit_cb = next_cb;
+  pc->last_gid = gid;
+  pc->last_oid = oid;
+  pc->last_granted =
       emitted_parity > UINT8_MAX ? UINT8_MAX : (uint8_t)emitted_parity;
-  ts->parity_credit_valid = true;
+  pc->valid = true;
 }
 
 static size_t
@@ -732,7 +761,7 @@ estimate_credit_demand_parity(const transport_schedule_t *sched,
 }
 
 static size_t single_path_feasible_parity_cap(
-    const transport_conn_t *conn, const transport_publication_path_t *path,
+    transport_conn_t *conn, const transport_publication_path_t *path,
     const path_state_t *st, size_t estimate_symbol_size, size_t data_symbols,
     fp_t horizon) {
   if (horizon == FP_MAX)
@@ -741,23 +770,51 @@ static size_t single_path_feasible_parity_cap(
     return 0;
   fp_t rem = horizon - st->l_ewma;
   quicly_path_stats_t qst;
-  size_t free_cwnd = 0;
-  if (conn && conn->quic && estimate_symbol_size > 0 &&
-      quicly_get_path_stats(conn->quic, path->quic, &qst) == 0 &&
-      qst.cwnd > qst.bytes_in_flight) {
-    free_cwnd = (qst.cwnd - qst.bytes_in_flight) / estimate_symbol_size;
-  }
+  bool have_qst = conn && conn->quic && estimate_symbol_size > 0 &&
+                  quicly_get_path_stats(conn->quic, path->quic, &qst) == 0;
+  size_t free_cwnd =
+      (have_qst && qst.cwnd > qst.bytes_in_flight)
+          ? (qst.cwnd - qst.bytes_in_flight) / estimate_symbol_size
+          : 0U;
+  const transport_conn_path_t *slot =
+      conn ? transport_conn_slot_for_native(conn, path->physical, path->quic)
+           : NULL;
+  bool ack_clocked = have_qst && slot && slot->first_pub_recorded &&
+                     qst.bytes_acked > slot->first_pub_bytes_acked;
   const fp_t min_open_step = FP_ONE / 10000; /* 100 us pacing floor */
   fp_t ack_step = FP_DIV(FP_ONE, st->b_ewma);
-  fp_t open_step = ack_step < min_open_step ? ack_step : min_open_step;
+  fp_t open_step =
+      (ack_clocked && min_open_step < ack_step) ? min_open_step : ack_step;
   if (open_step <= 0)
     open_step = 1;
   size_t open_fit = (size_t)(rem / open_step);
   size_t total_fit = 0;
   if (open_fit <= free_cwnd) {
     total_fit = open_fit;
+  } else if (!ack_clocked && data_symbols > 0) {
+    /* before the first post-publication ACK arrives, never queue CWND-blocked
+     * proactive parity past free_cwnd ahead of the next frame */
+    total_fit = free_cwnd;
   } else {
-    fp_t rem_after = rem - (fp_t)(free_cwnd * (size_t)open_step);
+    fp_t wait_before_ack = (fp_t)(free_cwnd * (size_t)open_step);
+    if (!ack_clocked || !have_qst || qst.bytes_in_flight == 0) {
+      uint64_t srtt_us = have_qst ? transport_path_smoothed_rtt_us(&qst) : 0U;
+      if (have_qst && slot && slot->owd_initialized &&
+          slot->telemetry_path == path->quic && conn->transport) {
+        srtt_us = transport_effective_tx_true_rtt_us(
+            slot->true_rtt_us, slot->true_rtt_at_ns,
+            transport_now_ns(conn->transport), &qst);
+      }
+      fp_t srtt_fp =
+          srtt_us > 0
+              ? (fp_t)(((fp_wide_t)srtt_us * FP_ONE) / UINT64_C(1000000))
+          : (have_qst && isfinite(qst.rtt.smoothed) && qst.rtt.smoothed > 0.0f)
+              ? FP_FROM_FLOAT(qst.rtt.smoothed / 1000.0f)
+              : (st->l_ewma > 0 ? st->l_ewma * 2 : FP_ONE / 10);
+      if (srtt_fp > wait_before_ack)
+        wait_before_ack = srtt_fp;
+    }
+    fp_t rem_after = rem - wait_before_ack;
     size_t ack_fit =
         rem_after > 0 ? (size_t)FP_TO_INT(FP_MUL(rem_after, st->b_ewma)) : 0U;
     total_fit = free_cwnd + ack_fit;
@@ -947,8 +1004,9 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     block_parity_credit_wire_bytes(obj, profile, symbol_size, data_symbols,
                                    meta, plan->peer_trimmed_parity, &accrual_cb,
                                    &cost_cb);
-    credit_budget_par = peek_block_parity_credit(
-        t, &obj->track_id, obj->group_id, obj->object_id, accrual_cb, cost_cb);
+    credit_budget_par =
+        peek_parity_credit(conn_send_parity_credit(conn, &obj->track_id),
+                           obj->group_id, obj->object_id, accrual_cb, cost_cb);
   }
   transport_track_profile_t eff_profile = *profile;
   if (mtu_systematic_only) {
@@ -1004,6 +1062,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
           &plan->schedule, active_paths, sched_profile, max_sched_total,
           data_symbols);
       size_t target = credit_budget_par < demand ? credit_budget_par : demand;
+      target = cap_credit_target_by_policy(sched_profile, data_symbols, target);
       if (live_single_cwnd && target > single_par_cap)
         target = single_par_cap;
       if (!apply_credit_parity_target(&plan->schedule, active_paths, target,
@@ -1051,6 +1110,8 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                 data_symbols);
             size_t target =
                 credit_budget_par < demand ? credit_budget_par : demand;
+            target = cap_credit_target_by_policy(sched_profile, data_symbols,
+                                                 target);
             if (live_single_cwnd && target > single_par_cap)
               target = single_par_cap;
             hw_ok = apply_credit_parity_target(&hw_sched, active_paths, target,
@@ -1162,14 +1223,16 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
           (!credit_active ||
            apply_credit_parity_target(
                &constrained, active_paths,
-               credit_budget_par < estimate_credit_demand_parity(
-                                       &constrained, active_paths,
-                                       sched_profile, max_sched_total,
-                                       data_symbols)
-                   ? credit_budget_par
-                   : estimate_credit_demand_parity(
-                         &constrained, active_paths, sched_profile,
-                         max_sched_total, data_symbols),
+               cap_credit_target_by_policy(
+                   sched_profile, data_symbols,
+                   credit_budget_par < estimate_credit_demand_parity(
+                                           &constrained, active_paths,
+                                           sched_profile, max_sched_total,
+                                           data_symbols)
+                       ? credit_budget_par
+                       : estimate_credit_demand_parity(
+                             &constrained, active_paths, sched_profile,
+                             max_sched_total, data_symbols)),
                capacities, horizon)) &&
           (!retained_total ||
            resize_schedule_parity(&constrained, active_paths,
@@ -1733,8 +1796,8 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
                                      meta, fc_trimmed_parity, &accrual_cb,
                                      &cost_cb);
       fc_credit_budget =
-          peek_block_parity_credit(t, &obj->track_id, obj->group_id,
-                                   obj->object_id, accrual_cb, cost_cb);
+          peek_parity_credit(&flow->parity_credit, obj->group_id,
+                             obj->object_id, accrual_cb, cost_cb);
     }
     if (!transport_policy_build_schedule_ex(
             profile, &worst_state, NULL, 1, data_symbols, fc_max_total,
@@ -1754,6 +1817,7 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
       size_t demand = estimate_credit_demand_parity(
           &cohort_schedule, 1, profile, fc_max_total, data_symbols);
       size_t target = fc_credit_budget < demand ? fc_credit_budget : demand;
+      target = cap_credit_target_by_policy(profile, data_symbols, target);
       if (!apply_credit_parity_target(&cohort_schedule, 1, target, NULL,
                                       horizon))
         return QLINQ_SEND_FAILED;
@@ -5633,8 +5697,6 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
   size_t delivered = 0;
   uint16_t maximum_sent_symbols = (uint16_t)data_symbols;
   bool partially_queued = false;
-  bool any_credit_eligible = false;
-  bool all_trimmed_parity = true;
   qlinq_send_result_t failure = QLINQ_SEND_FAILED;
   publication_symbols_t cached_symbols = {0};
   size_t cached_total_symbols = 0;
@@ -5664,9 +5726,18 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
           &cached_total_symbols, &sent_symbols, meta, grouped, &fc_credit_elig,
           &fc_trimmed);
       if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) {
-        any_credit_eligible |= fc_credit_elig;
-        if (!fc_trimmed)
-          all_trimmed_parity = false;
+        if (fc_credit_elig) {
+          uint64_t accrual_cb = 0, cost_cb = 0;
+          block_parity_credit_wire_bytes(obj, &profile, symbol_size,
+                                         data_symbols, meta, fc_trimmed,
+                                         &accrual_cb, &cost_cb);
+          size_t emitted_par = sent_symbols > data_symbols
+                                   ? (size_t)(sent_symbols - data_symbols)
+                                   : 0U;
+          commit_parity_credit(&flow->parity_credit, obj->group_id,
+                               obj->object_id, accrual_cb, cost_cb,
+                               emitted_par);
+        }
         if (sent_symbols > maximum_sent_symbols)
           maximum_sent_symbols = sent_symbols;
         sent_flows[sent_flow_count].flow = flow;
@@ -5731,9 +5802,18 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
         &cached_total_symbols, &sent_symbols, meta, grouped, &conn_credit_elig,
         &conn_trimmed);
     if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) {
-      any_credit_eligible |= conn_credit_elig;
-      if (!conn_trimmed)
-        all_trimmed_parity = false;
+      if (conn_credit_elig) {
+        uint64_t accrual_cb = 0, cost_cb = 0;
+        block_parity_credit_wire_bytes(obj, &profile, symbol_size, data_symbols,
+                                       meta, conn_trimmed, &accrual_cb,
+                                       &cost_cb);
+        size_t emitted_par = sent_symbols > data_symbols
+                                 ? (size_t)(sent_symbols - data_symbols)
+                                 : 0U;
+        commit_parity_credit(conn_send_parity_credit(conn, &obj->track_id),
+                             obj->group_id, obj->object_id, accrual_cb, cost_cb,
+                             emitted_par);
+      }
       if (sent_symbols > maximum_sent_symbols)
         maximum_sent_symbols = sent_symbols;
     }
@@ -5754,18 +5834,6 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
     }
   }
   transport_arena_reset(&t->arena);
-
-  if ((delivered > 0 || partially_queued) && any_credit_eligible) {
-    uint64_t accrual_cb = 0, cost_cb = 0;
-    block_parity_credit_wire_bytes(obj, &profile, symbol_size, data_symbols,
-                                   meta, all_trimmed_parity, &accrual_cb,
-                                   &cost_cb);
-    size_t emitted_par = maximum_sent_symbols > data_symbols
-                             ? (size_t)(maximum_sent_symbols - data_symbols)
-                             : 0U;
-    commit_block_parity_credit(t, &obj->track_id, obj->group_id, obj->object_id,
-                               accrual_cb, cost_cb, emitted_par);
-  }
 
   if ((delivered > 0 || partially_queued) && grouped)
     t->pending_group.symbol_size = symbol_size;
