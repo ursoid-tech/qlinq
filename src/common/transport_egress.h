@@ -67,6 +67,7 @@ typedef struct {
   uint64_t (*now_ns_fn)(void *);
   void *now_ns_context;
   void (*restamp_fn)(void *, transport_egress_packet_t *, uint64_t);
+  void (*fec_emit_fn)(void *, const uint8_t *, size_t, size_t);
   uint64_t *expired_counter;
   transport_egress_packet_t *packets;
   size_t capacity;

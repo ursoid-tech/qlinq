@@ -332,6 +332,18 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
     }
     for (size_t i = 0; i < (size_t)sent; i++) {
       transport_egress_packet_t *packet = &egress->packets[egress->head];
+      if (egress->fec_emit_fn && packet->raw_1rtt && packet->fec_len > 0 &&
+          (size_t)packet->fec_offset + (size_t)packet->fec_len <=
+              packet->size) {
+        size_t fec_len = packet->fec_len;
+        size_t dg_hdr = 1U + (fec_len < 64U ? 1U : 2U);
+        size_t wire_b = (size_t)packet->payload_from + dg_hdr + fec_len + 16U;
+        if (wire_b > packet->size)
+          wire_b = packet->size;
+        egress->fec_emit_fn(egress->now_ns_context,
+                            packet->raw_1rtt + packet->fec_offset, fec_len,
+                            wire_b);
+      }
       egress->packets_sent++;
       egress->bytes_sent += packet->size;
       egress->bytes -= packet->size;

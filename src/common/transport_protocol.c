@@ -41,12 +41,9 @@ static void conn_rx_rtt_metrics_us(const transport_conn_t *tconn,
       if (quicly_get_path_stats(tconn->quic, rx_quic_path, &ws) == 0 &&
           !ws.abandoned) {
         uint64_t m = transport_path_min_rtt_us(&ws);
-        uint64_t s = transport_path_smoothed_rtt_us(&ws);
-        if (m > 0 && tconn->rx_owd_filter[rx_quic_path].base_initialized) {
-          uint64_t owd_rtt = m + tconn->rx_latest_rel_owd_us[rx_quic_path];
-          if (owd_rtt < s)
-            s = owd_rtt;
-        }
+        uint64_t s = tconn->rx_true_rtt_us[rx_quic_path] > 0
+                         ? tconn->rx_true_rtt_us[rx_quic_path]
+                         : transport_path_smoothed_rtt_us(&ws);
         if (m > 0)
           best_min = m;
         if (s > 0)
@@ -60,13 +57,10 @@ static void conn_rx_rtt_metrics_us(const transport_conn_t *tconn,
             quicly_get_path_stats(tconn->quic, p, &ps) != 0)
           continue;
         uint64_t m = transport_path_min_rtt_us(&ps);
-        uint64_t s = transport_path_smoothed_rtt_us(&ps);
-        if (m > 0 && p < TRANSPORT_MAX_QUIC_PATHS &&
-            tconn->rx_owd_filter[p].base_initialized) {
-          uint64_t owd_rtt = m + tconn->rx_latest_rel_owd_us[p];
-          if (owd_rtt < s)
-            s = owd_rtt;
-        }
+        uint64_t s =
+            (p < TRANSPORT_MAX_QUIC_PATHS && tconn->rx_true_rtt_us[p] > 0)
+                ? tconn->rx_true_rtt_us[p]
+                : transport_path_smoothed_rtt_us(&ps);
         if (m > 0 && m < best_min)
           best_min = m;
         if (s > 0 && s < best_smooth)
@@ -114,7 +108,8 @@ static uint32_t local_capabilities(const transport_t *t) {
       QLINQ_WIRE_CAP_FEC_REED_SOLOMON | QLINQ_WIRE_CAP_FEC_RATELESS |
       QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION |
       QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS | QLINQ_WIRE_CAP_RATELESS_REPAIR |
-      QLINQ_WIRE_CAP_RECOVERY_RETIREMENT | QLINQ_WIRE_CAP_BLOCK_FRONTIER;
+      QLINQ_WIRE_CAP_RECOVERY_RETIREMENT | QLINQ_WIRE_CAP_BLOCK_FRONTIER |
+      QLINQ_WIRE_CAP_TRIMMED_PARITY;
   if (t->flexicast_enabled)
     capabilities |= QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM;
   return capabilities;
@@ -422,6 +417,7 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
   size_t queued = 0;
   uint64_t exp_ns = transport_sent_cache_expires_ns(cached);
   bool rs_trimmed_parity =
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_TRIMMED_PARITY) != 0 &&
       cached->symbol_framed && max_framed_row > 0 &&
       fec_select_type((cached->track_id.flags & MOQ_TRACK_FLAG_FEC_RATELESS) !=
                           0,
@@ -575,10 +571,12 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   }
   /* gate 5: sender NACK-response deadline check (B_rem > OWD_fwd + q + margin)
    */
+  bool peer_trimmed_parity =
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_TRIMMED_PARITY) != 0;
   uint16_t max_framed_row = cached_max_framed_row_len(cached);
   size_t packet_len = QLINQ_WIRE_FEC_HEADER_SIZE + cached->symbol_size;
-  if (!rateless && max_framed_row > 0 && max_framed_row < cached->symbol_size &&
-      cached->total_symbols <= 255U)
+  if (peer_trimmed_parity && !rateless && max_framed_row > 0 &&
+      max_framed_row < cached->symbol_size && cached->total_symbols <= 255U)
     packet_len = QLINQ_WIRE_FEC_HEADER_SIZE + max_framed_row;
   fp_t horizon = transport_policy_remaining_horizon_ns(
       cached_exp_ns, now_ns, QLINQ_DEADLINE_DECODE_MARGIN_US);
@@ -2348,6 +2346,25 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     if (qlinq_wire_decode_telemetry(payload.base, payload.len, &telemetry) !=
         QLINQ_WIRE_OK)
       goto malformed_datagram;
+    uint64_t tel_now_ns = transport_now_ns(t);
+    if (telemetry.recv_time_ns == 0) {
+      size_t rx_p = conn_rx_ingress_quic_path(tconn);
+      if (rx_p >= TRANSPORT_MAX_QUIC_PATHS)
+        rx_p = telemetry.path_id;
+      if (telemetry.send_time_ns > 0 && tel_now_ns >= telemetry.send_time_ns &&
+          tel_now_ns - telemetry.send_time_ns < QLINQ_OWD_MIN_WINDOW_NS &&
+          rx_p < TRANSPORT_MAX_QUIC_PATHS) {
+        uint64_t sample_us =
+            (tel_now_ns - telemetry.send_time_ns) / UINT64_C(1000);
+        if (sample_us == 0)
+          sample_us = 1U;
+        tconn->rx_true_rtt_us[rx_p] =
+            tconn->rx_true_rtt_us[rx_p] == 0
+                ? sample_us
+                : (tconn->rx_true_rtt_us[rx_p] * 3U + sample_us) / 4U;
+      }
+      return;
+    }
     /* The wire carries a QUIC path index, while scheduling state follows
      * physical sockets (which can be compacted after interface removal). */
     size_t pid = SIZE_MAX;
@@ -2400,6 +2417,33 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     physical->telemetry_path = telemetry.path_id;
     physical->latest_owd_fp = FP_FROM_INT(relative / 1000U) / 1000000;
     physical->last_telemetry_s_ns = s_ns;
+    if (s_ns >= UINT64_C(1000000) && tel_now_ns >= s_ns &&
+        tel_now_ns - s_ns < QLINQ_OWD_MIN_WINDOW_NS) {
+      uint64_t tx_rtt_us = (tel_now_ns - s_ns) / UINT64_C(1000);
+      if (tx_rtt_us == 0)
+        tx_rtt_us = 1U;
+      physical->true_rtt_us =
+          physical->true_rtt_us == 0
+              ? tx_rtt_us
+              : (physical->true_rtt_us * 3U + tx_rtt_us) / 4U;
+    }
+    if (allow_telemetry && r_ns >= UINT64_C(1000000) &&
+        tel_now_ns >= physical->next_telemetry_pong_ns &&
+        quicly_get_num_datagram_frames_path(tconn->quic, telemetry_path) <
+            quicly_get_max_datagram_frames_path(tconn->quic, telemetry_path) /
+                2U) {
+      uint8_t pong[QLINQ_WIRE_TELEMETRY_SIZE];
+      qlinq_wire_telemetry_t echo = {.path_id = telemetry.path_id,
+                                     .send_time_ns = r_ns,
+                                     .recv_time_ns = 0};
+      if (qlinq_wire_encode_telemetry(pong, sizeof(pong), &echo) ==
+              QLINQ_WIRE_OK &&
+          transport_queue_datagram(tconn, telemetry_path,
+                                   ptls_iovec_init(pong, sizeof(pong)))) {
+        physical->next_telemetry_pong_ns =
+            tel_now_ns + UINT64_C(100) * UINT64_C(1000000);
+      }
+    }
     return;
   }
 
@@ -2894,30 +2938,27 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     }
     if (is_keyframe != 0)
       asm_slot->is_keyframe = true;
-    /* extend outer assembler deadline when later open-block or parity symbols
-     * carry a looser member deadline; inner rows keep exact per-row cutoffs */
-    if (hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPLICIT_NONE) {
-      asm_slot->playout_unlimited = true;
-      asm_slot->has_playout_deadline = false;
-      asm_slot->playout_expires_ns = 0;
-      transport_recovery_note_object_deadline(subscription_state, group_id,
-                                              object_id, true, 0);
-    } else if (!asm_slot->playout_unlimited &&
-               hdr.remaining_budget_us != QLINQ_WIRE_BUDGET_NONE &&
-               hdr.remaining_budget_us != QLINQ_WIRE_BUDGET_EXPIRED &&
-               hdr.remaining_budget_us > rx_owd_deduct_us) {
-      uint64_t rem_us = hdr.remaining_budget_us - rx_owd_deduct_us;
-      uint64_t rem_ns = rem_us > UINT64_MAX / UINT64_C(1000)
-                            ? UINT64_MAX
-                            : rem_us * UINT64_C(1000);
-      uint64_t cand_exp_ns =
-          now_ns > UINT64_MAX - rem_ns ? UINT64_MAX : now_ns + rem_ns;
-      if (!asm_slot->has_playout_deadline ||
-          cand_exp_ns > asm_slot->playout_expires_ns) {
-        asm_slot->has_playout_deadline = true;
-        asm_slot->playout_expires_ns = cand_exp_ns;
+    if (!asm_slot->playout_unlimited && !asm_slot->has_playout_deadline) {
+      if (hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPLICIT_NONE) {
+        asm_slot->playout_unlimited = true;
         transport_recovery_note_object_deadline(subscription_state, group_id,
-                                                object_id, false, cand_exp_ns);
+                                                object_id, true, 0);
+      } else if (hdr.remaining_budget_us != QLINQ_WIRE_BUDGET_NONE) {
+        asm_slot->has_playout_deadline = true;
+        if (hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPIRED ||
+            hdr.remaining_budget_us <= rx_owd_deduct_us) {
+          asm_slot->playout_expires_ns = 1U;
+        } else {
+          uint64_t rem_us = hdr.remaining_budget_us - rx_owd_deduct_us;
+          uint64_t rem_ns = rem_us > UINT64_MAX / UINT64_C(1000)
+                                ? UINT64_MAX
+                                : rem_us * UINT64_C(1000);
+          asm_slot->playout_expires_ns =
+              now_ns > UINT64_MAX - rem_ns ? UINT64_MAX : now_ns + rem_ns;
+        }
+        transport_recovery_note_object_deadline(subscription_state, group_id,
+                                                object_id, false,
+                                                asm_slot->playout_expires_ns);
       }
     }
     if (open_block) {

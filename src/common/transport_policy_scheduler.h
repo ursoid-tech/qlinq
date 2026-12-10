@@ -57,6 +57,11 @@ typedef struct {
   uint64_t decode_margin_us;
 } transport_regime_context_t;
 
+bool transport_policy_proactive_suppressed(
+    const transport_track_profile_t *profile, const path_state_t *states,
+    const size_t *capacities, size_t num_paths, size_t data_symbols,
+    size_t max_total_symbols, const transport_regime_context_t *regime);
+
 bool transport_policy_build_schedule_ex(
     const transport_track_profile_t *profile, const path_state_t *states,
     const size_t *capacities, size_t num_paths, size_t data_symbols,

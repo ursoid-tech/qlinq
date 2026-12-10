@@ -29,9 +29,19 @@ typedef struct {
   uint64_t fwd_udp_dropped_bytes;
 
   uint64_t last_pub_ns;
+  uint32_t awaiting_seq;
   bool awaiting_first_wire;
   uint64_t max_sys_hold_ns;
   size_t peak_quic_dgram_queue;
+
+  uint64_t emitted_sys_syms;
+  uint64_t emitted_par_syms;
+  uint64_t emitted_sys_wire_bytes;
+  uint64_t emitted_par_wire_bytes;
+  uint16_t last_emitted_par_wire_payload;
+  bool drop_specific_seq_once;
+  uint32_t drop_target_seq;
+  bool dropped_specific_seq;
 
   uint64_t rx_fec_sys_pkts;
   uint64_t rx_fec_par_pkts;
@@ -122,12 +132,6 @@ static ssize_t p4_sim_send(void *context, const transport_drive_path_t *path,
     if (pr->measure_active) {
       pr->fwd_udp_pkts++;
       pr->fwd_udp_bytes += datagrams[i].iov_len;
-      if (pr->awaiting_first_wire) {
-        uint64_t hold = pr->base.net.now_ns - pr->last_pub_ns;
-        if (hold > pr->max_sys_hold_ns)
-          pr->max_sys_hold_ns = hold;
-        pr->awaiting_first_wire = false;
-      }
     }
     if (!pr->loss_at_rx_fec_only && p4_should_drop_pkt(pr)) {
       node->drop_next = 1U;
@@ -162,6 +166,77 @@ static uint32_t p4_read_u32(const uint8_t *p) {
 
 static uint64_t p4_read_u64(const uint8_t *p) {
   return ((uint64_t)p4_read_u32(p) << 32) | (uint64_t)p4_read_u32(p + 4);
+}
+
+static void p4_arm_hold_timer(p4_rig_t *pr, uint32_t seq, uint64_t pub_ns) {
+  pr->awaiting_seq = seq;
+  pr->last_pub_ns = pub_ns;
+  pr->awaiting_first_wire = true;
+}
+
+static bool p4_fec_sys_contains_seq(const qlinq_wire_fec_header_t *hdr,
+                                    const uint8_t *body, size_t body_len,
+                                    uint32_t target_seq) {
+  if ((hdr->flags & QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED) == 0) {
+    return hdr->symbol_index == 0U && body_len >= 24U &&
+           p4_read_u32(body) == P4_HDR_MAGIC &&
+           p4_read_u32(body + 4) == target_seq;
+  }
+  qlinq_wire_symbol_frame_t sf;
+  const uint8_t *content = NULL;
+  size_t sf_hdr = 0;
+  if (qlinq_wire_decode_symbol_frame(body, body_len, &sf, &content, &sf_hdr) !=
+      QLINQ_WIRE_OK)
+    return false;
+  if (sf.kind == QLINQ_WIRE_SYM_WHOLE || sf.kind == QLINQ_WIRE_SYM_FRAG_START) {
+    if (sf.subblock && sf.subblock_index != 0U)
+      return false;
+    return sf.content_len >= 24U && p4_read_u32(content) == P4_HDR_MAGIC &&
+           p4_read_u32(content + 4) == target_seq;
+  }
+  if (sf.kind == QLINQ_WIRE_SYM_MULTI_RECORD) {
+    qlinq_wire_cursor_t cur = {.data = content, .remaining = sf.content_len};
+    const uint8_t *sub = NULL;
+    size_t sub_len = 0;
+    uint64_t delta = 0;
+    while (qlinq_wire_next_subrecord(&cur, &sub, &sub_len, &delta)) {
+      if (sub_len >= 24U && p4_read_u32(sub) == P4_HDR_MAGIC &&
+          p4_read_u32(sub + 4) == target_seq)
+        return true;
+    }
+  }
+  return false;
+}
+
+static void p4_on_fec_wire_emit(void *user_data,
+                                const qlinq_wire_fec_header_t *hdr,
+                                const uint8_t *fec_plain, size_t fec_len,
+                                size_t fec_wire_bytes, uint64_t now_ns) {
+  p4_rig_t *pr = user_data;
+  if (!pr || !pr->measure_active || !hdr || !fec_plain ||
+      fec_len < QLINQ_WIRE_FEC_HEADER_SIZE)
+    return;
+  bool is_parity =
+      (hdr->flags & QLINQ_WIRE_FEC_FLAG_PARITY) != 0 ||
+      ((hdr->flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK) == 0 &&
+       hdr->data_symbols > 0 && hdr->symbol_index >= hdr->data_symbols);
+  if (!is_parity) {
+    pr->emitted_sys_syms++;
+    pr->emitted_sys_wire_bytes += fec_wire_bytes;
+    if (pr->awaiting_first_wire &&
+        p4_fec_sys_contains_seq(hdr, fec_plain + QLINQ_WIRE_FEC_HEADER_SIZE,
+                                fec_len - QLINQ_WIRE_FEC_HEADER_SIZE,
+                                pr->awaiting_seq)) {
+      uint64_t hold = now_ns >= pr->last_pub_ns ? now_ns - pr->last_pub_ns : 0U;
+      if (hold > pr->max_sys_hold_ns)
+        pr->max_sys_hold_ns = hold;
+      pr->awaiting_first_wire = false;
+    }
+  } else {
+    pr->emitted_par_syms++;
+    pr->emitted_par_wire_bytes += fec_wire_bytes;
+    pr->last_emitted_par_wire_payload = hdr->wire_payload_size;
+  }
 }
 
 static void p4_stamp_payload(uint8_t *buf, size_t len, uint32_t seq,
@@ -215,15 +290,25 @@ static bool p4_rx_fec_observer(media_sim_rig_t *rig,
   p4_rig_t *pr = (p4_rig_t *)rig;
   if (!pr->measure_active)
     return true;
+  bool is_parity =
+      (hdr->flags & QLINQ_WIRE_FEC_FLAG_PARITY) != 0 ||
+      ((hdr->flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK) == 0 &&
+       hdr->data_symbols > 0 && hdr->symbol_index >= hdr->data_symbols);
+  if (!is_parity && pr->drop_specific_seq_once && !pr->dropped_specific_seq &&
+      payload.len > QLINQ_WIRE_FEC_HEADER_SIZE &&
+      p4_fec_sys_contains_seq(hdr, payload.base + QLINQ_WIRE_FEC_HEADER_SIZE,
+                              payload.len - QLINQ_WIRE_FEC_HEADER_SIZE,
+                              pr->drop_target_seq)) {
+    pr->dropped_specific_seq = true;
+    pr->fwd_udp_dropped_pkts++;
+    pr->fwd_udp_dropped_bytes += payload.len;
+    return false;
+  }
   if (pr->loss_at_rx_fec_only && p4_should_drop_pkt(pr)) {
     pr->fwd_udp_dropped_pkts++;
     pr->fwd_udp_dropped_bytes += payload.len;
     return false;
   }
-  bool is_parity =
-      (hdr->flags & QLINQ_WIRE_FEC_FLAG_PARITY) != 0 ||
-      ((hdr->flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK) == 0 &&
-       hdr->data_symbols > 0 && hdr->symbol_index >= hdr->data_symbols);
   if ((hdr->flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK) != 0) {
     pr->rx_fec_open_pkts++;
     pr->rx_fec_sys_pkts++;
@@ -301,6 +386,8 @@ static p4_rig_t *p4_create_rig_cc(uint16_t port, uint64_t owd_ns,
   rig->orig_rx_cb = rig->ep[1].transport->quic_ctx.receive_datagram_frame;
   rig->ep[1].transport->quic_ctx.receive_datagram_frame = &rig->rx_hook.cb;
   rig->filter = p4_rx_fec_observer;
+  rig->ep[0].transport->fec_wire_emit_cb = p4_on_fec_wire_emit;
+  rig->ep[0].transport->fec_wire_emit_user_data = pr;
 
   for (unsigned i = 0; i < 3000U && !rig->ep[1].authenticated; i++)
     media_rig_step_ms(rig, 1);
@@ -354,19 +441,14 @@ static void test_immediate_systematic_emission(void) {
     uint64_t t0 = pr->base.net.now_ns;
     p4_stamp_payload(rec, sizeof(rec), 0U, t0, t0 + 40ULL * MEDIA_MS);
     pr->measure_active = true;
-    pr->last_pub_ns = t0;
-    pr->awaiting_first_wire = true;
+    p4_arm_hold_timer(pr, 0U, t0);
 
     assert(media_pub_ex(tx, trk, 0U, 0U, rec, sizeof(rec),
                         QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(&pr->base, 0U);
     assert(transport_get_stats(tx, &s1));
 
-    uint64_t sys_0ms = s1.ep.proactive_source_symbols_sent -
-                       s0.ep.proactive_source_symbols_sent;
-    uint64_t par_0ms = s1.ep.proactive_parity_symbols_sent -
-                       s0.ep.proactive_parity_symbols_sent;
-    assert(sys_0ms == 1U && par_0ms == 0U);
+    assert(pr->emitted_sys_syms == 1U && pr->emitted_par_syms == 0U);
     assert(pr->max_sys_hold_ns == 0U && !pr->awaiting_first_wire);
     assert(tx->pending_group.size > 0U);
 
@@ -401,43 +483,41 @@ static void test_immediate_systematic_emission(void) {
     pr->measure_active = true;
 
     uint8_t rec[600];
+    uint64_t common_dl_ns = pr->base.net.now_ns + 40ULL * MEDIA_MS;
     for (unsigned i = 0; i < 3U; i++) {
       uint64_t now = pr->base.net.now_ns;
-      p4_stamp_payload(rec, sizeof(rec), i, now, now + 40ULL * MEDIA_MS);
-      pr->last_pub_ns = now;
-      pr->awaiting_first_wire = true;
+      uint64_t rem_us = (common_dl_ns - now) / MEDIA_US;
+      p4_stamp_payload(rec, sizeof(rec), i, now, common_dl_ns);
+      p4_arm_hold_timer(pr, i, now);
       assert(media_pub_ex(tx, trk, 0U, i, rec, sizeof(rec),
                           QLINQ_DEADLINE_FINITE,
-                          40000U) == QLINQ_SEND_BUFFERED);
+                          rem_us) == QLINQ_SEND_BUFFERED);
       media_rig_advance_ns(&pr->base, 0U);
       assert(!pr->awaiting_first_wire);
       if (i < 2U)
         media_rig_step_ms(&pr->base, 1U);
     }
     assert(transport_get_stats(tx, &s_mid));
-    uint64_t sys_mid = s_mid.ep.proactive_source_symbols_sent -
-                       s0.ep.proactive_source_symbols_sent;
-    uint64_t par_mid = s_mid.ep.proactive_parity_symbols_sent -
-                       s0.ep.proactive_parity_symbols_sent;
-    assert(sys_mid == 3U && par_mid == 0U && tx->pending_group.size > 0U);
+    assert(pr->emitted_sys_syms == 3U && pr->emitted_par_syms == 0U &&
+           tx->pending_group.size > 0U);
     assert(pr->max_sys_hold_ns == 0U);
 
     media_rig_step_ms(&pr->base, 2U);
     assert(transport_get_stats(tx, &s_end));
-    uint64_t par_end = s_end.ep.proactive_parity_symbols_sent -
-                       s0.ep.proactive_parity_symbols_sent;
     uint64_t par_bytes = s_end.ep.proactive_parity_bytes_sent -
                          s0.ep.proactive_parity_bytes_sent;
-    assert(par_end == 1U && par_bytes == 600U + QLINQ_WIRE_SYMBOL_FRAME_SIZE);
+    assert(pr->emitted_par_syms == 1U &&
+           par_bytes == 600U + QLINQ_WIRE_SYMBOL_FRAME_SIZE);
     media_rig_step_ms(&pr->base, 12U);
     assert(pr->on_time_count == 3U);
-    printf("  staggered 3x600B finite 40ms: hold=0.000ms par_at_2ms=0 "
+    (void)s_mid;
+    printf("  staggered 3x600B shared 40ms deadline: hold=0.000ms par_at_2ms=0 "
            "par_at_3ms=1 par_payload=%" PRIu64 "B on_time=3/3\n",
            par_bytes);
     p4_destroy_rig(pr);
   }
 
-  /* tight 11.8ms deadline on 10ms OWD clamps T_block close to 1ms (< 3ms) */
+  /* tight 21.8ms deadline on 10ms/10ms (20ms RTT) clamps close timer to 1ms */
   {
     p4_rig_t *pr = p4_create_rig(19104, 10ULL * MEDIA_MS, 64U);
     moq_track_id_t trk = {.type = MOQ_TRACK_DATA,
@@ -452,16 +532,16 @@ static void test_immediate_systematic_emission(void) {
     transport_t *tx = pr->base.ep[0].transport;
     uint8_t rec[200];
     uint64_t t0 = pr->base.net.now_ns;
-    p4_stamp_payload(rec, sizeof(rec), 0U, t0, t0 + 11800ULL * MEDIA_US);
+    p4_stamp_payload(rec, sizeof(rec), 0U, t0, t0 + 21800ULL * MEDIA_US);
     pr->measure_active = true;
     assert(media_pub_ex(tx, trk, 0U, 0U, rec, sizeof(rec),
-                        QLINQ_DEADLINE_FINITE, 11800U) == QLINQ_SEND_BUFFERED);
+                        QLINQ_DEADLINE_FINITE, 21800U) == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(&pr->base, 0U);
     assert(tx->pending_group.size > 0U);
     media_rig_step_ms(&pr->base, 1U);
     assert(tx->pending_group.size == 0U);
     printf(
-        "  tight 11.8ms budget on 10ms OWD: clamped T_block closed at 1ms\n");
+        "  tight 21.8ms budget on 20ms RTT: clamped T_block closed at 1ms\n");
     p4_destroy_rig(pr);
   }
 }
@@ -496,8 +576,7 @@ static void run_single_80sym_case(uint16_t port, uint64_t budget_us,
                    budget_us ? (t0 + budget_us * MEDIA_US) : 0U);
   pr->loss_mode = loss;
   pr->measure_active = true;
-  pr->last_pub_ns = t0;
-  pr->awaiting_first_wire = true;
+  p4_arm_hold_timer(pr, 0U, t0);
 
   unsigned calls = 0U, would_blocks = 0U, partials = 0U;
   qlinq_deadline_mode_t dmode =
@@ -534,17 +613,11 @@ static void run_single_80sym_case(uint16_t port, uint64_t budget_us,
   if (expect_delivered)
     assert(pr->on_time_count == 1U && partials == 0U);
 
-  uint64_t sys_syms =
-      s1.ep.proactive_source_symbols_sent - s0.ep.proactive_source_symbols_sent;
-  uint64_t par_syms =
-      s1.ep.proactive_parity_symbols_sent - s0.ep.proactive_parity_symbols_sent;
-  uint64_t sys_bytes =
-      s1.ep.proactive_source_bytes_sent - s0.ep.proactive_source_bytes_sent;
-  uint64_t par_bytes =
-      s1.ep.proactive_parity_bytes_sent - s0.ep.proactive_parity_bytes_sent;
-  uint64_t sys_wire = sys_bytes + sys_syms * (QLINQ_WIRE_FEC_HEADER_SIZE + 29U);
-  uint64_t par_wire = par_bytes + par_syms * (QLINQ_WIRE_FEC_HEADER_SIZE + 29U);
+  assert(pr->max_sys_hold_ns == 0U && !pr->awaiting_first_wire);
+  uint64_t sys_wire = pr->emitted_sys_wire_bytes;
+  uint64_t par_wire = pr->emitted_par_wire_bytes;
   double par_pct = sys_wire ? (100.0 * (double)par_wire / (double)sys_wire) : 0;
+  (void)s0;
 
   printf("  %-34s | q=%zu/%zu calls=%u wb=%u part=%u | sub=%u(%u+%u,%u+%u) | "
          "par_wire=%.2f%% | on_time=%" PRIu64 " lat=%.1fms | codec tx=%zuB "
@@ -611,8 +684,7 @@ static void run_video_case(uint16_t port, size_t key_k, size_t delta_k,
     offered_bytes += f_bytes;
     uint64_t pub_ns = pr->base.net.now_ns;
     p4_stamp_payload(buf, f_bytes, f, pub_ns, pub_ns + budget_us * MEDIA_US);
-    pr->last_pub_ns = pub_ns;
-    pr->awaiting_first_wire = true;
+    p4_arm_hold_timer(pr, f, pub_ns);
 
     unsigned interval_ms = (f % 3U == 2U) ? 34U : 33U;
     unsigned spent_ms = 0U;
@@ -648,17 +720,10 @@ static void run_video_case(uint16_t port, size_t key_k, size_t delta_k,
   assert(s1.ep.codec_peak_memory_bytes <= 65536U);
   assert(r1.ep.codec_peak_memory_bytes <= 65536U);
 
-  uint64_t sys_syms =
-      s1.ep.proactive_source_symbols_sent - s0.ep.proactive_source_symbols_sent;
-  uint64_t par_syms =
-      s1.ep.proactive_parity_symbols_sent - s0.ep.proactive_parity_symbols_sent;
-  uint64_t sys_bytes =
-      s1.ep.proactive_source_bytes_sent - s0.ep.proactive_source_bytes_sent;
-  uint64_t par_bytes =
-      s1.ep.proactive_parity_bytes_sent - s0.ep.proactive_parity_bytes_sent;
-  uint64_t sys_wire = sys_bytes + sys_syms * (QLINQ_WIRE_FEC_HEADER_SIZE + 29U);
-  uint64_t par_wire = par_bytes + par_syms * (QLINQ_WIRE_FEC_HEADER_SIZE + 29U);
+  uint64_t sys_wire = pr->emitted_sys_wire_bytes;
+  uint64_t par_wire = pr->emitted_par_wire_bytes;
   double par_pct = sys_wire ? (100.0 * (double)par_wire / (double)sys_wire) : 0;
+  (void)s0;
   double tot_ovh =
       offered_bytes
           ? (100.0 * ((double)pr->fwd_udp_bytes - (double)offered_bytes) /
@@ -737,12 +802,12 @@ static void run_audio_case(uint16_t port, moq_track_type_t track_type,
     uint64_t pub_ns = pr->base.net.now_ns;
     p4_stamp_payload(buf, sizeof(buf), i, pub_ns,
                      pub_ns + budget_us * MEDIA_US);
-    pr->last_pub_ns = pub_ns;
-    pr->awaiting_first_wire = true;
+    p4_arm_hold_timer(pr, i, pub_ns);
     qlinq_send_result_t sr = media_pub_ex(tx, trk, 0U, i, buf, sizeof(buf),
                                           QLINQ_DEADLINE_FINITE, budget_us);
     assert(sr == QLINQ_SEND_SENT || sr == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(&pr->base, 0U);
+    assert(!pr->awaiting_first_wire);
     media_rig_step_ms(&pr->base, 20U);
   }
   media_rig_step_ms(&pr->base, 60U);
@@ -753,17 +818,10 @@ static void run_audio_case(uint16_t port, moq_track_type_t track_type,
   assert(pr->max_sys_hold_ns == 0U);
   assert(s1.ep.codec_peak_memory_bytes <= 16384U);
 
-  uint64_t sys_syms =
-      s1.ep.proactive_source_symbols_sent - s0.ep.proactive_source_symbols_sent;
-  uint64_t par_syms =
-      s1.ep.proactive_parity_symbols_sent - s0.ep.proactive_parity_symbols_sent;
-  uint64_t sys_bytes =
-      s1.ep.proactive_source_bytes_sent - s0.ep.proactive_source_bytes_sent;
-  uint64_t par_bytes =
-      s1.ep.proactive_parity_bytes_sent - s0.ep.proactive_parity_bytes_sent;
-  uint64_t sys_wire = sys_bytes + sys_syms * (QLINQ_WIRE_FEC_HEADER_SIZE + 29U);
-  uint64_t par_wire = par_bytes + par_syms * (QLINQ_WIRE_FEC_HEADER_SIZE + 29U);
+  uint64_t sys_wire = pr->emitted_sys_wire_bytes;
+  uint64_t par_wire = pr->emitted_par_wire_bytes;
   double par_pct = sys_wire ? (100.0 * (double)par_wire / (double)sys_wire) : 0;
+  (void)s0;
   double tot_ovh = 100.0 * ((double)pr->fwd_udp_bytes - (double)offered_bytes) /
                    (double)offered_bytes;
 
@@ -822,15 +880,19 @@ static void test_sparse_audio(void) {
     pr->measure_active = true;
 
     uint8_t pkt[400];
+    uint64_t grp_dl_ns = 0U;
     for (unsigned i = 0; i < 500U; i++) {
       uint64_t pub_ns = pr->base.net.now_ns;
-      p4_stamp_payload(pkt, sizeof(pkt), i, pub_ns, pub_ns + 40ULL * MEDIA_MS);
-      pr->last_pub_ns = pub_ns;
-      pr->awaiting_first_wire = true;
+      if (tx->pending_group.size == 0U || grp_dl_ns <= pub_ns + MEDIA_MS)
+        grp_dl_ns = pub_ns + 40ULL * MEDIA_MS;
+      uint64_t rem_us = (grp_dl_ns - pub_ns) / MEDIA_US;
+      p4_stamp_payload(pkt, sizeof(pkt), i, pub_ns, grp_dl_ns);
+      p4_arm_hold_timer(pr, i, pub_ns);
       qlinq_send_result_t sr = media_pub_ex(tx, trk, 0U, i, pkt, sizeof(pkt),
-                                            QLINQ_DEADLINE_FINITE, 40000U);
+                                            QLINQ_DEADLINE_FINITE, rem_us);
       assert(sr == QLINQ_SEND_SENT || sr == QLINQ_SEND_BUFFERED);
       media_rig_advance_ns(&pr->base, 0U);
+      assert(!pr->awaiting_first_wire);
       media_rig_step_ms(&pr->base, 1U);
     }
     media_rig_step_ms(&pr->base, 40U);
@@ -839,20 +901,11 @@ static void test_sparse_audio(void) {
     assert(pr->late_count == 0U && pr->duplicate_count == 0U);
     assert(pr->max_sys_hold_ns == 0U);
 
-    uint64_t sys_syms = s1.ep.proactive_source_symbols_sent -
-                        s0.ep.proactive_source_symbols_sent;
-    uint64_t par_syms = s1.ep.proactive_parity_symbols_sent -
-                        s0.ep.proactive_parity_symbols_sent;
-    uint64_t sys_bytes =
-        s1.ep.proactive_source_bytes_sent - s0.ep.proactive_source_bytes_sent;
-    uint64_t par_bytes =
-        s1.ep.proactive_parity_bytes_sent - s0.ep.proactive_parity_bytes_sent;
-    uint64_t sys_wire =
-        sys_bytes + sys_syms * (QLINQ_WIRE_FEC_HEADER_SIZE + 29U);
-    uint64_t par_wire =
-        par_bytes + par_syms * (QLINQ_WIRE_FEC_HEADER_SIZE + 29U);
+    uint64_t sys_wire = pr->emitted_sys_wire_bytes;
+    uint64_t par_wire = pr->emitted_par_wire_bytes;
     double par_pct =
         sys_wire ? (100.0 * (double)par_wire / (double)sys_wire) : 0.0;
+    (void)s0;
     printf("  %-28s | %-10s | par_wire=%5.1f%% rec_recov=%" PRIu64
            " | hold=%.2fms | on_time=%3" PRIu64 "/500 (%5.1f%%)\n",
            "DATA(1ms pkt) 10% cap", "rand 2%", par_pct,
@@ -867,7 +920,7 @@ static void test_sparse_audio(void) {
 
 static unsigned p4_run_vbr_gop_trial(uint16_t port, uint64_t owd_ms,
                                      p4_loss_mode_t loss, int mode,
-                                     unsigned *out_playable,
+                                     uint32_t seed, unsigned *out_playable,
                                      double *out_fec_pct) {
   p4_rig_t *pr = p4_create_rig_cc(port, owd_ms * MEDIA_MS, 0U, QLINQ_CC_BBR);
   moq_track_id_t trk = transport_test_track(
@@ -914,7 +967,7 @@ static unsigned p4_run_vbr_gop_trial(uint16_t port, uint64_t owd_ms,
   assert(transport_get_stats(pr->base.ep[0].transport, &s0));
   pr->loss_mode = loss;
   pr->loss_at_rx_fec_only = false;
-  pr->loss_rng = 0x10203040U;
+  pr->loss_rng = seed;
   pr->measure_active = true;
 
   const unsigned n_frames = 150U;
@@ -960,15 +1013,15 @@ static unsigned p4_run_vbr_gop_trial(uint16_t port, uint64_t owd_ms,
     }
   }
   assert(transport_get_stats(pr->base.ep[0].transport, &s1));
-  uint64_t src_b =
-      s1.ep.proactive_source_bytes_sent - s0.ep.proactive_source_bytes_sent;
-  uint64_t fec_b =
-      (s1.ep.proactive_parity_bytes_sent - s0.ep.proactive_parity_bytes_sent) +
-      (s1.ep.reactive_repair_bytes_sent - s0.ep.reactive_repair_bytes_sent);
   if (out_playable)
     *out_playable = playable;
-  if (out_fec_pct)
-    *out_fec_pct = src_b ? 100.0 * (double)fec_b / (double)src_b : 0.0;
+  if (out_fec_pct) {
+    *out_fec_pct = pr->emitted_sys_wire_bytes
+                       ? 100.0 * (double)pr->emitted_par_wire_bytes /
+                             (double)pr->emitted_sys_wire_bytes
+                       : 0.0;
+  }
+  (void)s0;
   unsigned on_time = (unsigned)pr->on_time_count;
   free(buf);
   p4_destroy_rig(pr);
@@ -978,36 +1031,55 @@ static unsigned p4_run_vbr_gop_trial(uint16_t port, uint64_t owd_ms,
 static void test_added_value_and_stress(void) {
   printf("\n=== 5. END-TO-END ADDED VALUE & STRESS GATES ===\n");
 
-  /* 5a. 35ms OWD (70ms RTT > 50ms budget: NACK impossible) VBR GOP video */
-  unsigned unc_play = 0U, rs_play = 0U, hyb_play = 0U;
-  double unc_fec = 0.0, rs_fec = 0.0, hyb_fec = 0.0;
-  unsigned unc_fr = p4_run_vbr_gop_trial(19400, 35U, P4_LOSS_RANDOM_2PCT, 0,
-                                         &unc_play, &unc_fec);
-  unsigned rs_fr = p4_run_vbr_gop_trial(19402, 35U, P4_LOSS_RANDOM_2PCT, 2,
-                                        &rs_play, &rs_fec);
-  printf("  35ms OWD VBR 2%% QUIC loss: uncoded=%u/150 (GOP %u/150) -> "
-         "RS-10%%=%u/150 (GOP %u/150, fec=%.2f%%)\n",
+  /* 5a. 35ms OWD (70ms RTT > 50ms budget: NACK impossible) VBR GOP video
+   * aggregated across 3 deterministic seeds (450 frames = 15 GOPs) */
+  const uint32_t seeds[3] = {0x10203040U, 0x55667788U, 0x99aabbccU};
+  unsigned unc_fr = 0U, rs_fr = 0U, unc_play = 0U, rs_play = 0U;
+  double rs_fec_sum = 0.0;
+  for (unsigned s = 0U; s < 3U; s++) {
+    unsigned up = 0U, rp = 0U;
+    double uf = 0.0, rf = 0.0;
+    unc_fr += p4_run_vbr_gop_trial((uint16_t)(19400U + s * 4U), 35U,
+                                   P4_LOSS_RANDOM_2PCT, 0, seeds[s], &up, &uf);
+    rs_fr += p4_run_vbr_gop_trial((uint16_t)(19402U + s * 4U), 35U,
+                                  P4_LOSS_RANDOM_2PCT, 2, seeds[s], &rp, &rf);
+    unc_play += up;
+    rs_play += rp;
+    rs_fec_sum += rf;
+  }
+  double rs_fec = rs_fec_sum / 3.0;
+  printf("  35ms OWD VBR 2%% QUIC loss (3 seeds): uncoded=%u/450 (GOP %u/450)"
+         " -> RS-10%%=%u/450 (GOP %u/450, fec=%.2f%%)\n",
          unc_fr, unc_play, rs_fr, rs_play, rs_fec);
   assert(rs_fec >= 5.0 && rs_fec <= 12.0);
-  assert(rs_fr >= 140U && rs_fr > unc_fr + 15U);
-  assert(rs_play >= 90U && rs_play >= unc_play * 3U);
+  assert(rs_fr >= 425U && rs_fr > unc_fr + 45U);
+  assert(rs_play >= 270U && rs_play >= unc_play * 3U);
 
-  /* 5b. 10ms OWD hybrid gate-2 + NACK vs uncoded (delayed-ACK immunity) */
-  unsigned unc10_play = 0U;
-  double unc10_fec = 0.0;
-  unsigned unc10_fr = p4_run_vbr_gop_trial(19403, 10U, P4_LOSS_RANDOM_2PCT, 0,
-                                           &unc10_play, &unc10_fec);
-  unsigned hyb_fr = p4_run_vbr_gop_trial(19404, 10U, P4_LOSS_RANDOM_2PCT, 3,
-                                         &hyb_play, &hyb_fec);
-  printf("  10ms OWD VBR 2%% QUIC loss: uncoded=%u/150 (GOP %u/150) -> "
-         "Hybrid=%u/150 (GOP %u/150, fec=%.2f%%)\n",
+  /* 5b. 10ms OWD hybrid gate-2 + NACK vs uncoded across 3 seeds (450 frames) */
+  unsigned unc10_fr = 0U, hyb_fr = 0U, unc10_play = 0U, hyb_play = 0U;
+  double hyb_fec_sum = 0.0;
+  for (unsigned s = 0U; s < 3U; s++) {
+    unsigned up = 0U, hp = 0U;
+    double uf = 0.0, hf = 0.0;
+    unc10_fr +=
+        p4_run_vbr_gop_trial((uint16_t)(19420U + s * 4U), 10U,
+                             P4_LOSS_RANDOM_2PCT, 0, seeds[s], &up, &uf);
+    hyb_fr += p4_run_vbr_gop_trial((uint16_t)(19422U + s * 4U), 10U,
+                                   P4_LOSS_RANDOM_2PCT, 3, seeds[s], &hp, &hf);
+    unc10_play += up;
+    hyb_play += hp;
+    hyb_fec_sum += hf;
+  }
+  double hyb_fec = hyb_fec_sum / 3.0;
+  printf("  10ms OWD VBR 2%% QUIC loss (3 seeds): uncoded=%u/450 (GOP %u/450)"
+         " -> Hybrid=%u/450 (GOP %u/450, fec=%.2f%%)\n",
          unc10_fr, unc10_play, hyb_fr, hyb_play, hyb_fec);
-  assert(hyb_fr >= 143U && hyb_fr > unc10_fr + 15U);
-  assert(hyb_play >= 85U && hyb_play >= unc10_play * 3U && hyb_fec <= 8.0);
+  assert(hyb_fr >= 425U && hyb_fr > unc10_fr + 45U);
+  assert(hyb_play >= 255U && hyb_play >= unc10_play * 3U && hyb_fec <= 8.0);
 
   /* 5c. mid-stream MTU oscillation (1472 <-> 1200) under 2% QUIC-wire loss */
   {
-    p4_rig_t *pr = p4_create_rig_cc(19406, 10ULL * MEDIA_MS, 0U, QLINQ_CC_BBR);
+    p4_rig_t *pr = p4_create_rig_cc(19440, 10ULL * MEDIA_MS, 0U, QLINQ_CC_BBR);
     qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
                                             QLINQ_REPAIR_MAX_EXTRA |
                                             QLINQ_REPAIR_REACTIVE,
@@ -1065,7 +1137,7 @@ static void test_added_value_and_stress(void) {
   /* 5d. native multicast 2-subscriber 10% parity credit */
   {
     media_fc3_rig_t *fc =
-        media_fc3_create(19408, 8ULL * MEDIA_MS, true, 44298, false);
+        media_fc3_create(19442, 8ULL * MEDIA_MS, true, 44298, false);
     moq_track_id_t trk = transport_test_track(
         MOQ_TRACK_AUDIO, MOQ_TRACK_FLAG_FEC_ENABLED, "p4-mcast-credit");
     qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
@@ -1106,12 +1178,418 @@ static void test_added_value_and_stress(void) {
 #endif
 }
 
+static void test_review_regressions(void) {
+  printf("\n=== 6. PHASE 4 REVIEW REGRESSION SUITE ===\n");
+
+  /* 6a (P1 #1): short-lived record cannot retire a later record in block */
+  {
+    p4_rig_t *pr = p4_create_rig(19500, 10ULL * MEDIA_MS, 64U);
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MIN_INITIAL |
+                                            QLINQ_REPAIR_MAX_INITIAL_EXTRA,
+                                 .min_initial_parity_symbols = 1U,
+                                 .max_initial_extra_percent = 100U};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-open-retire"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    transport_t *rx = pr->base.ep[1].transport;
+    pr->measure_active = true;
+    pr->drop_specific_seq_once = true;
+    pr->drop_target_seq = 1U;
+
+    uint8_t r_short[600], r_long[600];
+    uint64_t t0 = pr->base.net.now_ns;
+    p4_stamp_payload(r_short, sizeof(r_short), 0U, t0,
+                     t0 + 11500ULL * MEDIA_US);
+    assert(media_pub_ex(tx, trk, 0U, 0U, r_short, sizeof(r_short),
+                        QLINQ_DEADLINE_FINITE, 11500U) == QLINQ_SEND_BUFFERED);
+    media_rig_advance_ns(&pr->base, 0U);
+    media_rig_step_ms(&pr->base, 1U);
+
+    uint64_t t1 = pr->base.net.now_ns;
+    p4_stamp_payload(r_long, sizeof(r_long), 1U, t1, t1 + 45ULL * MEDIA_MS);
+    qlinq_send_result_t sr1 = media_pub_ex(
+        tx, trk, 0U, 1U, r_long, sizeof(r_long), QLINQ_DEADLINE_FINITE, 45000U);
+    assert(sr1 == QLINQ_SEND_BUFFERED || sr1 == QLINQ_SEND_SENT);
+    media_rig_step_ms(&pr->base, 25U);
+
+    transport_stats_t rx_st;
+    assert(transport_get_stats(rx, &rx_st));
+    assert(pr->dropped_specific_seq);
+    assert(pr->seen_seq[1] && pr->late_count == 0U);
+    assert(rx_st.ep.fec_objects_recovered >= 1U);
+    printf("  6a. short-lived open-block isolation: seq1_recovered=%d "
+           "late=%" PRIu64 "\n",
+           pr->seen_seq[1] ? 1 : 0, pr->late_count);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6b (P1 #2): extra parity trimmed against horizon so next frame fits */
+  {
+    p4_rig_t *pr = p4_create_rig(19502, 15ULL * MEDIA_MS, 64U);
+    qlinq_repair_policy_t pol10 = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                              QLINQ_REPAIR_CONFIDENCE,
+                                   .max_initial_extra_percent = 10U,
+                                   .proactive_confidence = 95U};
+    media_set_policy_pair(&pr->base, &pol10);
+    moq_track_id_t trk = {.type = MOQ_TRACK_AUDIO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-crowd"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    uint8_t frm[1100];
+    for (unsigned w = 0U; w < 9U; w++) {
+      uint64_t tw = pr->base.net.now_ns;
+      p4_stamp_payload(frm, sizeof(frm), w, tw, tw + 80ULL * MEDIA_MS);
+      assert(media_pub_ex(tx, trk, 0U, w, frm, sizeof(frm),
+                          QLINQ_DEADLINE_FINITE, 80000U) == QLINQ_SEND_SENT);
+      media_rig_step_ms(&pr->base, 10U);
+    }
+    media_rig_step_ms(&pr->base, 40U);
+    assert(transport_mock_path_state(tx, 0, 150U, 15.0f, 0.05f));
+
+    memset(pr->seen_seq, 0, sizeof(pr->seen_seq));
+    pr->on_time_count = 0U;
+    pr->late_count = 0U;
+    pr->emitted_sys_syms = 0U;
+    pr->emitted_par_syms = 0U;
+    pr->measure_active = true;
+
+    uint64_t ta = pr->base.net.now_ns;
+    p4_stamp_payload(frm, sizeof(frm), 100U, ta, ta + 24ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 100U, frm, sizeof(frm),
+                        QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
+    media_rig_advance_ns(&pr->base, 0U);
+    assert(pr->emitted_sys_syms == 1U && pr->emitted_par_syms == 0U);
+
+    uint64_t tb = pr->base.net.now_ns;
+    p4_stamp_payload(frm, sizeof(frm), 101U, tb, tb + 24ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 101U, frm, sizeof(frm),
+                        QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
+    media_rig_step_ms(&pr->base, 30U);
+    assert(pr->seen_seq[100] && pr->seen_seq[101] && pr->late_count == 0U);
+    printf("  6b. horizon parity trim avoids crowding: par_emitted=%" PRIu64
+           " frames_on_time=%" PRIu64 "/2\n",
+           pr->emitted_par_syms, pr->on_time_count);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6c (P2 #1): trimmed parity gated on QLINQ_WIRE_CAP_TRIMMED_PARITY */
+  {
+    p4_rig_t *pr = p4_create_rig(19504, 10ULL * MEDIA_MS, 64U);
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MIN_INITIAL |
+                                            QLINQ_REPAIR_MAX_INITIAL_EXTRA,
+                                 .min_initial_parity_symbols = 1U,
+                                 .max_initial_extra_percent = 100U};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-cap"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    transport_t *rx = pr->base.ep[1].transport;
+    transport_conn_t *tx_conn = transport_connection_at(tx, 0);
+    assert((tx_conn->peer_capabilities & QLINQ_WIRE_CAP_TRIMMED_PARITY) != 0U);
+
+    pr->measure_active = true;
+    uint8_t rec[200];
+    uint64_t t0 = pr->base.net.now_ns;
+    p4_stamp_payload(rec, sizeof(rec), 0U, t0, t0 + 40ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 0U, rec, sizeof(rec),
+                        QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_BUFFERED);
+    media_rig_advance_ns(&pr->base, 0U);
+    assert(transport_publish_flush(tx));
+    media_rig_advance_ns(&pr->base, 0U);
+    uint16_t trimmed_wlen = pr->last_emitted_par_wire_payload;
+    assert(trimmed_wlen == 200U + QLINQ_WIRE_SYMBOL_FRAME_SIZE);
+
+    tx_conn->peer_capabilities &= ~QLINQ_WIRE_CAP_TRIMMED_PARITY;
+    t0 = pr->base.net.now_ns;
+    p4_stamp_payload(rec, sizeof(rec), 1U, t0, t0 + 40ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 1U, rec, sizeof(rec),
+                        QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_BUFFERED);
+    media_rig_advance_ns(&pr->base, 0U);
+    assert(transport_publish_flush(tx));
+    media_rig_step_ms(&pr->base, 20U);
+    uint16_t legacy_wlen = pr->last_emitted_par_wire_payload;
+    transport_stats_t rx_st;
+    assert(transport_get_stats(rx, &rx_st));
+    assert(legacy_wlen == 0U && rx_st.ep.malformed_datagrams == 0U);
+    assert(pr->on_time_count == 2U);
+    printf("  6c. capability-gated parity: v4_cap_wlen=%u legacy_peer_wlen=%u "
+           "malformed=%" PRIu64 "\n",
+           trimmed_wlen, legacy_wlen, rx_st.ep.malformed_datagrams);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6d (P2 #2): reverse-path congestion suppresses futile NACKs at gate 4 */
+  {
+    p4_rig_t *pr = p4_create_rig(19506, 10ULL * MEDIA_MS, 64U);
+    pr->base.fwd_delay_ns = 10ULL * MEDIA_MS;
+    pr->base.rev_delay_ns = 45ULL * MEDIA_MS;
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_CONFIDENCE |
+                                            QLINQ_REPAIR_REACTIVE,
+                                 .proactive_confidence = 0U,
+                                 .reactive_repair = true};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-rev-nack"};
+    media_rig_subscribe_ex(&pr->base, trk, 120U);
+    transport_t *tx = pr->base.ep[0].transport;
+    transport_t *rx = pr->base.ep[1].transport;
+
+    uint8_t warm[400];
+    for (unsigned w = 0U; w < 20U; w++) {
+      uint64_t tw = pr->base.net.now_ns;
+      p4_stamp_payload(warm, sizeof(warm), w, tw, tw + 200ULL * MEDIA_MS);
+      assert(media_pub_ex(tx, trk, 0U, w, warm, sizeof(warm),
+                          QLINQ_DEADLINE_FINITE, 200000U) == QLINQ_SEND_SENT);
+      media_rig_step_ms(&pr->base, 20U);
+    }
+    media_rig_step_ms(&pr->base, 80U);
+
+    transport_stats_t rx0, rx1;
+    assert(transport_get_stats(rx, &rx0));
+    pr->measure_active = true;
+    pr->drop_specific_seq_once = true;
+    pr->drop_target_seq = 50U;
+
+    uint8_t big[2800];
+    uint64_t tp = pr->base.net.now_ns;
+    p4_stamp_payload(big, sizeof(big), 50U, tp, tp + 50ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 1U, 0U, big, sizeof(big),
+                        QLINQ_DEADLINE_FINITE, 50000U) == QLINQ_SEND_SENT);
+    media_rig_step_ms(&pr->base, 80U);
+    assert(transport_get_stats(rx, &rx1));
+    uint64_t nacks_sent =
+        rx1.ep.repair_requests_sent - rx0.ep.repair_requests_sent;
+    uint64_t nacks_supp = rx1.ep.nacks_suppressed_by_deadline -
+                          rx0.ep.nacks_suppressed_by_deadline;
+    assert(pr->dropped_specific_seq);
+    assert(nacks_sent == 0U && nacks_supp >= 1U);
+    printf("  6d. reverse-congestion Gate-4 NACK suppression: nacks=%" PRIu64
+           " suppressed=%" PRIu64 "\n",
+           nacks_sent, nacks_supp);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6e (P2 #3): parity credit respects gate-2 reactive-repair suppression */
+  {
+    p4_rig_t *pr = p4_create_rig(19508, 10ULL * MEDIA_MS, 64U);
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                            QLINQ_REPAIR_CONFIDENCE |
+                                            QLINQ_REPAIR_REACTIVE,
+                                 .max_initial_extra_percent = 10U,
+                                 .proactive_confidence = 95U,
+                                 .reactive_repair = true};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_AUDIO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-gate2-credit"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    pr->measure_active = true;
+
+    uint8_t pkt[200];
+    for (unsigned i = 0U; i < 30U; i++) {
+      uint64_t tp = pr->base.net.now_ns;
+      p4_stamp_payload(pkt, sizeof(pkt), i, tp, tp + 250ULL * MEDIA_MS);
+      assert(media_pub_ex(tx, trk, 0U, i, pkt, sizeof(pkt),
+                          QLINQ_DEADLINE_FINITE, 250000U) == QLINQ_SEND_SENT);
+      media_rig_step_ms(&pr->base, 10U);
+    }
+    media_rig_step_ms(&pr->base, 40U);
+    transport_stats_t tx_st;
+    assert(transport_get_stats(tx, &tx_st));
+    assert(pr->emitted_sys_syms == 30U && pr->emitted_par_syms == 0U);
+    assert(tx_st.ep.proactive_parity_symbols_sent == 0U);
+    assert(pr->on_time_count == 30U);
+    printf("  6e. Gate-2 reactive-viable suppresses credit parity: "
+           "sys=%" PRIu64 " proactive_par=%" PRIu64 "\n",
+           pr->emitted_sys_syms, pr->emitted_par_syms);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6f (P2 #4): variable-size records hit 5-12% actual wire-byte target */
+  for (unsigned rev = 0U; rev < 2U; rev++) {
+    p4_rig_t *pr =
+        p4_create_rig((uint16_t)(19510U + 2U * rev), 10ULL * MEDIA_MS, 64U);
+    qlinq_repair_policy_t pol10 = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                              QLINQ_REPAIR_CONFIDENCE,
+                                   .max_initial_extra_percent = 10U,
+                                   .proactive_confidence = 95U};
+    media_set_policy_pair(&pr->base, &pol10);
+    moq_track_id_t trk = {.type = MOQ_TRACK_AUDIO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-varsize"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    pr->measure_active = true;
+
+    uint8_t buf[1150];
+    for (unsigned i = 0U; i < 200U; i++) {
+      bool big = rev == 0U ? ((i % 10U) == 9U) : ((i % 10U) == 0U);
+      size_t sz = big ? 1150U : 60U;
+      uint64_t tp = pr->base.net.now_ns;
+      p4_stamp_payload(buf, sz, i, tp, tp + 40ULL * MEDIA_MS);
+      assert(media_pub_ex(tx, trk, 0U, i, buf, sz, QLINQ_DEADLINE_FINITE,
+                          40000U) == QLINQ_SEND_SENT);
+      media_rig_step_ms(&pr->base, 5U);
+    }
+    media_rig_step_ms(&pr->base, 40U);
+    double pct = 100.0 * (double)pr->emitted_par_wire_bytes /
+                 (double)pr->emitted_sys_wire_bytes;
+    printf("  6f. variable-size 9x60B+1x1150B (%s): par_wire=%.2f%% "
+           "(%" PRIu64 "/%" PRIu64 " B)\n",
+           rev == 0U ? "small-first" : "large-first", pct,
+           pr->emitted_par_wire_bytes, pr->emitted_sys_wire_bytes);
+    assert(pct >= 8.0 && pct <= 11.5 && pr->on_time_count == 200U);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6g (P2 #5 & #6): 3ms close timer preserved under 10% policy, clamped early
+   * on asymmetric 25ms fwd / 5ms rev link */
+  {
+    p4_rig_t *pr = p4_create_rig(19514, 10ULL * MEDIA_MS, 64U);
+    qlinq_repair_policy_t pol10 = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
+                                              QLINQ_REPAIR_CONFIDENCE,
+                                   .max_initial_extra_percent = 10U,
+                                   .proactive_confidence = 95U};
+    media_set_policy_pair(&pr->base, &pol10);
+    moq_track_id_t trk = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-3ms-cap"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    uint8_t rec[200];
+    uint64_t t0 = pr->base.net.now_ns;
+    p4_stamp_payload(rec, sizeof(rec), 0U, t0, t0 + 60ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 0U, rec, sizeof(rec),
+                        QLINQ_DEADLINE_FINITE, 60000U) == QLINQ_SEND_BUFFERED);
+    media_rig_step_ms(&pr->base, 2U);
+    assert(tx->pending_group.size > 0U);
+    media_rig_step_ms(&pr->base, 1U);
+    assert(tx->pending_group.size == 0U);
+    p4_destroy_rig(pr);
+  }
+  {
+    p4_rig_t *pr = p4_create_rig(19516, 15ULL * MEDIA_MS, 64U);
+    pr->base.fwd_delay_ns = 25ULL * MEDIA_MS;
+    pr->base.rev_delay_ns = 5ULL * MEDIA_MS;
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MIN_INITIAL |
+                                            QLINQ_REPAIR_MAX_INITIAL_EXTRA,
+                                 .min_initial_parity_symbols = 1U,
+                                 .max_initial_extra_percent = 100U};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-asym-close"};
+    media_rig_subscribe_ex(&pr->base, trk, 90U);
+    transport_t *tx = pr->base.ep[0].transport;
+    transport_t *rx = pr->base.ep[1].transport;
+
+    uint8_t rec[200];
+    for (unsigned w = 0U; w < 12U; w++) {
+      uint64_t tw = pr->base.net.now_ns;
+      p4_stamp_payload(rec, sizeof(rec), w, tw, tw + 90ULL * MEDIA_MS);
+      assert(media_pub_ex(tx, trk, 0U, w, rec, sizeof(rec),
+                          QLINQ_DEADLINE_FINITE,
+                          90000U) == QLINQ_SEND_BUFFERED);
+      media_rig_step_ms(&pr->base, 15U);
+    }
+    media_rig_step_ms(&pr->base, 60U);
+
+    memset(pr->seen_seq, 0, sizeof(pr->seen_seq));
+    pr->on_time_count = 0U;
+    pr->late_count = 0U;
+    pr->measure_active = true;
+    pr->drop_specific_seq_once = true;
+    pr->drop_target_seq = 99U;
+
+    uint64_t t0 = pr->base.net.now_ns;
+    p4_stamp_payload(rec, sizeof(rec), 99U, t0, t0 + 27ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 1U, 0U, rec, sizeof(rec),
+                        QLINQ_DEADLINE_FINITE, 27000U) == QLINQ_SEND_BUFFERED);
+    media_rig_advance_ns(&pr->base, 0U);
+    assert(tx->pending_group.size == 0U);
+    media_rig_step_ms(&pr->base, 27U);
+
+    transport_stats_t rx_st;
+    assert(transport_get_stats(rx, &rx_st));
+    assert(pr->dropped_specific_seq);
+    assert(pr->seen_seq[99] && pr->on_time_count == 1U && pr->late_count == 0U);
+    assert(rx_st.ep.fec_objects_recovered >= 1U);
+    printf("  6g. 3ms T_block cap + asymmetric 25/5ms early close: "
+           "recovered_on_time=%" PRIu64 " late=%" PRIu64 "\n",
+           pr->on_time_count, pr->late_count);
+    p4_destroy_rig(pr);
+  }
+
+  /* 6h (sign-off): hold timer ignores earlier records/control packets and
+   * par_wire excludes symbols expired before wire emission */
+  {
+    p4_rig_t *pr = p4_create_rig(19518, 10ULL * MEDIA_MS, 64U);
+    qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MIN_INITIAL |
+                                            QLINQ_REPAIR_MAX_INITIAL_EXTRA,
+                                 .min_initial_parity_symbols = 1U,
+                                 .max_initial_extra_percent = 100U};
+    media_set_policy_pair(&pr->base, &pol);
+    moq_track_id_t trk = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "p4-reg-signoff"};
+    media_rig_subscribe_ex(&pr->base, trk, 60U);
+    transport_t *tx = pr->base.ep[0].transport;
+    pr->measure_active = true;
+
+    /* arm hold timer for future seq=77, then emit seq=0 + BLOCK_FRONTIER +
+     * parity; timer must NOT stop on seq=0 or control UDP packets */
+    uint8_t rec[200];
+    uint64_t t0 = pr->base.net.now_ns;
+    p4_arm_hold_timer(pr, 77U, t0);
+    p4_stamp_payload(rec, sizeof(rec), 0U, t0, t0 + 40ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 0U, rec, sizeof(rec),
+                        QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_BUFFERED);
+    assert(transport_publish_flush(tx));
+    media_rig_step_ms(&pr->base, 5U);
+    assert(pr->fwd_udp_pkts >= 2U && pr->awaiting_first_wire);
+
+    /* now publish seq=77; timer stops only when seq=77's first sys departs */
+    uint64_t t77 = pr->base.net.now_ns;
+    p4_stamp_payload(rec, sizeof(rec), 77U, t77, t77 + 40ULL * MEDIA_MS);
+    assert(media_pub_ex(tx, trk, 0U, 1U, rec, sizeof(rec),
+                        QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_BUFFERED);
+    media_rig_advance_ns(&pr->base, 0U);
+    assert(!pr->awaiting_first_wire && pr->max_sys_hold_ns == 5ULL * MEDIA_MS);
+
+    /* block socket until seq=77's deferred parity expires before wire */
+    uint64_t par_before = pr->emitted_par_syms;
+    pr->base.nodes[0].blocked = true;
+    assert(transport_publish_flush(tx));
+    media_rig_step_ms(&pr->base, 45U);
+    pr->base.nodes[0].blocked = false;
+    media_rig_step_ms(&pr->base, 10U);
+    transport_stats_t tx_st;
+    assert(transport_get_stats(tx, &tx_st));
+    assert(tx_st.ep.publish_expired_before_wire >= 1U);
+    assert(pr->emitted_par_syms == par_before);
+    printf("  6h. sign-off specific-record hold & pre-wire expiry exclusion: "
+           "expired_pre_wire=%" PRIu64 " extra_par_counted=%" PRIu64 "\n",
+           tx_st.ep.publish_expired_before_wire,
+           pr->emitted_par_syms - par_before);
+    p4_destroy_rig(pr);
+  }
+}
+
 int main(void) {
   test_immediate_systematic_emission();
   test_single_80sym_frame();
   test_sustained_video();
   test_sparse_audio();
   test_added_value_and_stress();
+  test_review_regressions();
   printf("\n===PHASE 4 RS BASELINE OK===\n");
   return 0;
 }

@@ -599,7 +599,8 @@ static void sync_native_mirror_external_ex(
       conn->batch_dgram_paths[bidx] = (uint8_t)path;
       conn->batch_dgram_deadline[bidx] = e.deadline;
       if (e.is_fec && !e.untracked && e.data != NULL &&
-          (e.deadline.expires_at_ns != 0 || e.deadline.has_finite_record)) {
+          (e.deadline.expires_at_ns != 0 || e.deadline.has_finite_record ||
+           (t && t->fec_wire_emit_cb != NULL))) {
         conn->batch_dgram_plain[bidx] = e.data;
         conn->batch_dgram_plain_lens[bidx] = e.len;
         e.data = NULL;
@@ -1700,6 +1701,7 @@ static void egress_restamp_fec_packet(void *ctx,
           packet->deadline.origin_time_ns, packet->deadline.expires_at_ns,
           packet->deadline.explicit_unlimited, now_ns) != QLINQ_WIRE_OK)
     return;
+  memcpy(packet->raw_1rtt, plain, packet->size);
   memcpy(packet->data, plain, packet->size);
   quicly_default_crypto_engine.encrypt_packet(
       &quicly_default_crypto_engine, conn->quic,
@@ -1708,6 +1710,19 @@ static void egress_restamp_fec_packet(void *ctx,
       ptls_iovec_init(packet->data, packet->size), 0, packet->payload_from,
       packet->packet_number, 0);
   packet->last_stamped_ns = now_ns;
+}
+
+static void egress_emit_fec_packet(void *ctx, const uint8_t *fec_plain,
+                                   size_t fec_len, size_t wire_bytes) {
+  transport_t *t = (transport_t *)ctx;
+  if (!t || !t->fec_wire_emit_cb || !fec_plain ||
+      fec_len < QLINQ_WIRE_FEC_HEADER_SIZE)
+    return;
+  qlinq_wire_fec_header_t hdr;
+  if (qlinq_wire_decode_fec_header(fec_plain, fec_len, &hdr) != QLINQ_WIRE_OK)
+    return;
+  t->fec_wire_emit_cb(t->fec_wire_emit_user_data, &hdr, fec_plain, fec_len,
+                      wire_bytes, transport_now_ns(t));
 }
 
 /* install logical path after host open and egress allocation succeed */
@@ -1756,6 +1771,7 @@ const char *transport_engine_open_path(transport_t *t,
   socket->egress.now_ns_fn = egress_clock_now_ns;
   socket->egress.now_ns_context = t;
   socket->egress.restamp_fn = egress_restamp_fec_packet;
+  socket->egress.fec_emit_fn = egress_emit_fec_packet;
   socket->egress.expired_counter = &t->stats.ep.publish_expired_before_wire;
   return NULL;
 }
@@ -3202,7 +3218,10 @@ static void service_connections(transport_t *t, uint64_t now) {
       }
       clear_conn_batch_dgrams(conn);
       t->capture_1rtt_conn =
-          (num_dgrams == 1U && conn_has_finite_native_fec(conn)) ? conn : NULL;
+          (num_dgrams == 1U &&
+           (conn_has_finite_native_fec(conn) || t->fec_wire_emit_cb != NULL))
+              ? conn
+              : NULL;
       t->captured_1rtt_valid = false;
       /* Save this classification: quicly_send may drain queued DATAGRAMs.
        * Stream-only output uses smaller UDP aggregates independently of the
@@ -3397,12 +3416,51 @@ static void service_connections(transport_t *t, uint64_t now) {
             }
           }
         }
+        uint64_t sent_pkts_before =
+            t->sockets[out_fd_index].egress.packets_sent;
         bool submitted = transport_egress_submit_pktinfo_fec(
             &t->sockets[out_fd_index].egress,
             t->sockets[out_fd_index].egress_id, &dest.sa,
             quicly_get_socklen(&dest.sa), egress_source, egress_ifindex, dgrams,
             num_dgrams, gso_segments, quicly_send_get_ecn_bits(conn->quic),
             cutoffs_arg, fec_meta_arg);
+        uint64_t imm_sent =
+            t->sockets[out_fd_index].egress.packets_sent - sent_pkts_before;
+        if (t->fec_wire_emit_cb && imm_sent > 0 &&
+            conn->batch_dgram_count > 0) {
+          uint16_t pfrom =
+              t->captured_1rtt_valid ? t->captured_1rtt_payload_from : 11U;
+          if (conn->batch_dgram_count == num_dgrams) {
+            size_t lim = imm_sent < num_dgrams ? (size_t)imm_sent : num_dgrams;
+            for (size_t b = 0; b < lim; b++) {
+              if (!conn->batch_dgram_plain[b])
+                continue;
+              size_t flen = conn->batch_dgram_plain_lens[b];
+              size_t dg_hdr = 1U + (flen < 64U ? 1U : 2U);
+              size_t wb = (size_t)pfrom + dg_hdr + flen + 16U;
+              if (wb > dgrams[b].iov_len)
+                wb = dgrams[b].iov_len;
+              egress_emit_fec_packet(t, conn->batch_dgram_plain[b], flen, wb);
+            }
+          } else if (imm_sent == num_dgrams) {
+            size_t total_udp = 0;
+            for (size_t b = 0; b < num_dgrams; b++)
+              total_udp += dgrams[b].iov_len;
+            size_t outer_each =
+                ((size_t)pfrom + 16U + conn->batch_dgram_count - 1U) /
+                conn->batch_dgram_count;
+            for (size_t b = 0; b < conn->batch_dgram_count; b++) {
+              if (!conn->batch_dgram_plain[b])
+                continue;
+              size_t flen = conn->batch_dgram_plain_lens[b];
+              size_t dg_hdr = 1U + (flen < 64U ? 1U : 2U);
+              size_t wb = outer_each + dg_hdr + flen;
+              if (wb > total_udp)
+                wb = total_udp;
+              egress_emit_fec_packet(t, conn->batch_dgram_plain[b], flen, wb);
+            }
+          }
+        }
         clear_conn_batch_dgrams(conn);
         if (!submitted)
           transport_log(t, QLINQ_LOG_WARNING, "udp", conn->id, out_fd_index,
@@ -3438,19 +3496,13 @@ static void service_connections(transport_t *t, uint64_t now) {
 
 static int64_t pending_group_timer_deadline_ms(const transport_t *t) {
   const transport_pending_group_t *group = &t->pending_group;
-  int64_t hold_ms = QLINQ_GROUP_FLUSH_MS;
-  if (group->open_emitted) {
-    transport_track_profile_t prof =
-        transport_get_track_profile(t, &group->track_id);
-    uint32_t target_recs = transport_pending_group_target_records(&prof);
-    if (target_recs > QLINQ_MAX_PENDING_GROUP_RECORDS &&
-        (int64_t)target_recs > hold_ms)
-      hold_ms = (int64_t)target_recs;
-  }
-  int64_t deadline = (int64_t)group->started_at_ms + hold_ms;
+  int64_t deadline = (int64_t)group->started_at_ms + QLINQ_GROUP_FLUSH_MS;
   if (group->min_expires_ns != 0) {
     uint64_t reserve_ns = QLINQ_DEADLINE_DECODE_MARGIN_US * UINT64_C(1000);
     uint64_t max_owd_ns = 0;
+    struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+    for (size_t i = 0; i < t->socket_count; i++)
+      local_addrs[i] = t->sockets[i].local_addr;
     size_t count = transport_connection_count(t);
     for (size_t c = 0; c < count; c++) {
       transport_conn_t *conn = transport_connection_at((transport_t *)t, c);
@@ -3459,16 +3511,45 @@ static int64_t pending_group_timer_deadline_ms(const transport_t *t) {
         continue;
       for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
         quicly_path_stats_t st;
-        if (quicly_is_path_available(conn->quic, p) &&
-            quicly_get_path_stats(conn->quic, p, &st) == 0) {
-          uint64_t owd_ns =
-              (transport_path_min_rtt_us(&st) / 2U) * UINT64_C(1000);
-          if (owd_ns > max_owd_ns)
-            max_owd_ns = owd_ns;
+        if (!quicly_is_path_available(conn->quic, p) ||
+            quicly_get_path_stats(conn->quic, p, &st) != 0 ||
+            transport_path_is_suspect(&st))
+          continue;
+        size_t phys = transport_path_socket_for_source(
+            local_addrs, t->socket_count, &st.local.sa);
+        const transport_conn_path_t *slot =
+            phys < t->socket_count
+                ? transport_conn_slot_for_native(conn, phys, p)
+                : NULL;
+        uint64_t owd_ns = 0;
+        if (slot && slot->state_overridden) {
+          owd_ns = slot->state.l_ewma > 0
+                       ? (uint64_t)(((fp_wide_t)slot->state.l_ewma *
+                                     UINT64_C(1000000000)) /
+                                    FP_ONE)
+                       : 0U;
+        } else {
+          uint64_t min_rtt_us = transport_path_min_rtt_us(&st);
+          uint64_t srtt_us = transport_path_smoothed_rtt_us(&st);
+          uint64_t ub_us = srtt_us > min_rtt_us ? srtt_us : min_rtt_us;
+          if (slot && slot->owd_initialized && slot->telemetry_path == p) {
+            uint64_t rel_us = slot->latest_owd_fp > 0
+                                  ? (uint64_t)(((fp_wide_t)slot->latest_owd_fp *
+                                                UINT64_C(1000000)) /
+                                               FP_ONE)
+                                  : 0U;
+            ub_us = min_rtt_us > UINT64_MAX - rel_us ? UINT64_MAX
+                                                     : min_rtt_us + rel_us;
+          }
+          owd_ns = ub_us > UINT64_MAX / UINT64_C(1000) ? UINT64_MAX
+                                                       : ub_us * UINT64_C(1000);
         }
+        if (owd_ns > max_owd_ns)
+          max_owd_ns = owd_ns;
       }
     }
-    reserve_ns += max_owd_ns;
+    reserve_ns = max_owd_ns > UINT64_MAX - reserve_ns ? UINT64_MAX
+                                                      : reserve_ns + max_owd_ns;
     uint64_t dep_ns = group->min_expires_ns > reserve_ns
                           ? group->min_expires_ns - reserve_ns
                           : 0U;
@@ -3485,7 +3566,7 @@ static int64_t group_flush_deadline(const transport_t *t) {
   int64_t idle_frontier = transport_publish_idle_frontier_deadline(t);
   const transport_pending_group_t *group = &t->pending_group;
   if (group->size == 0 ||
-      group->started_at_ms > INT64_MAX - QLINQ_MAX_PENDING_GROUP_RECORDS_CAP)
+      group->started_at_ms > INT64_MAX - QLINQ_GROUP_FLUSH_MS)
     return idle_frontier;
   int64_t deadline = pending_group_timer_deadline_ms(t);
   /* a checkpoint ACK can make room before the retry timer; only actual cache
@@ -3502,7 +3583,7 @@ static void flush_group_on_timer(transport_t *t) {
   transport_publish_flush_idle_frontiers(t, now);
   const transport_pending_group_t *group = &t->pending_group;
   if (group->size == 0 ||
-      group->started_at_ms > INT64_MAX - QLINQ_MAX_PENDING_GROUP_RECORDS_CAP)
+      group->started_at_ms > INT64_MAX - QLINQ_GROUP_FLUSH_MS)
     return;
   int64_t deadline = pending_group_timer_deadline_ms(t);
   if (group->flush_retry_cache_releases ==

@@ -44,7 +44,6 @@ typedef struct {
 #define QLINQ_MIN_ASSEMBLER_WINDOW 8U
 #define QLINQ_MAX_PENDING_GROUP_SYMBOLS 64U
 #define QLINQ_MAX_PENDING_GROUP_RECORDS 4U
-#define QLINQ_MAX_PENDING_GROUP_RECORDS_CAP 12U
 #define QLINQ_COALESCE_TINY_MAX_BYTES 160U
 #define QLINQ_MAX_SUBBLOCKS_PER_FRAME 64U
 #define QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES 8U
@@ -128,11 +127,11 @@ typedef struct {
     uint64_t origin_time_ns;
     uint64_t expires_at_ns;
   } subblock_resume;
-  uint16_t parity_credit_bp;
+  uint64_t parity_credit_cb;
   uint64_t parity_credit_gid;
   uint64_t parity_credit_oid;
+  uint8_t parity_credit_granted;
   bool parity_credit_valid;
-  bool parity_credit_granted;
 } transport_fec_track_state_t;
 
 static inline transport_track_group_slot_t *
@@ -165,34 +164,15 @@ transport_fec_track_find_group_const(const transport_fec_track_state_t *ts,
   return (s->active && s->group_id == group_id) ? s : NULL;
 }
 
-static inline uint32_t
-transport_pending_group_target_records(const transport_track_profile_t *prof) {
-  if (!prof || !prof->fec_enabled || prof->fec_rateless ||
-      !prof->proactive_fec || !prof->policy.enabled ||
-      (prof->policy.present & QLINQ_REPAIR_MAX_INITIAL_EXTRA) == 0 ||
-      (prof->policy.present & QLINQ_REPAIR_MIN_INITIAL) != 0 ||
-      prof->policy.proactive_confidence == 0)
-    return QLINQ_MAX_PENDING_GROUP_RECORDS;
-  uint32_t pct = prof->policy.max_initial_extra_percent;
-  if (pct == 0 || pct >= 25U)
-    return QLINQ_MAX_PENDING_GROUP_RECORDS;
-  uint32_t need = (100U + pct - 1U) / pct;
-  if (need < QLINQ_MAX_PENDING_GROUP_RECORDS)
-    need = QLINQ_MAX_PENDING_GROUP_RECORDS;
-  if (need > QLINQ_MAX_PENDING_GROUP_RECORDS_CAP)
-    need = QLINQ_MAX_PENDING_GROUP_RECORDS_CAP;
-  return need;
-}
-
 typedef struct {
   uint8_t *data;
   size_t size, capacity;
   uint8_t *raw_data;
   size_t raw_size, raw_capacity;
-  size_t raw_offsets[QLINQ_MAX_PENDING_GROUP_RECORDS_CAP];
-  size_t raw_lengths[QLINQ_MAX_PENDING_GROUP_RECORDS_CAP];
-  uint64_t raw_expires_ns[QLINQ_MAX_PENDING_GROUP_RECORDS_CAP];
-  bool raw_explicit_unlimited[QLINQ_MAX_PENDING_GROUP_RECORDS_CAP];
+  size_t raw_offsets[QLINQ_MAX_PENDING_GROUP_RECORDS];
+  size_t raw_lengths[QLINQ_MAX_PENDING_GROUP_RECORDS];
+  uint64_t raw_expires_ns[QLINQ_MAX_PENDING_GROUP_RECORDS];
+  bool raw_explicit_unlimited[QLINQ_MAX_PENDING_GROUP_RECORDS];
   uint16_t row_lens[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   uint8_t row_subrecords[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   uint64_t row_expires_ns[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
@@ -279,6 +259,8 @@ typedef struct {
   size_t telemetry_path;
   fp_t latest_owd_fp;
   uint64_t last_telemetry_s_ns;
+  uint64_t next_telemetry_pong_ns;
+  uint64_t true_rtt_us;
   bool state_overridden;
 } transport_conn_path_t;
 
@@ -434,6 +416,10 @@ struct transport_t {
   void *captured_1rtt_aead;
   uint64_t captured_1rtt_cipher_gen;
   bool captured_1rtt_valid;
+  void (*fec_wire_emit_cb)(void *user_data, const qlinq_wire_fec_header_t *hdr,
+                           const uint8_t *fec_plain, size_t fec_len,
+                           size_t fec_wire_bytes, uint64_t now_ns);
+  void *fec_wire_emit_user_data;
 
   transport_pending_group_t pending_group;
   transport_fec_track_state_t fec_tracks[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
@@ -519,6 +505,7 @@ struct transport_conn_t {
   transport_owd_min_filter_t rx_owd_filter[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t rx_latest_rel_owd_us[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t rx_owd_rtt_probe_ns[TRANSPORT_MAX_QUIC_PATHS];
+  uint64_t rx_true_rtt_us[TRANSPORT_MAX_QUIC_PATHS];
   transport_owd_min_filter_t rx_flexicast_owd_filter;
   bool active_rx_valid;
   size_t active_rx_quic_path;

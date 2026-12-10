@@ -118,12 +118,16 @@ int main(void) {
         "zero Flexicast key epoch");
 
   uint8_t corrupted[8192];
-  CHECK(QLINQ_WIRE_VERSION == 3U, "phase 3 incompatible wire layout versioned");
+  CHECK(QLINQ_WIRE_VERSION == 4U, "phase 4 incompatible wire layout versioned");
   memcpy(corrupted, frame_buf, frame_len);
   corrupted[2] = QLINQ_WIRE_VERSION + 1;
   CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
                                 &frame) == QLINQ_WIRE_UNSUPPORTED_VERSION,
         "version rejection");
+  corrupted[2] = 3U;
+  CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
+                                &frame) == QLINQ_WIRE_UNSUPPORTED_VERSION,
+        "legacy v3 stream frame rejection");
   corrupted[2] = 2U;
   CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
                                 &frame) == QLINQ_WIRE_UNSUPPORTED_VERSION,
@@ -294,6 +298,11 @@ int main(void) {
             decoded_fec.original_size == fec.original_size &&
             decoded_fec.send_time_ns == fec.send_time_ns,
         "FEC roundtrip");
+  payload[2] = 3U;
+  CHECK(qlinq_wire_decode_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
+                                     &decoded_fec) ==
+            QLINQ_WIRE_UNSUPPORTED_VERSION,
+        "legacy v3 FEC datagram rejection");
   payload[2] = 2U;
   CHECK(qlinq_wire_decode_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
                                      &decoded_fec) ==
@@ -553,6 +562,26 @@ int main(void) {
   eob_fec.symbol_index = 2;
   CHECK(qlinq_wire_fec_payload_size(&eob_fec) == 0,
         "EOB rejected on non-final source symbol");
+
+  qlinq_wire_fec_header_t par_fec = {
+      .alias = 9,
+      .flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED | QLINQ_WIRE_FEC_FLAG_PARITY,
+      .symbol_index = 4,
+      .data_symbols = 4,
+      .total_symbols = 5,
+      .symbol_size = 1348,
+      .wire_payload_size = 140};
+  CHECK(qlinq_wire_fec_payload_size(&par_fec) == 140,
+        "shortened symbol-framed parity payload");
+  par_fec.wire_payload_size = 0;
+  CHECK(qlinq_wire_fec_payload_size(&par_fec) == 1348,
+        "legacy full-size symbol-framed parity payload");
+  par_fec.wire_payload_size = QLINQ_WIRE_SYMBOL_FRAME_SIZE - 1U;
+  CHECK(qlinq_wire_fec_payload_size(&par_fec) == 0,
+        "shortened symbol-framed parity rejects undersized payload");
+  par_fec.wire_payload_size = 1349;
+  CHECK(qlinq_wire_fec_payload_size(&par_fec) == 0,
+        "shortened symbol-framed parity rejects oversized payload");
 
   qlinq_wire_symbol_frame_t sym_in = {.kind = QLINQ_WIRE_SYM_FRAG_START,
                                       .subblock = true,
