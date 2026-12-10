@@ -24,6 +24,7 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
       ep->remote_address_count > TRANSPORT_MAX_PATHS ||
       ep->path_interface_count > TRANSPORT_MAX_PATHS ||
       ep->simulated_loss_rate > 100 ||
+      ep->max_active_paths > TRANSPORT_MAX_SEND_PATHS ||
       ep->initial_cwnd_packets > TRANSPORT_MAX_INITIAL_CWND_PACKETS ||
       !qlinq_tls_group_policy_name(ep->security.tls_group_policy) ||
       (unsigned)ep->congestion_control > QLINQ_CC_BBR ||

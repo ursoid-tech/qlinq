@@ -342,9 +342,9 @@ static void collect_repair_paths(transport_conn_t *conn, size_t packet_len,
                                  fp_t horizon, repair_placement_t *plan) {
   memset(plan, 0, sizeof(*plan));
   uint64_t admission_ns = transport_now_ns(conn->transport);
-  plan->count = transport_publish_collect_native_paths(
+  plan->count = transport_publish_collect_native_paths_for_class(
       conn->transport, conn, packet_len, packet_len, admission_ns,
-      plan->native);
+      TRANSPORT_DGRAM_URGENT_REPAIR, plan->native);
   for (size_t i = 0; i < plan->count; i++) {
     const transport_publication_path_t *native = &plan->native[i];
     const transport_conn_path_t *slot =
@@ -480,6 +480,13 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
                                            &wire_len, &payload_size,
                                            &repair_dl))
       break;
+    repair_dl.importance_class = TRANSPORT_DGRAM_URGENT_REPAIR;
+    repair_dl.is_repair = true;
+    repair_dl.is_parity = is_parity;
+    repair_dl.evictable = false;
+    repair_dl.repair_alias = alias;
+    repair_dl.repair_group_id = cached->group_id;
+    repair_dl.repair_object_id = cached->object_id;
     if (!transport_queue_datagram_on_quic_path_meta(
             conn, path, plan->native[slot].payload_limit,
             ptls_iovec_init(packet, wire_len), repair_dl))

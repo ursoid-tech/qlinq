@@ -780,3 +780,81 @@ size_t transport_path_select_peer_egress(
   }
   return fallback_socket;
 }
+
+uint32_t transport_jitter_interval_ms(uint32_t base_ms, uint32_t rand_u32,
+                                      bool *antithetic_pending,
+                                      uint32_t *antithetic_next_ms) {
+  if (base_ms == 0)
+    return 0;
+  uint32_t span = base_ms / 5U;
+  if (span == 0)
+    return base_ms;
+  if (antithetic_pending && antithetic_next_ms) {
+    if (*antithetic_pending) {
+      *antithetic_pending = false;
+      return *antithetic_next_ms;
+    }
+    uint32_t delta = (rand_u32 & UINT32_C(0x7fffffff)) % (span + 1U);
+    bool add_first = (rand_u32 & UINT32_C(0x80000000)) != 0;
+    uint32_t first = add_first ? (base_ms + delta) : (base_ms - delta);
+    uint32_t second = add_first ? (base_ms - delta) : (base_ms + delta);
+    *antithetic_pending = true;
+    *antithetic_next_ms = second;
+    return first;
+  }
+  return (base_ms - span) + (rand_u32 % (2U * span + 1U));
+}
+
+static bool sockaddr_share_subnet_prefix(const struct sockaddr *a,
+                                         const struct sockaddr *b) {
+  if (!a || !b || a->sa_family != b->sa_family ||
+      transport_address_is_wildcard(a) || transport_address_is_wildcard(b) ||
+      transport_address_equal(a, b))
+    return false;
+  if (a->sa_family == AF_INET) {
+    uint32_t ip_a = ntohl(((const struct sockaddr_in *)a)->sin_addr.s_addr);
+    uint32_t ip_b = ntohl(((const struct sockaddr_in *)b)->sin_addr.s_addr);
+    return (ip_a & UINT32_C(0xffffff00)) == (ip_b & UINT32_C(0xffffff00));
+  }
+  if (a->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *v6_a = (const struct sockaddr_in6 *)a;
+    const struct sockaddr_in6 *v6_b = (const struct sockaddr_in6 *)b;
+    return memcmp(v6_a->sin6_addr.s6_addr, v6_b->sin6_addr.s6_addr, 6U) == 0;
+  }
+  return false;
+}
+
+bool transport_paths_share_topology_hint(
+    const struct sockaddr *local_a, uint32_t ifindex_a, const char *ifname_a,
+    const struct sockaddr *remote_a, const struct sockaddr *local_b,
+    uint32_t ifindex_b, const char *ifname_b, const struct sockaddr *remote_b) {
+  if (!local_a || !remote_a || !local_b || !remote_b)
+    return false;
+  if (transport_endpoint_equal(local_a, local_b) &&
+      transport_endpoint_equal(remote_a, remote_b))
+    return false;
+  bool distinct_local = !transport_endpoint_equal(local_a, local_b);
+  if (distinct_local && ifindex_a != 0 && ifindex_a == ifindex_b)
+    return true;
+  if (distinct_local && ifname_a && ifname_b && ifname_a[0] != '\0' &&
+      strcmp(ifname_a, ifname_b) == 0)
+    return true;
+  if (sockaddr_share_subnet_prefix(local_a, local_b) ||
+      sockaddr_share_subnet_prefix(remote_a, remote_b))
+    return true;
+  return false;
+}
+
+fp_t transport_path_intrinsic_cost(const path_state_t *state) {
+  if (!state || !state->initialized || state->b_ewma <= 0 ||
+      state->p_ewma >= FP_ONE)
+    return FP_MAX;
+  fp_t success = FP_ONE - state->p_ewma;
+  if (success <= 0)
+    return FP_MAX;
+  fp_t tx_one = FP_DIV(FP_ONE, state->b_ewma);
+  fp_t base_l = state->l_ewma > 0 ? state->l_ewma : 0;
+  if (base_l >= FP_MAX - tx_one)
+    return FP_MAX;
+  return FP_DIV(FP_ADD(base_l, tx_one), success);
+}

@@ -61,6 +61,21 @@ static inline void transport_path_mask_set(transport_path_mask_t *mask,
     mask->words[path / 64U] |= UINT64_C(1) << (path % 64U);
 }
 
+static inline void transport_path_mask_clear(transport_path_mask_t *mask,
+                                             size_t path) {
+  if (path < TRANSPORT_MAX_QUIC_PATHS)
+    mask->words[path / 64U] &= ~(UINT64_C(1) << (path % 64U));
+}
+
+static inline bool
+transport_path_mask_empty(const transport_path_mask_t *mask) {
+  for (size_t w = 0; w < TRANSPORT_PATH_MASK_WORDS; w++) {
+    if (mask->words[w] != 0)
+      return false;
+  }
+  return true;
+}
+
 static inline bool transport_path_mask_test(const transport_path_mask_t *mask,
                                             size_t path) {
   return path < TRANSPORT_MAX_QUIC_PATHS &&
@@ -283,5 +298,21 @@ size_t transport_path_select_peer_egress(
 size_t
 transport_stream_select_path(const path_t *paths, size_t num_paths,
                              const transport_path_mask_t *excluded_paths);
+
+/* +/-20% interval jitter; optional antithetic pairing bounds multi-interval
+ * drift while keeping every single interval distributed across [80%, 120%] */
+uint32_t transport_jitter_interval_ms(uint32_t base_ms, uint32_t rand_u32,
+                                      bool *antithetic_pending,
+                                      uint32_t *antithetic_next_ms);
+
+/* detect topological shared-bottleneck hints (shared interface or IPv4 /24 /
+ * IPv6 /48 prefix across distinct local or remote endpoints) */
+bool transport_paths_share_topology_hint(
+    const struct sockaddr *local_a, uint32_t ifindex_a, const char *ifname_a,
+    const struct sockaddr *remote_a, const struct sockaddr *local_b,
+    uint32_t ifindex_b, const char *ifname_b, const struct sockaddr *remote_b);
+
+/* unloaded single-symbol completion cost for active-set and SBD ranking */
+fp_t transport_path_intrinsic_cost(const path_state_t *state);
 
 #endif

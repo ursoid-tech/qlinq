@@ -25,6 +25,10 @@ size_t transport_publish_collect_native_paths(
     transport_t *t, transport_conn_t *conn, size_t symbol_bytes,
     size_t payload_bytes, uint64_t now_ns,
     transport_publication_path_t paths[TRANSPORT_MAX_SEND_PATHS]);
+size_t transport_publish_collect_native_paths_for_class(
+    transport_t *t, transport_conn_t *conn, size_t symbol_bytes,
+    size_t payload_bytes, uint64_t now_ns, uint8_t importance_class,
+    transport_publication_path_t paths[TRANSPORT_MAX_SEND_PATHS]);
 size_t transport_publish_path_capacity(transport_conn_t *conn,
                                        const transport_publication_path_t *path,
                                        uint64_t now_ns);

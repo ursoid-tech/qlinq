@@ -442,10 +442,165 @@ static void refresh_native_datagrams_path(transport_t *t,
                                           const quicly_path_stats_t *stats_hint,
                                           bool restamp_for_wire);
 
+uint8_t transport_classify_object_importance(const moq_track_id_t *track_id,
+                                             bool is_keyframe, uint8_t priority,
+                                             bool checkpoint_recovery,
+                                             uint64_t expires_at_ns,
+                                             bool is_parity,
+                                             bool *out_evictable) {
+  bool interactive = track_id && (track_id->type == MOQ_TRACK_AUDIO ||
+                                  track_id->type == MOQ_TRACK_INPUT ||
+                                  track_id->type == MOQ_TRACK_TEXT ||
+                                  track_id->type == MOQ_TRACK_TELEMETRY);
+  uint8_t cls = TRANSPORT_DGRAM_STANDARD;
+  if (is_keyframe || priority >= 2U || interactive) {
+    cls = TRANSPORT_DGRAM_KEYFRAME_AUDIO;
+  } else if (priority == 0U && (!checkpoint_recovery || expires_at_ns != 0U)) {
+    cls = TRANSPORT_DGRAM_DISPOSABLE_DELTA;
+  } else {
+    cls = TRANSPORT_DGRAM_STANDARD;
+  }
+  if (out_evictable) {
+    if (is_parity || cls == TRANSPORT_DGRAM_DISPOSABLE_DELTA)
+      *out_evictable = true;
+    else if (cls == TRANSPORT_DGRAM_STANDARD && !checkpoint_recovery)
+      *out_evictable = true;
+    else
+      *out_evictable = false;
+  }
+  return cls;
+}
+
+static bool
+deadline_entry_is_obsolete_repair(transport_t *t, const transport_conn_t *conn,
+                                  const transport_deadline_meta_t *dl) {
+  if (!t || !conn || !dl || !dl->is_repair)
+    return false;
+  const transport_checkpoint_ack_state_t *ack =
+      transport_checkpoint_ack(conn, dl->repair_alias);
+  if (ack && ack->acked_initialized &&
+      (ack->acked_group_id > dl->repair_group_id ||
+       (ack->acked_group_id == dl->repair_group_id &&
+        ack->acked_object_id >= dl->repair_object_id)))
+    return true;
+  moq_track_id_t track;
+  if (transport_subscriptions_find_by_alias(&conn->send_subscriptions,
+                                            dl->repair_alias, &track) != 0)
+    return true;
+  return transport_sent_cache_find(&t->sent_cache, &track, dl->repair_group_id,
+                                   dl->repair_object_id) == NULL;
+}
+
+static size_t count_evictable_datagrams_path(const transport_conn_t *conn,
+                                             size_t path_index,
+                                             uint8_t incoming_class) {
+  if (!conn || path_index >= TRANSPORT_MAX_QUIC_PATHS ||
+      incoming_class == TRANSPORT_DGRAM_DISPOSABLE_DELTA)
+    return 0;
+  size_t evictable = 0;
+  if (conn->dgram_stage && conn->dgram_stage_path_counts[path_index] > 0) {
+    for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+      const transport_staged_dgram_t *st =
+          &conn->dgram_stage[(conn->dgram_stage_head + i) %
+                             conn->dgram_stage_capacity];
+      if (st->quic_path == path_index && st->deadline.evictable &&
+          st->deadline.importance_class < incoming_class)
+        evictable++;
+    }
+  }
+  if (conn->native_dgram_mirror) {
+    const transport_native_dgram_ring_t *ring =
+        &conn->native_dgram_mirror[path_index];
+    bool all_tracked = true;
+    size_t ring_evict = 0;
+    for (size_t i = 0; i < ring->count; i++) {
+      const transport_native_dgram_entry_t *e =
+          &ring->entries[(ring->head + i) % QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+      if (e->untracked || !e->data) {
+        all_tracked = false;
+        break;
+      }
+      if (e->is_fec && e->deadline.evictable &&
+          e->deadline.importance_class < incoming_class)
+        ring_evict++;
+    }
+    if (all_tracked)
+      evictable += ring_evict;
+  }
+  return evictable;
+}
+
+size_t transport_conn_queued_ahead_for_class(const transport_conn_t *conn,
+                                             size_t path_index,
+                                             uint8_t incoming_class) {
+  if (!conn || !conn->quic || path_index >= TRANSPORT_MAX_QUIC_PATHS)
+    return 0;
+  size_t total_queued = transport_conn_num_datagrams_path(conn, path_index);
+  if (incoming_class == TRANSPORT_DGRAM_DISPOSABLE_DELTA || total_queued == 0)
+    return total_queued;
+  size_t ahead = 0;
+  if (conn->dgram_stage && conn->dgram_stage_path_counts[path_index] > 0) {
+    bool saw_lower = false;
+    for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+      const transport_staged_dgram_t *st =
+          &conn->dgram_stage[(conn->dgram_stage_head + i) %
+                             conn->dgram_stage_capacity];
+      if (st->quic_path != path_index)
+        continue;
+      if (st->deadline.importance_class >= incoming_class)
+        ahead++;
+      else
+        saw_lower = true;
+    }
+    if (saw_lower &&
+        conn->dgram_stage_imp_streak >= QLINQ_IMPORTANCE_STARVATION_GUARD)
+      ahead++;
+  }
+  size_t q_native = quicly_get_num_datagram_frames_path(conn->quic, path_index);
+  if (q_native > 0) {
+    if (!conn->native_dgram_mirror ||
+        conn->native_dgram_mirror[path_index].count != q_native) {
+      ahead += q_native;
+    } else {
+      const transport_native_dgram_ring_t *ring =
+          &conn->native_dgram_mirror[path_index];
+      bool all_tracked = true;
+      bool saw_lower = false;
+      size_t native_ahead = 0;
+      for (size_t i = 0; i < ring->count; i++) {
+        const transport_native_dgram_entry_t *e =
+            &ring->entries[(ring->head + i) %
+                           QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+        if (e->untracked || !e->data) {
+          all_tracked = false;
+          break;
+        }
+        if (!e->is_fec || e->deadline.importance_class >= incoming_class)
+          native_ahead++;
+        else
+          saw_lower = true;
+      }
+      if (!all_tracked) {
+        ahead += q_native;
+      } else {
+        ahead += native_ahead;
+        if (saw_lower && conn->native_preempt_streak[path_index] >=
+                             QLINQ_IMPORTANCE_STARVATION_GUARD)
+          ahead++;
+      }
+    }
+  }
+  return ahead < total_queued ? ahead : total_queued;
+}
+
 /* Resolve local ownership independently of peer wire IDs. Prefer an empty
  * queue, then the lower RTT; reselect for every repair symbol in a batch. */
-size_t transport_datagram_payload_limit(transport_conn_t *conn,
-                                        size_t path_index) {
+size_t transport_datagram_payload_limit_for_class(transport_conn_t *conn,
+                                                  size_t path_index,
+                                                  uint8_t incoming_class,
+                                                  size_t *out_evictable) {
+  if (out_evictable)
+    *out_evictable = 0;
   if (!conn || !conn->quic || path_index >= TRANSPORT_MAX_QUIC_PATHS ||
       !quicly_is_path_available(conn->quic, path_index))
     return 0;
@@ -458,17 +613,42 @@ size_t transport_datagram_payload_limit(transport_conn_t *conn,
       quicly_get_num_datagram_frames_path(conn->quic, path_index) != 0)
     refresh_native_datagrams_path(conn->transport, conn, path_index, NULL,
                                   false);
-  if (transport_conn_num_datagrams_path(conn, path_index) >= max_frames)
+  size_t evictable =
+      count_evictable_datagrams_path(conn, path_index, incoming_class);
+  if (out_evictable)
+    *out_evictable = evictable;
+  size_t queued = transport_conn_num_datagrams_path(conn, path_index);
+  if (queued >= max_frames && evictable == 0)
     return 0;
   quicly_path_stats_t stats;
   if (quicly_get_path_stats(conn->quic, path_index, &stats) != 0 ||
       transport_path_is_suspect(&stats))
     return 0;
-  for (size_t p = 0; p < conn->transport->socket_count; p++)
+  bool owned = false;
+  for (size_t p = 0; p < conn->transport->socket_count; p++) {
     if (transport_path_matches_local(&stats,
-                                     &conn->transport->sockets[p].local_addr))
-      return quicly_get_datagram_payload_limit(conn->quic, path_index);
+                                     &conn->transport->sockets[p].local_addr)) {
+      owned = true;
+      break;
+    }
+  }
+  if (!owned)
+    return 0;
+  size_t qlim = quicly_get_datagram_payload_limit(conn->quic, path_index);
+  if (qlim > 0) {
+    if (qlim <= UINT16_MAX)
+      conn->cached_dgram_limit[path_index] = (uint16_t)qlim;
+    return qlim;
+  }
+  if (evictable > 0 && conn->cached_dgram_limit[path_index] > 0)
+    return conn->cached_dgram_limit[path_index];
   return 0;
+}
+
+size_t transport_datagram_payload_limit(transport_conn_t *conn,
+                                        size_t path_index) {
+  return transport_datagram_payload_limit_for_class(
+      conn, path_index, TRANSPORT_DGRAM_DISPOSABLE_DELTA, NULL);
 }
 
 size_t transport_select_datagram_path_for_size(transport_conn_t *conn,
@@ -490,8 +670,10 @@ size_t transport_select_datagram_path_for_size(transport_conn_t *conn,
                                             &t->sockets[physical].local_addr);
     if (!owned)
       continue;
+    size_t evictable = 0;
+    size_t limit = transport_datagram_payload_limit_for_class(
+        conn, path, TRANSPORT_DGRAM_CRITICAL_CONTROL, &evictable);
     size_t queued = transport_conn_num_datagrams_path(conn, path);
-    size_t limit = transport_datagram_payload_limit(conn, path);
     float rtt = isfinite(stats.rtt.smoothed) && stats.rtt.smoothed >= 0.0f
                     ? stats.rtt.smoothed
                     : INFINITY;
@@ -508,6 +690,8 @@ size_t transport_select_datagram_path_for_size(transport_conn_t *conn,
 static transport_deadline_meta_t
 infer_datagram_deadline_meta(ptls_iovec_t datagram, uint64_t expires_at_ns) {
   transport_deadline_meta_t dl = {.expires_at_ns = expires_at_ns,
+                                  .importance_class =
+                                      TRANSPORT_DGRAM_CRITICAL_CONTROL,
                                   .has_finite_record = expires_at_ns != 0};
   if (datagram.base && datagram.len >= QLINQ_WIRE_FEC_HEADER_SIZE) {
     uint8_t dtype = 0;
@@ -521,6 +705,16 @@ infer_datagram_deadline_meta(ptls_iovec_t datagram, uint64_t expires_at_ns) {
       dl.explicit_unlimited =
           expires_at_ns == 0 &&
           hdr.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPLICIT_NONE;
+      dl.is_parity =
+          (hdr.flags & QLINQ_WIRE_FEC_FLAG_PARITY) != 0 ||
+          ((hdr.flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK) == 0 &&
+           hdr.data_symbols > 0 && hdr.symbol_index >= hdr.data_symbols);
+      dl.importance_class =
+          (hdr.is_keyframe || hdr.priority >= 2U)
+              ? TRANSPORT_DGRAM_KEYFRAME_AUDIO
+              : (hdr.priority == 1U ? TRANSPORT_DGRAM_STANDARD
+                                    : TRANSPORT_DGRAM_DISPOSABLE_DELTA);
+      dl.evictable = dl.is_parity;
     }
   }
   return dl;
@@ -581,6 +775,11 @@ static void sync_native_mirror_external_ex(
   transport_native_dgram_ring_t *ring = &conn->native_dgram_mirror[path];
   while (ring->count > q_count) {
     transport_native_dgram_entry_t e = ring->entries[ring->head];
+    if (conn->native_preempt_streak[path] >=
+            QLINQ_IMPORTANCE_STARVATION_GUARD ||
+        (e.is_fec &&
+         e.deadline.importance_class < TRANSPORT_DGRAM_KEYFRAME_AUDIO))
+      conn->native_preempt_streak[path] = 0;
     if (record_cutoffs &&
         conn->batch_dgram_count < sizeof(conn->batch_dgram_cutoffs_ns) /
                                       sizeof(conn->batch_dgram_cutoffs_ns[0])) {
@@ -613,6 +812,7 @@ static void sync_native_mirror_external_ex(
   }
   if (q_count == 0) {
     ring->head = 0;
+    conn->native_preempt_streak[path] = 0;
     return;
   }
   while (ring->count < q_count &&
@@ -665,7 +865,13 @@ static void refresh_native_datagrams_path(transport_t *t,
     for (size_t i = 0; i < ring->count; i++) {
       const transport_native_dgram_entry_t *e =
           &ring->entries[(ring->head + i) % QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
-      if (e->is_fec && e->deadline.expires_at_ns != 0) {
+      if (!e->is_fec)
+        continue;
+      if (deadline_entry_is_obsolete_repair(t, conn, &e->deadline)) {
+        any_expired = true;
+        break;
+      }
+      if (e->deadline.expires_at_ns != 0) {
         uint64_t rem_us =
             e->deadline.expires_at_ns > now_ns
                 ? (e->deadline.expires_at_ns - now_ns) / UINT64_C(1000)
@@ -688,6 +894,11 @@ static void refresh_native_datagrams_path(transport_t *t,
     transport_native_dgram_entry_t e = ring->entries[s];
     ring->entries[s] = (transport_native_dgram_entry_t){0};
     if (e.is_fec) {
+      if (deadline_entry_is_obsolete_repair(t, conn, &e.deadline)) {
+        t->stats.ep.obsolete_repairs_dropped++;
+        free(e.data);
+        continue;
+      }
       if (e.deadline.expires_at_ns != 0) {
         uint64_t rem_us =
             e.deadline.expires_at_ns > now_ns
@@ -695,6 +906,8 @@ static void refresh_native_datagrams_path(transport_t *t,
                 : 0U;
         if (rem_us <= owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
           t->stats.ep.publish_expired_before_wire++;
+          if (e.deadline.is_repair)
+            t->stats.ep.obsolete_repairs_dropped++;
           free(e.data);
           continue;
         }
@@ -814,6 +1027,26 @@ static void reattach_native_datagrams(
   }
 }
 
+static bool
+dgram_outranks_queued(const transport_deadline_meta_t *incoming,
+                      bool incoming_is_fec,
+                      const transport_native_dgram_entry_t *queued) {
+  if (!queued || !queued->is_fec || queued->untracked || !queued->data)
+    return false;
+  uint8_t in_cls = incoming_is_fec ? incoming->importance_class
+                                   : TRANSPORT_DGRAM_CRITICAL_CONTROL;
+  uint8_t q_cls = queued->deadline.importance_class;
+  if (in_cls != q_cls)
+    return in_cls > q_cls;
+  if (in_cls >= TRANSPORT_DGRAM_KEYFRAME_AUDIO &&
+      incoming->expires_at_ns != 0 &&
+      (queued->deadline.expires_at_ns == 0 ||
+       incoming->expires_at_ns + UINT64_C(2000000) <
+           queued->deadline.expires_at_ns))
+    return true;
+  return false;
+}
+
 bool transport_queue_datagram_on_quic_path_meta(
     transport_conn_t *conn, size_t path_index, size_t payload_limit,
     ptls_iovec_t datagram, transport_deadline_meta_t deadline) {
@@ -827,7 +1060,20 @@ bool transport_queue_datagram_on_quic_path_meta(
                                   false);
   else
     sync_native_mirror_external(conn, path_index);
+  size_t max_frames =
+      quicly_get_max_datagram_frames_path(conn->quic, path_index);
   size_t before = quicly_get_num_datagram_frames_path(conn->quic, path_index);
+  if ((before >= max_frames ||
+       transport_conn_num_datagrams_path(conn, path_index) >= max_frames) &&
+      !transport_evict_datagrams_for_class(conn, path_index,
+                                           deadline.importance_class, 1U))
+    return false;
+  size_t live_limit = quicly_get_datagram_payload_limit(conn->quic, path_index);
+  if (live_limit == 0 || datagram.len > live_limit)
+    return false;
+  if (live_limit <= UINT16_MAX)
+    conn->cached_dgram_limit[path_index] = (uint16_t)live_limit;
+  before = quicly_get_num_datagram_frames_path(conn->quic, path_index);
   quicly_send_datagram_frames_path(conn->quic, path_index, &datagram, 1);
   size_t after = quicly_get_num_datagram_frames_path(conn->quic, path_index);
   if (after != before + 1U)
@@ -841,8 +1087,8 @@ bool transport_queue_datagram_on_quic_path_meta(
         &conn->native_dgram_mirror[path_index];
     if (ring->count < QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY && datagram.len > 0) {
       uint8_t *copy = malloc(datagram.len);
-      size_t s =
-          (ring->head + ring->count) % QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY;
+      size_t old_count = ring->count;
+      size_t s = (ring->head + old_count) % QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY;
       if (copy) {
         memcpy(copy, datagram.base, datagram.len);
         uint8_t dtype = 0;
@@ -851,6 +1097,8 @@ bool transport_queue_datagram_on_quic_path_meta(
             qlinq_wire_decode_datagram_type(datagram.base, datagram.len,
                                             &dtype) == QLINQ_WIRE_OK &&
             dtype == QLINQ_WIRE_DATAGRAM_FEC;
+        if (!is_fec)
+          deadline.importance_class = TRANSPORT_DGRAM_CRITICAL_CONTROL;
         if (is_fec && deadline.origin_time_ns == 0) {
           qlinq_wire_fec_header_t hdr;
           if (qlinq_wire_decode_fec_header(datagram.base, datagram.len, &hdr) ==
@@ -859,16 +1107,82 @@ bool transport_queue_datagram_on_quic_path_meta(
         }
         if (deadline.expires_at_ns != 0)
           deadline.has_finite_record = true;
-        ring->entries[s] =
-            (transport_native_dgram_entry_t){.data = copy,
-                                             .len = (uint16_t)datagram.len,
-                                             .deadline = deadline,
-                                             .is_fec = is_fec,
-                                             .untracked = false};
+        transport_native_dgram_entry_t new_entry = {.data = copy,
+                                                    .len =
+                                                        (uint16_t)datagram.len,
+                                                    .deadline = deadline,
+                                                    .is_fec = is_fec,
+                                                    .untracked = false};
+        ring->entries[s] = new_entry;
+        ring->count++;
+
+        bool all_tracked = old_count > 0;
+        for (size_t i = 0; i < old_count && all_tracked; i++) {
+          const transport_native_dgram_entry_t *qe =
+              &ring->entries[(ring->head + i) %
+                             QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+          if (qe->untracked || !qe->data)
+            all_tracked = false;
+        }
+        if (all_tracked) {
+          uint8_t eff_cls = is_fec ? deadline.importance_class
+                                   : TRANSPORT_DGRAM_CRITICAL_CONTROL;
+          size_t min_pos = 0U;
+          if (conn->native_preempt_streak[path_index] >=
+              QLINQ_IMPORTANCE_STARVATION_GUARD) {
+            for (size_t i = 0; i < old_count; i++) {
+              const transport_native_dgram_entry_t *qe =
+                  &ring->entries[(ring->head + i) %
+                                 QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+              if (qe->is_fec && qe->deadline.importance_class < eff_cls) {
+                min_pos = i + 1U;
+                break;
+              }
+            }
+          }
+          size_t insert_pos = old_count;
+          for (size_t i = min_pos; i < old_count; i++) {
+            const transport_native_dgram_entry_t *qe =
+                &ring->entries[(ring->head + i) %
+                               QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+            if (dgram_outranks_queued(&deadline, is_fec, qe)) {
+              insert_pos = i;
+              break;
+            }
+          }
+          if (insert_pos < old_count) {
+            transport_native_dgram_entry_t
+                reordered[QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+            ptls_iovec_t iovs[QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+            size_t total = ring->count;
+            for (size_t i = 0; i < insert_pos; i++) {
+              reordered[i] = ring->entries[(ring->head + i) %
+                                           QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+            }
+            reordered[insert_pos] = new_entry;
+            for (size_t i = insert_pos; i < old_count; i++) {
+              reordered[i + 1U] =
+                  ring->entries[(ring->head + i) %
+                                QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+            }
+            for (size_t i = 0; i < total; i++) {
+              ring->entries[i] = reordered[i];
+              iovs[i] = ptls_iovec_init(reordered[i].data, reordered[i].len);
+            }
+            for (size_t i = total; i < QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY; i++)
+              ring->entries[i] = (transport_native_dgram_entry_t){0};
+            ring->head = 0;
+            quicly_discard_datagram_frames(conn->quic, path_index);
+            quicly_send_datagram_frames_path(conn->quic, path_index, iovs,
+                                             total);
+            if (conn->native_preempt_streak[path_index] < UINT8_MAX)
+              conn->native_preempt_streak[path_index]++;
+          }
+        }
       } else {
         ring->entries[s] = (transport_native_dgram_entry_t){.untracked = true};
+        ring->count++;
       }
-      ring->count++;
     }
   }
   return true;
@@ -902,7 +1216,9 @@ bool transport_stage_datagram_on_quic_path_meta(
     return false;
   size_t max_frames =
       quicly_get_max_datagram_frames_path(conn->quic, path_index);
-  if (transport_conn_num_datagrams_path(conn, path_index) >= max_frames)
+  if (transport_conn_num_datagrams_path(conn, path_index) >= max_frames &&
+      !transport_evict_datagrams_for_class(conn, path_index,
+                                           deadline.importance_class, 1U))
     return false;
   if (!conn->dgram_stage) {
     size_t cap =
@@ -1054,6 +1370,149 @@ static void remove_staged_datagram_at(transport_conn_t *conn, size_t offset) {
     conn->dgram_stage_head = 0;
 }
 
+bool transport_evict_datagrams_for_class(transport_conn_t *conn,
+                                         size_t path_index,
+                                         uint8_t incoming_class,
+                                         size_t needed_slots) {
+  if (!conn || !conn->quic || path_index >= TRANSPORT_MAX_QUIC_PATHS ||
+      needed_slots == 0)
+    return false;
+  transport_t *t = conn->transport;
+  if (t)
+    refresh_native_datagrams_path(t, conn, path_index, NULL, false);
+  size_t max_frames =
+      quicly_get_max_datagram_frames_path(conn->quic, path_index);
+  if (max_frames == 0)
+    return false;
+  if (t && conn->dgram_stage && conn->dgram_stage_path_counts[path_index] > 0) {
+    uint64_t now_ns = transport_now_ns(t);
+    quicly_path_stats_t st;
+    uint64_t owd_us = quicly_get_path_stats(conn->quic, path_index, &st) == 0
+                          ? staged_path_owd_us(t, conn, path_index, &st)
+                          : 0U;
+    size_t idx = 0;
+    while (idx < conn->dgram_stage_count) {
+      size_t slot = (conn->dgram_stage_head + idx) % conn->dgram_stage_capacity;
+      const transport_staged_dgram_t *entry = &conn->dgram_stage[slot];
+      if (entry->quic_path == path_index) {
+        if (deadline_entry_is_obsolete_repair(t, conn, &entry->deadline)) {
+          t->stats.ep.obsolete_repairs_dropped++;
+          remove_staged_datagram_at(conn, idx);
+          continue;
+        }
+        if (entry->deadline.expires_at_ns != 0) {
+          uint64_t rem_us =
+              entry->deadline.expires_at_ns > now_ns
+                  ? (entry->deadline.expires_at_ns - now_ns) / UINT64_C(1000)
+                  : 0U;
+          if (rem_us <= owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
+            t->stats.ep.publish_expired_before_wire++;
+            if (entry->deadline.is_repair)
+              t->stats.ep.obsolete_repairs_dropped++;
+            remove_staged_datagram_at(conn, idx);
+            continue;
+          }
+        }
+      }
+      idx++;
+    }
+  }
+  while (transport_conn_num_datagrams_path(conn, path_index) + needed_slots >
+         max_frames) {
+    if (incoming_class == TRANSPORT_DGRAM_DISPOSABLE_DELTA)
+      return false;
+    bool best_in_stage = false;
+    size_t best_idx = SIZE_MAX;
+    uint8_t best_cls = incoming_class;
+    bool best_parity = false;
+    if (conn->dgram_stage && conn->dgram_stage_path_counts[path_index] > 0) {
+      for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+        const transport_staged_dgram_t *st =
+            &conn->dgram_stage[(conn->dgram_stage_head + i) %
+                               conn->dgram_stage_capacity];
+        if (st->quic_path != path_index || !st->deadline.evictable ||
+            st->deadline.importance_class >= incoming_class)
+          continue;
+        if (best_idx == SIZE_MAX || st->deadline.importance_class < best_cls ||
+            (st->deadline.importance_class == best_cls &&
+             ((st->deadline.is_parity && !best_parity) ||
+              st->deadline.is_parity == best_parity))) {
+          best_in_stage = true;
+          best_idx = i;
+          best_cls = st->deadline.importance_class;
+          best_parity = st->deadline.is_parity;
+        }
+      }
+    }
+    if (conn->native_dgram_mirror) {
+      transport_native_dgram_ring_t *ring =
+          &conn->native_dgram_mirror[path_index];
+      bool all_tracked = ring->count > 0;
+      for (size_t i = 0; i < ring->count && all_tracked; i++) {
+        const transport_native_dgram_entry_t *e =
+            &ring->entries[(ring->head + i) %
+                           QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+        if (e->untracked || !e->data)
+          all_tracked = false;
+      }
+      if (all_tracked) {
+        for (size_t i = 0; i < ring->count; i++) {
+          const transport_native_dgram_entry_t *e =
+              &ring->entries[(ring->head + i) %
+                             QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+          if (!e->is_fec || !e->deadline.evictable ||
+              e->deadline.importance_class >= incoming_class)
+            continue;
+          if (best_idx == SIZE_MAX || e->deadline.importance_class < best_cls ||
+              (e->deadline.importance_class == best_cls &&
+               ((e->deadline.is_parity && !best_parity) ||
+                (e->deadline.is_parity == best_parity && !best_in_stage)))) {
+            best_in_stage = false;
+            best_idx = i;
+            best_cls = e->deadline.importance_class;
+            best_parity = e->deadline.is_parity;
+          }
+        }
+      }
+    }
+    if (best_idx == SIZE_MAX)
+      return false;
+    if (best_in_stage) {
+      remove_staged_datagram_at(conn, best_idx);
+    } else {
+      transport_native_dgram_ring_t *ring =
+          &conn->native_dgram_mirror[path_index];
+      transport_native_dgram_entry_t kept[QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+      ptls_iovec_t iovs[QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
+      size_t kept_count = 0;
+      size_t total = ring->count;
+      for (size_t i = 0; i < total; i++) {
+        size_t s = (ring->head + i) % QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY;
+        transport_native_dgram_entry_t e = ring->entries[s];
+        ring->entries[s] = (transport_native_dgram_entry_t){0};
+        if (i == best_idx) {
+          free(e.data);
+          continue;
+        }
+        kept[kept_count] = e;
+        iovs[kept_count] = ptls_iovec_init(e.data, e.len);
+        kept_count++;
+      }
+      ring->head = 0;
+      ring->count = kept_count;
+      for (size_t i = 0; i < kept_count; i++)
+        ring->entries[i] = kept[i];
+      quicly_discard_datagram_frames(conn->quic, path_index);
+      if (kept_count > 0)
+        quicly_send_datagram_frames_path(conn->quic, path_index, iovs,
+                                         kept_count);
+    }
+    if (t)
+      t->stats.ep.dgrams_preempted_by_importance++;
+  }
+  return true;
+}
+
 static void
 evacuate_native_fec_to_stage(transport_t *t, transport_conn_t *conn,
                              size_t path,
@@ -1140,6 +1599,11 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
       remove_staged_datagram_at(conn, idx);
       continue;
     }
+    if (deadline_entry_is_obsolete_repair(t, conn, &entry->deadline)) {
+      t->stats.ep.obsolete_repairs_dropped++;
+      remove_staged_datagram_at(conn, idx);
+      continue;
+    }
     if (entry->deadline.expires_at_ns != 0) {
       uint64_t owd_us = staged_path_owd_us(t, conn, path, &stats);
       uint64_t rem_us =
@@ -1149,6 +1613,8 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
       if (rem_us <= owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
         /* gate 1 dequeue head-drop: avoid charging DRR deficit on stale data */
         t->stats.ep.publish_expired_before_wire++;
+        if (entry->deadline.is_repair)
+          t->stats.ep.obsolete_repairs_dropped++;
         remove_staged_datagram_at(conn, idx);
         continue;
       }
@@ -1159,9 +1625,9 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
   while (conn->dgram_stage_count != 0) {
     if (stream_work && conn->dgram_drr_deficit <= 0)
       break;
-    size_t best_edf = SIZE_MAX;
-    uint64_t best_exp = UINT64_MAX;
-    size_t first_unbounded = SIZE_MAX;
+    uint8_t highest_cls = 0U;
+    uint8_t lowest_cls = UINT8_MAX;
+    size_t first_lowest_cls = SIZE_MAX;
     size_t first_eligible = SIZE_MAX;
     for (size_t i = 0; i < conn->dgram_stage_count; i++) {
       size_t slot = (conn->dgram_stage_head + i) % conn->dgram_stage_capacity;
@@ -1173,26 +1639,60 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
         continue;
       if (first_eligible == SIZE_MAX)
         first_eligible = i;
-      if (cand->deadline.expires_at_ns != 0) {
-        if (cand->deadline.expires_at_ns < best_exp) {
-          best_exp = cand->deadline.expires_at_ns;
-          best_edf = i;
-        }
-      } else if (first_unbounded == SIZE_MAX) {
-        first_unbounded = i;
+      uint8_t c_cls = cand->deadline.importance_class;
+      if (c_cls > highest_cls)
+        highest_cls = c_cls;
+      if (c_cls < lowest_cls) {
+        lowest_cls = c_cls;
+        first_lowest_cls = i;
       }
     }
     if (first_eligible == SIZE_MAX)
       break;
     size_t pick = 0;
-    if (best_edf != SIZE_MAX &&
-        (first_unbounded == SIZE_MAX ||
-         conn->dgram_stage_edf_streak < QLINQ_STAGE_EDF_STARVATION_GUARD)) {
-      pick = best_edf;
-      conn->dgram_stage_edf_streak++;
+    if (lowest_cls < highest_cls && first_lowest_cls != SIZE_MAX &&
+        conn->dgram_stage_imp_streak >= QLINQ_IMPORTANCE_STARVATION_GUARD) {
+      pick = first_lowest_cls;
+      conn->dgram_stage_imp_streak = 0;
     } else {
-      pick = first_unbounded != SIZE_MAX ? first_unbounded : first_eligible;
-      conn->dgram_stage_edf_streak = 0;
+      size_t best_edf = SIZE_MAX;
+      uint64_t best_exp = UINT64_MAX;
+      size_t first_unbounded = SIZE_MAX;
+      size_t first_target = SIZE_MAX;
+      for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+        size_t slot = (conn->dgram_stage_head + i) % conn->dgram_stage_capacity;
+        const transport_staged_dgram_t *cand = &conn->dgram_stage[slot];
+        if (cand->deadline.importance_class != highest_cls)
+          continue;
+        size_t phys = cand->quic_path < TRANSPORT_MAX_QUIC_PATHS
+                          ? conn->scheduler_sockets[cand->quic_path]
+                          : SIZE_MAX;
+        if (phys < t->socket_count && t->sockets[phys].egress.count != 0)
+          continue;
+        if (first_target == SIZE_MAX)
+          first_target = i;
+        if (cand->deadline.expires_at_ns != 0) {
+          if (cand->deadline.expires_at_ns < best_exp) {
+            best_exp = cand->deadline.expires_at_ns;
+            best_edf = i;
+          }
+        } else if (first_unbounded == SIZE_MAX) {
+          first_unbounded = i;
+        }
+      }
+      if (best_edf != SIZE_MAX &&
+          (first_unbounded == SIZE_MAX ||
+           conn->dgram_stage_edf_streak < QLINQ_STAGE_EDF_STARVATION_GUARD)) {
+        pick = best_edf;
+        conn->dgram_stage_edf_streak++;
+      } else {
+        pick = first_unbounded != SIZE_MAX ? first_unbounded : first_target;
+        conn->dgram_stage_edf_streak = 0;
+      }
+      if (lowest_cls < highest_cls && conn->dgram_stage_imp_streak < UINT8_MAX)
+        conn->dgram_stage_imp_streak++;
+      else if (lowest_cls >= highest_cls)
+        conn->dgram_stage_imp_streak = 0;
     }
 
     size_t slot = (conn->dgram_stage_head + pick) % conn->dgram_stage_capacity;
@@ -1239,6 +1739,7 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
   if (conn->dgram_stage_count == 0) {
     conn->dgram_stage_head = 0;
     conn->dgram_stage_edf_streak = 0;
+    conn->dgram_stage_imp_streak = 0;
     if (!stream_work || conn->dgram_drr_deficit > 0)
       conn->dgram_drr_blocked = false;
   } else {
@@ -1403,6 +1904,18 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
 
   bool multi_scheduled =
       transport_path_mask_has_multiple(&conn->scheduler_paths);
+  uint64_t sched_now_ms = !feedback_only ? (uint64_t)transport_now_ms(t) : 0U;
+  bool enforce_active_set = false;
+  if (!feedback_only && multi_scheduled && conn->active_set_initialized) {
+    for (size_t p = transport_path_mask_next(&conn->scheduler_paths, 0);
+         p != SIZE_MAX;
+         p = transport_path_mask_next(&conn->scheduler_paths, p + 1U)) {
+      if (transport_phase5_path_is_schedulable(conn, p, sched_now_ms)) {
+        enforce_active_set = true;
+        break;
+      }
+    }
+  }
 
   for (size_t path = transport_path_mask_next(&conn->scheduler_paths, 0);
        path != SIZE_MAX;
@@ -1426,6 +1939,9 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
       continue;
     }
     if (!have_stats)
+      continue;
+    if (enforce_active_set &&
+        !transport_phase5_path_is_schedulable(conn, path, sched_now_ms))
       continue;
     const transport_conn_path_t *physical_path =
         transport_conn_slot_for_native(conn, physical, path);
@@ -2401,6 +2917,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   t->quic_ctx.path_scheduler = &qlinq_path_scheduler;
   t->quic_ctx.crypto_engine = &qlinq_crypto_engine;
   t->path_probe_interval_ms = ep->path_probe_interval_ms;
+  t->max_active_paths = ep->max_active_paths;
 
   t->quic_ctx.egress[0].cc.initcwnd_packets =
       ep->initial_cwnd_packets != 0 ? ep->initial_cwnd_packets : 100;
@@ -3137,6 +3654,438 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
   }
 }
 
+static uint64_t latest_path_rtt_us(const quicly_path_stats_t *stats) {
+  if (!stats || !isfinite(stats->rtt.latest) || stats->rtt.latest <= 0.0f)
+    return 0U;
+  return (uint64_t)((double)stats->rtt.latest * 1000.0 + 0.5);
+}
+
+bool transport_phase5_path_is_sbd_cooled(const transport_conn_t *conn,
+                                         size_t quic_path, uint64_t now_ms) {
+  if (!conn || quic_path >= TRANSPORT_MAX_SEND_PATHS)
+    return false;
+  const transport_phase5_path_t *p5 = &conn->phase5_paths[quic_path];
+  return p5->initialized && p5->sbd_cooldown_until_ms > now_ms;
+}
+
+bool transport_phase5_path_is_schedulable(const transport_conn_t *conn,
+                                          size_t quic_path, uint64_t now_ms) {
+  if (!conn || quic_path >= TRANSPORT_MAX_SEND_PATHS)
+    return false;
+  if (transport_phase5_path_is_sbd_cooled(conn, quic_path, now_ms))
+    return false;
+  if (!conn->active_set_initialized)
+    return true;
+  return transport_path_mask_test(&conn->active_path_mask, quic_path);
+}
+
+void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
+                                    uint64_t now_ms, bool periodic_sample) {
+  if (!t || !conn || !conn->quic)
+    return;
+  struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+  for (size_t i = 0; i < t->socket_count; i++)
+    local_addrs[i] = t->sockets[i].local_addr;
+
+  quicly_path_stats_t p_stats[TRANSPORT_MAX_SEND_PATHS];
+  size_t p_phys[TRANSPORT_MAX_SEND_PATHS];
+  transport_conn_path_t *p_slot[TRANSPORT_MAX_SEND_PATHS];
+  fp_t p_cost[TRANSPORT_MAX_SEND_PATHS];
+  bool p_healthy[TRANSPORT_MAX_SEND_PATHS] = {0};
+  size_t healthy_count = 0;
+
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    p_phys[p] = SIZE_MAX;
+    p_slot[p] = NULL;
+    p_cost[p] = FP_MAX;
+    if (quicly_get_path_stats(conn->quic, p, &p_stats[p]) != 0 ||
+        p_stats[p].abandoned) {
+      conn->phase5_paths[p].initialized = false;
+      continue;
+    }
+    size_t phys = transport_path_socket_for_source(local_addrs, t->socket_count,
+                                                   &p_stats[p].local.sa);
+    if (phys == SIZE_MAX || !quicly_is_path_available(conn->quic, p) ||
+        transport_path_is_suspect(&p_stats[p]))
+      continue;
+
+    transport_phase5_path_t *p5 = &conn->phase5_paths[p];
+    if (!p5->initialized || p5->path_id != p_stats[p].path_id ||
+        !transport_endpoint_equal(&p5->local.sa, &p_stats[p].local.sa) ||
+        !transport_endpoint_equal(&p5->remote.sa, &p_stats[p].remote.sa)) {
+      *p5 = (transport_phase5_path_t){.local = p_stats[p].local,
+                                      .remote = p_stats[p].remote,
+                                      .path_id = p_stats[p].path_id,
+                                      .prev_cwnd = p_stats[p].cwnd,
+                                      .prev_sent = p_stats[p].sent,
+                                      .prev_acked = p_stats[p].acked,
+                                      .prev_lost = p_stats[p].lost,
+                                      .initialized = true};
+      for (size_t k = 0; k < TRANSPORT_MAX_SEND_PATHS; k++) {
+        conn->sbd_pair_score[p][k] = 0;
+        conn->sbd_pair_score[k][p] = 0;
+        conn->sbd_pair_last_ms[p][k] = 0;
+        conn->sbd_pair_last_ms[k][p] = 0;
+      }
+    }
+
+    p_healthy[p] = true;
+    p_phys[p] = phys;
+    p_slot[p] = transport_conn_slot_for_native(conn, phys, p);
+    healthy_count++;
+
+    uint64_t now_ns = transport_now_ns(t);
+    uint64_t lat_us = latest_path_rtt_us(&p_stats[p]);
+    if (p_slot[p] && p_slot[p]->owd_initialized &&
+        p_slot[p]->telemetry_path == p && p_slot[p]->true_rtt_us > 0 &&
+        now_ns >= p_slot[p]->true_rtt_at_ns &&
+        now_ns - p_slot[p]->true_rtt_at_ns <= QLINQ_TRUE_RTT_MAX_AGE_NS) {
+      p5->probe_rtt_us = p_slot[p]->true_rtt_us;
+      p5->probe_rtt_at_ns = p_slot[p]->true_rtt_at_ns;
+      p5->prev_acked = p_stats[p].acked;
+    } else if (lat_us > 0 &&
+               (p5->probe_rtt_us == 0 || p_stats[p].acked > p5->prev_acked)) {
+      uint64_t min_us = transport_path_min_rtt_us(&p_stats[p]);
+      fp_t cur_owd = (p_slot[p] && p_slot[p]->owd_initialized &&
+                      p_slot[p]->telemetry_path == p)
+                         ? p_slot[p]->latest_owd_fp
+                         : 0;
+      /* strip quicly's strict->= max_ack_delay (25ms) residual at wire_rtt==min
+       */
+      if (min_us > 0 && lat_us >= min_us + UINT64_C(24500) &&
+          lat_us <= min_us + UINT64_C(25500) &&
+          cur_owd <= FP_FROM_FLOAT(0.002f))
+        lat_us = min_us;
+      p5->probe_rtt_us = transport_update_true_rtt_ewma(
+          p5->probe_rtt_us, p5->probe_rtt_at_ns, lat_us, now_ns);
+      p5->probe_rtt_at_ns = now_ns;
+      p5->prev_acked = p_stats[p].acked;
+    }
+
+    if (p_slot[p] && p_slot[p]->state_overridden &&
+        p_slot[p]->state.initialized) {
+      p_cost[p] = transport_path_intrinsic_cost(&p_slot[p]->state);
+    } else {
+      quicly_path_stats_t eff_st = p_stats[p];
+      if (p5->probe_rtt_us > 0) {
+        eff_st.rtt.smoothed = (float)((double)p5->probe_rtt_us / 1000.0);
+      }
+      /* compare active and standby paths with the same single-trip RTT/2 + loss
+       * metric so transient self-bursts do not double-count relative_owd */
+      path_t est = transport_path_estimate(&eff_st, 0U, 0U, 1200U, 0);
+      if (p_slot[p] && p_slot[p]->measurement.initialized &&
+          p_slot[p]->measurement.quic_path == p &&
+          p_slot[p]->measurement.loss_sampled)
+        est.p = transport_path_recent_loss(&p_slot[p]->measurement);
+      path_state_t tmp = {0};
+      transport_path_update_state(&tmp, &est, false);
+      if (!transport_path_mask_test(&conn->standby_path_mask, p) && p_slot[p] &&
+          p_slot[p]->state.initialized &&
+          p_slot[p]->measurement.quic_path == p) {
+        tmp.p_ewma = p_slot[p]->state.p_ewma;
+      }
+      p_cost[p] = transport_path_intrinsic_cost(&tmp);
+    }
+  }
+
+  /* immediately release SBD cooldowns whose leader became unhealthy */
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    transport_phase5_path_t *p5 = &conn->phase5_paths[p];
+    if (!p5->initialized || p5->sbd_cooldown_until_ms <= now_ms)
+      continue;
+    if (p5->sbd_leader >= TRANSPORT_MAX_SEND_PATHS ||
+        !p_healthy[p5->sbd_leader]) {
+      p5->sbd_cooldown_until_ms = 0;
+    }
+  }
+
+  if (periodic_sample && healthy_count >= 2U) {
+    bool non_hot_flat[TRANSPORT_MAX_SEND_PATHS] = {0};
+    for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+      if (!p_healthy[p] || !p_slot[p] || p_slot[p]->state_overridden)
+        continue;
+      transport_phase5_path_t *p5 = &conn->phase5_paths[p];
+      uint64_t sent_delta = p_stats[p].sent >= p5->prev_sent
+                                ? p_stats[p].sent - p5->prev_sent
+                                : 0U;
+      uint64_t lost_delta = p_stats[p].lost > p5->prev_lost
+                                ? p_stats[p].lost - p5->prev_lost
+                                : 0U;
+      bool cwnd_drop =
+          p5->prev_cwnd > 0 && p_stats[p].cwnd > 0 &&
+          (uint64_t)p_stats[p].cwnd * 8U < (uint64_t)p5->prev_cwnd * 7U &&
+          (lost_delta > 0 || p_stats[p].bytes_in_flight > 0);
+      p5->prev_sent = p_stats[p].sent;
+      p5->prev_lost = p_stats[p].lost;
+      p5->prev_cwnd = p_stats[p].cwnd;
+      if (sent_delta > 0 || p_stats[p].bytes_in_flight > 0)
+        p5->last_active_tx_ms = now_ms;
+
+      uint64_t rel_owd_us = 0U;
+      if (p_slot[p]->owd_initialized && p_slot[p]->telemetry_path == p &&
+          p_slot[p]->latest_owd_fp > 0) {
+        rel_owd_us = (uint64_t)(((fp_wide_t)p_slot[p]->latest_owd_fp *
+                                 UINT64_C(1000000)) /
+                                FP_ONE);
+      }
+      uint64_t min_us = transport_path_min_rtt_us(&p_stats[p]);
+      uint64_t latest_us = latest_path_rtt_us(&p_stats[p]);
+      uint64_t rtt_excess_us = 0U;
+      if (min_us > 0 && latest_us > min_us + UINT64_C(26000))
+        rtt_excess_us = latest_us - min_us - UINT64_C(25000);
+      else if (!p_slot[p]->owd_initialized && p_stats[p].acked > 4U &&
+               p_stats[p].bytes_in_flight > 0) {
+        uint64_t srtt_us = transport_path_smoothed_rtt_us(&p_stats[p]);
+        if (min_us > 0 && srtt_us > min_us + UINT64_C(8000))
+          rtt_excess_us = srtt_us - min_us;
+      }
+      uint64_t fwd_queue_us =
+          rel_owd_us > rtt_excess_us ? rel_owd_us : rtt_excess_us;
+      uint64_t spike_thresh_us = min_us / 3U;
+      if (spike_thresh_us < UINT64_C(6000))
+        spike_thresh_us = UINT64_C(6000);
+
+      if (fwd_queue_us >= spike_thresh_us)
+        p5->last_owd_spike_ms = now_ms;
+      if (lost_delta > 0 || cwnd_drop)
+        p5->last_cong_drop_ms = now_ms;
+      if (sent_delta >= 4U && fwd_queue_us < UINT64_C(2500) &&
+          lost_delta == 0 && !cwnd_drop)
+        non_hot_flat[p] = true;
+    }
+
+    for (size_t a = 0; a < TRANSPORT_MAX_SEND_PATHS; a++) {
+      if (!p_healthy[a] || !p_slot[a] || p_slot[a]->state_overridden ||
+          conn->phase5_paths[a].sbd_cooldown_until_ms > now_ms ||
+          (conn->active_set_initialized &&
+           !transport_path_mask_test(&conn->active_path_mask, a)))
+        continue;
+      for (size_t b = a + 1U; b < TRANSPORT_MAX_SEND_PATHS; b++) {
+        if (!p_healthy[b] || !p_slot[b] || p_slot[b]->state_overridden ||
+            conn->phase5_paths[b].sbd_cooldown_until_ms > now_ms ||
+            (conn->active_set_initialized &&
+             !transport_path_mask_test(&conn->active_path_mask, b)))
+          continue;
+        transport_phase5_path_t *pa = &conn->phase5_paths[a];
+        transport_phase5_path_t *pb = &conn->phase5_paths[b];
+        uint64_t srtt_a_ms =
+            transport_path_smoothed_rtt_us(&p_stats[a]) / 1000U;
+        uint64_t srtt_b_ms =
+            transport_path_smoothed_rtt_us(&p_stats[b]) / 1000U;
+        uint64_t corr_win_ms =
+            2U * (srtt_a_ms > srtt_b_ms ? srtt_a_ms : srtt_b_ms);
+        if (corr_win_ms < 80U)
+          corr_win_ms = 80U;
+        if (corr_win_ms > 250U)
+          corr_win_ms = 250U;
+
+        uint64_t ep_a = pa->last_owd_spike_ms > pa->last_cong_drop_ms
+                            ? pa->last_owd_spike_ms
+                            : pa->last_cong_drop_ms;
+        uint64_t ep_b = pb->last_owd_spike_ms > pb->last_cong_drop_ms
+                            ? pb->last_owd_spike_ms
+                            : pb->last_cong_drop_ms;
+        bool a_hot = ep_a > 0 && now_ms >= ep_a && now_ms - ep_a <= corr_win_ms;
+        bool b_hot = ep_b > 0 && now_ms >= ep_b && now_ms - ep_b <= corr_win_ms;
+
+        if (a_hot && b_hot &&
+            (conn->sbd_pair_last_ms[a][b] == 0 ||
+             now_ms >= conn->sbd_pair_last_ms[a][b] + corr_win_ms / 2U)) {
+          bool any_owd = (pa->last_owd_spike_ms > 0 &&
+                          now_ms - pa->last_owd_spike_ms <= corr_win_ms) ||
+                         (pb->last_owd_spike_ms > 0 &&
+                          now_ms - pb->last_owd_spike_ms <= corr_win_ms);
+          bool any_drop = (pa->last_cong_drop_ms > 0 &&
+                           now_ms - pa->last_cong_drop_ms <= corr_win_ms) ||
+                          (pb->last_cong_drop_ms > 0 &&
+                           now_ms - pb->last_cong_drop_ms <= corr_win_ms);
+          bool both_drop = (pa->last_cong_drop_ms > 0 &&
+                            now_ms - pa->last_cong_drop_ms <= corr_win_ms) &&
+                           (pb->last_cong_drop_ms > 0 &&
+                            now_ms - pb->last_cong_drop_ms <= corr_win_ms);
+          if (any_owd || both_drop) {
+            bool topo = transport_paths_share_topology_hint(
+                &p_stats[a].local.sa, t->sockets[p_phys[a]].interface_index,
+                t->sockets[p_phys[a]].interface_name, &p_stats[a].remote.sa,
+                &p_stats[b].local.sa, t->sockets[p_phys[b]].interface_index,
+                t->sockets[p_phys[b]].interface_name, &p_stats[b].remote.sa);
+            uint8_t gain = topo ? 2U : 1U;
+            if (any_owd && any_drop)
+              gain++;
+            uint8_t next_s = conn->sbd_pair_score[a][b] + gain;
+            if (next_s > 12U)
+              next_s = 12U;
+            conn->sbd_pair_score[a][b] = conn->sbd_pair_score[b][a] = next_s;
+            conn->sbd_pair_last_ms[a][b] = conn->sbd_pair_last_ms[b][a] =
+                now_ms;
+          }
+        } else if ((a_hot != b_hot) &&
+                   ((a_hot && non_hot_flat[b]) || (b_hot && non_hot_flat[a])) &&
+                   conn->sbd_pair_score[a][b] > 0 &&
+                   now_ms >= conn->sbd_pair_last_ms[a][b] + corr_win_ms) {
+          conn->sbd_pair_score[a][b]--;
+          conn->sbd_pair_score[b][a] = conn->sbd_pair_score[a][b];
+          conn->sbd_pair_last_ms[a][b] = conn->sbd_pair_last_ms[b][a] = now_ms;
+          if (conn->sbd_pair_score[a][b] == 0) {
+            pa->sbd_demote_streak = 0;
+            pb->sbd_demote_streak = 0;
+          }
+        }
+
+        if (conn->sbd_pair_score[a][b] >= QLINQ_SBD_SCORE_THRESHOLD) {
+          bool a_wins =
+              p_cost[a] < p_cost[b] ||
+              (p_cost[a] == p_cost[b] && p_stats[a].cwnd >= p_stats[b].cwnd);
+          size_t winner = a_wins ? a : b;
+          size_t loser = a_wins ? b : a;
+          transport_phase5_path_t *pl = &conn->phase5_paths[loser];
+          uint32_t shift =
+              pl->sbd_demote_streak < 2U ? pl->sbd_demote_streak : 2U;
+          uint32_t base_cd = QLINQ_SBD_BASE_COOLDOWN_MS << shift;
+          if (base_cd > QLINQ_SBD_MAX_COOLDOWN_MS)
+            base_cd = QLINQ_SBD_MAX_COOLDOWN_MS;
+          uint32_t cd_ms = base_cd;
+          if (t->tls_ctx.random_bytes) {
+            uint32_t r32 = 0;
+            t->tls_ctx.random_bytes(&r32, sizeof(r32));
+            cd_ms = transport_jitter_interval_ms(base_cd, r32, NULL, NULL);
+          }
+          pl->sbd_cooldown_until_ms = now_ms + cd_ms;
+          pl->sbd_leader = (uint8_t)winner;
+          if (pl->sbd_demote_streak < 4U)
+            pl->sbd_demote_streak++;
+          pa->last_owd_spike_ms = 0;
+          pa->last_cong_drop_ms = 0;
+          pb->last_owd_spike_ms = 0;
+          pb->last_cong_drop_ms = 0;
+          conn->sbd_pair_score[a][b] = conn->sbd_pair_score[b][a] = 2U;
+          t->stats.ep.sbd_demotions++;
+          if (loser == a)
+            break;
+        }
+      }
+    }
+  }
+
+  size_t non_cooled = 0;
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    if (p_healthy[p] && conn->phase5_paths[p].sbd_cooldown_until_ms <= now_ms)
+      non_cooled++;
+  }
+  if (non_cooled == 0 && healthy_count > 0) {
+    for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++)
+      conn->phase5_paths[p].sbd_cooldown_until_ms = 0;
+  }
+
+  size_t max_k = t->max_active_paths != 0 ? (size_t)t->max_active_paths
+                                          : (size_t)QLINQ_MAX_PATHS;
+  if (max_k == 0)
+    max_k = 1U;
+  transport_path_mask_t prev_active = conn->active_path_mask;
+  bool had_active = conn->active_set_initialized;
+  bool lost_incumbent = false;
+  transport_path_mask_t next_active = {0};
+  size_t active_count = 0;
+
+  if (had_active) {
+    for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+      if (!transport_path_mask_test(&prev_active, p))
+        continue;
+      if (p_healthy[p] &&
+          conn->phase5_paths[p].sbd_cooldown_until_ms <= now_ms &&
+          active_count < max_k) {
+        transport_path_mask_set(&next_active, p);
+        active_count++;
+      } else {
+        lost_incumbent = true;
+      }
+    }
+  }
+
+  while (active_count < max_k) {
+    size_t best = SIZE_MAX;
+    fp_t best_c = FP_MAX;
+    for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+      if (!p_healthy[p] ||
+          conn->phase5_paths[p].sbd_cooldown_until_ms > now_ms ||
+          transport_path_mask_test(&next_active, p))
+        continue;
+      if (best == SIZE_MAX || p_cost[p] < best_c) {
+        best = p;
+        best_c = p_cost[p];
+      }
+    }
+    if (best >= TRANSPORT_MAX_SEND_PATHS)
+      break;
+    transport_path_mask_set(&next_active, best);
+    conn->phase5_paths[best].hysteresis_win_streak = 0;
+    active_count++;
+    if (had_active && lost_incumbent &&
+        !transport_path_mask_test(&prev_active, best))
+      t->stats.ep.active_path_promotions++;
+  }
+
+  if (active_count == max_k) {
+    size_t worst_act = SIZE_MAX;
+    fp_t worst_c = -1;
+    for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+      if (!transport_path_mask_test(&next_active, p))
+        continue;
+      if (worst_act == SIZE_MAX || p_cost[p] >= worst_c) {
+        worst_act = p;
+        worst_c = p_cost[p];
+      }
+    }
+    size_t best_stby = SIZE_MAX;
+    fp_t best_sc = FP_MAX;
+    for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+      if (!p_healthy[p] ||
+          conn->phase5_paths[p].sbd_cooldown_until_ms > now_ms ||
+          transport_path_mask_test(&next_active, p))
+        continue;
+      if (best_stby == SIZE_MAX || p_cost[p] < best_sc) {
+        best_stby = p;
+        best_sc = p_cost[p];
+      }
+    }
+    if (worst_act < TRANSPORT_MAX_SEND_PATHS &&
+        best_stby < TRANSPORT_MAX_SEND_PATHS && worst_c > 0 &&
+        worst_c < FP_MAX && best_sc > 0 && best_sc < FP_MAX) {
+      transport_phase5_path_t *ps = &conn->phase5_paths[best_stby];
+      if ((fp_wide_t)best_sc * 6 <= (fp_wide_t)worst_c * 5) {
+        if (periodic_sample && ps->hysteresis_win_streak < UINT8_MAX)
+          ps->hysteresis_win_streak++;
+        if (ps->hysteresis_win_streak >= QLINQ_HYSTERESIS_WINDOW_STREAK) {
+          transport_path_mask_clear(&next_active, worst_act);
+          transport_path_mask_set(&next_active, best_stby);
+          ps->hysteresis_win_streak = 0;
+          conn->phase5_paths[worst_act].hysteresis_win_streak = 0;
+          t->stats.ep.active_path_promotions++;
+        }
+      } else if (best_sc < worst_c) {
+        ps->hysteresis_win_streak = 0;
+        if (periodic_sample &&
+            (ps->hysteresis_last_suppressed_ms == 0 ||
+             now_ms >= ps->hysteresis_last_suppressed_ms + 100U)) {
+          ps->hysteresis_last_suppressed_ms = now_ms;
+          t->stats.ep.hysteresis_suppressed_switches++;
+        }
+      } else {
+        ps->hysteresis_win_streak = 0;
+      }
+    }
+  }
+
+  transport_path_mask_t next_standby = {0};
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    if (p_healthy[p] && !transport_path_mask_test(&next_active, p))
+      transport_path_mask_set(&next_standby, p);
+  }
+  conn->active_path_mask = next_active;
+  conn->standby_path_mask = next_standby;
+  conn->active_set_initialized = !transport_path_mask_empty(&next_active);
+}
+
 static void update_path_measurements(transport_t *t, uint64_t now) {
   if (now - t->last_pathflow_update >= QLINQ_PATHFLOW_UPDATE_MS) {
     t->last_pathflow_update = now;
@@ -3239,6 +4188,7 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
           memset(&target->paths[i].budget, 0, sizeof(target->paths[i].budget));
         }
       }
+      transport_phase5_refresh_paths(t, target, now, true);
     }
   }
 }
@@ -3271,11 +4221,13 @@ static void service_connections(transport_t *t, uint64_t now) {
       (void)transport_protocol_send_hello(conn);
     transport_protocol_maybe_emit_connected(conn);
     refresh_scheduler_paths(conn);
+    transport_phase5_refresh_paths(t, conn, now, false);
     transport_probe_tick(conn, (int64_t)now);
 
     /* Return to ACK reception and the application after a bounded send turn.
      * A fast path must not drain an entire stream window in this loop. */
     size_t remaining = quantum;
+    bool conn_alive = true;
     while (remaining != 0) {
       bool egress_has_room = t->socket_count == 0;
       for (size_t p = 0; p < t->socket_count; p++) {
@@ -3581,6 +4533,7 @@ static void service_connections(transport_t *t, uint64_t now) {
       } else if (send_res == QUICLY_ERROR_FREE_CONNECTION) {
         clear_conn_batch_dgrams(conn);
         discard_connection(conn, send_res, NULL);
+        conn_alive = false;
         if (t->is_server)
           i--;
         active_count = transport_connection_count(t);
@@ -3590,6 +4543,7 @@ static void service_connections(transport_t *t, uint64_t now) {
         if (send_res != QUICLY_ERROR_STATE_EXHAUSTION ||
             quicly_close(conn->quic, send_res, "send failure") != 0) {
           discard_connection(conn, send_res, "send failure");
+          conn_alive = false;
           if (t->is_server)
             i--;
           active_count = transport_connection_count(t);
@@ -3597,6 +4551,8 @@ static void service_connections(transport_t *t, uint64_t now) {
         break;
       }
     }
+    if (conn_alive && conn->quic)
+      transport_phase5_refresh_paths(t, conn, now, false);
   }
 }
 
@@ -4397,10 +5353,13 @@ bool transport_mock_native_path_state(transport_t *t, transport_conn_t *conn,
   return true;
 }
 
-size_t transport_connection_datagram_symbol_size(transport_conn_t *conn) {
+size_t
+transport_connection_datagram_symbol_size_for_class(transport_conn_t *conn,
+                                                    uint8_t incoming_class) {
   size_t symbol_size = 0;
   for (size_t path = 0; path < TRANSPORT_MAX_QUIC_PATHS; path++) {
-    size_t limit = transport_datagram_payload_limit(conn, path);
+    size_t limit = transport_datagram_payload_limit_for_class(
+        conn, path, incoming_class, NULL);
     if (limit <= QLINQ_WIRE_FEC_HEADER_SIZE)
       continue;
     size_t size = limit - QLINQ_WIRE_FEC_HEADER_SIZE;
@@ -4410,6 +5369,11 @@ size_t transport_connection_datagram_symbol_size(transport_conn_t *conn) {
       symbol_size = size;
   }
   return symbol_size;
+}
+
+size_t transport_connection_datagram_symbol_size(transport_conn_t *conn) {
+  return transport_connection_datagram_symbol_size_for_class(
+      conn, TRANSPORT_DGRAM_DISPOSABLE_DELTA);
 }
 
 size_t transport_get_datagram_symbol_size(const transport_t *t) {
@@ -4525,11 +5489,13 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
                                            &t->sockets[physical].local_addr))
             owned = true;
         }
+        uint8_t trk_cls = transport_classify_object_importance(
+            track_id, false, 0U, profile.checkpoint_recovery, 0U, false, NULL);
         size_t capacity = quicly_get_max_datagram_frames_path(conn->quic, path);
         if (owned &&
-            transport_datagram_payload_limit(conn, path) >
-                QLINQ_WIRE_FEC_HEADER_SIZE &&
-            transport_conn_num_datagrams_path(conn, path) <
+            transport_datagram_payload_limit_for_class(
+                conn, path, trk_cls, NULL) > QLINQ_WIRE_FEC_HEADER_SIZE &&
+            transport_conn_queued_ahead_for_class(conn, path, trk_cls) <
                 capacity - capacity / 4 &&
             stats.cwnd != 0 && stats.bytes_in_flight / 2 < stats.cwnd) {
           ready = true;

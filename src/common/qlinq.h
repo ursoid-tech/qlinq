@@ -292,6 +292,8 @@ typedef struct {
   qlinq_repair_policy_t repair_policy;
   /* test-only packet loss simulation percentage (0..100; 0 disables) */
   uint8_t simulated_loss_rate;
+  /* maximum active send paths selected from candidate paths; 0 selects 4 */
+  uint8_t max_active_paths;
   /* opt into the experimental internal Cuback congestion controller */
   bool experimental_cuback;
 } qlinq_endpoint_config_t;
@@ -531,6 +533,14 @@ typedef struct {
   uint64_t records_expired_at_playout;
   uint64_t nacks_suppressed_by_deadline;
   uint64_t repairs_suppressed_by_deadline;
+  /* cross-track scheduling and adaptive multipath placement accounting */
+  uint64_t dgrams_preempted_by_importance;
+  uint64_t obsolete_repairs_dropped;
+  uint64_t multipath_pinned_blocks;
+  uint64_t multipath_striped_blocks;
+  uint64_t sbd_demotions;
+  uint64_t active_path_promotions;
+  uint64_t hysteresis_suppressed_switches;
 } qlinq_endpoint_stats_t;
 
 typedef struct {

@@ -4,10 +4,36 @@ static int64_t next_probe_at(int64_t now, uint32_t interval) {
   return now > INT64_MAX - interval ? INT64_MAX : now + interval;
 }
 
+static uint32_t sample_probe_interval(transport_t *t,
+                                      transport_probe_state_t *state,
+                                      uint32_t base_ms) {
+  if (!t || !t->tls_ctx.random_bytes || base_ms == 0)
+    return base_ms;
+  uint32_t rand_u32 = 0;
+  t->tls_ctx.random_bytes(&rand_u32, sizeof(rand_u32));
+  return transport_jitter_interval_ms(base_ms, rand_u32,
+                                      &state->antithetic_pending,
+                                      &state->antithetic_next_ms);
+}
+
+static size_t current_standby_probe_path(const transport_conn_t *conn) {
+  if (!conn || transport_path_mask_empty(&conn->standby_path_mask))
+    return SIZE_MAX;
+  size_t start = (size_t)conn->standby_probe_cursor % TRANSPORT_MAX_SEND_PATHS;
+  for (size_t off = 0; off < TRANSPORT_MAX_SEND_PATHS; off++) {
+    size_t cand = (start + off) % TRANSPORT_MAX_SEND_PATHS;
+    if (transport_path_mask_test(&conn->standby_path_mask, cand))
+      return cand;
+  }
+  return SIZE_MAX;
+}
+
 static int64_t probe_paths(transport_conn_t *conn, int64_t now, bool request) {
   transport_t *t = conn->transport;
-  uint32_t interval = t->path_probe_interval_ms;
-  if (interval == 0 || t->shutting_down || !conn->quic_ready || !conn->quic ||
+  uint32_t base_interval = t->path_probe_interval_ms;
+  bool has_standby = !transport_path_mask_empty(&conn->standby_path_mask);
+  if ((base_interval == 0 && !has_standby) || t->shutting_down ||
+      !conn->quic_ready || !conn->quic ||
       quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
     return INT64_MAX;
 
@@ -21,10 +47,23 @@ static int64_t probe_paths(transport_conn_t *conn, int64_t now, bool request) {
     conn->path_probe_handshake_confirmed = true;
   }
 
+  size_t standby_target = current_standby_probe_path(conn);
   int64_t deadline = INT64_MAX;
   quicly_path_scheduler_t *scheduler = t->quic_ctx.path_scheduler;
   for (size_t path = 0; path < TRANSPORT_MAX_QUIC_PATHS; path++) {
     transport_probe_state_t *state = &conn->path_probes[path];
+    bool is_standby = path < TRANSPORT_MAX_SEND_PATHS &&
+                      transport_path_mask_test(&conn->standby_path_mask, path);
+    if (is_standby && path != standby_target) {
+      state->active = false;
+      continue;
+    }
+    if (!is_standby && base_interval == 0) {
+      state->active = false;
+      continue;
+    }
+    uint32_t interval =
+        base_interval != 0 ? base_interval : QLINQ_STANDBY_PROBE_INTERVAL_MS;
     quicly_path_stats_t stats;
     if (quicly_get_path_stats(conn->quic, path, &stats) != 0 ||
         !stats.validated || stats.probe_only || stats.abandoned ||
@@ -40,13 +79,13 @@ static int64_t probe_paths(transport_conn_t *conn, int64_t now, bool request) {
     if (!state->active || state->path_id != stats.path_id ||
         !transport_endpoint_equal(&state->local.sa, &stats.local.sa) ||
         !transport_endpoint_equal(&state->remote.sa, &stats.remote.sa)) {
-      *state =
-          (transport_probe_state_t){.local = stats.local,
-                                    .remote = stats.remote,
-                                    .bytes_acked = stats.bytes_acked,
-                                    .next_at_ms = next_probe_at(now, interval),
-                                    .path_id = stats.path_id,
-                                    .active = true};
+      *state = (transport_probe_state_t){.local = stats.local,
+                                         .remote = stats.remote,
+                                         .bytes_acked = stats.bytes_acked,
+                                         .path_id = stats.path_id,
+                                         .active = true};
+      state->scheduled_interval_ms = sample_probe_interval(t, state, interval);
+      state->next_at_ms = next_probe_at(now, state->scheduled_interval_ms);
     }
 
     /* Only ACK-eliciting packets consume native flight/ACKed bytes. Total
@@ -55,8 +94,13 @@ static int64_t probe_paths(transport_conn_t *conn, int64_t now, bool request) {
      * A negative speculative count can survive a fully ACKed flight. */
     if (stats.bytes_in_flight != 0 || stats.pto_count > 0 ||
         stats.bytes_acked != state->bytes_acked) {
-      state->bytes_acked = stats.bytes_acked;
-      state->next_at_ms = next_probe_at(now, interval);
+      if (stats.bytes_acked != state->bytes_acked ||
+          state->scheduled_interval_ms == 0) {
+        state->bytes_acked = stats.bytes_acked;
+        state->scheduled_interval_ms =
+            sample_probe_interval(t, state, interval);
+      }
+      state->next_at_ms = next_probe_at(now, state->scheduled_interval_ms);
       if (stats.bytes_in_flight != 0 || stats.pto_count > 0)
         continue;
     }
@@ -80,9 +124,14 @@ static int64_t probe_paths(transport_conn_t *conn, int64_t now, bool request) {
           room = transport_egress_can_accept(&t->sockets[i].egress, 64U,
                                              64U * 1500U);
       }
-      if (room)
+      if (room) {
         (void)quicly_request_path_probe(conn->quic, path);
-      state->next_at_ms = next_probe_at(now, interval);
+        if (is_standby)
+          conn->standby_probe_cursor =
+              (uint8_t)((path + 1U) % TRANSPORT_MAX_SEND_PATHS);
+      }
+      state->scheduled_interval_ms = sample_probe_interval(t, state, interval);
+      state->next_at_ms = next_probe_at(now, state->scheduled_interval_ms);
     }
     if (state->next_at_ms < deadline)
       deadline = state->next_at_ms;
