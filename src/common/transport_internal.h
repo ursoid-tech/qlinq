@@ -336,16 +336,6 @@ typedef struct {
   size_t completed_frame_cursor;
 } transport_receive_state_t;
 
-typedef struct {
-  struct {
-    const uint8_t *base;
-    uint16_t len;
-    uint16_t payload_from;
-    uint8_t raw[2048];
-  } pkts[64];
-  size_t count;
-} transport_captured_batch_t;
-
 struct transport_t {
   transport_drive_host_t drive_host;
   bool host_callback_active, turn_active;
@@ -453,8 +443,6 @@ struct transport_t {
   void *captured_1rtt_aead;
   uint64_t captured_1rtt_cipher_gen;
   bool captured_1rtt_valid;
-  transport_conn_t *capture_batch_conn;
-  transport_captured_batch_t *captured_batch;
   void (*fec_wire_emit_cb)(void *user_data, uint32_t conn_id,
                            const qlinq_wire_fec_header_t *hdr,
                            const uint8_t *fec_plain, size_t fec_len,
@@ -495,34 +483,29 @@ struct transport_t {
 };
 
 typedef struct {
+  uint64_t token;
   uint8_t *data;
   uint16_t len;
   uint8_t quic_path;
+  bool is_fec;
+  bool drr_deferred;
   bool fairness_protected;
+  bool in_flight_pkt;
   transport_deadline_meta_t deadline;
 } transport_staged_dgram_t;
 
 typedef struct {
-  uint8_t *data;
-  uint16_t len;
-  transport_deadline_meta_t deadline;
-  bool is_fec;
-  bool untracked;
-  bool fairness_protected;
-} transport_native_dgram_entry_t;
-
-typedef struct {
-  transport_native_dgram_entry_t entries[QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
-  size_t count;
-} transport_native_dgram_ring_t;
-
-typedef struct {
-  uint8_t *plain;
   uint64_t cutoff_ns;
-  transport_deadline_meta_t deadline;
-  uint16_t plain_len;
-  uint8_t path;
-} transport_batch_dgram_t;
+  transport_deadline_meta_t fec_deadline;
+  uint16_t fec_offset;
+  uint16_t fec_len;
+  uint8_t quic_path;
+  uint8_t record_count;
+  uint8_t fec_count;
+  bool has_stream;
+  bool coalesced_1rtt;
+  bool has_unbounded;
+} transport_committed_pkt_t;
 
 typedef struct {
   transport_owd_min_filter_t owd_filter;
@@ -600,11 +583,20 @@ struct transport_conn_t {
   size_t dgram_stage_head;
   size_t dgram_stage_count;
   size_t dgram_stage_capacity;
-  uint8_t dgram_stage_edf_streak;
-  uint8_t dgram_stage_imp_streak;
+  size_t dgram_drr_deferred_count;
+  uint64_t next_dgram_token;
+  uint64_t last_peek_token;
+  uint8_t last_peek_path;
+  uint8_t dgram_stage_edf_streak[TRANSPORT_MAX_QUIC_PATHS];
+  uint8_t dgram_stage_imp_streak[TRANSPORT_MAX_QUIC_PATHS];
+  uint8_t dgram_drr_edf_streak;
+  uint8_t dgram_drr_imp_streak;
+  bool last_peek_imp_inc;
+  bool last_peek_imp_rst;
+  bool last_peek_edf_inc;
+  bool last_peek_edf_rst;
   uint16_t dgram_stage_path_counts[TRANSPORT_MAX_QUIC_PATHS];
-  uint16_t cached_dgram_limit[TRANSPORT_MAX_QUIC_PATHS];
-  uint8_t native_preempt_streak[TRANSPORT_MAX_QUIC_PATHS];
+  uint16_t dgram_drr_deferred_path_counts[TRANSPORT_MAX_QUIC_PATHS];
   uint8_t pinned_open_quic_path;
   bool has_pinned_open_path;
   transport_path_mask_t active_path_mask;
@@ -614,20 +606,35 @@ struct transport_conn_t {
   transport_sched_path_t sched_paths[TRANSPORT_MAX_SEND_PATHS];
   transport_sbd_pair_t sbd_pairs[TRANSPORT_MAX_SEND_PATHS]
                                 [TRANSPORT_MAX_SEND_PATHS];
-  transport_native_dgram_ring_t *native_dgram_mirror;
-  transport_batch_dgram_t batch_dgrams[64];
-  size_t batch_dgram_count;
+  transport_committed_pkt_t batch_pkts[64];
+  transport_egress_fec_trace_t batch_traces[64];
+  bool batch_has_traces;
   uint64_t cipher_gen;
-  bool suppress_stream_in_dgram_pkt;
   transport_repair_limiter_t nack_request_limiter;
 };
+
+static inline size_t
+transport_conn_dgram_sched_reported_path(const transport_conn_t *conn,
+                                         size_t path) {
+  if (!conn || !conn->transport || path >= TRANSPORT_MAX_QUIC_PATHS)
+    return 0;
+  size_t phys = conn->scheduler_sockets[path];
+  if (phys < conn->transport->socket_count &&
+      conn->transport->sockets[phys].egress.count != 0)
+    return 0;
+  uint16_t tot = conn->dgram_stage_path_counts[path];
+  uint16_t def = conn->dgram_drr_deferred_path_counts[path];
+  return tot > def ? (size_t)(tot - def) : 0U;
+}
 
 static inline size_t
 transport_conn_num_datagrams_path(const transport_conn_t *conn, size_t path) {
   if (!conn || !conn->quic || path >= TRANSPORT_MAX_QUIC_PATHS)
     return 0;
-  return quicly_get_num_datagram_frames_path(conn->quic, path) +
-         (size_t)conn->dgram_stage_path_counts[path];
+  size_t q_rep = quicly_get_num_datagram_frames_path(conn->quic, path);
+  size_t s_rep = transport_conn_dgram_sched_reported_path(conn, path);
+  size_t legacy = q_rep >= s_rep ? q_rep - s_rep : 0U;
+  return legacy + (size_t)conn->dgram_stage_path_counts[path];
 }
 
 static inline bool transport_conn_has_datagrams(const transport_conn_t *conn) {

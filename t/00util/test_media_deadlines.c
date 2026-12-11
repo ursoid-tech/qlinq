@@ -1038,7 +1038,8 @@ static void test_dmtp_staging_edf_and_public_api(void) {
   tx->drive_now_ns = rig->net.now_ns += 8ULL * MEDIA_MS;
   uint64_t exp_b = dl_tx_wire_expired_count(rig);
   transport_flush_staged_datagrams(tx, conn);
-  assert(conn->dgram_stage_count == 0U &&
+  assert(conn->dgram_drr_deferred_count == 0U &&
+         conn->dgram_stage_count == 2U &&
          dl_tx_wire_expired_count(rig) == exp_b + 1U);
 
   media_rig_step_ms(rig, 15);
@@ -1120,7 +1121,7 @@ static void test_repro1_native_quic_queue_restamp_and_drop(void) {
               QLINQ_DEADLINE_MS(30));
   dl_pub_sent(tx, track, 0, 1, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
               QLINQ_DEADLINE_MS(150));
-  assert(conn->dgram_stage_count == 0U &&
+  assert(conn->dgram_drr_deferred_count == 0U &&
          quicly_get_num_datagram_frames_path(conn->quic, 0) >= 2U);
 
   dl_advance_time_pair(rig, 100ULL * MEDIA_MS);
@@ -2675,6 +2676,73 @@ static void test_review6_recovery_refill_frontier_and_unavailable_stage(void) {
   }
 }
 
+typedef struct {
+  quicly_receive_datagram_frame_t super;
+  quicly_receive_datagram_frame_t *orig;
+  unsigned push_received;
+  uint8_t expected_tag;
+} rev7_dgram_tap_t;
+
+static void rev7_on_dgram(quicly_receive_datagram_frame_t *self,
+                          quicly_conn_t *conn, ptls_iovec_t payload) {
+  rev7_dgram_tap_t *tap = (rev7_dgram_tap_t *)self;
+  if (payload.len == 64U && payload.base[0] == 0xfeU &&
+      payload.base[1] == tap->expected_tag) {
+    tap->push_received++;
+    return;
+  }
+  tap->orig->cb(tap->orig, conn, payload);
+}
+
+/* mixed quicly push-API DATAGRAM and 30 ms qlinq FEC record isolate on wire */
+static void test_review7_mixed_push_and_pulled_fec_packet_isolation(void) {
+  moq_track_id_t track;
+  media_sim_rig_t *rig =
+      dl_setup_track(19941U, 5U, &DL_POL_ZERO_CONF, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "dl-rev7-push-pull", &track);
+  transport_t *tx = rig->ep[0].transport;
+  transport_t *rx = rig->ep[1].transport;
+  transport_conn_t *conn = rig->ep[0].conn;
+
+  rev7_dgram_tap_t tap = {.super = {rev7_on_dgram},
+                          .orig = rx->quic_ctx.receive_datagram_frame};
+  rx->quic_ctx.receive_datagram_frame = &tap.super;
+
+  uint8_t msg[180];
+  media_fill_pattern(msg, sizeof(msg), 0x9401U);
+
+  for (unsigned use_conn_queue = 0; use_conn_queue < 2U; use_conn_queue++) {
+    uint8_t raw_push[64];
+    memset(raw_push, 0xa5, sizeof(raw_push));
+    raw_push[0] = 0xfeU;
+    raw_push[1] = (uint8_t)(0x10U + use_conn_queue);
+    tap.expected_tag = raw_push[1];
+    tap.push_received = 0;
+    ptls_iovec_t push_vec = ptls_iovec_init(raw_push, sizeof(raw_push));
+
+    uint64_t exp_before = dl_tx_wire_expired_count(rig);
+    rig->nodes[0].blocked = true;
+    if (use_conn_queue == 0U)
+      quicly_send_datagram_frames_path(conn->quic, 0U, &push_vec, 1U);
+    else
+      quicly_send_datagram_frames(conn->quic, &push_vec, 1U);
+    dl_pub_sent(tx, track, 0U, 10U + use_conn_queue, msg, sizeof(msg),
+                QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(30));
+    assert(transport_drive_tick(tx, media_rig_node_time_ns(rig, 0)));
+    assert(tx->sockets[0].egress.count == 1U && conn->dgram_stage_count == 1U);
+
+    media_rig_step_ms(rig, 90U);
+    rig->nodes[0].blocked = false;
+    media_rig_step_ms(rig, 15U);
+
+    assert(dl_tx_wire_expired_count(rig) == exp_before + 1U);
+    assert(rig->delivered_count == 0U && tap.push_received == 1U);
+  }
+
+  rx->quic_ctx.receive_datagram_frame = tap.orig;
+  media_rig_destroy(rig);
+}
+
 int main(void) {
   test_playable_below_owd_and_gates1_3();
   test_asymmetric_owd_accuracy();
@@ -2724,6 +2792,7 @@ int main(void) {
   test_repro33_late_subscriber_join_after_group_rollover();
   test_repro34_deferred_retire_across_two_group_rollovers();
   test_review6_recovery_refill_frontier_and_unavailable_stage();
+  test_review7_mixed_push_and_pulled_fec_packet_isolation();
   puts("===MEDIA DEADLINES OK===");
   return 0;
 }

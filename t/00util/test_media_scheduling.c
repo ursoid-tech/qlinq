@@ -348,8 +348,10 @@ static void test_section1_cross_track_importance(void) {
   sconn->dgram_drr_deficit = 4500;
   rig->obs.wire_log_count = 0;
   transport_flush_staged_datagrams(tx, sconn);
-  assert(sconn->dgram_stage_count == 0U);
+  assert(sconn->dgram_drr_deferred_count == 0U &&
+         sconn->dgram_stage_count == 3U);
   media_rig_step_ms(rig, 25U);
+  assert(sconn->dgram_stage_count == 0U);
   assert(rig->obs.wire_log_count >= 3U);
   assert(rig->obs.wire_log[0].alias == kf_alias &&
          rig->obs.wire_log[1].alias == aud_alias &&
@@ -862,9 +864,11 @@ static void test_section5_review_regressions(void) {
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
   assert(transport_conn_num_datagrams_path(sconn, 0U) == 64U);
   transport_flush_staged_datagrams(tx, sconn);
-  assert(sconn->dgram_stage_count == 0U);
+  assert(sconn->dgram_drr_deferred_count == 0U);
+  assert(sconn->dgram_stage_count == 64U);
   assert(quicly_get_num_datagram_frames_path(sconn->quic, 0U) == 64U);
   media_rig_step_ms(rig, 150U);
+  assert(sconn->dgram_stage_count == 0U);
   assert(quicly_get_num_datagram_frames_path(sconn->quic, 0U) == 0U);
   printf(
       "  5a. full 64-slot staged->native transfer preserved 64/64 symbols\n");
@@ -1144,10 +1148,10 @@ static void test_section5_review_regressions(void) {
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
   ms_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 180U, reused_alias, 80U, 2U,
                        false, 1U, TRANSPORT_DGRAM_STANDARD, false, 0U);
-  assert(sc5->native_dgram_mirror != NULL &&
-         sc5->native_dgram_mirror[0].count == 3U);
-  sc5->native_dgram_mirror[0].entries[2].fairness_protected = true;
-  sc5->native_preempt_streak[0] = 0;
+  assert(sc5->dgram_stage != NULL && sc5->dgram_stage_count == 3U);
+  sc5->dgram_stage[(sc5->dgram_stage_head + 2U) % sc5->dgram_stage_capacity]
+      .fairness_protected = true;
+  sc5->dgram_stage_imp_streak[0] = 0;
   ms_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 180U, reused_alias, 80U, 3U,
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
   size_t repair_ahead = transport_conn_queued_ahead_for_class(
@@ -1379,6 +1383,79 @@ static void test_section5_review_regressions(void) {
   printf("  5m. failover readiness and publication both selected lower-cost"
          " standby2 over lower-RTT lossy standby0\n");
   media_rig_destroy(rig7);
+
+  /* 5q. 1-credit-per-turn DRR promotion alongside STREAM enforces limit of 8
+   * on both primary path 0 and secondary path 1, and preserves burst order */
+  const char *c8_ips[2] = {"127.97.5.2", "127.97.6.2"};
+  media_sim_rig_t *rig8 =
+      ms_create_rig(20516, "127.97.0.1", c8_ips, 2U, 0U, 64U, 0U);
+  rig8->path_to_bottleneck[0] = 0U;
+  rig8->path_to_bottleneck[1] = 1U;
+  ms_set_link(rig8, 0U, 6U, 6U, UINT64_C(40000000));
+  ms_set_link(rig8, 1U, 6U, 6U, UINT64_C(40000000));
+  media_warm_multipath_probes(rig8, 2U, 6U, 60U);
+  transport_t *tx8 = rig8->ep[0].transport;
+  transport_conn_t *sc8 = rig8->ep[0].conn;
+  moq_track_id_t rel8_trk =
+      ms_sub_track(rig8, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE,
+                   "ms-r-drr-rel", NULL, NULL);
+  uint8_t d8_alias = 0, a8_alias = 0;
+  (void)ms_sub_track(rig8, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                     "ms-r-drr-delta", NULL, &d8_alias);
+  (void)ms_sub_track(rig8, MOQ_TRACK_AUDIO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                     "ms-r-drr-audio", NULL, &a8_alias);
+
+  size_t orig_max_pkts = tx8->limits.max_packets_per_service;
+  int drr_pos[3] = {-1, -1, -1};
+  for (size_t mode = 0; mode < 3U; mode++) {
+    size_t qpath = mode == 1U ? 1U : 0U;
+    uint64_t gid = 110U + mode;
+    size_t lim8 = transport_datagram_payload_limit(sc8, qpath);
+    assert(lim8 > 1120U);
+    tx8->limits.max_packets_per_service = orig_max_pkts;
+    assert(media_publish_stamped(rig8, rel8_trk, 0U, 50U + mode, 0U, 65536U,
+                                 false, 2U, 0U) == QLINQ_SEND_SENT);
+    assert(transport_conn_has_stream_work(sc8));
+    sc8->dgram_drr_initialized = true;
+    sc8->dgram_drr_deficit = 0;
+    sc8->dgram_drr_imp_streak = 0;
+    sc8->dgram_drr_edf_streak = 0;
+    memset(sc8->dgram_stage_imp_streak, 0, sizeof(sc8->dgram_stage_imp_streak));
+    memset(sc8->dgram_stage_edf_streak, 0, sizeof(sc8->dgram_stage_edf_streak));
+    rig8->obs.wire_log_count = 0;
+
+    ms_stage_synth_burst(rig8, sc8, qpath, lim8, 1U, 1100U, d8_alias, gid, 999U,
+                         false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
+    ms_stage_synth_burst(rig8, sc8, qpath, lim8, 9U, 1100U, a8_alias, gid, 0U,
+                         false, 2U, TRANSPORT_DGRAM_KEYFRAME_AUDIO, false, 0U);
+    assert(sc8->dgram_drr_deferred_count == 10U);
+
+    if (mode < 2U) {
+      tx8->limits.max_packets_per_service = 1U;
+      for (unsigned turn = 0; turn < 10U; turn++) {
+        assert(transport_conn_has_stream_work(sc8));
+        sc8->dgram_drr_deficit = 1;
+        size_t before = rig8->obs.wire_log_count;
+        assert(transport_drive_tick(tx8, media_rig_node_time_ns(rig8, 0)));
+        assert(sc8->dgram_drr_deferred_count == 9U - turn);
+        assert(rig8->obs.wire_log_count == before + 1U);
+      }
+      tx8->limits.max_packets_per_service = orig_max_pkts;
+    } else {
+      sc8->dgram_drr_deficit = 16384;
+      transport_flush_staged_datagrams(tx8, sc8);
+      assert(sc8->dgram_drr_deferred_count == 0U);
+      media_rig_step_ms(rig8, 25U);
+      assert(rig8->obs.wire_log_count == 10U);
+    }
+    drr_pos[mode] = ms_wire_pos_for_object(rig8, gid, 999U);
+    assert(drr_pos[mode] == 8);
+    media_rig_step_ms(rig8, 60U);
+  }
+  printf("  5q. mixed STREAM+DATAGRAM DRR fairness guard: path0_1cred_pos=%d"
+         " path1_1cred_pos=%d burst_pos=%d (all ==8)\n",
+         drr_pos[0], drr_pos[1], drr_pos[2]);
+  media_rig_destroy(rig8);
 }
 
 int main(void) {

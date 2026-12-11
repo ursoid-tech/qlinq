@@ -639,7 +639,7 @@ static void test_mixed_flow_control_and_coalescing(void) {
     assert(r == (i < 3 ? QLINQ_SEND_BUFFERED : QLINQ_SEND_SENT));
   }
   /* ~30 total symbols: overflow must be staged rather than jamming quicly */
-  assert(sconn->dgram_stage_count > 20);
+  assert(sconn->dgram_drr_deferred_count > 20);
   assert(quicly_get_num_datagram_frames_path(sconn->quic, 0) <= 2);
   st->limits.max_packets_per_service = 1U;
   bool stream_arrived_before_big_dgram = false;
@@ -658,7 +658,7 @@ static void test_mixed_flow_control_and_coalescing(void) {
   assert(g_mixed_rx.stream_received == 16);
   assert(g_mixed_rx.dgram_received == 4);
   assert(g_mixed_rx.max_stream_gap_turns <= 6);
-  assert(sconn->dgram_stage_count == 0);
+  assert(sconn->dgram_drr_deferred_count == 0);
 
   fixture_destroy(&f);
 }

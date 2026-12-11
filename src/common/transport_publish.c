@@ -1002,14 +1002,14 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
     }
     if (skip_prefix == 0 &&
-        (conn->dgram_drr_deficit <= 0 || conn->dgram_stage_count != 0)) {
+        (conn->dgram_drr_deficit <= 0 || conn->dgram_drr_deferred_count != 0)) {
       conn->dgram_drr_blocked = true;
       t->send_backlog = true;
       t->stats.ep.publish_blocked_control_pending++;
       return QLINQ_SEND_WOULD_BLOCK;
     }
   } else {
-    if (conn->dgram_stage_count != 0)
+    if (conn->dgram_drr_deferred_count != 0)
       transport_flush_staged_datagrams(t, conn);
     if (conn->dgram_drr_initialized) {
       conn->dgram_drr_blocked = false;
@@ -1519,8 +1519,8 @@ static bool submit_unicast_fec_datagram(transport_conn_t *conn, size_t mapped,
     conn->dgram_drr_initialized = true;
     conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
   }
-  bool stage = stream_work &&
-               (conn->dgram_stage_count != 0 || conn->dgram_drr_deficit <= 0);
+  bool stage = stream_work && (conn->dgram_drr_deferred_count != 0 ||
+                               conn->dgram_drr_deficit <= 0);
   *out_staged = stage;
   *out_stream_work = stream_work;
   return stage ? transport_stage_datagram_on_quic_path_meta(
@@ -4029,9 +4029,9 @@ static void emit_open_systematic_symbols(transport_t *t) {
         conn->dgram_drr_deficit = QLINQ_MIXED_DRR_QUANTUM_BYTES;
       }
       if (conn->fec_block_symbols_sent == 0 &&
-          (conn->dgram_drr_deficit <= 0 || conn->dgram_stage_count != 0))
+          (conn->dgram_drr_deficit <= 0 || conn->dgram_drr_deferred_count != 0))
         continue;
-    } else if (conn->dgram_stage_count != 0) {
+    } else if (conn->dgram_drr_deferred_count != 0) {
       transport_flush_staged_datagrams(t, conn);
     }
 
@@ -4950,9 +4950,7 @@ static size_t collect_empty_queue_unicast_states(
           resolved_phys != phys)
         continue;
       size_t max_frames = quicly_get_max_datagram_frames_path(conn->quic, nat);
-      size_t dgram_lim = quicly_get_datagram_payload_limit(conn->quic, nat);
-      if (dgram_lim == 0 && conn->cached_dgram_limit[nat] > 0)
-        dgram_lim = conn->cached_dgram_limit[nat];
+      size_t dgram_lim = quicly_get_datagram_frame_mtu(conn->quic, nat);
       if (max_frames == 0 || dgram_lim < wire_needed)
         continue;
       transport_conn_path_t *slot =
@@ -5368,7 +5366,7 @@ static bool subblock_deadline_terminally_unsendable(
     if (!recipient_eligible_for_meta(t, conn, &track_obj->track_id, &cmeta))
       continue;
     if (transport_stream_control_pending(conn->stream) ||
-        conn->dgram_stage_count != 0)
+        conn->dgram_drr_deferred_count != 0)
       return false;
     if (transport_conn_has_stream_work(conn) && conn->dgram_drr_initialized &&
         conn->dgram_drr_deficit <= 0)
