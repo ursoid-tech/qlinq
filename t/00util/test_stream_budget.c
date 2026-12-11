@@ -1201,10 +1201,10 @@ static int checkpoint_retires_redundant_recovery(void) {
   gslot->active = true;
   gslot->group_id = 3;
   gslot->pending_base = 10;
-  gslot->pending_mask = 7;
-  gslot->last_seen = gslot->largest_delivered = 11;
-  gslot->seen_initialized = gslot->delivered_initialized = true;
-  gslot->delivered_mask[0] = 3;
+  gslot->pending.mask = 7;
+  gslot->last_seen = gslot->delivered.largest = 11;
+  gslot->seen_initialized = gslot->delivered.initialized = true;
+  gslot->delivered.mask[0] = 3;
   /* Covered, future, other-track and other-group partial objects coexist. */
   for (unsigned i = 0; i < 4; i++) {
     frame_assembler_t *a = &conn->receive->assemblers[i];
@@ -1224,14 +1224,14 @@ static int checkpoint_retires_redundant_recovery(void) {
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT, payload,
                         sizeof(payload)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 1 &&
-        gslot->pending_mask == 4);
+        gslot->pending.mask == 4);
   CHECK(conn->receive->assemblers[0].total_symbols == 0 &&
         t->assembler_memory_bytes < memory);
   for (unsigned i = 1; i < 4; i++)
     CHECK(conn->receive->assemblers[i].total_symbols == 2);
   /* A repeated completion also retires stale duplicates behind its watermark.
    */
-  gslot->pending_mask = 7;
+  gslot->pending.mask = 7;
   CHECK(transport_grow_assembler(t, &conn->receive->assemblers[0], 2, 32));
   conn->receive->assemblers[0].track_id = 7;
   conn->receive->assemblers[0].group_id = 3;
@@ -1246,7 +1246,7 @@ static int checkpoint_retires_redundant_recovery(void) {
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_END, end_payload,
                         sizeof(end_payload)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 2 &&
-        gslot->pending_mask == 4 &&
+        gslot->pending.mask == 4 &&
         conn->receive->assemblers[0].total_symbols == 0);
   /* An incomplete next window retains recovery until the actual data arrives.
    */
@@ -1256,7 +1256,7 @@ static int checkpoint_retires_redundant_recovery(void) {
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT, payload,
                         sizeof(payload)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 2 &&
-        gslot->pending_mask == 4);
+        gslot->pending.mask == 4);
   uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 5] = {0};
   qlinq_wire_fec_header_t header = {.alias = 7,
                                     .group_id = 3,
@@ -1272,7 +1272,7 @@ static int checkpoint_retires_redundant_recovery(void) {
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                          ptls_iovec_init(datagram, sizeof(datagram)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 3 &&
-        gslot->pending_mask == 0);
+        gslot->pending.mask == 0);
   CHECK(t->stats.ep.fec_objects_recovered == 1);
   for (unsigned i = 1; i < 4; i++)
     CHECK(conn->receive->assemblers[i].total_symbols == 2);
@@ -1304,13 +1304,12 @@ static int checkpoint_repair_batch(size_t peer_limit, size_t aggregate_limit) {
                                     "batch", 7));
   transport_object_gap_state_t *gap = transport_object_gap(conn, 7);
   for (size_t n = 0; n < 2; n++) {
-    gap->recovery_windows[n] =
-        (transport_recovery_window_t){.active = true,
-                                      .group_id = 3,
-                                      .first_object_id = 32 * n,
-                                      .final_object_id = 32 * n + 31,
-                                      .missing_mask = UINT32_MAX,
-                                      .cursor = 13};
+    gap->recovery_windows[n] = (transport_recovery_window_t){
+        .active = true,
+        .group_id = 3,
+        .first_object_id = 32 * n,
+        .final_object_id = 32 * n + 31,
+        .missing = {.mask = UINT32_MAX, .cursor = 13}};
   }
   size_t expected = peer_limit < aggregate_limit ? peer_limit : aggregate_limit;
   if (expected > 32)
@@ -1318,7 +1317,7 @@ static int checkpoint_repair_batch(size_t peer_limit, size_t aggregate_limit) {
   transport_tick(t);
   CHECK(t->stats.ep.repair_requests_sent == expected);
   CHECK(t->stats.ep.repair_whole_object_requests_sent == expected);
-  CHECK(gap->recovery_windows[0].cursor == (13 + expected) % 32);
+  CHECK(gap->recovery_windows[0].missing.cursor == (13 + expected) % 32);
   CHECK(gap->recovery_windows[0].last_request_ms > 0);
   CHECK(gap->recovery_windows[1].last_request_ms == 0);
   for (size_t n = 0; n < 32; n++) {
@@ -1360,7 +1359,7 @@ static int checkpoint_ack_pressure(void) {
         .group_id = 3,
         .first_object_id = 32 * i,
         .final_object_id = 32 * i + 31,
-        .missing_mask = (i == 0 || i == 3) ? 1U : 0U};
+        .missing = {.mask = (i == 0 || i == 3) ? 1U : 0U}};
   }
   gap->recovery_windows[0].group_id = 4; /* Must never merge distinct groups. */
   const size_t frame_size =
@@ -1389,7 +1388,7 @@ static int checkpoint_ack_pressure(void) {
   CHECK(t->stats.ep.stream_control_failures == 0 &&
         t->stats.ep.recovery_checkpoint_acks_sent == 0);
   CHECK(gap->recovery_windows[4].active &&
-        gap->recovery_windows[4].missing_mask == 0);
+        gap->recovery_windows[4].missing.mask == 0);
   CHECK(transport_get_first_timeout(t) <=
         (int64_t)t->last_pathflow_update + 25);
   CHECK(
@@ -1403,7 +1402,7 @@ static int checkpoint_ack_pressure(void) {
   for (size_t i = 2; i < 5; i++)
     CHECK(!gap->recovery_windows[i].active);
   CHECK(gap->recovery_windows[1].active &&
-        gap->recovery_windows[1].missing_mask == 1 &&
+        gap->recovery_windows[1].missing.mask == 1 &&
         gap->recovery_windows[0].active);
   uint8_t payload[QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE];
   qlinq_wire_track_checkpoint_ack_t ack = {

@@ -251,8 +251,7 @@ estimate_block_arrival_us(const path_state_t *states, const size_t *capacities,
   if (min_start_fp != FP_MAX && active_rate_sum > 0) {
     fp_t block_arr_fp = FP_ADD(
         min_start_fp, FP_DIV(FP_FROM_INT(data_symbols), active_rate_sum));
-    if (block_arr_fp > 0)
-      return (uint64_t)(((fp_wide_t)block_arr_fp * UINT64_C(1000000)) / FP_ONE);
+    return fp_to_us(block_arr_fp);
   }
   return 0;
 }

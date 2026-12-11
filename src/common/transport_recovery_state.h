@@ -11,15 +11,25 @@
   (QLINQ_RECOVERY_WINDOW_OBJECTS * QLINQ_RECOVERY_MAX_WINDOWS)
 
 typedef struct {
+  uint64_t expires_at_ns[QLINQ_RECOVERY_WINDOW_OBJECTS];
+  uint32_t mask;
+  uint32_t has_deadline_mask;
+  uint32_t unlimited_mask;
+  uint8_t cursor;
+} transport_missing_set32_t;
+
+typedef struct {
+  uint64_t largest;
+  uint64_t mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U];
+  bool initialized;
+} transport_history_bitmap_t;
+
+typedef struct {
   bool active;
   uint64_t group_id;
   uint64_t first_object_id;
   uint64_t final_object_id;
-  uint32_t missing_mask;
-  uint32_t has_deadline_mask;
-  uint32_t unlimited_mask;
-  uint64_t expires_at_ns[QLINQ_RECOVERY_WINDOW_OBJECTS];
-  uint8_t cursor;
+  transport_missing_set32_t missing;
   int64_t created_at_ms;
   int64_t last_request_ms;
 } transport_recovery_window_t;
@@ -41,11 +51,7 @@ typedef struct {
   uint64_t last_seen;
   bool seen_initialized;
   uint64_t pending_base;
-  uint32_t pending_mask;
-  uint32_t pending_has_deadline_mask;
-  uint32_t pending_unlimited_mask;
-  uint64_t pending_expires_ns[32];
-  uint8_t pending_cursor;
+  transport_missing_set32_t pending;
   bool pending_datagram_gap;
   bool frontier_seen_initialized;
   uint64_t max_frontier_object_id;
@@ -54,12 +60,8 @@ typedef struct {
   uint64_t group_id;
   int64_t detected_at_ms;
   int64_t first_missing_at_ms;
-  uint64_t largest_delivered;
-  uint64_t delivered_mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U];
-  bool delivered_initialized;
-  uint64_t largest_retired;
-  uint64_t retired_mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U];
-  bool retired_initialized;
+  transport_history_bitmap_t delivered;
+  transport_history_bitmap_t retired;
 } transport_group_gap_slot_t;
 
 typedef struct {
@@ -87,8 +89,8 @@ typedef struct {
 static inline bool
 transport_gap_slot_in_use(const transport_group_gap_slot_t *slot) {
   return slot && (slot->active || slot->seen_initialized ||
-                  slot->delivered_initialized || slot->retired_initialized ||
-                  slot->frontier_seen_initialized || slot->pending_mask != 0);
+                  slot->delivered.initialized || slot->retired.initialized ||
+                  slot->frontier_seen_initialized || slot->pending.mask != 0);
 }
 
 static inline transport_group_gap_slot_t *
@@ -131,8 +133,8 @@ transport_gap_find_slot_const(const transport_object_gap_state_t *state,
 
 static inline bool
 transport_gap_has_pending(const transport_object_gap_state_t *state) {
-  return state && (state->groups[0].pending_mask != 0 ||
-                   state->groups[1].pending_mask != 0);
+  return state && (state->groups[0].pending.mask != 0 ||
+                   state->groups[1].pending.mask != 0);
 }
 
 static inline bool
@@ -140,7 +142,7 @@ transport_gap_group_has_pending(const transport_object_gap_state_t *state,
                                 uint64_t group_id) {
   const transport_group_gap_slot_t *s =
       transport_gap_find_slot_const(state, group_id);
-  return s && s->pending_mask != 0;
+  return s && s->pending.mask != 0;
 }
 
 typedef struct {
@@ -185,13 +187,11 @@ typedef struct {
 
 #define QLINQ_DEDUP_GROUP_SLOTS 2U
 #define QLINQ_DEDUP_PARTIAL_SLOTS 64U
-#define QLINQ_DEDUP_FRONTIER_SLOTS 64U
 #define QLINQ_DEDUP_PARTIAL_WORDS 4U
 
 typedef struct {
   uint64_t object_id;
   uint64_t expires_at_ns;
-  int64_t observed_at_ms;
   uint16_t final_k;
   uint8_t active;
   uint8_t has_deadline_info;
@@ -217,16 +217,6 @@ typedef struct {
 } transport_partial_delivery_t;
 
 typedef struct {
-  bool active;
-  uint64_t group_id;
-  uint64_t object_id;
-  uint16_t final_k;
-  bool has_deadline_info;
-  bool deadline_unlimited;
-  uint64_t expires_at_ns;
-} transport_known_frontier_t;
-
-typedef struct {
   bool initialized;
   uint64_t min_active_group_id;
   uint64_t max_group_id;
@@ -235,8 +225,6 @@ typedef struct {
   transport_group_horizon_t groups[QLINQ_DEDUP_GROUP_SLOTS];
   transport_partial_delivery_t partial[QLINQ_DEDUP_PARTIAL_SLOTS];
   size_t partial_cursor;
-  transport_known_frontier_t frontiers[QLINQ_DEDUP_FRONTIER_SLOTS];
-  size_t frontier_cursor;
 } transport_dedup_horizon_t;
 
 typedef struct {

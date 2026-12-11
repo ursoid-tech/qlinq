@@ -15,23 +15,40 @@ fp_t test_path_admission_rate(fp_t estimate, fp_t ceiling) {
   return transport_path_admission_rate(estimate, ceiling);
 }
 
-/* stale ewma must not starve native cwnd with available capacity */
-static void test_native_window_admission(void) {
-  transport_fixture_t f;
-  fixture_create(&f, 19948, NULL, NULL);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                          .name = "native-window-admission"};
-  fixture_subscribe(&f, &f.client, track);
-  transport_conn_t *conn = f.server.conn;
+static void seed_path_ewma(transport_t *t, transport_conn_t *conn, fp_t ewma) {
   quicly_path_stats_t stats;
   size_t mapped = transport_path_get_eligible_by_local(
-      conn->quic, &f.server.transport->sockets[0].local_addr, &stats);
+      conn->quic, &t->sockets[0].local_addr, &stats);
   assert(mapped != SIZE_MAX);
   (void)transport_path_measure(&conn->paths[0].measurement, &stats, mapped, 0,
                                (uint64_t)transport_get_time_ms());
   conn->paths[0].state.initialized = true;
-  conn->paths[0].state.b_ewma = FP_FROM_INT(1);
+  conn->paths[0].state.b_ewma = ewma;
+}
+
+static void remove_checkpoint_sub(transport_t *t, transport_conn_t *conn,
+                                  const moq_track_id_t *track, uint8_t alias) {
+  transport_subscriptions_remove(&conn->send_subscriptions, track->type,
+                                 track->name);
+  transport_publish_checkpoint_member_removed(t, conn, track, alias);
+}
+
+static void add_checkpoint_sub(transport_t *t, transport_conn_t *conn,
+                               const moq_track_id_t *track, uint8_t alias) {
+  assert(transport_subscriptions_add(&conn->send_subscriptions, track->type,
+                                     track->flags, track->name, alias));
+  transport_publish_checkpoint_member_added(t, conn, track, alias);
+}
+
+/* stale ewma must not starve native cwnd with available capacity */
+static void test_native_window_admission(void) {
+  transport_fixture_t f;
+  fixture_create(&f, 19948, NULL, NULL);
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "native-window-admission");
+  fixture_subscribe(&f, &f.client, track);
+  transport_conn_t *conn = f.server.conn;
+  seed_path_ewma(f.server.transport, conn, FP_FROM_INT(1));
   uint8_t payload[1000] = {17};
   moq_object_t object = {
       .track_id = track, .data = payload, .size = sizeof(payload)};
@@ -46,9 +63,8 @@ static void test_native_window_admission(void) {
 static void test_send_service_quantum(void) {
   transport_fixture_t f;
   fixture_create(&f, 19946, NULL, NULL);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_RELIABLE,
-                          .name = "send-service-quantum"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "send-service-quantum");
   fixture_subscribe(&f, &f.client, track);
   uint8_t payload[4096] = {37};
   moq_object_t object = {
@@ -67,8 +83,7 @@ static void test_send_service_quantum(void) {
           (unsigned long long)(after.packets_sent - before.packets_sent));
   assert(after.packets_sent > before.packets_sent &&
          after.packets_sent - before.packets_sent <= 4);
-  /* Exhausting a send turn must yield to the owner without sleeping while
-   * more work may be runnable. Normal ACK/timer service still drains it. */
+  /* exhausting a send turn yields immediately while work remains runnable */
   assert(transport_get_first_timeout(f.server.transport) == 0);
   fixture_receive(&f, &f.client, 16);
   assert(f.client.payload_size == sizeof(payload) &&
@@ -84,9 +99,55 @@ int test_clock_gettime(clockid_t id, struct timespec *ts) {
   return 0;
 }
 
+#define PUMP_WITH_SECOND_UNTIL(f_ptr, second_ptr, cond, max_iters)             \
+  do {                                                                         \
+    for (size_t _ps_i = 0; _ps_i < (max_iters) && !(cond); _ps_i++) {          \
+      fixture_tick(f_ptr);                                                     \
+      transport_tick((second_ptr)->transport);                                 \
+    }                                                                          \
+  } while (0)
+
+static void connect_second_client(transport_fixture_t *f,
+                                  fixture_endpoint_t *second, uint16_t port) {
+  *second = (fixture_endpoint_t){0};
+  transport_config_t cfg =
+      transport_test_loopback_config(false, port, fixture_event, second);
+  second->transport = transport_create(&cfg);
+  assert(second->transport != NULL);
+  PUMP_WITH_SECOND_UNTIL(f, second, second->authenticated, 2000);
+  assert(second->authenticated && f->server.transport->conn_count == 2);
+}
+
+static void subscribe_second_client(transport_fixture_t *f,
+                                    fixture_endpoint_t *second,
+                                    moq_track_id_t track,
+                                    size_t expected_server_subs) {
+  assert(transport_subscribe_conn(second->transport, second->conn, track));
+  PUMP_WITH_SECOND_UNTIL(f, second,
+                         f->server.subscriptions >= expected_server_subs, 2000);
+  assert(f->server.subscriptions == expected_server_subs);
+}
+
+static void saturate_recovery_sent_cache(transport_t *t, moq_track_id_t track,
+                                         moq_object_t *object) {
+  for (size_t i = 0; i < t->sent_cache.capacity; i++) {
+    object->object_id = i;
+    assert(transport_sent_cache_store(&t->sent_cache, object, 1, 1,
+                                      object->size, false));
+  }
+  t->fec_tracks[0] = (transport_fec_track_state_t){
+      .track_id = track,
+      .active = true,
+      .max_group_initialized = true,
+      .groups[0] = {.active = true,
+                    .has_objects = true,
+                    .next_object_id = t->sent_cache.capacity,
+                    .checkpoint_initialized = true,
+                    .last_checkpoint_object_id = t->sent_cache.capacity - 1}};
+}
+
 static void fill_queue(transport_conn_t *conn, size_t count) {
-  /* Unknown application datagrams are discarded by the receiver. Queue them
-   * directly in Quicly so the test also checks our capacity assumption. */
+  /* queue unknown application datagrams directly in quicly */
   uint8_t ignored = 0xff;
   ptls_iovec_t frame = ptls_iovec_init(&ignored, 1);
   while (quicly_get_num_datagram_frames_path(conn->quic, 0) < count) {
@@ -99,9 +160,8 @@ static void fill_queue(transport_conn_t *conn, size_t count) {
 static void test_queue_boundary(void) {
   transport_fixture_t f;
   fixture_create(&f, 19932, NULL, NULL);
-  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
-                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
-                          .name = "queue-boundary"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "queue-boundary");
   fixture_subscribe(&f, &f.client, track);
   transport_conn_t *conn = f.server.conn;
   uint8_t payload[2000] = {42};
@@ -118,9 +178,8 @@ static void test_queue_boundary(void) {
   quicly_send_datagram_frames_path(conn->quic, 0, &frame, 1);
   assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 64);
   assert(QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY == 64);
-  for (size_t i = 0;
-       i < 2000 && quicly_get_num_datagram_frames_path(conn->quic, 0); i++)
-    fixture_tick(&f);
+  FIXTURE_PUMP_UNTIL(
+      &f, quicly_get_num_datagram_frames_path(conn->quic, 0) == 0, 2000);
   assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 0);
   fill_queue(conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 3);
   assert(transport_publish_ex(f.server.transport, &object) == QLINQ_SEND_SENT);
@@ -135,58 +194,32 @@ static void test_queue_boundary(void) {
 static void test_partial_group_retry(void) {
   transport_fixture_t f;
   fixture_create(&f, 19933, NULL, NULL);
-  fixture_endpoint_t second = {0};
-  transport_config_t config = {.ep.bind_addresses = {"127.0.0.1"},
-                               .ep.bind_address_count = 1,
-                               .ep.remote_addresses = {"127.0.0.1"},
-                               .ep.remote_address_count = 1,
-                               .ep.port = 19933,
-                               .ep.security.allow_insecure_peer = true,
-                               .callback = fixture_event,
-                               .user_data = &second};
-  second.transport = transport_create(&config);
-  assert(second.transport);
-  for (size_t i = 0; i < 2000 && !second.authenticated; i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
-  assert(second.authenticated && f.server.transport->conn_count == 2);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
-                          .name = "frozen-group"};
+  fixture_endpoint_t second;
+  connect_second_client(&f, &second, 19933);
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "frozen-group");
   fixture_subscribe(&f, &f.client, track);
-  assert(transport_subscribe_conn(second.transport, second.conn, track));
-  for (size_t i = 0; i < 2000 && f.server.subscriptions < 2; i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
-  assert(f.server.subscriptions == 2);
-  moq_track_id_t other_track = {.type = MOQ_TRACK_DATA,
-                                .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
-                                .name = "after-frozen-group"};
+  subscribe_second_client(&f, &second, track, 2);
+  moq_track_id_t other_track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "after-frozen-group");
   fixture_subscribe(&f, &f.client, other_track);
-  moq_track_id_t independent_track = {.type = MOQ_TRACK_VIDEO,
-                                      .name = "independent-datagram"};
+  moq_track_id_t independent_track =
+      transport_test_track(MOQ_TRACK_VIDEO, 0, "independent-datagram");
   fixture_subscribe(&f, &f.client, independent_track);
   transport_t *t = f.server.transport;
   transport_conn_t *first_conn = t->conns[0], *blocked_conn = t->conns[1];
-  /* Leave headroom for native binary probing when the smaller cap is later
-   * removed; a search may stop just below its configured upper bound. */
+  /* leave headroom for native binary probing when smaller cap is removed */
   assert(quicly_set_max_udp_payload_size(first_conn->quic, 1270) == 0);
   assert(quicly_set_max_udp_payload_size(blocked_conn->quic, 1270) == 0);
-  for (size_t i = 0;
-       i < 2000 &&
-       (quicly_get_datagram_payload_limit(first_conn->quic, 0) <= 1200 ||
-        quicly_get_datagram_payload_limit(blocked_conn->quic, 0) <= 1200);
-       i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
+  PUMP_WITH_SECOND_UNTIL(
+      &f, &second,
+      quicly_get_datagram_payload_limit(first_conn->quic, 0) > 1200 &&
+          quicly_get_datagram_payload_limit(blocked_conn->quic, 0) > 1200,
+      2000);
   assert(quicly_get_datagram_payload_limit(first_conn->quic, 0) > 1200 &&
          quicly_get_datagram_payload_limit(blocked_conn->quic, 0) > 1200);
-  /* Keep the native size query available, but leave too little room for the
-   * whole FEC allocation. A completely full queue now backpressures the cohort
-   * before encoding because its native payload limit is unavailable. */
+  /* keep native size query available, leaving too little room for whole block
+   */
   fill_queue(blocked_conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 1);
   uint8_t original[2000], next[2000];
   memset(original, 17, sizeof(original));
@@ -194,11 +227,10 @@ static void test_partial_group_retry(void) {
   moq_object_t object = {
       .track_id = track, .data = original, .size = sizeof(original)};
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
-  assert(!transport_publish_flush_grouped(
-      t)); /* First peer accepted, second did not. */
+  assert(!transport_publish_flush_grouped(t));
   sent_object_cache_t *cached =
       transport_sent_cache_find(&t->sent_cache, &track, 0, 0);
-  assert(cached == NULL); /* Fixed-rate FEC never retains repair obligations. */
+  assert(cached == NULL);
   assert(t->pending_group.raw_size == 2000 &&
          t->pending_group.size == 2000 + 2U * QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
          memcmp(t->pending_group.raw_data, original, 2000) == 0);
@@ -218,10 +250,7 @@ static void test_partial_group_retry(void) {
     assert(t->stats.ep.recovery_cache_backpressure == 0);
     assert(t->pending_group.symbol_size == frozen_symbol_size);
   }
-  /* Once another recipient accepted these symbols, lowering this peer's MTU
-   * cannot re-encode the group. An empty native queue must not advertise
-   * writable, even on a different grouped track subscribed only by the first
-   * peer: the transport-wide pending group must flush before it can start. */
+  /* frozen group blocks grouped tracks until all recipients accept it */
   assert(quicly_set_max_udp_payload_size(blocked_conn->quic, 1200) == 0);
   quicly_discard_datagram_frames(blocked_conn->quic, 0);
   size_t smaller_limit =
@@ -240,15 +269,12 @@ static void test_partial_group_retry(void) {
   assert(quicly_get_num_datagram_frames_path(blocked_conn->quic, 0) == 0 &&
          quicly_get_num_datagram_frames_path(first_conn->quic, 0) ==
              first_queued);
-  /* Restoring the cap permits native probes to grow the path again. The
-   * original frozen group must then reach both recipients exactly once. */
+  /* restoring cap grows path so frozen group reaches both recipients once */
   assert(quicly_set_max_udp_payload_size(blocked_conn->quic, 1280) == 0);
-  for (size_t i = 0; i < 2000 && (t->pending_group.size ||
-                                  f.client.objects < 1 || second.objects < 1);
-       i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
+  PUMP_WITH_SECOND_UNTIL(&f, &second,
+                         !t->pending_group.size && f.client.objects >= 1 &&
+                             second.objects >= 1,
+                         2000);
   assert(!t->pending_group.size && f.client.objects == 1 &&
          second.objects == 1);
   assert(f.client.payload_size == 2000 && second.payload_size == 2000 &&
@@ -256,47 +282,37 @@ static void test_partial_group_retry(void) {
          memcmp(second.payload, original, 2000) == 0);
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(transport_publish_flush_grouped(t));
-  for (size_t i = 0; i < 2000 && (f.client.objects < 2 || second.objects < 2);
-       i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
+  PUMP_WITH_SECOND_UNTIL(&f, &second,
+                         f.client.objects >= 2 && second.objects >= 2, 2000);
   assert(f.client.objects == 2 && second.objects == 2 && !second.failed);
   assert(f.client.payload_size == 2000 && second.payload_size == 2000 &&
          memcmp(f.client.payload, next, 2000) == 0 &&
          memcmp(second.payload, next, 2000) == 0);
   assert(t->stats.ep.recovery_cache_backpressure == 0);
-  /* The record triggering a partial flush is itself retained, so it must be
-   * reported as BUFFERED rather than failed or rejected. */
+  /* record triggering partial flush is retained and reported as buffered */
   fill_queue(blocked_conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 1);
   object.data = original;
-  object.size =
-      1000; /* Four framed records fit the fixture's receive buffer. */
+  object.size = 1000;
   for (size_t i = 0; i < 4; i++)
     assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(t->pending_group.raw_size == 4000 &&
          t->pending_group.size == 4000 + 4U * QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
          t->pending_group.pending);
-  for (size_t i = 0; i < 2000 && (t->pending_group.size ||
-                                  f.client.objects < 6 || second.objects < 6);
-       i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
+  PUMP_WITH_SECOND_UNTIL(&f, &second,
+                         !t->pending_group.size && f.client.objects >= 6 &&
+                             second.objects >= 6,
+                         2000);
   assert(!t->pending_group.size && f.client.objects == 6 &&
          second.objects == 6);
   assert(f.client.payload_size == 1000 && second.payload_size == 1000);
   assert(memcmp(f.client.payload, original, 1000) == 0);
   assert(memcmp(second.payload, original, 1000) == 0);
-  /* Membership stays live while a group is pending. Change subscriptions
-   * directly so no event-loop tick drains the deliberately blocked queue. */
+  /* membership stays live while a group is pending */
   assert(transport_mock_path_state(t, 0, 200000, 1, 0));
   uint8_t alias;
   assert(transport_subscriptions_find_alias(&first_conn->send_subscriptions,
                                             &track, &alias) == 0);
-  transport_subscriptions_remove(&first_conn->send_subscriptions, track.type,
-                                 track.name);
-  transport_publish_checkpoint_member_removed(t, first_conn, &track, alias);
+  remove_checkpoint_sub(t, first_conn, &track, alias);
   fill_queue(blocked_conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 1);
   object.size = sizeof(original);
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
@@ -304,10 +320,7 @@ static void test_partial_group_retry(void) {
   uint64_t pending_object_id =
       transport_fec_track_active_group_const(&t->fec_tracks[0])->next_object_id;
   size_t before_join = quicly_get_num_datagram_frames_path(first_conn->quic, 0);
-  assert(transport_subscriptions_add(&first_conn->send_subscriptions,
-                                     track.type, track.flags, track.name,
-                                     alias));
-  transport_publish_checkpoint_member_added(t, first_conn, &track, alias);
+  add_checkpoint_sub(t, first_conn, &track, alias);
   assert(!transport_publish_flush_grouped(t));
   size_t after_join = quicly_get_num_datagram_frames_path(first_conn->quic, 0);
   assert(after_join > before_join && first_conn->fec_group_delivered);
@@ -315,14 +328,9 @@ static void test_partial_group_retry(void) {
   assert(quicly_get_num_datagram_frames_path(first_conn->quic, 0) ==
          after_join);
 
-  /* Re-subscribing on an existing connection also creates a new recipient. */
-  transport_subscriptions_remove(&first_conn->send_subscriptions, track.type,
-                                 track.name);
-  transport_publish_checkpoint_member_removed(t, first_conn, &track, alias);
-  assert(transport_subscriptions_add(&first_conn->send_subscriptions,
-                                     track.type, track.flags, track.name,
-                                     alias));
-  transport_publish_checkpoint_member_added(t, first_conn, &track, alias);
+  /* re-subscribing on an existing connection also creates a new recipient */
+  remove_checkpoint_sub(t, first_conn, &track, alias);
+  add_checkpoint_sub(t, first_conn, &track, alias);
   assert(!first_conn->fec_group_delivered);
   assert(!transport_publish_flush_grouped(t));
   assert(quicly_get_num_datagram_frames_path(first_conn->quic, 0) > after_join);
@@ -335,10 +343,7 @@ static void test_partial_group_retry(void) {
   uint8_t blocked_alias;
   assert(transport_subscriptions_find_alias(&blocked_conn->send_subscriptions,
                                             &track, &blocked_alias) == 0);
-  transport_subscriptions_remove(&blocked_conn->send_subscriptions, track.type,
-                                 track.name);
-  transport_publish_checkpoint_member_removed(t, blocked_conn, &track,
-                                              blocked_alias);
+  remove_checkpoint_sub(t, blocked_conn, &track, blocked_alias);
   size_t first_before_finish =
       quicly_get_num_datagram_frames_path(first_conn->quic, 0);
   assert(transport_publish_flush_grouped(t));
@@ -348,13 +353,7 @@ static void test_partial_group_retry(void) {
   assert(quicly_get_num_datagram_frames_path(first_conn->quic, 0) ==
          first_before_finish);
   /* ungrouped media isolates a healthy peer from a full 64-frame peer queue */
-  assert(transport_subscribe_conn(second.transport, second.conn,
-                                  independent_track));
-  for (size_t i = 0; i < 2000 && f.server.subscriptions < 5; i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
-  assert(f.server.subscriptions == 5);
+  subscribe_second_client(&f, &second, independent_track, 5);
   fill_queue(blocked_conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
   assert(quicly_get_datagram_payload_limit(blocked_conn->quic, 0) == 0);
   uint64_t qblocks_before = t->stats.ep.publish_blocked_quic_datagram_queue;
@@ -368,8 +367,7 @@ static void test_partial_group_retry(void) {
   size_t client_before = f.client.objects;
   assert(transport_publish_ex(t, &media_obj) == QLINQ_SEND_PARTIAL);
   assert(t->stats.ep.publish_blocked_quic_datagram_queue > qblocks_before);
-  for (size_t i = 0; i < 500 && f.client.objects == client_before; i++)
-    fixture_tick(&f);
+  FIXTURE_PUMP_UNTIL(&f, f.client.objects > client_before, 500);
   assert(f.client.objects == client_before + 1);
   assert(f.client.payload_size == sizeof(media_frame) &&
          memcmp(f.client.payload, media_frame, sizeof(media_frame)) == 0);
@@ -385,18 +383,11 @@ static void test_slow_group_admission(void) {
   for (size_t mode = 0; mode < sizeof(modes); mode++) {
     transport_fixture_t f;
     fixture_create(&f, 19934, NULL, NULL);
-    moq_track_id_t track = {
-        .type = MOQ_TRACK_DATA, .flags = modes[mode], .name = "slow-group"};
+    moq_track_id_t track =
+        transport_test_track(MOQ_TRACK_DATA, modes[mode], "slow-group");
     fixture_subscribe(&f, &f.client, track);
     transport_conn_t *conn = f.server.conn;
-    quicly_path_stats_t stats;
-    size_t mapped = transport_path_get_eligible_by_local(
-        conn->quic, &f.server.transport->sockets[0].local_addr, &stats);
-    assert(mapped != SIZE_MAX);
-    (void)transport_path_measure(&conn->paths[0].measurement, &stats, mapped, 0,
-                                 (uint64_t)transport_get_time_ms());
-    conn->paths[0].state.initialized = true;
-    conn->paths[0].state.b_ewma = FP_FROM_INT(100);
+    seed_path_ewma(f.server.transport, conn, FP_FROM_INT(100));
     admission_ceiling = FP_FROM_INT(100);
     uint8_t payload[8000] = {42};
     moq_object_t object = {
@@ -566,29 +557,12 @@ static void test_mixed_flow_control_and_coalescing(void) {
   st->quic_ctx.transport_params.max_data = 4096;
   st->quic_ctx.transport_params.max_stream_data.uni = 8192;
   st->quic_ctx.transport_params.max_stream_data.bidi_remote = 8192;
-  fixture_endpoint_t capped = {0};
-  transport_config_t ccfg = {.ep.bind_addresses = {"127.0.0.1"},
-                             .ep.bind_address_count = 1,
-                             .ep.remote_addresses = {"127.0.0.1"},
-                             .ep.remote_address_count = 1,
-                             .ep.port = 19951,
-                             .ep.security.allow_insecure_peer = true,
-                             .callback = fixture_event,
-                             .user_data = &capped};
-  capped.transport = transport_create(&ccfg);
-  assert(capped.transport != NULL);
-  for (size_t i = 0; i < 2000 && !capped.authenticated; i++) {
-    fixture_tick(&f);
-    transport_tick(capped.transport);
-  }
-  assert(capped.authenticated && st->conn_count == 2);
+  fixture_endpoint_t capped;
+  connect_second_client(&f, &capped, 19951);
   transport_conn_t *capped_sconn = st->conns[1];
   assert(transport_subscribe_conn(st, capped_sconn, stream_track));
   assert(transport_subscribe_conn(st, capped_sconn, dgram_track));
-  for (size_t i = 0; i < 2000 && capped.subscriptions < 2; i++) {
-    fixture_tick(&f);
-    transport_tick(capped.transport);
-  }
+  PUMP_WITH_SECOND_UNTIL(&f, &capped, capped.subscriptions >= 2, 2000);
   assert(capped.subscriptions == 2);
 
   /* fill 8 KiB of reliable stream buffer while withholding server ACKs */
@@ -692,9 +666,8 @@ static void test_mixed_flow_control_and_coalescing(void) {
 static void test_rateless_queue_boundary(void) {
   transport_fixture_t f;
   fixture_create(&f, 19935, NULL, NULL);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                          .name = "rateless-boundary"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "rateless-boundary");
   fixture_subscribe(&f, &f.client, track);
   assert(transport_mock_path_state(f.server.transport, 0, 100000, 1, 0));
   uint8_t payload[2000] = {42};
@@ -722,9 +695,8 @@ static void test_xfer_recovery_protection(void) {
   transport_fixture_t f;
   qlinq_limits_t limits = {.max_fec_record_bytes = 1024};
   fixture_create(&f, 19930, &limits, NULL);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                          .name = "qlinq-xfer-up"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "qlinq-xfer-up");
   fixture_subscribe(&f, &f.client, track);
   uint8_t payload[1000] = {42};
   moq_object_t object = {
@@ -742,9 +714,8 @@ static void test_xfer_recovery_protection(void) {
 static void test_short_flush_recovery(void) {
   transport_fixture_t f;
   fixture_create(&f, 19929, NULL, NULL);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                          .name = "short-request"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "short-request");
   fixture_subscribe(&f, &f.client, track);
   uint8_t payload[48] = {42};
   moq_object_t object = {
@@ -793,9 +764,8 @@ static void test_rateless_late_join_tail(void) {
   for (unsigned warm = 25; warm <= 37; warm += 12) {
     transport_fixture_t f;
     fixture_create(&f, 19947, NULL, NULL);
-    moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                            .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                            .name = "late-join-tail"};
+    moq_track_id_t track = transport_test_track(
+        MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "late-join-tail");
     fixture_subscribe(&f, &f.client, track);
     uint8_t payload[48] = {17};
     moq_object_t object = {
@@ -805,30 +775,11 @@ static void test_rateless_late_join_tail(void) {
       assert(transport_publish_flush_grouped(f.server.transport));
       fixture_receive(&f, &f.client, i + 1);
     }
-    fixture_endpoint_t second = {0};
-    transport_config_t config = {.ep.bind_addresses = {"127.0.0.1"},
-                                 .ep.bind_address_count = 1,
-                                 .ep.remote_addresses = {"127.0.0.1"},
-                                 .ep.remote_address_count = 1,
-                                 .ep.port = 19947,
-                                 .ep.security.allow_insecure_peer = true,
-                                 .callback = fixture_event,
-                                 .user_data = &second};
-    second.transport = transport_create(&config);
-    assert(second.transport);
-    for (unsigned i = 0; i < 2000 && !second.authenticated; i++) {
-      fixture_tick(&f);
-      transport_tick(second.transport);
-    }
-    assert(second.authenticated);
+    fixture_endpoint_t second;
+    connect_second_client(&f, &second, 19947);
     size_t limit = f.server.transport->limits.max_stream_egress_bytes;
     f.server.transport->limits.max_stream_egress_bytes = 1;
-    assert(transport_subscribe_conn(second.transport, second.conn, track));
-    for (unsigned i = 0; i < 2000 && f.server.subscriptions < 2; i++) {
-      fixture_tick(&f);
-      transport_tick(second.transport);
-    }
-    assert(f.server.subscriptions == 2);
+    subscribe_second_client(&f, &second, track, 2);
     f.server.transport->limits.max_stream_egress_bytes = limit;
     for (unsigned i = 0; i < 64; i++) {
       assert(transport_publish(f.server.transport, &object));
@@ -841,12 +792,10 @@ static void test_rateless_late_join_tail(void) {
       assert(flushed);
     }
     assert(transport_publish_flush(f.server.transport));
-    for (unsigned i = 0; i < 2000 && (second.objects < 64 ||
-                                      f.server.transport->sent_cache.count);
-         i++) {
-      fixture_tick(&f);
-      transport_tick(second.transport);
-    }
+    PUMP_WITH_SECOND_UNTIL(&f, &second,
+                           second.objects >= 64 &&
+                               f.server.transport->sent_cache.count == 0,
+                           2000);
     assert(!second.failed && second.objects == 64);
     assert(f.client.objects == warm + 64);
     assert(f.server.transport->sent_cache.count == 0);
@@ -860,35 +809,16 @@ static void test_rateless_late_join_tail(void) {
 static void test_mixed_mode_recovery(uint8_t other_flags, bool legacy) {
   transport_fixture_t f;
   fixture_create(&f, 19956, NULL, NULL);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                          .name = "mixed-mode-recovery"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "mixed-mode-recovery");
   fixture_subscribe(&f, &f.client, track);
   transport_conn_t *matching = f.server.conn;
-  fixture_endpoint_t second = {0};
-  transport_config_t config = {.ep.bind_addresses = {"127.0.0.1"},
-                               .ep.bind_address_count = 1,
-                               .ep.remote_addresses = {"127.0.0.1"},
-                               .ep.remote_address_count = 1,
-                               .ep.port = 19956,
-                               .ep.security.allow_insecure_peer = true,
-                               .callback = fixture_event,
-                               .user_data = &second};
-  second.transport = transport_create(&config);
-  assert(second.transport);
-  for (unsigned i = 0; i < 2000 && !second.authenticated; i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
-  assert(second.authenticated);
+  fixture_endpoint_t second;
+  connect_second_client(&f, &second, 19956);
   moq_track_id_t other = track;
   other.flags = other_flags;
-  assert(transport_subscribe_conn(second.transport, second.conn, other));
-  for (unsigned i = 0; i < 2000 && f.server.subscriptions < 2; i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
-  assert(f.server.subscriptions == 2 && f.server.conn != matching);
+  subscribe_second_client(&f, &second, other, 2);
+  assert(f.server.conn != matching);
   if (legacy)
     f.server.conn->peer_capabilities &= ~QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS;
 
@@ -919,12 +849,9 @@ static void test_mixed_mode_recovery(uint8_t other_flags, bool legacy) {
       assert(transport_finish_track(t, track));
       assert(t->stats.ep.track_ends_sent == 1);
     }
-    for (unsigned i = 0;
-         i < 2000 && (f.client.objects < round + 1 || t->sent_cache.count);
-         i++) {
-      fixture_tick(&f);
-      transport_tick(second.transport);
-    }
+    PUMP_WITH_SECOND_UNTIL(
+        &f, &second, f.client.objects >= round + 1 && t->sent_cache.count == 0,
+        2000);
     assert(f.client.objects == round + 1 && t->sent_cache.count == 0);
     assert(f.client.payload_size == sizeof(payload) &&
            memcmp(f.client.payload, payload, sizeof(payload)) == 0);
@@ -936,23 +863,18 @@ static void test_mixed_mode_recovery(uint8_t other_flags, bool legacy) {
   assert(f.client.transport->stats.ep.recovery_checkpoints_received == 1 &&
          f.client.transport->stats.ep.track_ends_received == 1);
 
-  /* The other mode remains usable after the rateless track ends. */
+  /* other mode remains usable after the rateless track ends */
   object.track_id = other;
   assert(transport_publish(t, &object));
-  for (unsigned i = 0; i < 2000 && second.objects == 0; i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
+  PUMP_WITH_SECOND_UNTIL(&f, &second, second.objects > 0, 2000);
   assert(!second.failed && second.objects == 1 && f.client.objects == 2);
   assert(second.last_track.flags == other_flags);
 
   assert(transport_unsubscribe(f.client.transport, track));
-  for (unsigned i = 0; i < 2000 && transport_subscriptions_contains(
-                                       &matching->send_subscriptions, &track);
-       i++) {
-    fixture_tick(&f);
-    transport_tick(second.transport);
-  }
+  PUMP_WITH_SECOND_UNTIL(
+      &f, &second,
+      !transport_subscriptions_contains(&matching->send_subscriptions, &track),
+      2000);
   assert(transport_get_track_stats(t, &track, &stats) &&
          stats.subscribers == 0);
   assert(transport_get_track_stats(t, &other, &stats) &&
@@ -968,29 +890,15 @@ static void test_recovery_history_bound(void) {
   transport_fixture_t f;
   qlinq_limits_t limits = {.max_fec_record_bytes = 1024};
   fixture_create(&f, 19936, &limits, NULL);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                          .name = "history-bound"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "history-bound");
   fixture_subscribe(&f, &f.client, track);
   transport_t *t = f.server.transport;
   assert(t->sent_cache.capacity == QLINQ_RECOVERY_HISTORY_OBJECTS);
   uint8_t payload[1000] = {42};
   moq_object_t object = {
       .track_id = track, .data = payload, .size = sizeof(payload)};
-  for (size_t i = 0; i < t->sent_cache.capacity; i++) {
-    object.object_id = i;
-    assert(transport_sent_cache_store(&t->sent_cache, &object, 1, 1,
-                                      sizeof(payload), false));
-  }
-  t->fec_tracks[0] = (transport_fec_track_state_t){
-      .track_id = track,
-      .active = true,
-      .max_group_initialized = true,
-      .groups[0] = {.active = true,
-                    .has_objects = true,
-                    .next_object_id = t->sent_cache.capacity,
-                    .checkpoint_initialized = true,
-                    .last_checkpoint_object_id = t->sent_cache.capacity - 1}};
+  saturate_recovery_sent_cache(t, track, &object);
   assert(!transport_publish_recovery_ready(t, &track));
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush_grouped(t));
@@ -1007,28 +915,14 @@ static void test_group_timer_backpressure(void) {
   transport_fixture_t f;
   qlinq_limits_t limits = {.max_fec_record_bytes = 1024};
   fixture_create(&f, 19937, &limits, NULL);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                          .name = "group-timer"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "group-timer");
   fixture_subscribe(&f, &f.client, track);
   transport_t *t = f.server.transport;
   uint8_t payload[1000] = {42};
   moq_object_t object = {
       .track_id = track, .data = payload, .size = sizeof(payload)};
-  for (size_t i = 0; i < t->sent_cache.capacity; i++) {
-    object.object_id = i;
-    assert(transport_sent_cache_store(&t->sent_cache, &object, 1, 1,
-                                      sizeof(payload), false));
-  }
-  t->fec_tracks[0] = (transport_fec_track_state_t){
-      .track_id = track,
-      .active = true,
-      .max_group_initialized = true,
-      .groups[0] = {.active = true,
-                    .has_objects = true,
-                    .next_object_id = t->sent_cache.capacity,
-                    .checkpoint_initialized = true,
-                    .last_checkpoint_object_id = t->sent_cache.capacity - 1}};
+  saturate_recovery_sent_cache(t, track, &object);
   group_timer_now = transport_get_time_ms();
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   uint64_t started = t->pending_group.started_at_ms;
@@ -1112,16 +1006,15 @@ static void test_group_timer_backpressure(void) {
 static void test_checkpoint_progress_under_datagram_pressure(bool drop_first) {
   transport_fixture_t f;
   fixture_create(&f, (uint16_t)(19954 + drop_first), NULL, NULL);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                          .name = "checkpoint-under-load"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "checkpoint-under-load");
   fixture_subscribe(&f, &f.client, track);
   quicly_stream_t *control = f.server.conn->stream;
   transport_stream_ctx_t *ctx = control->data;
-  for (size_t i = 0; i < 1000 && control->sendstate.size_inflight <
-                                     ctx->streambuf.egress.bytes_written;
-       i++)
-    fixture_tick(&f);
+  FIXTURE_PUMP_UNTIL(&f,
+                     control->sendstate.size_inflight >=
+                         ctx->streambuf.egress.bytes_written,
+                     1000);
   assert(control->sendstate.size_inflight ==
          ctx->streambuf.egress.bytes_written);
   assert(transport_mock_path_state(f.server.transport, 0, 100000, 1, 0));
@@ -1229,9 +1122,8 @@ int main(void) {
   transport_fixture_t fixture;
   qlinq_limits_t limits = {.max_fec_record_bytes = 48};
   fixture_create(&fixture, 19931, NULL, &limits);
-  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
-                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
-                          .name = "small"};
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "small");
   fixture_subscribe(&fixture, &fixture.client, track);
   uint8_t payload[49];
   memset(payload, 17, sizeof(payload));
@@ -1240,8 +1132,8 @@ int main(void) {
          QLINQ_SEND_INVALID);
   assert(fixture.server.transport->pending_group.size == 0);
   object.size = 6;
-  /* Three framed records cannot share one 48-byte object: flush the first
-   * two before admitting the third, preserving every record exactly once. */
+  /* three 6B framed records split across a 2-record object and a 1-record tail
+   */
   for (size_t i = 0; i < 3; i++)
     assert(transport_publish(fixture.server.transport, &object));
   fixture_receive(&fixture, &fixture.client, 3);

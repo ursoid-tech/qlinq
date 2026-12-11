@@ -64,7 +64,6 @@ typedef struct {
 #define QLINQ_MIXED_DRR_QUANTUM_BYTES 1500
 #define QLINQ_MIXED_DRR_MAX_DEFICIT_BYTES (2 * QLINQ_MIXED_DRR_QUANTUM_BYTES)
 #define QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES 36U
-#define QLINQ_COMPLETED_OBJECTS (2U * TRANSPORT_HARD_MAX_ASSEMBLERS)
 #define QLINQ_ASSEMBLER_BUCKETS 2048U
 #define QLINQ_MIN_ASSEMBLER_WINDOW 8U
 #define QLINQ_MAX_PENDING_GROUP_SYMBOLS 64U
@@ -191,24 +190,30 @@ transport_fec_track_find_group_const(const transport_fec_track_state_t *ts,
 }
 
 typedef struct {
+  size_t offset;
+  size_t length;
+  uint64_t expires_ns;
+  bool explicit_unlimited;
+} transport_pending_raw_record_t;
+
+typedef struct {
+  uint16_t len;
+  uint8_t subrecords;
+  bool has_unlimited;
+  bool explicit_unlimited;
+  bool stamped;
+  uint64_t expires_ns;
+  uint64_t subrecord_expires_ns[QLINQ_MAX_COALESCED_SUBRECORDS];
+  bool subrecord_explicit_unlimited[QLINQ_MAX_COALESCED_SUBRECORDS];
+} transport_pending_group_row_t;
+
+typedef struct {
   uint8_t *data;
   size_t size, capacity;
   uint8_t *raw_data;
   size_t raw_size, raw_capacity;
-  size_t raw_offsets[QLINQ_MAX_PENDING_GROUP_RECORDS];
-  size_t raw_lengths[QLINQ_MAX_PENDING_GROUP_RECORDS];
-  uint64_t raw_expires_ns[QLINQ_MAX_PENDING_GROUP_RECORDS];
-  bool raw_explicit_unlimited[QLINQ_MAX_PENDING_GROUP_RECORDS];
-  uint16_t row_lens[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
-  uint8_t row_subrecords[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
-  uint64_t row_expires_ns[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
-  bool row_has_unlimited[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
-  bool row_explicit_unlimited[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
-  bool row_stamped[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
-  uint64_t row_subrecord_expires_ns[QLINQ_MAX_PENDING_GROUP_SYMBOLS]
-                                   [QLINQ_MAX_COALESCED_SUBRECORDS];
-  bool row_subrecord_explicit_unlimited[QLINQ_MAX_PENDING_GROUP_SYMBOLS]
-                                       [QLINQ_MAX_COALESCED_SUBRECORDS];
+  transport_pending_raw_record_t raw_records[QLINQ_MAX_PENDING_GROUP_RECORDS];
+  transport_pending_group_row_t rows[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
   uint16_t symbol_count;
   uint16_t sealed_symbols;
   size_t row_stride;
@@ -304,14 +309,6 @@ typedef struct {
   size_t assembler_rx_window_bytes;
   uint64_t active_assemblers[(TRANSPORT_HARD_MAX_ASSEMBLERS + 63U) / 64U];
   uint16_t assembler_buckets[QLINQ_ASSEMBLER_BUCKETS];
-  struct {
-    uint64_t generation, group_id, object_id;
-    uint8_t alias;
-    bool active;
-    uint16_t hash_next;
-  } completed_objects[QLINQ_COMPLETED_OBJECTS];
-  size_t completed_cursor;
-  uint16_t completed_buckets[QLINQ_ASSEMBLER_BUCKETS];
   struct {
     bool active;
     uint8_t alias;
@@ -516,9 +513,33 @@ typedef struct {
 
 typedef struct {
   transport_native_dgram_entry_t entries[QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY];
-  size_t head;
   size_t count;
 } transport_native_dgram_ring_t;
+
+typedef struct {
+  uint8_t *plain;
+  uint64_t cutoff_ns;
+  transport_deadline_meta_t deadline;
+  uint16_t plain_len;
+  uint8_t path;
+} transport_batch_dgram_t;
+
+typedef struct {
+  transport_owd_min_filter_t owd_filter;
+  uint64_t reply_at_ns;
+  uint64_t latest_rel_owd_us;
+  uint64_t owd_rtt_probe_ns;
+  uint64_t true_rtt_us;
+  uint64_t true_rtt_at_ns;
+  uint64_t true_rtt_acked;
+  uint64_t true_rtt_base_srtt_us;
+} transport_rx_path_telemetry_t;
+
+typedef struct {
+  uint64_t last_ms;
+  uint64_t consumed_ms;
+  uint8_t score;
+} transport_sbd_pair_t;
 
 struct transport_conn_t {
   transport_t *transport;
@@ -546,14 +567,7 @@ struct transport_conn_t {
   uint64_t stream_frames_received;
   uint64_t datagrams_received;
   uint64_t malformed_datagrams;
-  uint64_t telemetry_reply_at_ns[TRANSPORT_MAX_QUIC_PATHS];
-  transport_owd_min_filter_t rx_owd_filter[TRANSPORT_MAX_QUIC_PATHS];
-  uint64_t rx_latest_rel_owd_us[TRANSPORT_MAX_QUIC_PATHS];
-  uint64_t rx_owd_rtt_probe_ns[TRANSPORT_MAX_QUIC_PATHS];
-  uint64_t rx_true_rtt_us[TRANSPORT_MAX_QUIC_PATHS];
-  uint64_t rx_true_rtt_at_ns[TRANSPORT_MAX_QUIC_PATHS];
-  uint64_t rx_true_rtt_acked[TRANSPORT_MAX_QUIC_PATHS];
-  uint64_t rx_true_rtt_base_srtt_us[TRANSPORT_MAX_QUIC_PATHS];
+  transport_rx_path_telemetry_t rx_telemetry[TRANSPORT_MAX_QUIC_PATHS];
   transport_owd_min_filter_t rx_flexicast_owd_filter;
   bool active_rx_valid;
   size_t active_rx_quic_path;
@@ -597,20 +611,11 @@ struct transport_conn_t {
   transport_path_mask_t standby_path_mask;
   bool active_set_initialized;
   uint8_t standby_probe_cursor;
-  int64_t standby_probe_next_ms;
-  uint32_t standby_jitter_next_ms;
-  bool standby_jitter_pending;
   transport_phase5_path_t phase5_paths[TRANSPORT_MAX_SEND_PATHS];
-  uint8_t sbd_pair_score[TRANSPORT_MAX_SEND_PATHS][TRANSPORT_MAX_SEND_PATHS];
-  uint64_t sbd_pair_last_ms[TRANSPORT_MAX_SEND_PATHS][TRANSPORT_MAX_SEND_PATHS];
-  uint64_t sbd_pair_consumed_ms[TRANSPORT_MAX_SEND_PATHS]
-                               [TRANSPORT_MAX_SEND_PATHS];
+  transport_sbd_pair_t sbd_pairs[TRANSPORT_MAX_SEND_PATHS]
+                                [TRANSPORT_MAX_SEND_PATHS];
   transport_native_dgram_ring_t *native_dgram_mirror;
-  uint64_t batch_dgram_cutoffs_ns[64];
-  uint8_t *batch_dgram_plain[64];
-  uint16_t batch_dgram_plain_lens[64];
-  uint8_t batch_dgram_paths[64];
-  transport_deadline_meta_t batch_dgram_deadline[64];
+  transport_batch_dgram_t batch_dgrams[64];
   size_t batch_dgram_count;
   uint64_t cipher_gen;
   bool suppress_stream_in_dgram_pkt;
@@ -661,6 +666,56 @@ transport_conn_slot_owner(const transport_conn_path_t *slot) {
   return SIZE_MAX;
 }
 
+static inline size_t transport_socket_for_source(const transport_t *t,
+                                                 const struct sockaddr *src) {
+  return (!t || t->socket_count == 0)
+             ? SIZE_MAX
+             : transport_path_socket_for_source_strided(
+                   &t->sockets[0].local_addr, t->socket_count,
+                   sizeof(t->sockets[0]), src);
+}
+
+static inline size_t
+transport_select_peer_egress(const transport_t *t, quicly_conn_t *quic,
+                             struct sockaddr_storage *destination,
+                             struct sockaddr_storage *source) {
+  return (!t || t->socket_count == 0)
+             ? SIZE_MAX
+             : transport_path_select_peer_egress_strided(
+                   quic, &t->sockets[0].local_addr, t->socket_count,
+                   sizeof(t->sockets[0]), destination, source);
+}
+
+static inline bool transport_conn_resolve_quic_path(
+    const transport_t *t, const transport_conn_t *conn, size_t quic_path,
+    bool require_healthy, quicly_path_stats_t *out_stats,
+    size_t *out_physical) {
+  if (!t || !conn || !conn->quic)
+    return false;
+  if (require_healthy && !quicly_is_path_available(conn->quic, quic_path))
+    return false;
+  quicly_path_stats_t stats;
+  if (quicly_get_path_stats(conn->quic, quic_path, &stats) != 0 ||
+      stats.abandoned || (require_healthy && transport_path_is_suspect(&stats)))
+    return false;
+  size_t phys = transport_socket_for_source(t, &stats.local.sa);
+  if (phys >= t->socket_count)
+    return false;
+  if (out_stats)
+    *out_stats = stats;
+  if (out_physical)
+    *out_physical = phys;
+  return true;
+}
+
+static inline fp_t
+transport_slot_relative_owd_fp(const transport_conn_path_t *slot,
+                               size_t quic_path) {
+  return (slot && slot->owd_initialized && slot->telemetry_path == quic_path)
+             ? slot->latest_owd_fp
+             : 0;
+}
+
 static inline transport_conn_path_t *
 transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
                                size_t native) {
@@ -672,18 +727,12 @@ transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
   transport_conn_path_t *primary = &conn->paths[physical];
   if (primary->state_overridden)
     return primary;
-  struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
-  size_t socket_count = conn->transport->socket_count;
-  for (size_t i = 0; i < socket_count; i++)
-    local_addrs[i] = conn->transport->sockets[i].local_addr;
-  quicly_path_stats_t primary_stats;
   size_t owner = SIZE_MAX;
   for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
-    if (quicly_get_path_stats(conn->quic, p, &primary_stats) == 0 &&
-        quicly_is_path_available(conn->quic, p) &&
-        !transport_path_is_suspect(&primary_stats) &&
-        transport_path_socket_for_source(local_addrs, socket_count,
-                                         &primary_stats.local.sa) == physical) {
+    size_t phys;
+    if (transport_conn_resolve_quic_path(conn->transport, conn, p, true, NULL,
+                                         &phys) &&
+        phys == physical) {
       owner = p;
       break;
     }
@@ -700,16 +749,14 @@ transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
    */
   size_t prev = transport_conn_slot_owner(primary);
   if (prev != SIZE_MAX && prev != owner) {
+    size_t prev_phys;
     if (prev < TRANSPORT_MAX_SEND_PATHS &&
         !conn->native_paths[prev].state_overridden &&
-        transport_conn_slot_owner(&conn->native_paths[prev]) == SIZE_MAX) {
-      quicly_path_stats_t prev_stats;
-      if (quicly_get_path_stats(conn->quic, prev, &prev_stats) == 0 &&
-          !prev_stats.abandoned &&
-          transport_path_socket_for_source(local_addrs, socket_count,
-                                           &prev_stats.local.sa) == physical)
-        conn->native_paths[prev] = *primary;
-    }
+        transport_conn_slot_owner(&conn->native_paths[prev]) == SIZE_MAX &&
+        transport_conn_resolve_quic_path(conn->transport, conn, prev, false,
+                                         NULL, &prev_phys) &&
+        prev_phys == physical)
+      conn->native_paths[prev] = *primary;
     *primary = (transport_conn_path_t){0};
   }
   if (owner < TRANSPORT_MAX_SEND_PATHS &&
@@ -795,31 +842,35 @@ static inline uint64_t transport_update_true_rtt_ewma(uint64_t prev_us,
   return (prev_us * 3U + sample_us) / 4U;
 }
 
-static inline uint64_t transport_effective_rx_true_rtt_us(
-    uint64_t true_rtt_us, uint64_t sample_at_ns, uint64_t sample_acked,
-    uint64_t base_srtt_us, uint64_t now_ns, const quicly_path_stats_t *stats) {
+static inline uint64_t
+transport_effective_rx_true_rtt_us(const transport_rx_path_telemetry_t *rx,
+                                   uint64_t now_ns,
+                                   const quicly_path_stats_t *stats) {
   uint64_t quic_srtt_us = stats ? transport_path_smoothed_rtt_us(stats) : 0U;
-  if (true_rtt_us == 0 || sample_at_ns == 0 || now_ns < sample_at_ns ||
-      now_ns - sample_at_ns > QLINQ_TRUE_RTT_MAX_AGE_NS)
+  if (!rx || rx->true_rtt_us == 0 || rx->true_rtt_at_ns == 0 ||
+      now_ns < rx->true_rtt_at_ns ||
+      now_ns - rx->true_rtt_at_ns > QLINQ_TRUE_RTT_MAX_AGE_NS)
     return quic_srtt_us;
-  if (stats && stats->acked > sample_acked && quic_srtt_us > 0) {
-    if (quic_srtt_us < true_rtt_us)
+  if (stats && stats->acked > rx->true_rtt_acked && quic_srtt_us > 0) {
+    if (quic_srtt_us < rx->true_rtt_us)
       return quic_srtt_us;
     uint64_t min_us = transport_path_min_rtt_us(stats);
     uint64_t latest_us =
         (isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f)
             ? (uint64_t)((double)stats->rtt.latest * 1000.0 + 0.5)
             : 0U;
-    if (base_srtt_us > 0 && quic_srtt_us > base_srtt_us) {
-      uint64_t adj_us = true_rtt_us + (quic_srtt_us - base_srtt_us);
+    if (rx->true_rtt_base_srtt_us > 0 &&
+        quic_srtt_us > rx->true_rtt_base_srtt_us) {
+      uint64_t adj_us =
+          rx->true_rtt_us + (quic_srtt_us - rx->true_rtt_base_srtt_us);
       return (latest_us > min_us + UINT64_C(25000) && quic_srtt_us > adj_us)
                  ? quic_srtt_us
                  : adj_us;
     }
-    if (latest_us > min_us + UINT64_C(25000) && quic_srtt_us > true_rtt_us)
+    if (latest_us > min_us + UINT64_C(25000) && quic_srtt_us > rx->true_rtt_us)
       return quic_srtt_us;
   }
-  return true_rtt_us;
+  return rx->true_rtt_us;
 }
 
 static inline uint64_t
@@ -858,6 +909,38 @@ bool transport_engine_begin_turn(transport_t *t);
 void transport_engine_end_turn(transport_t *t);
 uint64_t transport_now_ns(const transport_t *t);
 int64_t transport_now_ms(const transport_t *t);
+
+static inline void transport_conn_path_latency_us(
+    const transport_t *t, transport_conn_t *conn, size_t physical,
+    size_t quic_path, const quicly_path_stats_t *stats, uint64_t *out_owd_us,
+    uint64_t *out_srtt_us, uint64_t *out_rttvar_us) {
+  const transport_conn_path_t *slot =
+      (t && conn && physical < t->socket_count &&
+       quic_path < TRANSPORT_MAX_SEND_PATHS)
+          ? transport_conn_slot_for_native(conn, physical, quic_path)
+          : NULL;
+  uint64_t owd_us = 0, srtt_us = 0, rttvar_us = 0;
+  if (slot && slot->state_overridden) {
+    owd_us = fp_to_us(slot->state.l_ewma);
+    srtt_us = owd_us * 2U;
+    rttvar_us = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
+  } else if (stats) {
+    bool has_owd =
+        slot && slot->owd_initialized && slot->telemetry_path == quic_path;
+    srtt_us = (has_owd && t) ? transport_effective_tx_true_rtt_us(
+                                   slot->true_rtt_us, slot->true_rtt_at_ns,
+                                   transport_now_ns(t), stats)
+                             : transport_path_smoothed_rtt_us(stats);
+    owd_us = srtt_us / 2U + (has_owd ? fp_to_us(slot->latest_owd_fp) : 0U);
+    rttvar_us = transport_path_rtt_var_us(stats);
+  }
+  if (out_owd_us)
+    *out_owd_us = owd_us;
+  if (out_srtt_us)
+    *out_srtt_us = srtt_us;
+  if (out_rttvar_us)
+    *out_rttvar_us = rttvar_us;
+}
 void transport_drive_setup_clocks(transport_t *t);
 uint64_t transport_get_monotonic_ns(void);
 bool transport_owner_ok(transport_t *t);
@@ -878,6 +961,11 @@ void transport_assembler_observe_receive(transport_conn_t *conn,
                                          size_t payload_bytes);
 void transport_release_assembler(transport_t *t, frame_assembler_t *assembler);
 void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler);
+void transport_retire_incomplete_assembler(transport_conn_t *conn,
+                                           frame_assembler_t *asm_slot,
+                                           bool allow_wire_retire,
+                                           bool playout_expired, int64_t now_ms,
+                                           bool release_buffers);
 bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
                               uint16_t symbols, uint16_t symbol_size);
 size_t transport_select_datagram_path_for_size(transport_conn_t *conn,
@@ -896,6 +984,34 @@ bool transport_evict_datagrams_for_class(transport_conn_t *conn,
                                          size_t path_index,
                                          uint8_t incoming_class,
                                          size_t needed_slots);
+static inline bool transport_ensure_byte_buffer(uint8_t **buf, size_t *capacity,
+                                                size_t needed) {
+  if (needed <= *capacity)
+    return true;
+  size_t next_cap = *capacity ? *capacity : 4096U;
+  while (next_cap < needed) {
+    if (next_cap > SIZE_MAX / 2U) {
+      next_cap = needed;
+      break;
+    }
+    next_cap *= 2U;
+  }
+  uint8_t *grown = realloc(*buf, next_cap);
+  if (!grown)
+    return false;
+  *buf = grown;
+  *capacity = next_cap;
+  return true;
+}
+
+static inline bool
+transport_track_is_interactive(const moq_track_id_t *track_id) {
+  return track_id && (track_id->type == MOQ_TRACK_AUDIO ||
+                      track_id->type == MOQ_TRACK_INPUT ||
+                      track_id->type == MOQ_TRACK_TEXT ||
+                      track_id->type == MOQ_TRACK_TELEMETRY);
+}
+
 uint8_t transport_classify_object_importance(const moq_track_id_t *track_id,
                                              bool is_keyframe, uint8_t priority,
                                              bool checkpoint_recovery,

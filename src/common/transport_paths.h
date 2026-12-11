@@ -29,6 +29,14 @@ typedef struct {
   int initialized;
 } path_state_t;
 
+static inline uint64_t fp_to_us(fp_t v) {
+  return v > 0 ? (uint64_t)(((fp_wide_t)v * UINT64_C(1000000)) / FP_ONE) : 0U;
+}
+
+static inline fp_t fp_from_us(uint64_t us) {
+  return (fp_t)(((fp_wide_t)us * FP_ONE) / UINT64_C(1000000));
+}
+
 static inline path_t transport_path_default_sample(void) {
   return (path_t){.b = FP_FROM_INT(100),
                   .l = FP_FROM_FLOAT(0.050f),
@@ -285,11 +293,19 @@ transport_path_get_eligible_by_local(quicly_conn_t *quic,
 size_t transport_path_select_physical(const path_t *paths, size_t num_paths,
                                       size_t packet_index);
 /* prefer exact local source endpoint, then wildcard socket on matching port */
+size_t transport_path_socket_for_source_strided(const void *local_addrs,
+                                                size_t num_local_addrs,
+                                                size_t local_stride,
+                                                const struct sockaddr *source);
 size_t
 transport_path_socket_for_source(const struct sockaddr_storage *local_addrs,
                                  size_t num_local_addrs,
                                  const struct sockaddr *source);
 /* resolve usable QUIC path to its physical socket and remote endpoint */
+size_t transport_path_select_peer_egress_strided(
+    quicly_conn_t *quic, const void *local_addrs, size_t num_local_addrs,
+    size_t local_stride, struct sockaddr_storage *destination,
+    struct sockaddr_storage *source);
 size_t transport_path_select_peer_egress(
     quicly_conn_t *quic, const struct sockaddr_storage *local_addrs,
     size_t num_local_addrs, struct sockaddr_storage *destination,

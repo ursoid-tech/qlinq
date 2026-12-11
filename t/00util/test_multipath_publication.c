@@ -321,7 +321,7 @@ static void check_feedback(transport_fixture_t *f,
                          ptls_iovec_init(packet, sizeof(packet)));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
   assert(quicly_get_num_datagram_frames_path(conn->quic, last_id) == 0);
-  conn->telemetry_reply_at_ns[last_id] =
+  conn->rx_telemetry[last_id].reply_at_ns =
       transport_get_monotonic_ns() + 1000000000U;
   for (size_t i = 0; i < 100; i++)
     t->receive_datagram.cb(&t->receive_datagram, conn->quic,

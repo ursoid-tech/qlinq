@@ -620,17 +620,22 @@ uint64_t transport_path_budget_wait(const transport_path_budget_t *budget,
   return ns > UINT64_MAX ? UINT64_MAX : (uint64_t)ns;
 }
 
+static uint16_t sockaddr_port(const struct sockaddr *sa) {
+  if (!sa)
+    return 0;
+  if (sa->sa_family == AF_INET)
+    return ((const struct sockaddr_in *)sa)->sin_port;
+  if (sa->sa_family == AF_INET6)
+    return ((const struct sockaddr_in6 *)sa)->sin6_port;
+  return 0;
+}
+
 bool transport_path_matches_local(const quicly_path_stats_t *stats,
                                   const struct sockaddr_storage *local) {
   if (!stats || !local || local->ss_family != stats->local.sa.sa_family)
     return false;
-  uint16_t port = local->ss_family == AF_INET
-                      ? ((const struct sockaddr_in *)local)->sin_port
-                      : ((const struct sockaddr_in6 *)local)->sin6_port;
-  uint16_t stats_port =
-      stats->local.sa.sa_family == AF_INET
-          ? ((const struct sockaddr_in *)&stats->local.sa)->sin_port
-          : ((const struct sockaddr_in6 *)&stats->local.sa)->sin6_port;
+  uint16_t port = sockaddr_port((const struct sockaddr *)local);
+  uint16_t stats_port = sockaddr_port(&stats->local.sa);
   if (port != 0 && stats_port != 0 && port != stats_port)
     return false;
   if (transport_address_is_wildcard((const struct sockaddr *)local))
@@ -701,27 +706,19 @@ transport_path_get_eligible_by_local(quicly_conn_t *quic,
   return SIZE_MAX;
 }
 
-static uint16_t sockaddr_port(const struct sockaddr *sa) {
-  if (!sa)
-    return 0;
-  if (sa->sa_family == AF_INET)
-    return ((const struct sockaddr_in *)sa)->sin_port;
-  if (sa->sa_family == AF_INET6)
-    return ((const struct sockaddr_in6 *)sa)->sin6_port;
-  return 0;
-}
-
-size_t
-transport_path_socket_for_source(const struct sockaddr_storage *local_addrs,
-                                 size_t num_local_addrs,
-                                 const struct sockaddr *source) {
+size_t transport_path_socket_for_source_strided(const void *local_addrs,
+                                                size_t num_local_addrs,
+                                                size_t local_stride,
+                                                const struct sockaddr *source) {
   if (!local_addrs || !source ||
       (source->sa_family != AF_INET && source->sa_family != AF_INET6))
     return SIZE_MAX;
   uint16_t source_port = sockaddr_port(source);
   size_t wildcard = SIZE_MAX;
+  const uint8_t *base = (const uint8_t *)local_addrs;
   for (size_t i = 0; i < num_local_addrs; i++) {
-    const struct sockaddr *local = (const struct sockaddr *)&local_addrs[i];
+    const struct sockaddr *local =
+        (const struct sockaddr *)(base + i * local_stride);
     if (local->sa_family != source->sa_family)
       continue;
     uint16_t local_port = sockaddr_port(local);
@@ -735,9 +732,17 @@ transport_path_socket_for_source(const struct sockaddr_storage *local_addrs,
   return wildcard;
 }
 
-size_t transport_path_select_peer_egress(
-    quicly_conn_t *quic, const struct sockaddr_storage *local_addrs,
-    size_t num_local_addrs, struct sockaddr_storage *destination,
+size_t
+transport_path_socket_for_source(const struct sockaddr_storage *local_addrs,
+                                 size_t num_local_addrs,
+                                 const struct sockaddr *source) {
+  return transport_path_socket_for_source_strided(local_addrs, num_local_addrs,
+                                                  sizeof(*local_addrs), source);
+}
+
+size_t transport_path_select_peer_egress_strided(
+    quicly_conn_t *quic, const void *local_addrs, size_t num_local_addrs,
+    size_t local_stride, struct sockaddr_storage *destination,
     struct sockaddr_storage *source) {
   if (!quic || !destination)
     return SIZE_MAX;
@@ -749,19 +754,14 @@ size_t transport_path_select_peer_egress(
         quicly_get_path_stats(quic, path, &stats) != 0 || stats.abandoned ||
         transport_path_is_suspect(&stats))
       continue;
-    size_t socket = transport_path_socket_for_source(
-        local_addrs, num_local_addrs, &stats.local.sa);
+    size_t socket = transport_path_socket_for_source_strided(
+        local_addrs, num_local_addrs, local_stride, &stats.local.sa);
     if (socket == SIZE_MAX)
       continue;
     if (stats.validated) {
-      memset(destination, 0, sizeof(*destination));
-      memcpy(destination, &stats.remote.sa,
-             quicly_get_socklen(&stats.remote.sa));
-      if (source) {
-        memset(source, 0, sizeof(*source));
-        memcpy(source, &stats.local.sa, quicly_get_socklen(&stats.local.sa));
-      }
-      return socket;
+      fallback_socket = socket;
+      fallback_stats = stats;
+      break;
     }
     if (fallback_socket == SIZE_MAX) {
       fallback_socket = socket;
@@ -779,6 +779,15 @@ size_t transport_path_select_peer_egress(
     }
   }
   return fallback_socket;
+}
+
+size_t transport_path_select_peer_egress(
+    quicly_conn_t *quic, const struct sockaddr_storage *local_addrs,
+    size_t num_local_addrs, struct sockaddr_storage *destination,
+    struct sockaddr_storage *source) {
+  return transport_path_select_peer_egress_strided(
+      quic, local_addrs, num_local_addrs, sizeof(*local_addrs), destination,
+      source);
 }
 
 uint32_t transport_jitter_interval_ms(uint32_t base_ms, uint32_t rand_u32,
