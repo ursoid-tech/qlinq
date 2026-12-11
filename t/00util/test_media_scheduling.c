@@ -1,10 +1,10 @@
-/* phase 5 cross-track scheduling and adaptive multipath acceptance suite */
+/* cross-track importance scheduling and adaptive multipath suite */
 #include "media_sim_fixture.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 
-static media_sim_rig_t *p5_create_rig(uint16_t port, const char *server_ip,
+static media_sim_rig_t *ms_create_rig(uint16_t port, const char *server_ip,
                                       const char *const *client_ips,
                                       size_t num_client_ips,
                                       uint8_t max_active_paths,
@@ -32,7 +32,7 @@ static media_sim_rig_t *p5_create_rig(uint16_t port, const char *server_ip,
   return media_rig_create_opts(&opts);
 }
 
-static moq_track_id_t p5_sub_track(media_sim_rig_t *rig, moq_track_type_t type,
+static moq_track_id_t ms_sub_track(media_sim_rig_t *rig, moq_track_type_t type,
                                    uint8_t flags, const char *name,
                                    const qlinq_repair_policy_t *pol,
                                    uint8_t *out_alias) {
@@ -47,14 +47,14 @@ static moq_track_id_t p5_sub_track(media_sim_rig_t *rig, moq_track_type_t type,
   return trk;
 }
 
-static void p5_set_link(media_sim_rig_t *rig, size_t idx, uint64_t fwd_ms,
+static void ms_set_link(media_sim_rig_t *rig, size_t idx, uint64_t fwd_ms,
                         uint64_t rev_ms, uint64_t rate_bps) {
   rig->bottlenecks[idx].prop_delay_ns = fwd_ms * MEDIA_MS;
   rig->bottlenecks[idx].rev_delay_ns = rev_ms * MEDIA_MS;
   rig->bottlenecks[idx].rate_bps = rate_bps;
 }
 
-static bool p5_push_synth_one(media_sim_rig_t *rig, transport_conn_t *conn,
+static bool ms_push_synth_one(media_sim_rig_t *rig, transport_conn_t *conn,
                               size_t qpath, size_t lim, bool staged,
                               size_t dgram_len, uint8_t alias, uint64_t gid,
                               uint64_t oid, bool is_kf, uint8_t prio,
@@ -78,33 +78,33 @@ static bool p5_push_synth_one(media_sim_rig_t *rig, transport_conn_t *conn,
                       conn, qpath, lim, ptls_iovec_init(raw, dgram_len), dl);
 }
 
-static void p5_queue_synth_burst(media_sim_rig_t *rig, transport_conn_t *conn,
+static void ms_queue_synth_burst(media_sim_rig_t *rig, transport_conn_t *conn,
                                  size_t qpath, size_t lim, uint16_t count,
                                  size_t dgram_len, uint8_t alias, uint64_t gid,
                                  uint64_t base_oid, bool is_kf, uint8_t prio,
                                  transport_dgram_class_t cls, bool evictable,
                                  uint64_t budget_us) {
   for (uint16_t i = 0; i < count; i++) {
-    assert(p5_push_synth_one(rig, conn, qpath, lim, false, dgram_len, alias,
+    assert(ms_push_synth_one(rig, conn, qpath, lim, false, dgram_len, alias,
                              gid, base_oid + i, is_kf, prio, cls, evictable,
                              budget_us));
   }
 }
 
-static void p5_stage_synth_burst(media_sim_rig_t *rig, transport_conn_t *conn,
+static void ms_stage_synth_burst(media_sim_rig_t *rig, transport_conn_t *conn,
                                  size_t qpath, size_t lim, uint16_t count,
                                  size_t dgram_len, uint8_t alias, uint64_t gid,
                                  uint64_t base_oid, bool is_kf, uint8_t prio,
                                  transport_dgram_class_t cls, bool evictable,
                                  uint64_t budget_us) {
   for (uint16_t i = 0; i < count; i++) {
-    assert(p5_push_synth_one(rig, conn, qpath, lim, true, dgram_len, alias, gid,
+    assert(ms_push_synth_one(rig, conn, qpath, lim, true, dgram_len, alias, gid,
                              base_oid + i, is_kf, prio, cls, evictable,
                              budget_us));
   }
 }
 
-static int p5_wire_pos_for_object(const media_sim_rig_t *rig, uint64_t gid,
+static int ms_wire_pos_for_object(const media_sim_rig_t *rig, uint64_t gid,
                                   uint64_t oid) {
   for (size_t i = 0; i < rig->obs.wire_log_count; i++) {
     if (rig->obs.wire_log[i].group_id == gid &&
@@ -114,7 +114,7 @@ static int p5_wire_pos_for_object(const media_sim_rig_t *rig, uint64_t gid,
   return -1;
 }
 
-static size_t p5_count_group_parity(const media_sim_rig_t *rig, uint64_t gid) {
+static size_t ms_count_group_parity(const media_sim_rig_t *rig, uint64_t gid) {
   size_t par = 0;
   for (size_t i = 0; i < rig->obs.wire_log_count; i++) {
     if ((gid == UINT64_MAX || rig->obs.wire_log[i].group_id == gid) &&
@@ -124,7 +124,7 @@ static size_t p5_count_group_parity(const media_sim_rig_t *rig, uint64_t gid) {
   return par;
 }
 
-static qlinq_send_result_t p5_publish_retry(media_sim_rig_t *rig,
+static qlinq_send_result_t ms_publish_retry(media_sim_rig_t *rig,
                                             const moq_object_t *obj,
                                             unsigned max_tries,
                                             unsigned step_ms) {
@@ -143,7 +143,7 @@ static void test_section1_cross_track_importance(void) {
   printf("\n=== 1. CROSS-TRACK IMPORTANCE, EVICTION & STARVATION GUARD ===\n");
   const char *c_ips[1] = {"127.95.10.2"};
   media_sim_rig_t *rig =
-      p5_create_rig(20501, "127.95.10.1", c_ips, 1U, 0U, 16U, 0U);
+      ms_create_rig(20501, "127.95.10.1", c_ips, 1U, 0U, 16U, 0U);
 
   qlinq_repair_policy_t uncoded_pol = {.present = QLINQ_REPAIR_CONFIDENCE |
                                                   QLINQ_REPAIR_REACTIVE,
@@ -157,16 +157,16 @@ static void test_section1_cross_track_importance(void) {
                                         .max_extra_percent = 100};
   uint8_t delta_alias = 0, kf_alias = 0, aud_alias = 0;
   moq_track_id_t delta_trk =
-      p5_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-vid-delta", &uncoded_pol, &delta_alias);
+      ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-vid-delta", &uncoded_pol, &delta_alias);
   moq_track_id_t kf_trk =
-      p5_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_RATELESS,
-                   "p5-vid-kf", &reactive_pol, &kf_alias);
+      ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_RATELESS,
+                   "ms-vid-kf", &reactive_pol, &kf_alias);
   moq_track_id_t aud_trk =
-      p5_sub_track(rig, MOQ_TRACK_AUDIO, MOQ_TRACK_FLAG_FEC_ENABLED, "p5-audio",
+      ms_sub_track(rig, MOQ_TRACK_AUDIO, MOQ_TRACK_FLAG_FEC_ENABLED, "ms-audio",
                    &uncoded_pol, &aud_alias);
-  moq_track_id_t rel_trk = p5_sub_track(
-      rig, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "p5-rel-cfg", NULL, NULL);
+  moq_track_id_t rel_trk = ms_sub_track(
+      rig, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "ms-rel-cfg", NULL, NULL);
 
   transport_t *tx = rig->ep[0].transport;
   transport_conn_t *sconn = rig->ep[0].conn;
@@ -338,11 +338,11 @@ static void test_section1_cross_track_importance(void) {
   sconn->dgram_drr_deficit = 0;
   size_t st_lim = transport_datagram_payload_limit(sconn, 0);
   assert(st_lim > 200U);
-  p5_stage_synth_burst(rig, sconn, 0U, st_lim, 1U, 122U, delta_alias, 30U, 1U,
+  ms_stage_synth_burst(rig, sconn, 0U, st_lim, 1U, 122U, delta_alias, 30U, 1U,
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
-  p5_stage_synth_burst(rig, sconn, 0U, st_lim, 1U, 122U, aud_alias, 30U, 1U,
+  ms_stage_synth_burst(rig, sconn, 0U, st_lim, 1U, 122U, aud_alias, 30U, 1U,
                        false, 2U, TRANSPORT_DGRAM_KEYFRAME_AUDIO, false, 0U);
-  p5_stage_synth_burst(rig, sconn, 0U, st_lim, 1U, 122U, kf_alias, 3U, 99U,
+  ms_stage_synth_burst(rig, sconn, 0U, st_lim, 1U, 122U, kf_alias, 3U, 99U,
                        false, 2U, TRANSPORT_DGRAM_URGENT_REPAIR, false, 0U);
   assert(sconn->dgram_stage_count == 3U);
   sconn->dgram_drr_deficit = 4500;
@@ -365,17 +365,17 @@ static void test_section2_pinning_vs_striping(void) {
   printf("\n=== 2. WORKLOAD-AWARE PATH PINNING VS. GOODPUT STRIPING ===\n");
   const char *c_ips[2] = {"127.96.1.2", "127.96.2.2"};
   media_sim_rig_t *rig =
-      p5_create_rig(20502, "127.96.0.1", c_ips, 2U, 0U, 64U, 0U);
+      ms_create_rig(20502, "127.96.0.1", c_ips, 2U, 0U, 64U, 0U);
 
-  p5_set_link(rig, 0U, 7U, 7U, UINT64_C(12000000));
-  p5_set_link(rig, 1U, 36U, 36U, UINT64_C(12000000));
+  ms_set_link(rig, 0U, 7U, 7U, UINT64_C(12000000));
+  ms_set_link(rig, 1U, 36U, 36U, UINT64_C(12000000));
 
   moq_track_id_t aud_trk =
-      p5_sub_track(rig, MOQ_TRACK_AUDIO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-mp-audio", NULL, NULL);
+      ms_sub_track(rig, MOQ_TRACK_AUDIO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-mp-audio", NULL, NULL);
   moq_track_id_t vid_trk =
-      p5_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-mp-video", NULL, NULL);
+      ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-mp-video", NULL, NULL);
 
   media_warm_multipath_probes(rig, 2U, 6U, 80U);
   memset(rig->obs.path_fec_syms, 0, sizeof(rig->obs.path_fec_syms));
@@ -417,8 +417,8 @@ static void test_section2_pinning_vs_striping(void) {
       rig->rx_tracks[2].on_time);
 
   /* 2c. two deadline-viable disjoint paths stripe K=24 video proportionally */
-  p5_set_link(rig, 0U, 10U, 10U, UINT64_C(10000000));
-  p5_set_link(rig, 1U, 14U, 14U, UINT64_C(8000000));
+  ms_set_link(rig, 0U, 10U, 10U, UINT64_C(10000000));
+  ms_set_link(rig, 1U, 14U, 14U, UINT64_C(8000000));
   media_warm_multipath_probes(rig, 2U, 6U, 60U);
   memset(rig->obs.path_fec_syms, 0, sizeof(rig->obs.path_fec_syms));
   for (uint32_t f = 0; f < 20U; f++) {
@@ -439,12 +439,12 @@ static void test_section2_pinning_vs_striping(void) {
   assert(rig->rx_tracks[3].on_time == 20U);
 
   /* 2d. open-block grouped DATA pins to fast path, spills on full queue */
-  p5_set_link(rig, 0U, 7U, 7U, UINT64_C(10000000));
-  p5_set_link(rig, 1U, 36U, 36U, UINT64_C(8000000));
+  ms_set_link(rig, 0U, 7U, 7U, UINT64_C(10000000));
+  ms_set_link(rig, 1U, 36U, 36U, UINT64_C(8000000));
   media_warm_multipath_probes(rig, 2U, 5U, 60U);
   moq_track_id_t grp_trk =
-      p5_sub_track(rig, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-open-grp", NULL, NULL);
+      ms_sub_track(rig, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-open-grp", NULL, NULL);
   memset(rig->obs.path_fec_syms, 0, sizeof(rig->obs.path_fec_syms));
   for (uint32_t g = 0; g < 3U; g++) {
     qlinq_send_result_t gr = media_publish_stamped(
@@ -483,19 +483,19 @@ typedef struct {
   uint64_t tail_drops;
   uint64_t max_q_ns;
   uint64_t sbd_demotions;
-} p5_sbd_result_t;
+} ms_sbd_result_t;
 
-static p5_sbd_result_t run_shared_bottleneck_experiment(bool force_uncoupled,
+static ms_sbd_result_t run_shared_bottleneck_experiment(bool force_uncoupled,
                                                         bool shared_subnet,
                                                         uint16_t port) {
   const char *same_sub[2] = {"127.97.5.2", "127.97.5.3"};
   const char *diff_sub[2] = {"127.71.1.2", "127.72.2.2"};
-  media_sim_rig_t *rig = p5_create_rig(
+  media_sim_rig_t *rig = ms_create_rig(
       port, "127.97.0.1", shared_subnet ? same_sub : diff_sub, 2U, 0U, 24U, 0U);
 
   rig->path_to_bottleneck[0] = 0U;
   rig->path_to_bottleneck[1] = 0U;
-  p5_set_link(rig, 0U, 10U, 10U, UINT64_C(4600000));
+  ms_set_link(rig, 0U, 10U, 10U, UINT64_C(4600000));
   rig->bottlenecks[0].max_queue_ns = 46U * MEDIA_MS;
   rig->ep[0].transport->sbd_disabled = force_uncoupled;
 
@@ -506,11 +506,11 @@ static p5_sbd_result_t run_shared_bottleneck_experiment(bool force_uncoupled,
                                .max_extra_percent = 12,
                                .max_initial_extra_percent = 12};
   moq_track_id_t vid_trk =
-      p5_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-sbd-video", &pol, NULL);
+      ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-sbd-video", &pol, NULL);
   moq_track_id_t enh_trk =
-      p5_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-sbd-enh", &pol, NULL);
+      ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-sbd-enh", &pol, NULL);
   rig->loss_rng = 0x50353a01U;
 
   for (unsigned f = 0; f < 90U; f++) {
@@ -523,7 +523,7 @@ static p5_sbd_result_t run_shared_bottleneck_experiment(bool force_uncoupled,
   media_rig_step_ms(rig, 150U);
   transport_stats_t st;
   assert(transport_get_stats(rig->ep[0].transport, &st));
-  p5_sbd_result_t out = {
+  ms_sbd_result_t out = {
       .on_time = rig->rx_tracks[0].on_time,
       .p95_ns = media_rx_percentile_ns(&rig->rx_tracks[0], 95U),
       .p99_ns = media_rx_percentile_ns(&rig->rx_tracks[0], 99U),
@@ -538,7 +538,7 @@ static p5_sbd_result_t run_shared_bottleneck_experiment(bool force_uncoupled,
   return out;
 }
 
-static void p5_print_sbd_row(const char *label, const p5_sbd_result_t *r) {
+static void ms_print_sbd_row(const char *label, const ms_sbd_result_t *r) {
   printf(
       "      %-16s : on_time=%" PRIu64
       "/90 p95=%.2fms p99=%.2fms offered_p95=%s%.2fms offered_p99=%s%.2fms"
@@ -553,17 +553,17 @@ static void p5_print_sbd_row(const char *label, const p5_sbd_result_t *r) {
 
 static void test_section3_shared_bottleneck_detection(void) {
   printf("\n=== 3. SHARED-BOTTLENECK DETECTION (SBD) & FAILOVER ===\n");
-  p5_sbd_result_t uncoupled =
+  ms_sbd_result_t uncoupled =
       run_shared_bottleneck_experiment(true, true, 20503);
-  p5_sbd_result_t sbd_topo =
+  ms_sbd_result_t sbd_topo =
       run_shared_bottleneck_experiment(false, true, 20504);
-  p5_sbd_result_t sbd_tunnel =
+  ms_sbd_result_t sbd_tunnel =
       run_shared_bottleneck_experiment(false, false, 20505);
 
   printf("  3a. shared uplink A/B (90 base frames, 52ms budget):\n");
-  p5_print_sbd_row("uncoupled 2-path", &uncoupled);
-  p5_print_sbd_row("SBD (/24 hint)", &sbd_topo);
-  p5_print_sbd_row("SBD (2 tunnels)", &sbd_tunnel);
+  ms_print_sbd_row("uncoupled 2-path", &uncoupled);
+  ms_print_sbd_row("SBD (/24 hint)", &sbd_topo);
+  ms_print_sbd_row("SBD (2 tunnels)", &sbd_tunnel);
 
   assert(sbd_topo.sbd_demotions >= 1U && sbd_tunnel.sbd_demotions >= 1U);
   assert(sbd_topo.on_time > uncoupled.on_time &&
@@ -580,7 +580,7 @@ static void test_section3_shared_bottleneck_detection(void) {
   /* 3c. disjoint bottlenecks negative test + 3d. instant failover from SBD */
   const char *disjoint_ips[2] = {"127.73.1.2", "127.74.2.2"};
   media_sim_rig_t *rig =
-      p5_create_rig(20506, "127.73.0.1", disjoint_ips, 2U, 0U, 24U, 0U);
+      ms_create_rig(20506, "127.73.0.1", disjoint_ips, 2U, 0U, 24U, 0U);
   rig->path_to_bottleneck[0] = 0U;
   rig->path_to_bottleneck[1] = 1U;
   rig->bottlenecks[0].rate_bps = UINT64_C(2500000);
@@ -590,8 +590,8 @@ static void test_section3_shared_bottleneck_detection(void) {
   rig->bottlenecks[1].loss_per_mille = 0U;
 
   moq_track_id_t trk =
-      p5_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-disjoint", NULL, NULL);
+      ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-disjoint", NULL, NULL);
   for (uint32_t f = 0; f < 30U; f++) {
     (void)media_publish_stamped(rig, trk, 0U, 1U, f, 14000U, f == 0U, 1U,
                                 70000U);
@@ -619,7 +619,7 @@ static void test_section3_shared_bottleneck_detection(void) {
     media_rig_step_ms(rig, 25U);
     uint64_t now_ms = (uint64_t)transport_now_ms(rig->ep[0].transport);
     for (size_t p = 0; p < 2U; p++) {
-      if (transport_phase5_path_is_sbd_cooled(rig->ep[0].conn, p, now_ms)) {
+      if (transport_sched_path_is_sbd_cooled(rig->ep[0].conn, p, now_ms)) {
         cooled_path = p;
         leader_path = 1U - p;
         break;
@@ -644,10 +644,10 @@ static void test_section3_shared_bottleneck_detection(void) {
     quicly_path_stats_t lst;
     if (quicly_get_path_stats(rig->ep[0].conn->quic, leader_path, &lst) == 0 &&
         transport_path_is_suspect(&lst)) {
-      assert(!transport_phase5_path_is_sbd_cooled(rig->ep[0].conn, cooled_path,
-                                                  now_ms));
-      assert(transport_phase5_path_is_schedulable(rig->ep[0].conn, cooled_path,
-                                                  now_ms));
+      assert(!transport_sched_path_is_sbd_cooled(rig->ep[0].conn, cooled_path,
+                                                 now_ms));
+      assert(transport_sched_path_is_schedulable(rig->ep[0].conn, cooled_path,
+                                                 now_ms));
       cooldown_cleared = true;
     }
   }
@@ -721,11 +721,11 @@ static void test_section4_active_set_hysteresis_and_jitter(void) {
   const char *c_ips[4] = {"127.98.1.2", "127.98.2.2", "127.98.3.2",
                           "127.98.4.2"};
   media_sim_rig_t *rig =
-      p5_create_rig(20507, "127.98.0.1", c_ips, 4U, 2U, 32U, 0U);
+      ms_create_rig(20507, "127.98.0.1", c_ips, 4U, 2U, 32U, 0U);
 
   const uint64_t init_owds_ms[4] = {8U, 16U, 30U, 40U};
   for (size_t i = 0; i < 4U; i++)
-    p5_set_link(rig, i, init_owds_ms[i], 8U, UINT64_C(15000000));
+    ms_set_link(rig, i, init_owds_ms[i], 8U, UINT64_C(15000000));
 
   transport_conn_t *sconn = rig->ep[0].conn;
   media_warm_multipath_probes(rig, 4U, 8U, 90U);
@@ -736,8 +736,8 @@ static void test_section4_active_set_hysteresis_and_jitter(void) {
   assert(transport_path_mask_test(&sconn->standby_path_mask, 2U) &&
          transport_path_mask_test(&sconn->standby_path_mask, 3U));
 
-  moq_track_id_t vid_trk = p5_sub_track(
-      rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "p5-k2-n4", NULL, NULL);
+  moq_track_id_t vid_trk = ms_sub_track(
+      rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "ms-k2-n4", NULL, NULL);
   memset(rig->obs.path_fec_syms, 0, sizeof(rig->obs.path_fec_syms));
 
   quicly_path_stats_t st2_before, st3_before, st2_after, st3_after;
@@ -841,24 +841,24 @@ static void test_section5_review_regressions(void) {
    * MTU-reduction rollback, and grouped high-priority early OPEN_BLOCK */
   const char *c1_ip[1] = {"127.99.1.2"};
   media_sim_rig_t *rig =
-      p5_create_rig(20508, "127.99.0.1", c1_ip, 1U, 0U, 64U, 0U);
-  p5_set_link(rig, 0U, 8U, 8U, UINT64_C(20000000));
+      ms_create_rig(20508, "127.99.0.1", c1_ip, 1U, 0U, 64U, 0U);
+  ms_set_link(rig, 0U, 8U, 8U, UINT64_C(20000000));
 
   transport_t *tx = rig->ep[0].transport;
   transport_conn_t *sconn = rig->ep[0].conn;
   uint8_t delta_alias = 0, aud_alias = 0;
-  (void)p5_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                     "p5-r-delta", NULL, &delta_alias);
+  (void)ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                     "ms-r-delta", NULL, &delta_alias);
   moq_track_id_t aud_grp_trk =
-      p5_sub_track(rig, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-r-hi-grp", NULL, &aud_alias);
+      ms_sub_track(rig, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-r-hi-grp", NULL, &aud_alias);
 
   /* 5a. full 64-slot combined native (20) + staged (44) transfer */
   size_t lim0 = quicly_get_datagram_payload_limit(sconn->quic, 0U);
   assert(lim0 > 400U);
-  p5_queue_synth_burst(rig, sconn, 0U, lim0, 20U, 200U, delta_alias, 10U, 0U,
+  ms_queue_synth_burst(rig, sconn, 0U, lim0, 20U, 200U, delta_alias, 10U, 0U,
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
-  p5_stage_synth_burst(rig, sconn, 0U, lim0, 44U, 200U, delta_alias, 11U, 0U,
+  ms_stage_synth_burst(rig, sconn, 0U, lim0, 44U, 200U, delta_alias, 11U, 0U,
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
   assert(transport_conn_num_datagrams_path(sconn, 0U) == 64U);
   transport_flush_staged_datagrams(tx, sconn);
@@ -871,17 +871,17 @@ static void test_section5_review_regressions(void) {
 
   /* 5b. staged 3-class fairness guard drains middle STANDARD class */
   rig->obs.wire_log_count = 0;
-  p5_stage_synth_burst(rig, sconn, 0U, lim0, 1U, 180U, delta_alias, 12U, 1U,
+  ms_stage_synth_burst(rig, sconn, 0U, lim0, 1U, 180U, delta_alias, 12U, 1U,
                        false, 1U, TRANSPORT_DGRAM_STANDARD, true, 0U);
-  p5_stage_synth_burst(rig, sconn, 0U, lim0, 1U, 180U, delta_alias, 12U, 2U,
+  ms_stage_synth_burst(rig, sconn, 0U, lim0, 1U, 180U, delta_alias, 12U, 2U,
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
-  p5_stage_synth_burst(rig, sconn, 0U, lim0, 12U, 180U, aud_alias, 12U, 100U,
+  ms_stage_synth_burst(rig, sconn, 0U, lim0, 12U, 180U, aud_alias, 12U, 100U,
                        false, 2U, TRANSPORT_DGRAM_KEYFRAME_AUDIO, false, 0U);
   sconn->dgram_drr_initialized = false;
   transport_flush_staged_datagrams(tx, sconn);
   media_rig_step_ms(rig, 60U);
-  int std_pos = p5_wire_pos_for_object(rig, 12U, 1U);
-  int low_pos = p5_wire_pos_for_object(rig, 12U, 2U);
+  int std_pos = ms_wire_pos_for_object(rig, 12U, 1U);
+  int low_pos = ms_wire_pos_for_object(rig, 12U, 2U);
   assert(std_pos >= 0 && std_pos <= 9 && low_pos > std_pos);
   printf("  5b. staged 3-class fairness guard: standard_pos=%d delta_pos=%d\n",
          std_pos, low_pos);
@@ -889,25 +889,25 @@ static void test_section5_review_regressions(void) {
   /* 5c. native same-class tight-deadline audio cannot indefinitely bypass
    * unbounded keyframe */
   rig->obs.wire_log_count = 0;
-  p5_queue_synth_burst(rig, sconn, 0U, lim0, 1U, 220U, delta_alias, 13U, 999U,
+  ms_queue_synth_burst(rig, sconn, 0U, lim0, 1U, 220U, delta_alias, 13U, 999U,
                        true, 2U, TRANSPORT_DGRAM_KEYFRAME_AUDIO, false, 0U);
-  p5_queue_synth_burst(rig, sconn, 0U, lim0, 16U, 160U, aud_alias, 13U, 0U,
+  ms_queue_synth_burst(rig, sconn, 0U, lim0, 16U, 160U, aud_alias, 13U, 0U,
                        false, 2U, TRANSPORT_DGRAM_KEYFRAME_AUDIO, false,
                        35000U);
   media_rig_step_ms(rig, 60U);
-  int kf_same_pos = p5_wire_pos_for_object(rig, 13U, 999U);
+  int kf_same_pos = ms_wire_pos_for_object(rig, 13U, 999U);
   assert(kf_same_pos >= 0 && kf_same_pos <= 9);
   printf("  5c. native same-class keyframe protected at wire_pos=%d (<=9)\n",
          kf_same_pos);
 
   /* 5d. MTU reduction on 64/64 full queue fails oversize publish cleanly */
-  p5_queue_synth_burst(rig, sconn, 0U, lim0, 64U, 200U, delta_alias, 14U, 0U,
+  ms_queue_synth_burst(rig, sconn, 0U, lim0, 64U, 200U, delta_alias, 14U, 0U,
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
   assert(quicly_get_num_datagram_frames_path(sconn->quic, 0U) == 64U);
   transport_stats_t st_mtu0, st_mtu1;
   assert(transport_get_stats(tx, &st_mtu0));
   assert(quicly_set_max_udp_payload_size(sconn->quic, 1200U) == 0);
-  assert(!p5_push_synth_one(rig, sconn, 0U, lim0, false, 1210U, aud_alias, 14U,
+  assert(!ms_push_synth_one(rig, sconn, 0U, lim0, false, 1210U, aud_alias, 14U,
                             500U, true, 2U, TRANSPORT_DGRAM_KEYFRAME_AUDIO,
                             false, 0U));
   assert(transport_get_stats(tx, &st_mtu1));
@@ -929,19 +929,19 @@ static void test_section5_review_regressions(void) {
   /* 5f. open-block pinning switches away from backlogged path 0 */
   const char *c2_ips[2] = {"127.99.2.2", "127.99.3.2"};
   media_sim_rig_t *rig2 =
-      p5_create_rig(20509, "127.99.0.1", c2_ips, 2U, 0U, 32U, 0U);
-  p5_set_link(rig2, 0U, 7U, 7U, 0U);
-  p5_set_link(rig2, 1U, 12U, 7U, 0U);
+      ms_create_rig(20509, "127.99.0.1", c2_ips, 2U, 0U, 32U, 0U);
+  ms_set_link(rig2, 0U, 7U, 7U, 0U);
+  ms_set_link(rig2, 1U, 12U, 7U, 0U);
   media_warm_multipath_probes(rig2, 2U, 6U, 60U);
   uint8_t o_alias = 0;
   moq_track_id_t open_trk =
-      p5_sub_track(rig2, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-r-open-pin", NULL, &o_alias);
+      ms_sub_track(rig2, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-r-open-pin", NULL, &o_alias);
   transport_conn_t *sc2 = rig2->ep[0].conn;
   sc2->has_pinned_open_path = true;
   sc2->pinned_open_quic_path = 0U;
   size_t lim2_0 = quicly_get_datagram_payload_limit(sc2->quic, 0U);
-  p5_queue_synth_burst(rig2, sc2, 0U, lim2_0, 40U, 900U, o_alias, 90U, 0U,
+  ms_queue_synth_burst(rig2, sc2, 0U, lim2_0, 40U, 900U, o_alias, 90U, 0U,
                        false, 1U, TRANSPORT_DGRAM_STANDARD, false, 0U);
   memset(rig2->obs.path_fec_syms, 0, sizeof(rig2->obs.path_fec_syms));
   assert(media_publish_stamped(rig2, open_trk, 0U, 1U, 0U, 1150U, false, 1U,
@@ -954,10 +954,10 @@ static void test_section5_review_regressions(void) {
   /* 5g. K=1 of N=3: subblock parity, standby readiness & probe rotation */
   const char *c3_ips[3] = {"127.99.4.2", "127.99.5.2", "127.99.6.2"};
   media_sim_rig_t *rig3 =
-      p5_create_rig(20510, "127.99.0.1", c3_ips, 3U, 1U, 64U, 0U);
+      ms_create_rig(20510, "127.99.0.1", c3_ips, 3U, 1U, 64U, 0U);
   const uint64_t r3_owds[3] = {7U, 18U, 26U};
   for (size_t i = 0; i < 3U; i++)
-    p5_set_link(rig3, i, r3_owds[i], 7U, UINT64_C(30000000));
+    ms_set_link(rig3, i, r3_owds[i], 7U, UINT64_C(30000000));
   transport_conn_t *sc3 = rig3->ep[0].conn;
   media_warm_multipath_probes(rig3, 3U, 6U, 70U);
   assert(transport_path_mask_test(&sc3->active_path_mask, 0U));
@@ -972,8 +972,8 @@ static void test_section5_review_regressions(void) {
                                   .max_extra_percent = 30};
   uint8_t sb_alias = 0;
   moq_track_id_t sb_trk =
-      p5_sub_track(rig3, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-r-subblock", &sb_pol, &sb_alias);
+      ms_sub_track(rig3, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-r-subblock", &sb_pol, &sb_alias);
 
   rig3->obs.wire_log_count = 0;
   assert(media_publish_stamped(rig3, sb_trk, 0U, 1U, 0U, 72000U, true, 2U,
@@ -982,11 +982,11 @@ static void test_section5_review_regressions(void) {
   assert(media_publish_stamped(rig3, sb_trk, 0U, 1U, 0U, 72000U, true, 2U,
                                150000U) == QLINQ_SEND_SENT);
   media_rig_step_ms(rig3, 80U);
-  size_t sb_par_emitted = p5_count_group_parity(rig3, UINT64_MAX);
+  size_t sb_par_emitted = ms_count_group_parity(rig3, UINT64_MAX);
   assert(sb_par_emitted >= 12U);
 
   size_t lim3_0 = quicly_get_datagram_payload_limit(sc3->quic, 0U);
-  p5_queue_synth_burst(rig3, sc3, 0U, lim3_0, 52U, 200U, sb_alias, 50U, 0U,
+  ms_queue_synth_burst(rig3, sc3, 0U, lim3_0, 52U, 200U, sb_alias, 50U, 0U,
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
   assert(!transport_is_track_ready(rig3->ep[0].transport, &sb_trk));
   media_rig_step_ms(rig3, 80U);
@@ -1008,14 +1008,14 @@ static void test_section5_review_regressions(void) {
   /* 5h. isolated stale spike + independent path spikes do not demote */
   const char *c4_ips[2] = {"127.95.1.2", "127.96.2.2"};
   media_sim_rig_t *rig4 =
-      p5_create_rig(20511, "127.95.0.1", c4_ips, 2U, 0U, 32U, 0U);
+      ms_create_rig(20511, "127.95.0.1", c4_ips, 2U, 0U, 32U, 0U);
   rig4->path_to_bottleneck[0] = 0U;
   rig4->path_to_bottleneck[1] = 1U;
-  p5_set_link(rig4, 0U, 10U, 10U, UINT64_C(10000000));
-  p5_set_link(rig4, 1U, 10U, 10U, UINT64_C(10000000));
+  ms_set_link(rig4, 0U, 10U, 10U, UINT64_C(10000000));
+  ms_set_link(rig4, 1U, 10U, 10U, UINT64_C(10000000));
   moq_track_id_t s_trk =
-      p5_sub_track(rig4, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-r-spike", NULL, NULL);
+      ms_sub_track(rig4, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-r-spike", NULL, NULL);
   rig4->bottlenecks[0].free_at_ns = rig4->net.now_ns + 25U * MEDIA_MS;
   assert(media_publish_stamped(rig4, s_trk, 0U, 1U, 0U, 10000U, true, 1U,
                                90000U) == QLINQ_SEND_SENT);
@@ -1040,17 +1040,17 @@ static void test_section5_review_regressions(void) {
    * same-class starvation guard, and fairness-protected prefix accounting */
   const char *c5_ip[1] = {"127.99.7.2"};
   media_sim_rig_t *rig5 =
-      p5_create_rig(20512, "127.99.0.1", c5_ip, 1U, 0U, 64U, 0U);
-  p5_set_link(rig5, 0U, 8U, 8U, UINT64_C(20000000));
+      ms_create_rig(20512, "127.99.0.1", c5_ip, 1U, 0U, 64U, 0U);
+  ms_set_link(rig5, 0U, 8U, 8U, UINT64_C(20000000));
   transport_t *tx5 = rig5->ep[0].transport;
   transport_conn_t *sc5 = rig5->ep[0].conn;
 
   uint8_t reused_alias = 0;
   moq_track_id_t trk_a =
-      p5_sub_track(rig5, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-r-alias-a", NULL, &reused_alias);
+      ms_sub_track(rig5, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-r-alias-a", NULL, &reused_alias);
   moq_track_id_t trk_b = transport_test_track(
-      MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "p5-r-alias-b");
+      MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "ms-r-alias-b");
   const transport_subscription_state_t *st_a =
       transport_subscriptions_get_state(&sc5->send_subscriptions, reused_alias);
   assert(st_a != NULL && st_a->generation != 0U);
@@ -1091,22 +1091,22 @@ static void test_section5_review_regressions(void) {
          gen_a, st_b->generation);
 
   /* 5k. interleaved isolate_finite send preserves same-class streak at pos 8 */
-  p5_set_link(rig5, 0U, 260U, 10U, UINT64_C(20000000));
+  ms_set_link(rig5, 0U, 260U, 10U, UINT64_C(20000000));
   media_warm_multipath_probes(rig5, 1U, 5U, 300U);
   rig5->bottlenecks[0].loss_per_mille = 1000U;
-  p5_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 1120U, reused_alias, 75U, 0U,
+  ms_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 1120U, reused_alias, 75U, 0U,
                        false, 1U, TRANSPORT_DGRAM_STANDARD, false, 0U);
   media_rig_step_ms(rig5, 5U);
   rig5->bottlenecks[0].loss_per_mille = 0U;
   for (uint16_t p = 1U; p <= 4U; p++) {
-    p5_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 1120U, reused_alias, 75U, p,
+    ms_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 1120U, reused_alias, 75U, p,
                          false, 1U, TRANSPORT_DGRAM_STANDARD, false, 0U);
     media_rig_step_ms(rig5, 5U);
   }
   media_rig_step_ms(rig5, 400U);
   rig5->bottlenecks[0].rate_bps = UINT64_C(360000);
   for (uint16_t fill = 0; fill < 256U; fill++) {
-    p5_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 1120U, reused_alias, 76U,
+    ms_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 1120U, reused_alias, 76U,
                          fill, false, 1U, TRANSPORT_DGRAM_STANDARD, false, 0U);
     media_rig_step_ms(rig5, 1U);
     quicly_path_stats_t cst;
@@ -1118,10 +1118,10 @@ static void test_section5_review_regressions(void) {
   quicly_discard_datagram_frames(sc5->quic, 0U);
   transport_discard_staged_datagrams_path(sc5, 0U);
   rig5->obs.wire_log_count = 0;
-  p5_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 1120U, reused_alias, 77U, 999U,
+  ms_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 1120U, reused_alias, 77U, 999U,
                        true, 2U, TRANSPORT_DGRAM_KEYFRAME_AUDIO, false, 0U);
   for (uint16_t step = 0; step < 11U; step++) {
-    p5_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 1120U, reused_alias, 77U,
+    ms_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 1120U, reused_alias, 77U,
                          step, false, 2U, TRANSPORT_DGRAM_KEYFRAME_AUDIO, false,
                          900000U);
     size_t prev_emitted = rig5->obs.wire_log_count;
@@ -1130,25 +1130,25 @@ static void test_section5_review_regressions(void) {
       media_rig_step_ms(rig5, 1U);
   }
   media_rig_step_ms(rig5, 500U);
-  int kf_iso_pos = p5_wire_pos_for_object(rig5, 77U, 999U);
+  int kf_iso_pos = ms_wire_pos_for_object(rig5, 77U, 999U);
   assert(kf_iso_pos == 8);
   printf("  5k. interleaved isolate_finite keyframe protected at wire_pos=%d"
          " (==8)\n",
          kf_iso_pos);
 
   /* 5l. fairness-protected prefix counted in queued_ahead_for_class */
-  p5_set_link(rig5, 0U, 8U, 8U, UINT64_C(20000000));
+  ms_set_link(rig5, 0U, 8U, 8U, UINT64_C(20000000));
   media_rig_step_ms(rig5, 500U);
   assert(quicly_get_num_datagram_frames_path(sc5->quic, 0U) == 0U);
-  p5_queue_synth_burst(rig5, sc5, 0U, lim5, 2U, 180U, reused_alias, 80U, 0U,
+  ms_queue_synth_burst(rig5, sc5, 0U, lim5, 2U, 180U, reused_alias, 80U, 0U,
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
-  p5_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 180U, reused_alias, 80U, 2U,
+  ms_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 180U, reused_alias, 80U, 2U,
                        false, 1U, TRANSPORT_DGRAM_STANDARD, false, 0U);
   assert(sc5->native_dgram_mirror != NULL &&
          sc5->native_dgram_mirror[0].count == 3U);
   sc5->native_dgram_mirror[0].entries[2].fairness_protected = true;
   sc5->native_preempt_streak[0] = 0;
-  p5_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 180U, reused_alias, 80U, 3U,
+  ms_queue_synth_burst(rig5, sc5, 0U, lim5, 1U, 180U, reused_alias, 80U, 3U,
                        false, 0U, TRANSPORT_DGRAM_DISPOSABLE_DELTA, true, 0U);
   size_t repair_ahead = transport_conn_queued_ahead_for_class(
       sc5, 0U, TRANSPORT_DGRAM_URGENT_REPAIR);
@@ -1160,11 +1160,11 @@ static void test_section5_review_regressions(void) {
   /* 5j & 5n: 2-path asymmetric subblock sizing and multi-row open pinning */
   const char *c6_ips[2] = {"127.98.1.2", "127.98.2.2"};
   media_sim_rig_t *rig6 =
-      p5_create_rig(20513, "127.98.0.1", c6_ips, 2U, 0U, 128U, 0U);
+      ms_create_rig(20513, "127.98.0.1", c6_ips, 2U, 0U, 128U, 0U);
   rig6->path_to_bottleneck[0] = 0U;
   rig6->path_to_bottleneck[1] = 1U;
-  p5_set_link(rig6, 0U, 8U, 8U, UINT64_C(50000000));
-  p5_set_link(rig6, 1U, 55U, 8U, UINT64_C(50000000));
+  ms_set_link(rig6, 0U, 8U, 8U, UINT64_C(50000000));
+  ms_set_link(rig6, 1U, 55U, 8U, UINT64_C(50000000));
   transport_conn_t *sc6 = rig6->ep[0].conn;
   media_warm_multipath_probes(rig6, 2U, 6U, 70U);
 
@@ -1176,8 +1176,8 @@ static void test_section5_review_regressions(void) {
       .max_initial_extra_percent = 25,
       .max_extra_percent = 25};
   moq_track_id_t def_dl_trk =
-      p5_sub_track(rig6, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-r-def-dl", &def_pol, NULL);
+      ms_sub_track(rig6, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-r-def-dl", &def_pol, NULL);
   for (uint32_t w = 0; w < 4U; w++) {
     (void)media_publish_stamped(rig6, def_dl_trk, 0U, 1U, w, 30000U, true, 1U,
                                 0U);
@@ -1193,9 +1193,9 @@ static void test_section5_review_regressions(void) {
                               .size = sizeof(big_buf),
                               .is_keyframe = true,
                               .priority = 2U};
-  assert(p5_publish_retry(rig6, &big_def_obj, 1U, 6U) == QLINQ_SEND_SENT);
+  assert(ms_publish_retry(rig6, &big_def_obj, 1U, 6U) == QLINQ_SEND_SENT);
   media_rig_step_ms(rig6, 40U);
-  size_t def_par = p5_count_group_parity(rig6, 2U);
+  size_t def_par = ms_count_group_parity(rig6, 2U);
   assert(def_par >= 8U);
 
   qlinq_repair_policy_t unl_pol = {.present = QLINQ_REPAIR_CONFIDENCE |
@@ -1205,8 +1205,8 @@ static void test_section5_review_regressions(void) {
                                    .max_initial_extra_percent = 20,
                                    .max_extra_percent = 20};
   moq_track_id_t unl_sb_trk =
-      p5_sub_track(rig6, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-r-unl-sb", &unl_pol, NULL);
+      ms_sub_track(rig6, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-r-unl-sb", &unl_pol, NULL);
   assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 0U, 4000U,
                                           10.0, 0.05));
   assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 1U, 4000U,
@@ -1222,9 +1222,9 @@ static void test_section5_review_regressions(void) {
                                .is_keyframe = true,
                                .priority = 2U,
                                .deadline_mode = QLINQ_DEADLINE_NONE};
-  assert(p5_publish_retry(rig6, &huge_unl_obj, 10U, 20U) == QLINQ_SEND_SENT);
+  assert(ms_publish_retry(rig6, &huge_unl_obj, 10U, 20U) == QLINQ_SEND_SENT);
   media_rig_step_ms(rig6, 60U);
-  size_t unl_par = p5_count_group_parity(rig6, 3U);
+  size_t unl_par = ms_count_group_parity(rig6, 3U);
   assert(unl_par >= 8U);
 
   assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 0U, 4000U,
@@ -1241,9 +1241,9 @@ static void test_section5_review_regressions(void) {
                                  .priority = 2U,
                                  .deadline_mode = QLINQ_DEADLINE_FINITE,
                                  .deadline_budget_us = 40000U};
-  assert(p5_publish_retry(rig6, &asym_stall_obj, 6U, 5U) == QLINQ_SEND_SENT);
+  assert(ms_publish_retry(rig6, &asym_stall_obj, 6U, 5U) == QLINQ_SEND_SENT);
   media_rig_step_ms(rig6, 45U);
-  size_t asym_par = p5_count_group_parity(rig6, 4U);
+  size_t asym_par = ms_count_group_parity(rig6, 4U);
   assert(asym_par >= 6U);
   printf("  5j. subblock sizing: default-dl parity=%zu, 2-path cap parity=%zu,"
          " asym-horizon parity=%zu\n",
@@ -1251,8 +1251,8 @@ static void test_section5_review_regressions(void) {
 
   /* 5n. multi-row open block (K=3) pins to faster completion path 1 */
   moq_track_id_t mr_open_trk =
-      p5_sub_track(rig6, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-r-mrow-open", NULL, NULL);
+      ms_sub_track(rig6, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-r-mrow-open", NULL, NULL);
   assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 0U, 167U,
                                           7.0, 0.0));
   assert(transport_mock_native_path_state(rig6->ep[0].transport, sc6, 1U, 1000U,
@@ -1272,25 +1272,25 @@ static void test_section5_review_regressions(void) {
    * standby socket probe rotation, and consecutive standby promotion wins */
   const char *c7_ips[3] = {"127.94.1.2", "127.94.2.2", "127.94.3.2"};
   media_sim_rig_t *rig7 =
-      p5_create_rig(20514, "127.94.0.1", c7_ips, 3U, 1U, 64U, 0U);
+      ms_create_rig(20514, "127.94.0.1", c7_ips, 3U, 1U, 64U, 0U);
   const uint64_t r7_owds[3] = {10U, 14U, 18U};
   for (size_t i = 0; i < 3U; i++) {
     rig7->path_to_bottleneck[i] = i;
-    p5_set_link(rig7, i, r7_owds[i], 8U, UINT64_C(25000000));
+    ms_set_link(rig7, i, r7_owds[i], 8U, UINT64_C(25000000));
   }
   transport_t *tx7 = rig7->ep[0].transport;
   transport_conn_t *sc7 = rig7->ep[0].conn;
   media_warm_multipath_probes(rig7, 3U, 6U, 70U);
   uint8_t fo_alias = 0;
   moq_track_id_t fo_trk =
-      p5_sub_track(rig7, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
-                   "p5-r-failover", NULL, &fo_alias);
+      ms_sub_track(rig7, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "ms-r-failover", NULL, &fo_alias);
 
   /* 5o. blocked standby1 socket rotates probes to healthy standby2 */
   transport_t *ctx7 = rig7->ep[1].transport;
   transport_conn_t *cc7 = rig7->ep[1].conn;
   assert(ctx7->socket_count == 3U);
-  transport_phase5_refresh_paths(ctx7, cc7, transport_now_ms(ctx7), false);
+  transport_sched_refresh_paths(ctx7, cc7, transport_now_ms(ctx7), false);
   assert(transport_path_mask_test(&cc7->standby_path_mask, 1U) &&
          transport_path_mask_test(&cc7->standby_path_mask, 2U));
   size_t stby1_sock = SIZE_MAX;
@@ -1320,22 +1320,22 @@ static void test_section5_review_regressions(void) {
   assert(transport_mock_native_path_state(tx7, sc7, 0U, 1000U, 20.0, 0.0));
   assert(transport_mock_native_path_state(tx7, sc7, 1U, 1000U, 12.0, 0.0));
   assert(transport_mock_native_path_state(tx7, sc7, 2U, 1000U, 25.0, 0.0));
-  transport_phase5_refresh_paths(tx7, sc7, transport_now_ms(tx7), true);
+  transport_sched_refresh_paths(tx7, sc7, transport_now_ms(tx7), true);
   assert(transport_path_mask_test(&sc7->active_path_mask, 0U));
-  assert(sc7->phase5_paths[1].hysteresis_win_streak == 1U);
+  assert(sc7->sched_paths[1].hysteresis_win_streak == 1U);
 
   assert(transport_mock_native_path_state(tx7, sc7, 1U, 1000U, 22.0, 0.0));
   assert(transport_mock_native_path_state(tx7, sc7, 2U, 1000U, 18.0, 0.0));
-  transport_phase5_refresh_paths(tx7, sc7, transport_now_ms(tx7) + 200U, true);
-  assert(sc7->phase5_paths[1].hysteresis_win_streak == 0U);
+  transport_sched_refresh_paths(tx7, sc7, transport_now_ms(tx7) + 200U, true);
+  assert(sc7->sched_paths[1].hysteresis_win_streak == 0U);
 
   assert(transport_mock_native_path_state(tx7, sc7, 1U, 1000U, 12.0, 0.0));
-  transport_phase5_refresh_paths(tx7, sc7, transport_now_ms(tx7) + 400U, true);
+  transport_sched_refresh_paths(tx7, sc7, transport_now_ms(tx7) + 400U, true);
   assert(transport_path_mask_test(&sc7->active_path_mask, 0U));
   assert(!transport_path_mask_test(&sc7->active_path_mask, 1U));
-  assert(sc7->phase5_paths[1].hysteresis_win_streak == 1U);
+  assert(sc7->sched_paths[1].hysteresis_win_streak == 1U);
 
-  transport_phase5_refresh_paths(tx7, sc7, transport_now_ms(tx7) + 600U, true);
+  transport_sched_refresh_paths(tx7, sc7, transport_now_ms(tx7) + 600U, true);
   assert(transport_path_mask_test(&sc7->active_path_mask, 1U));
   printf("  5p. standby promotion rejected nonconsecutive win and promoted on"
          " 2nd consecutive win\n");
@@ -1344,7 +1344,7 @@ static void test_section5_review_regressions(void) {
   assert(transport_mock_native_path_state(tx7, sc7, 0U, 500U, 7.0, 0.60));
   assert(transport_mock_native_path_state(tx7, sc7, 2U, 1500U, 9.0, 0.0));
   size_t lim7_2 = quicly_get_datagram_payload_limit(sc7->quic, 2U);
-  p5_queue_synth_burst(rig7, sc7, 2U, lim7_2, 56U, 200U, fo_alias, 91U, 0U,
+  ms_queue_synth_burst(rig7, sc7, 2U, lim7_2, 56U, 200U, fo_alias, 91U, 0U,
                        false, 1U, TRANSPORT_DGRAM_STANDARD, false, 0U);
   rig7->bottlenecks[1].blackhole_fwd = true;
   rig7->bottlenecks[1].blackhole_rev = true;
@@ -1365,7 +1365,7 @@ static void test_section5_review_regressions(void) {
   transport_path_mask_set(&sc7->standby_path_mask, 2U);
   sc7->active_set_initialized = true;
   while (quicly_get_num_datagram_frames_path(sc7->quic, 2U) < 56U) {
-    p5_queue_synth_burst(rig7, sc7, 2U, lim7_2, 1U, 200U, fo_alias, 92U, 0U,
+    ms_queue_synth_burst(rig7, sc7, 2U, lim7_2, 1U, 200U, fo_alias, 92U, 0U,
                          false, 1U, TRANSPORT_DGRAM_STANDARD, false, 0U);
   }
   assert(!transport_is_track_ready(tx7, &fo_trk));
@@ -1387,6 +1387,6 @@ int main(void) {
   test_section3_shared_bottleneck_detection();
   test_section4_active_set_hysteresis_and_jitter();
   test_section5_review_regressions();
-  puts("\n===PHASE 5 SCHEDULING OK===");
+  puts("\n===MEDIA SCHEDULING OK===");
   return 0;
 }

@@ -24,6 +24,8 @@ t/assets/
 /t/00util/test_generic_ports
 /t/00util/test_ifmon
 /t/00util/test_interleaved_receive
+/t/00util/test_media_deadlines
+/t/00util/test_media_scheduling
 /t/00util/test_multipath
 /t/00util/test_multipath_failover
 /t/00util/test_multipath_feedback
@@ -31,10 +33,6 @@ t/assets/
 /t/00util/test_multipath_publication
 /t/00util/test_operational
 /t/00util/test_path_probe
-/t/00util/test_phase2_delivery
-/t/00util/test_phase3_deadlines
-/t/00util/test_phase4_rs_baseline
-/t/00util/test_phase5_scheduling
 /t/00util/test_publication_deadlines
 /t/00util/test_publication_limits
 /t/00util/test_qlinq_api
@@ -51,8 +49,10 @@ t/assets/
 /t/00util/test_recovery_schedule
 /t/00util/test_reliable_bidirectional
 /t/00util/test_repair_policy
+/t/00util/test_rs_baseline
 /t/00util/test_service_schedule
 /t/00util/test_stream_budget
+/t/00util/test_systematic_delivery
 /t/00util/test_tls
 /t/00util/test_tls_barrier
 /t/00util/test_tls_groups

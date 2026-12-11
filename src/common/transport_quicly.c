@@ -1941,7 +1941,7 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
     for (size_t p = transport_path_mask_next(&conn->scheduler_paths, 0);
          p != SIZE_MAX;
          p = transport_path_mask_next(&conn->scheduler_paths, p + 1U)) {
-      if (transport_phase5_path_is_schedulable(conn, p, sched_now_ms)) {
+      if (transport_sched_path_is_schedulable(conn, p, sched_now_ms)) {
         enforce_active_set = true;
         break;
       }
@@ -1972,7 +1972,7 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
     if (!have_stats)
       continue;
     if (enforce_active_set &&
-        !transport_phase5_path_is_schedulable(conn, path, sched_now_ms))
+        !transport_sched_path_is_schedulable(conn, path, sched_now_ms))
       continue;
     const transport_conn_path_t *physical_path =
         transport_conn_slot_for_native(conn, physical, path);
@@ -3664,19 +3664,19 @@ static uint64_t latest_path_rtt_us(const quicly_path_stats_t *stats) {
   return (uint64_t)((double)stats->rtt.latest * 1000.0 + 0.5);
 }
 
-bool transport_phase5_path_is_sbd_cooled(const transport_conn_t *conn,
+bool transport_sched_path_is_sbd_cooled(const transport_conn_t *conn,
+                                        size_t quic_path, uint64_t now_ms) {
+  if (!conn || quic_path >= TRANSPORT_MAX_SEND_PATHS)
+    return false;
+  const transport_sched_path_t *sp = &conn->sched_paths[quic_path];
+  return sp->initialized && sp->sbd_cooldown_until_ms > now_ms;
+}
+
+bool transport_sched_path_is_schedulable(const transport_conn_t *conn,
                                          size_t quic_path, uint64_t now_ms) {
   if (!conn || quic_path >= TRANSPORT_MAX_SEND_PATHS)
     return false;
-  const transport_phase5_path_t *p5 = &conn->phase5_paths[quic_path];
-  return p5->initialized && p5->sbd_cooldown_until_ms > now_ms;
-}
-
-bool transport_phase5_path_is_schedulable(const transport_conn_t *conn,
-                                          size_t quic_path, uint64_t now_ms) {
-  if (!conn || quic_path >= TRANSPORT_MAX_SEND_PATHS)
-    return false;
-  if (transport_phase5_path_is_sbd_cooled(conn, quic_path, now_ms))
+  if (transport_sched_path_is_sbd_cooled(conn, quic_path, now_ms))
     return false;
   if (!conn->active_set_initialized)
     return true;
@@ -3684,8 +3684,8 @@ bool transport_phase5_path_is_schedulable(const transport_conn_t *conn,
 }
 
 static const transport_conn_path_t *
-phase5_query_slot_const(const transport_conn_t *conn, size_t physical,
-                        size_t native, size_t phys_owner) {
+sched_query_slot_const(const transport_conn_t *conn, size_t physical,
+                       size_t native, size_t phys_owner) {
   if (!conn || native >= TRANSPORT_MAX_SEND_PATHS ||
       physical >= TRANSPORT_MAX_PATHS)
     return NULL;
@@ -3717,19 +3717,19 @@ phase5_query_slot_const(const transport_conn_t *conn, size_t physical,
   return &conn->native_paths[native];
 }
 
-static fp_t phase5_query_intrinsic_cost(const transport_t *t,
-                                        const transport_conn_t *conn, size_t p,
-                                        const quicly_path_stats_t *st,
-                                        const transport_conn_path_t *slot_p) {
+static fp_t sched_query_intrinsic_cost(const transport_t *t,
+                                       const transport_conn_t *conn, size_t p,
+                                       const quicly_path_stats_t *st,
+                                       const transport_conn_path_t *slot_p) {
   if (slot_p && slot_p->state_overridden && slot_p->state.initialized)
     return transport_path_intrinsic_cost(&slot_p->state);
-  const transport_phase5_path_t *p5 = &conn->phase5_paths[p];
-  bool same_inc = p5->initialized && p5->path_id == st->path_id &&
-                  transport_endpoint_equal(&p5->local.sa, &st->local.sa) &&
-                  transport_endpoint_equal(&p5->remote.sa, &st->remote.sa);
-  uint64_t probe_rtt_us = same_inc ? p5->probe_rtt_us : 0U;
-  uint64_t probe_at_ns = same_inc ? p5->probe_rtt_at_ns : 0U;
-  uint64_t prev_acked = same_inc ? p5->prev_acked : st->acked;
+  const transport_sched_path_t *sp = &conn->sched_paths[p];
+  bool same_inc = sp->initialized && sp->path_id == st->path_id &&
+                  transport_endpoint_equal(&sp->local.sa, &st->local.sa) &&
+                  transport_endpoint_equal(&sp->remote.sa, &st->remote.sa);
+  uint64_t probe_rtt_us = same_inc ? sp->probe_rtt_us : 0U;
+  uint64_t probe_at_ns = same_inc ? sp->probe_rtt_at_ns : 0U;
+  uint64_t prev_acked = same_inc ? sp->prev_acked : st->acked;
   uint64_t now_ns = transport_now_ns(t);
   uint64_t lat_us = latest_path_rtt_us(st);
   if (slot_p && slot_p->owd_initialized && slot_p->telemetry_path == p &&
@@ -3760,10 +3760,10 @@ static fp_t phase5_query_intrinsic_cost(const transport_t *t,
   return transport_path_intrinsic_cost(&tmp);
 }
 
-bool transport_phase5_path_is_schedulable_query(const transport_t *t,
-                                                const transport_conn_t *conn,
-                                                size_t quic_path,
-                                                uint64_t now_ms) {
+bool transport_sched_path_is_schedulable_query(const transport_t *t,
+                                               const transport_conn_t *conn,
+                                               size_t quic_path,
+                                               uint64_t now_ms) {
   if (!t || !conn || !conn->quic || quic_path >= TRANSPORT_MAX_SEND_PATHS)
     return false;
   size_t phys_owner[TRANSPORT_MAX_PATHS];
@@ -3791,14 +3791,14 @@ bool transport_phase5_path_is_schedulable_query(const transport_t *t,
   for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
     if (!p_healthy[p])
       continue;
-    const transport_phase5_path_t *p5 = &conn->phase5_paths[p];
+    const transport_sched_path_t *sp = &conn->sched_paths[p];
     bool same_inc =
-        p5->initialized && p5->path_id == p_stats[p].path_id &&
-        transport_endpoint_equal(&p5->local.sa, &p_stats[p].local.sa) &&
-        transport_endpoint_equal(&p5->remote.sa, &p_stats[p].remote.sa);
-    if (!t->sbd_disabled && same_inc && p5->sbd_cooldown_until_ms > now_ms &&
-        p5->sbd_leader < TRANSPORT_MAX_SEND_PATHS &&
-        p_healthy[p5->sbd_leader]) {
+        sp->initialized && sp->path_id == p_stats[p].path_id &&
+        transport_endpoint_equal(&sp->local.sa, &p_stats[p].local.sa) &&
+        transport_endpoint_equal(&sp->remote.sa, &p_stats[p].remote.sa);
+    if (!t->sbd_disabled && same_inc && sp->sbd_cooldown_until_ms > now_ms &&
+        sp->sbd_leader < TRANSPORT_MAX_SEND_PATHS &&
+        p_healthy[sp->sbd_leader]) {
       p_cooled[p] = true;
     } else {
       non_cooled++;
@@ -3832,10 +3832,10 @@ bool transport_phase5_path_is_schedulable_query(const transport_t *t,
       return false;
   }
   size_t need = max_k - healthy_active;
-  const transport_conn_path_t *my_slot = phase5_query_slot_const(
+  const transport_conn_path_t *my_slot = sched_query_slot_const(
       conn, p_phys[quic_path], quic_path, phys_owner[p_phys[quic_path]]);
-  fp_t my_cost = phase5_query_intrinsic_cost(t, conn, quic_path,
-                                             &p_stats[quic_path], my_slot);
+  fp_t my_cost = sched_query_intrinsic_cost(t, conn, quic_path,
+                                            &p_stats[quic_path], my_slot);
   size_t better = 0;
   for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
     if (p == quic_path || !p_healthy[p] || p_cooled[p] ||
@@ -3843,16 +3843,16 @@ bool transport_phase5_path_is_schedulable_query(const transport_t *t,
          transport_path_mask_test(&conn->active_path_mask, p)))
       continue;
     const transport_conn_path_t *slot_p =
-        phase5_query_slot_const(conn, p_phys[p], p, phys_owner[p_phys[p]]);
-    fp_t cost_p = phase5_query_intrinsic_cost(t, conn, p, &p_stats[p], slot_p);
+        sched_query_slot_const(conn, p_phys[p], p, phys_owner[p_phys[p]]);
+    fp_t cost_p = sched_query_intrinsic_cost(t, conn, p, &p_stats[p], slot_p);
     if (cost_p < my_cost || (cost_p == my_cost && p < quic_path))
       better++;
   }
   return better < need;
 }
 
-void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
-                                    uint64_t now_ms, bool periodic_sample) {
+void transport_sched_refresh_paths(transport_t *t, transport_conn_t *conn,
+                                   uint64_t now_ms, bool periodic_sample) {
   if (!t || !conn || !conn->quic)
     return;
 
@@ -3869,7 +3869,7 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
     p_cost[p] = FP_MAX;
     if (quicly_get_path_stats(conn->quic, p, &p_stats[p]) != 0 ||
         p_stats[p].abandoned) {
-      conn->phase5_paths[p].initialized = false;
+      conn->sched_paths[p].initialized = false;
       continue;
     }
     size_t phys = transport_socket_for_source(t, &p_stats[p].local.sa);
@@ -3879,24 +3879,24 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
 
     transport_conn_path_t *slot_p =
         transport_conn_slot_for_native(conn, phys, p);
-    transport_phase5_path_t *p5 = &conn->phase5_paths[p];
-    if (!p5->initialized || p5->path_id != p_stats[p].path_id ||
-        !transport_endpoint_equal(&p5->local.sa, &p_stats[p].local.sa) ||
-        !transport_endpoint_equal(&p5->remote.sa, &p_stats[p].remote.sa)) {
+    transport_sched_path_t *sp = &conn->sched_paths[p];
+    if (!sp->initialized || sp->path_id != p_stats[p].path_id ||
+        !transport_endpoint_equal(&sp->local.sa, &p_stats[p].local.sa) ||
+        !transport_endpoint_equal(&sp->remote.sa, &p_stats[p].remote.sa)) {
       uint64_t init_owd_seq =
           (slot_p && slot_p->owd_initialized && slot_p->telemetry_path == p)
               ? slot_p->owd_sample_seq
               : 0U;
-      *p5 = (transport_phase5_path_t){.local = p_stats[p].local,
-                                      .remote = p_stats[p].remote,
-                                      .path_id = p_stats[p].path_id,
-                                      .prev_cwnd = p_stats[p].cwnd,
-                                      .prev_sent = p_stats[p].sent,
-                                      .prev_acked = p_stats[p].acked,
-                                      .sbd_prev_acked = p_stats[p].acked,
-                                      .sbd_prev_owd_seq = init_owd_seq,
-                                      .prev_lost = p_stats[p].lost,
-                                      .initialized = true};
+      *sp = (transport_sched_path_t){.local = p_stats[p].local,
+                                     .remote = p_stats[p].remote,
+                                     .path_id = p_stats[p].path_id,
+                                     .prev_cwnd = p_stats[p].cwnd,
+                                     .prev_sent = p_stats[p].sent,
+                                     .prev_acked = p_stats[p].acked,
+                                     .sbd_prev_acked = p_stats[p].acked,
+                                     .sbd_prev_owd_seq = init_owd_seq,
+                                     .prev_lost = p_stats[p].lost,
+                                     .initialized = true};
       for (size_t k = 0; k < TRANSPORT_MAX_SEND_PATHS; k++) {
         conn->sbd_pairs[p][k] = (transport_sbd_pair_t){0};
         conn->sbd_pairs[k][p] = (transport_sbd_pair_t){0};
@@ -3914,11 +3914,11 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
         p_slot[p]->telemetry_path == p && p_slot[p]->true_rtt_us > 0 &&
         now_ns >= p_slot[p]->true_rtt_at_ns &&
         now_ns - p_slot[p]->true_rtt_at_ns <= QLINQ_TRUE_RTT_MAX_AGE_NS) {
-      p5->probe_rtt_us = p_slot[p]->true_rtt_us;
-      p5->probe_rtt_at_ns = p_slot[p]->true_rtt_at_ns;
-      p5->prev_acked = p_stats[p].acked;
+      sp->probe_rtt_us = p_slot[p]->true_rtt_us;
+      sp->probe_rtt_at_ns = p_slot[p]->true_rtt_at_ns;
+      sp->prev_acked = p_stats[p].acked;
     } else if (lat_us > 0 &&
-               (p5->probe_rtt_us == 0 || p_stats[p].acked > p5->prev_acked)) {
+               (sp->probe_rtt_us == 0 || p_stats[p].acked > sp->prev_acked)) {
       uint64_t min_us = transport_path_min_rtt_us(&p_stats[p]);
       fp_t cur_owd = (p_slot[p] && p_slot[p]->owd_initialized &&
                       p_slot[p]->telemetry_path == p)
@@ -3930,10 +3930,10 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
           lat_us <= min_us + UINT64_C(25500) &&
           cur_owd <= FP_FROM_FLOAT(0.002f))
         lat_us = min_us;
-      p5->probe_rtt_us = transport_update_true_rtt_ewma(
-          p5->probe_rtt_us, p5->probe_rtt_at_ns, lat_us, now_ns);
-      p5->probe_rtt_at_ns = now_ns;
-      p5->prev_acked = p_stats[p].acked;
+      sp->probe_rtt_us = transport_update_true_rtt_ewma(
+          sp->probe_rtt_us, sp->probe_rtt_at_ns, lat_us, now_ns);
+      sp->probe_rtt_at_ns = now_ns;
+      sp->prev_acked = p_stats[p].acked;
     }
 
     if (p_slot[p] && p_slot[p]->state_overridden &&
@@ -3941,8 +3941,8 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
       p_cost[p] = transport_path_intrinsic_cost(&p_slot[p]->state);
     } else {
       quicly_path_stats_t eff_st = p_stats[p];
-      if (p5->probe_rtt_us > 0) {
-        eff_st.rtt.smoothed = (float)((double)p5->probe_rtt_us / 1000.0);
+      if (sp->probe_rtt_us > 0) {
+        eff_st.rtt.smoothed = (float)((double)sp->probe_rtt_us / 1000.0);
       }
       /* compare active and standby paths with the same single-trip RTT/2 + loss
        * metric so transient self-bursts do not double-count relative_owd */
@@ -3964,18 +3964,18 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
 
   /* immediately release SBD cooldowns whose leader became unhealthy */
   for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
-    transport_phase5_path_t *p5 = &conn->phase5_paths[p];
-    if (!p5->initialized || p5->sbd_cooldown_until_ms <= now_ms)
+    transport_sched_path_t *sp = &conn->sched_paths[p];
+    if (!sp->initialized || sp->sbd_cooldown_until_ms <= now_ms)
       continue;
-    if (p5->sbd_leader >= TRANSPORT_MAX_SEND_PATHS ||
-        !p_healthy[p5->sbd_leader]) {
-      p5->sbd_cooldown_until_ms = 0;
+    if (sp->sbd_leader >= TRANSPORT_MAX_SEND_PATHS ||
+        !p_healthy[sp->sbd_leader]) {
+      sp->sbd_cooldown_until_ms = 0;
     }
   }
 
   if (t->sbd_disabled) {
     for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++)
-      conn->phase5_paths[p].sbd_cooldown_until_ms = 0;
+      conn->sched_paths[p].sbd_cooldown_until_ms = 0;
   }
 
   if (!t->sbd_disabled && periodic_sample && healthy_count >= 2U) {
@@ -3983,33 +3983,33 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
     for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
       if (!p_healthy[p] || !p_slot[p] || p_slot[p]->state_overridden)
         continue;
-      transport_phase5_path_t *p5 = &conn->phase5_paths[p];
-      uint64_t sent_delta = p_stats[p].sent >= p5->prev_sent
-                                ? p_stats[p].sent - p5->prev_sent
+      transport_sched_path_t *sp = &conn->sched_paths[p];
+      uint64_t sent_delta = p_stats[p].sent >= sp->prev_sent
+                                ? p_stats[p].sent - sp->prev_sent
                                 : 0U;
-      uint64_t acked_delta = p_stats[p].acked > p5->sbd_prev_acked
-                                 ? p_stats[p].acked - p5->sbd_prev_acked
+      uint64_t acked_delta = p_stats[p].acked > sp->sbd_prev_acked
+                                 ? p_stats[p].acked - sp->sbd_prev_acked
                                  : 0U;
-      uint64_t lost_delta = p_stats[p].lost > p5->prev_lost
-                                ? p_stats[p].lost - p5->prev_lost
+      uint64_t lost_delta = p_stats[p].lost > sp->prev_lost
+                                ? p_stats[p].lost - sp->prev_lost
                                 : 0U;
       bool cwnd_drop =
-          p5->prev_cwnd > 0 && p_stats[p].cwnd > 0 &&
-          (uint64_t)p_stats[p].cwnd * 8U < (uint64_t)p5->prev_cwnd * 7U &&
+          sp->prev_cwnd > 0 && p_stats[p].cwnd > 0 &&
+          (uint64_t)p_stats[p].cwnd * 8U < (uint64_t)sp->prev_cwnd * 7U &&
           (lost_delta > 0 || p_stats[p].bytes_in_flight > 0);
-      p5->prev_sent = p_stats[p].sent;
-      p5->sbd_prev_acked = p_stats[p].acked;
-      p5->prev_lost = p_stats[p].lost;
-      p5->prev_cwnd = p_stats[p].cwnd;
+      sp->prev_sent = p_stats[p].sent;
+      sp->sbd_prev_acked = p_stats[p].acked;
+      sp->prev_lost = p_stats[p].lost;
+      sp->prev_cwnd = p_stats[p].cwnd;
       if (sent_delta > 0 || p_stats[p].bytes_in_flight > 0)
-        p5->last_active_tx_ms = now_ms;
+        sp->last_active_tx_ms = now_ms;
 
       bool fresh_owd = false;
       uint64_t rel_owd_us = 0U;
       if (p_slot[p]->owd_initialized && p_slot[p]->telemetry_path == p &&
-          p_slot[p]->owd_sample_seq != p5->sbd_prev_owd_seq) {
+          p_slot[p]->owd_sample_seq != sp->sbd_prev_owd_seq) {
         fresh_owd = true;
-        p5->sbd_prev_owd_seq = p_slot[p]->owd_sample_seq;
+        sp->sbd_prev_owd_seq = p_slot[p]->owd_sample_seq;
         rel_owd_us = fp_to_us(p_slot[p]->latest_owd_fp);
       }
       uint64_t min_us = transport_path_min_rtt_us(&p_stats[p]);
@@ -4032,9 +4032,9 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
         spike_thresh_us = UINT64_C(6000);
 
       if ((fresh_owd || acked_delta > 0) && fwd_queue_us >= spike_thresh_us)
-        p5->last_owd_spike_ms = now_ms;
+        sp->last_owd_spike_ms = now_ms;
       if (lost_delta > 0 || cwnd_drop)
-        p5->last_cong_drop_ms = now_ms;
+        sp->last_cong_drop_ms = now_ms;
       if (sent_delta >= 2U && (fresh_owd || acked_delta >= 2U) &&
           fwd_queue_us < UINT64_C(2500) && lost_delta == 0 && !cwnd_drop)
         non_hot_flat[p] = true;
@@ -4042,18 +4042,18 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
 
     for (size_t a = 0; a < TRANSPORT_MAX_SEND_PATHS; a++) {
       if (!p_healthy[a] || !p_slot[a] || p_slot[a]->state_overridden ||
-          conn->phase5_paths[a].sbd_cooldown_until_ms > now_ms ||
+          conn->sched_paths[a].sbd_cooldown_until_ms > now_ms ||
           (conn->active_set_initialized &&
            !transport_path_mask_test(&conn->active_path_mask, a)))
         continue;
       for (size_t b = a + 1U; b < TRANSPORT_MAX_SEND_PATHS; b++) {
         if (!p_healthy[b] || !p_slot[b] || p_slot[b]->state_overridden ||
-            conn->phase5_paths[b].sbd_cooldown_until_ms > now_ms ||
+            conn->sched_paths[b].sbd_cooldown_until_ms > now_ms ||
             (conn->active_set_initialized &&
              !transport_path_mask_test(&conn->active_path_mask, b)))
           continue;
-        transport_phase5_path_t *pa = &conn->phase5_paths[a];
-        transport_phase5_path_t *pb = &conn->phase5_paths[b];
+        transport_sched_path_t *pa = &conn->sched_paths[a];
+        transport_sched_path_t *pb = &conn->sched_paths[b];
         uint64_t srtt_a_ms =
             transport_path_smoothed_rtt_us(&p_stats[a]) / 1000U;
         uint64_t srtt_b_ms =
@@ -4130,7 +4130,7 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
               (p_cost[a] == p_cost[b] && p_stats[a].cwnd >= p_stats[b].cwnd);
           size_t winner = a_wins ? a : b;
           size_t loser = a_wins ? b : a;
-          transport_phase5_path_t *pl = &conn->phase5_paths[loser];
+          transport_sched_path_t *pl = &conn->sched_paths[loser];
           uint32_t shift =
               pl->sbd_demote_streak < 2U ? pl->sbd_demote_streak : 2U;
           uint32_t base_cd = QLINQ_SBD_BASE_COOLDOWN_MS << shift;
@@ -4162,12 +4162,12 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
 
   size_t non_cooled = 0;
   for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
-    if (p_healthy[p] && conn->phase5_paths[p].sbd_cooldown_until_ms <= now_ms)
+    if (p_healthy[p] && conn->sched_paths[p].sbd_cooldown_until_ms <= now_ms)
       non_cooled++;
   }
   if (non_cooled == 0 && healthy_count > 0) {
     for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++)
-      conn->phase5_paths[p].sbd_cooldown_until_ms = 0;
+      conn->sched_paths[p].sbd_cooldown_until_ms = 0;
   }
 
   size_t max_k = t->max_active_paths != 0 ? (size_t)t->max_active_paths
@@ -4185,7 +4185,7 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
       if (!transport_path_mask_test(&prev_active, p))
         continue;
       if (p_healthy[p] &&
-          conn->phase5_paths[p].sbd_cooldown_until_ms <= now_ms &&
+          conn->sched_paths[p].sbd_cooldown_until_ms <= now_ms &&
           active_count < max_k) {
         transport_path_mask_set(&next_active, p);
         active_count++;
@@ -4200,7 +4200,7 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
     fp_t best_c = FP_MAX;
     for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
       if (!p_healthy[p] ||
-          conn->phase5_paths[p].sbd_cooldown_until_ms > now_ms ||
+          conn->sched_paths[p].sbd_cooldown_until_ms > now_ms ||
           transport_path_mask_test(&next_active, p))
         continue;
       if (best == SIZE_MAX || p_cost[p] < best_c) {
@@ -4211,7 +4211,7 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
     if (best >= TRANSPORT_MAX_SEND_PATHS)
       break;
     transport_path_mask_set(&next_active, best);
-    conn->phase5_paths[best].hysteresis_win_streak = 0;
+    conn->sched_paths[best].hysteresis_win_streak = 0;
     active_count++;
     if (had_active && lost_incumbent &&
         !transport_path_mask_test(&prev_active, best))
@@ -4233,7 +4233,7 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
     fp_t best_sc = FP_MAX;
     for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
       if (!p_healthy[p] ||
-          conn->phase5_paths[p].sbd_cooldown_until_ms > now_ms ||
+          conn->sched_paths[p].sbd_cooldown_until_ms > now_ms ||
           transport_path_mask_test(&next_active, p))
         continue;
       if (best_stby == SIZE_MAX || p_cost[p] < best_sc) {
@@ -4243,12 +4243,12 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
     }
     for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
       if (p != best_stby)
-        conn->phase5_paths[p].hysteresis_win_streak = 0;
+        conn->sched_paths[p].hysteresis_win_streak = 0;
     }
     if (worst_act < TRANSPORT_MAX_SEND_PATHS &&
         best_stby < TRANSPORT_MAX_SEND_PATHS && worst_c > 0 &&
         worst_c < FP_MAX && best_sc > 0 && best_sc < FP_MAX) {
-      transport_phase5_path_t *ps = &conn->phase5_paths[best_stby];
+      transport_sched_path_t *ps = &conn->sched_paths[best_stby];
       if ((fp_wide_t)best_sc * 6 <= (fp_wide_t)worst_c * 5) {
         if (periodic_sample && ps->hysteresis_win_streak < UINT8_MAX)
           ps->hysteresis_win_streak++;
@@ -4256,7 +4256,7 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
           transport_path_mask_clear(&next_active, worst_act);
           transport_path_mask_set(&next_active, best_stby);
           ps->hysteresis_win_streak = 0;
-          conn->phase5_paths[worst_act].hysteresis_win_streak = 0;
+          conn->sched_paths[worst_act].hysteresis_win_streak = 0;
           t->stats.ep.active_path_promotions++;
         }
       } else if (best_sc < worst_c) {
@@ -4271,11 +4271,11 @@ void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
         ps->hysteresis_win_streak = 0;
       }
     } else if (best_stby < TRANSPORT_MAX_SEND_PATHS) {
-      conn->phase5_paths[best_stby].hysteresis_win_streak = 0;
+      conn->sched_paths[best_stby].hysteresis_win_streak = 0;
     }
   } else {
     for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++)
-      conn->phase5_paths[p].hysteresis_win_streak = 0;
+      conn->sched_paths[p].hysteresis_win_streak = 0;
   }
 
   transport_path_mask_t next_standby = {0};
@@ -4380,7 +4380,7 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
           memset(&target->paths[i].budget, 0, sizeof(target->paths[i].budget));
         }
       }
-      transport_phase5_refresh_paths(t, target, now, true);
+      transport_sched_refresh_paths(t, target, now, true);
     }
   }
 }
@@ -4413,7 +4413,7 @@ static void service_connections(transport_t *t, uint64_t now) {
       (void)transport_protocol_send_hello(conn);
     transport_protocol_maybe_emit_connected(conn);
     refresh_scheduler_paths(conn);
-    transport_phase5_refresh_paths(t, conn, now, false);
+    transport_sched_refresh_paths(t, conn, now, false);
     transport_probe_tick(conn, (int64_t)now);
 
     /* Return to ACK reception and the application after a bounded send turn.
@@ -4743,7 +4743,7 @@ static void service_connections(transport_t *t, uint64_t now) {
       }
     }
     if (conn_alive && conn->quic)
-      transport_phase5_refresh_paths(t, conn, now, false);
+      transport_sched_refresh_paths(t, conn, now, false);
   }
 }
 
@@ -5544,8 +5544,8 @@ transport_connection_datagram_symbol_size_for_class(transport_conn_t *conn,
   uint64_t now_ms = transport_now_ms(conn->transport);
   size_t symbol_size = 0;
   for (size_t path = 0; path < TRANSPORT_MAX_SEND_PATHS; path++) {
-    if (!transport_phase5_path_is_schedulable_query(conn->transport, conn, path,
-                                                    now_ms))
+    if (!transport_sched_path_is_schedulable_query(conn->transport, conn, path,
+                                                   now_ms))
       continue;
     size_t limit = transport_datagram_payload_limit_for_class(
         conn, path, incoming_class, NULL);
@@ -5622,7 +5622,7 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
         continue;
       bool group_fit = false;
       for (size_t path = 0; path < TRANSPORT_MAX_SEND_PATHS; path++) {
-        if (!transport_phase5_path_is_schedulable_query(t, conn, path, now_ms))
+        if (!transport_sched_path_is_schedulable_query(t, conn, path, now_ms))
           continue;
         if (transport_datagram_payload_limit_for_class(conn, path, gcls,
                                                        NULL) >= gwire) {
@@ -5684,7 +5684,7 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
           track_id, false, 0U, profile.checkpoint_recovery, 0U, false, NULL);
       bool ready = false;
       for (size_t path = 0; path < TRANSPORT_MAX_SEND_PATHS; path++) {
-        if (!transport_phase5_path_is_schedulable_query(t, conn, path, now_ms))
+        if (!transport_sched_path_is_schedulable_query(t, conn, path, now_ms))
           continue;
         quicly_path_stats_t stats;
         if (!quicly_is_path_available(conn->quic, path) ||

@@ -52,7 +52,7 @@ typedef struct {
   uint8_t sbd_demote_streak;
   uint8_t hysteresis_win_streak;
   bool initialized;
-} transport_phase5_path_t;
+} transport_sched_path_t;
 
 #define QLINQ_FEC_ASSEMBLER_TIMEOUT_MS 2000
 #define QLINQ_FEC_ASSEMBLER_MAX_AGE_FACTOR 4U
@@ -611,7 +611,7 @@ struct transport_conn_t {
   transport_path_mask_t standby_path_mask;
   bool active_set_initialized;
   uint8_t standby_probe_cursor;
-  transport_phase5_path_t phase5_paths[TRANSPORT_MAX_SEND_PATHS];
+  transport_sched_path_t sched_paths[TRANSPORT_MAX_SEND_PATHS];
   transport_sbd_pair_t sbd_pairs[TRANSPORT_MAX_SEND_PATHS]
                                 [TRANSPORT_MAX_SEND_PATHS];
   transport_native_dgram_ring_t *native_dgram_mirror;
@@ -1018,16 +1018,16 @@ uint8_t transport_classify_object_importance(const moq_track_id_t *track_id,
                                              uint64_t expires_at_ns,
                                              bool is_parity,
                                              bool *out_evictable);
-void transport_phase5_refresh_paths(transport_t *t, transport_conn_t *conn,
-                                    uint64_t now_ms, bool periodic_sample);
-bool transport_phase5_path_is_schedulable(const transport_conn_t *conn,
-                                          size_t quic_path, uint64_t now_ms);
-bool transport_phase5_path_is_schedulable_query(const transport_t *t,
-                                                const transport_conn_t *conn,
-                                                size_t quic_path,
-                                                uint64_t now_ms);
-bool transport_phase5_path_is_sbd_cooled(const transport_conn_t *conn,
+void transport_sched_refresh_paths(transport_t *t, transport_conn_t *conn,
+                                   uint64_t now_ms, bool periodic_sample);
+bool transport_sched_path_is_schedulable(const transport_conn_t *conn,
                                          size_t quic_path, uint64_t now_ms);
+bool transport_sched_path_is_schedulable_query(const transport_t *t,
+                                               const transport_conn_t *conn,
+                                               size_t quic_path,
+                                               uint64_t now_ms);
+bool transport_sched_path_is_sbd_cooled(const transport_conn_t *conn,
+                                        size_t quic_path, uint64_t now_ms);
 size_t transport_connection_datagram_symbol_size(transport_conn_t *conn);
 size_t
 transport_connection_datagram_symbol_size_for_class(transport_conn_t *conn,

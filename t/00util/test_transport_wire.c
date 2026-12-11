@@ -118,7 +118,7 @@ int main(void) {
         "zero Flexicast key epoch");
 
   uint8_t corrupted[8192];
-  CHECK(QLINQ_WIRE_VERSION == 4U, "phase 4 incompatible wire layout versioned");
+  CHECK(QLINQ_WIRE_VERSION == 4U, "v4 incompatible wire layout versioned");
   memcpy(corrupted, frame_buf, frame_len);
   corrupted[2] = QLINQ_WIRE_VERSION + 1;
   CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
@@ -508,7 +508,7 @@ int main(void) {
           "retirement and acknowledgement frame types");
   }
 
-  /* Phase 2/3 open-block, EOB, symbol-framed FEC header, budget fields,
+  /* open-block, EOB, symbol-framed FEC header, budget fields,
    * restamping, subrecord framing, and BLOCK_FRONTIER */
   qlinq_wire_fec_header_t open_fec = {
       .alias = 9,

@@ -205,12 +205,12 @@ static size_t collect_publication_paths_ex(
   size_t active_paths = 0;
   transport_path_mask_t native_seen = {0};
   uint64_t measure_now = transport_now_ms(t);
-  transport_phase5_refresh_paths(t, conn, measure_now, false);
+  transport_sched_refresh_paths(t, conn, measure_now, false);
   for (size_t physical = 0; physical < t->socket_count; physical++) {
     for (size_t native = 0; native < TRANSPORT_MAX_SEND_PATHS; native++) {
       if (transport_path_mask_test(&native_seen, native))
         continue;
-      if (!transport_phase5_path_is_schedulable(conn, native, measure_now))
+      if (!transport_sched_path_is_schedulable(conn, native, measure_now))
         continue;
       quicly_path_stats_t stats;
       size_t resolved_phys;
@@ -624,7 +624,7 @@ static bool conn_has_queue_full_send_path(const transport_t *t,
     return false;
   uint64_t now_ms = transport_now_ms(t);
   for (size_t native = 0; native < TRANSPORT_MAX_SEND_PATHS; native++) {
-    if (!transport_phase5_path_is_schedulable_query(t, conn, native, now_ms) ||
+    if (!transport_sched_path_is_schedulable_query(t, conn, native, now_ms) ||
         !transport_conn_resolve_quic_path(t, conn, native, true, NULL, NULL))
       continue;
     size_t max_frames = quicly_get_max_datagram_frames_path(conn->quic, native);
@@ -4941,8 +4941,7 @@ static size_t collect_empty_queue_unicast_states(
   for (size_t phys = 0; phys < t->socket_count; phys++) {
     for (size_t nat = 0; nat < TRANSPORT_MAX_SEND_PATHS; nat++) {
       if (transport_path_mask_test(&seen, nat) ||
-          !transport_phase5_path_is_schedulable_query(t, conn, nat,
-                                                      measure_now))
+          !transport_sched_path_is_schedulable_query(t, conn, nat, measure_now))
         continue;
       quicly_path_stats_t stats;
       size_t resolved_phys;

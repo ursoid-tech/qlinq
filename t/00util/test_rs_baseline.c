@@ -1,46 +1,46 @@
-/* phase 4 milestone 1 baseline measurement and verification for RS path */
+/* baseline measurement and verification for RS media path */
 #include "media_sim_fixture.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 
-static const qlinq_repair_policy_t P4_POL_CAP10 = {
+static const qlinq_repair_policy_t RSB_POL_CAP10 = {
     .present = QLINQ_REPAIR_MAX_INITIAL_EXTRA | QLINQ_REPAIR_CONFIDENCE,
     .max_initial_extra_percent = 10U,
     .proactive_confidence = 95U};
 
-static const qlinq_repair_policy_t P4_POL_MIN1 = {
+static const qlinq_repair_policy_t RSB_POL_MIN1 = {
     .present = QLINQ_REPAIR_MIN_INITIAL | QLINQ_REPAIR_MAX_INITIAL_EXTRA,
     .min_initial_parity_symbols = 1U,
     .max_initial_extra_percent = 100U};
 
-static const qlinq_repair_policy_t P4_POL_MIN1_CONF95 = {
+static const qlinq_repair_policy_t RSB_POL_MIN1_CONF95 = {
     .present = QLINQ_REPAIR_MIN_INITIAL | QLINQ_REPAIR_MAX_INITIAL_EXTRA |
                QLINQ_REPAIR_CONFIDENCE,
     .min_initial_parity_symbols = 1U,
     .max_initial_extra_percent = 100U,
     .proactive_confidence = 95U};
 
-static const qlinq_repair_policy_t P4_POL_REACTIVE_ONLY = {
+static const qlinq_repair_policy_t RSB_POL_REACTIVE_ONLY = {
     .present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_MAX_EXTRA |
                QLINQ_REPAIR_REACTIVE,
     .proactive_confidence = 0U,
     .max_extra_percent = 100U,
     .reactive_repair = true};
 
-static const qlinq_repair_policy_t P4_POL_REACTIVE_CAP10 = {
+static const qlinq_repair_policy_t RSB_POL_REACTIVE_CAP10 = {
     .present = QLINQ_REPAIR_MAX_INITIAL_EXTRA | QLINQ_REPAIR_MAX_EXTRA |
                QLINQ_REPAIR_REACTIVE,
     .max_initial_extra_percent = 10U,
     .max_extra_percent = 100U,
     .reactive_repair = true};
 
-static const qlinq_repair_policy_t P4_POL_UNCODED = {
+static const qlinq_repair_policy_t RSB_POL_UNCODED = {
     .present = QLINQ_REPAIR_CONFIDENCE, .proactive_confidence = 0U};
 
-static media_sim_rig_t *p4_create_rig_cc(uint16_t port, uint64_t owd_ns,
-                                         uint32_t initial_cwnd_pkts,
-                                         qlinq_congestion_control_t cc) {
+static media_sim_rig_t *rsb_create_rig_cc(uint16_t port, uint64_t owd_ns,
+                                          uint32_t initial_cwnd_pkts,
+                                          qlinq_congestion_control_t cc) {
   media_sim_opts_t opts = {.port = port,
                            .fwd_delay_ns = owd_ns,
                            .rev_delay_ns = owd_ns,
@@ -59,10 +59,11 @@ static media_sim_rig_t *p4_create_rig_cc(uint16_t port, uint64_t owd_ns,
 }
 
 static media_sim_rig_t *
-p4_setup_track(uint16_t port, uint64_t owd_ns, uint32_t cwnd,
-               const qlinq_repair_policy_t *pol, moq_track_type_t type,
-               const char *name, unsigned settle_ms, moq_track_id_t *out_trk) {
-  media_sim_rig_t *rig = p4_create_rig_cc(port, owd_ns, cwnd, QLINQ_CC_DEFAULT);
+rsb_setup_track(uint16_t port, uint64_t owd_ns, uint32_t cwnd,
+                const qlinq_repair_policy_t *pol, moq_track_type_t type,
+                const char *name, unsigned settle_ms, moq_track_id_t *out_trk) {
+  media_sim_rig_t *rig =
+      rsb_create_rig_cc(port, owd_ns, cwnd, QLINQ_CC_DEFAULT);
   if (pol)
     media_set_policy_pair(rig, pol);
   *out_trk = transport_test_track(type, MOQ_TRACK_FLAG_FEC_ENABLED, name);
@@ -71,9 +72,9 @@ p4_setup_track(uint16_t port, uint64_t owd_ns, uint32_t cwnd,
 }
 
 static qlinq_send_result_t
-p4_pub_stamped(media_sim_rig_t *rig, moq_track_id_t trk, uint64_t gid,
-               uint64_t oid, uint32_t seq, uint8_t *buf, size_t len,
-               qlinq_deadline_mode_t mode, uint64_t budget_us) {
+rsb_pub_stamped(media_sim_rig_t *rig, moq_track_id_t trk, uint64_t gid,
+                uint64_t oid, uint32_t seq, uint8_t *buf, size_t len,
+                qlinq_deadline_mode_t mode, uint64_t budget_us) {
   media_stamp_payload(buf, len, seq, rig->net.now_ns,
                       mode == QLINQ_DEADLINE_FINITE ? budget_us * MEDIA_US
                                                     : 0U);
@@ -81,15 +82,15 @@ p4_pub_stamped(media_sim_rig_t *rig, moq_track_id_t trk, uint64_t gid,
                       budget_us);
 }
 
-static void p4_publish_warmup_burst(media_sim_rig_t *rig, moq_track_id_t trk,
-                                    size_t rec_len, unsigned count,
-                                    uint64_t budget_us, unsigned step_ms,
-                                    unsigned settle_ms, int expected_res) {
+static void rsb_publish_warmup_burst(media_sim_rig_t *rig, moq_track_id_t trk,
+                                     size_t rec_len, unsigned count,
+                                     uint64_t budget_us, unsigned step_ms,
+                                     unsigned settle_ms, int expected_res) {
   uint8_t *buf = malloc(rec_len);
   assert(buf != NULL);
   for (unsigned w = 0U; w < count; w++) {
-    qlinq_send_result_t sr = p4_pub_stamped(rig, trk, 0U, w, w, buf, rec_len,
-                                            QLINQ_DEADLINE_FINITE, budget_us);
+    qlinq_send_result_t sr = rsb_pub_stamped(rig, trk, 0U, w, w, buf, rec_len,
+                                             QLINQ_DEADLINE_FINITE, budget_us);
     if (expected_res >= 0)
       assert(sr == (qlinq_send_result_t)expected_res);
     media_rig_step_ms(rig, step_ms);
@@ -107,8 +108,8 @@ static void test_immediate_systematic_emission(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19100, 10ULL * MEDIA_MS, 64U, NULL, MOQ_TRACK_DATA,
-                       "p4-open-sparse", 60U, &trk);
+        rsb_setup_track(19100, 10ULL * MEDIA_MS, 64U, NULL, MOQ_TRACK_DATA,
+                        "rs-open-sparse", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     transport_stats_t s0, s1, s2, rx_s;
     assert(transport_get_stats(tx, &s0));
@@ -116,9 +117,9 @@ static void test_immediate_systematic_emission(void) {
     uint8_t rec[200];
     rig->measure_active = true;
     media_arm_hold_timer(rig, 0U, rig->net.now_ns);
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, rec, sizeof(rec),
-                          QLINQ_DEADLINE_FINITE,
-                          40000U) == QLINQ_SEND_BUFFERED);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, rec, sizeof(rec),
+                           QLINQ_DEADLINE_FINITE,
+                           40000U) == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(rig, 0U);
     assert(transport_get_stats(tx, &s1));
 
@@ -144,8 +145,8 @@ static void test_immediate_systematic_emission(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19102, 10ULL * MEDIA_MS, 64U, &P4_POL_MIN1,
-                       MOQ_TRACK_DATA, "p4-open-stagger", 60U, &trk);
+        rsb_setup_track(19102, 10ULL * MEDIA_MS, 64U, &RSB_POL_MIN1,
+                        MOQ_TRACK_DATA, "rs-open-stagger", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     transport_stats_t s0, s_mid, s_end;
     assert(transport_get_stats(tx, &s0));
@@ -156,9 +157,9 @@ static void test_immediate_systematic_emission(void) {
     for (unsigned i = 0; i < 3U; i++) {
       uint64_t rem_us = (common_dl_ns - rig->net.now_ns) / MEDIA_US;
       media_arm_hold_timer(rig, i, rig->net.now_ns);
-      assert(p4_pub_stamped(rig, trk, 0U, i, i, rec, sizeof(rec),
-                            QLINQ_DEADLINE_FINITE,
-                            rem_us) == QLINQ_SEND_BUFFERED);
+      assert(rsb_pub_stamped(rig, trk, 0U, i, i, rec, sizeof(rec),
+                             QLINQ_DEADLINE_FINITE,
+                             rem_us) == QLINQ_SEND_BUFFERED);
       media_rig_advance_ns(rig, 0U);
       assert(!rig->obs.awaiting_first_wire);
       if (i < 2U)
@@ -188,14 +189,14 @@ static void test_immediate_systematic_emission(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19104, 10ULL * MEDIA_MS, 64U, &P4_POL_MIN1,
-                       MOQ_TRACK_DATA, "p4-open-clamp", 60U, &trk);
+        rsb_setup_track(19104, 10ULL * MEDIA_MS, 64U, &RSB_POL_MIN1,
+                        MOQ_TRACK_DATA, "rs-open-clamp", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     uint8_t rec[200];
     rig->measure_active = true;
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, rec, sizeof(rec),
-                          QLINQ_DEADLINE_FINITE,
-                          21800U) == QLINQ_SEND_BUFFERED);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, rec, sizeof(rec),
+                           QLINQ_DEADLINE_FINITE,
+                           21800U) == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(rig, 0U);
     assert(tx->pending_group.size > 0U);
     media_rig_step_ms(rig, 1U);
@@ -213,8 +214,8 @@ static void run_single_80sym_case(uint16_t port, uint64_t budget_us,
                                   const char *label) {
   moq_track_id_t trk;
   media_sim_rig_t *rig =
-      p4_setup_track(port, 10ULL * MEDIA_MS, 0U, pol, MOQ_TRACK_VIDEO,
-                     "p4-video-80", 60U, &trk);
+      rsb_setup_track(port, 10ULL * MEDIA_MS, 0U, pol, MOQ_TRACK_VIDEO,
+                      "rs-video-80", 60U, &trk);
   transport_t *tx = rig->ep[0].transport;
   transport_t *rx = rig->ep[1].transport;
   transport_conn_t *conn = transport_connection_at(tx, 0);
@@ -301,7 +302,7 @@ static void test_single_80sym_frame(void) {
       {50000U, MEDIA_LOSS_RANDOM_2PCT, "50ms finite, 10% cap, rand 2%"}};
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
     run_single_80sym_case((uint16_t)(19110U + i * 2U), cases[i].budget_us,
-                          &P4_POL_CAP10, cases[i].loss, true, cases[i].label);
+                          &RSB_POL_CAP10, cases[i].loss, true, cases[i].label);
   }
 }
 
@@ -313,8 +314,8 @@ static void run_video_case(uint16_t port, size_t key_k, size_t delta_k,
                            const char *label) {
   moq_track_id_t trk;
   media_sim_rig_t *rig =
-      p4_setup_track(port, 10ULL * MEDIA_MS, 128U, pol, MOQ_TRACK_VIDEO,
-                     "p4-sustained-vid", 60U, &trk);
+      rsb_setup_track(port, 10ULL * MEDIA_MS, 128U, pol, MOQ_TRACK_VIDEO,
+                      "rs-sustained-vid", 60U, &trk);
   transport_t *tx = rig->ep[0].transport;
   transport_t *rx = rig->ep[1].transport;
   size_t sym_size = transport_get_datagram_symbol_size(tx);
@@ -410,23 +411,23 @@ static void test_sustained_video(void) {
     uint64_t min_on_time;
     const char *label;
   } cases[] = {
-      {48U, 12U, &P4_POL_CAP10, MEDIA_LOSS_NONE, true, true, 300U,
+      {48U, 12U, &RSB_POL_CAP10, MEDIA_LOSS_NONE, true, true, 300U,
        "V1b(K=48/12) 10% erasure"},
-      {48U, 12U, &P4_POL_CAP10, MEDIA_LOSS_RANDOM_2PCT, true, true, 280U,
+      {48U, 12U, &RSB_POL_CAP10, MEDIA_LOSS_RANDOM_2PCT, true, true, 280U,
        "V1b(K=48/12) 10% erasure"},
-      {48U, 12U, &P4_POL_CAP10, MEDIA_LOSS_RANDOM_5PCT, true, true, 235U,
+      {48U, 12U, &RSB_POL_CAP10, MEDIA_LOSS_RANDOM_5PCT, true, true, 235U,
        "V1b(K=48/12) 10% erasure"},
-      {48U, 12U, &P4_POL_CAP10, MEDIA_LOSS_BURST2_3PCT, true, true, 235U,
+      {48U, 12U, &RSB_POL_CAP10, MEDIA_LOSS_BURST2_3PCT, true, true, 235U,
        "V1b(K=48/12) 10% erasure"},
-      {48U, 12U, &P4_POL_CAP10, MEDIA_LOSS_BURST4_4PCT, true, true, 245U,
+      {48U, 12U, &RSB_POL_CAP10, MEDIA_LOSS_BURST4_4PCT, true, true, 245U,
        "V1b(K=48/12) 10% erasure"},
-      {48U, 12U, &P4_POL_CAP10, MEDIA_LOSS_RANDOM_2PCT, false, true, 180U,
+      {48U, 12U, &RSB_POL_CAP10, MEDIA_LOSS_RANDOM_2PCT, false, true, 180U,
        "V1b(K=48/12) 10% quic-wire"},
-      {80U, 12U, &P4_POL_CAP10, MEDIA_LOSS_NONE, true, true, 300U,
+      {80U, 12U, &RSB_POL_CAP10, MEDIA_LOSS_NONE, true, true, 300U,
        "V1(K=80/12)  10% clean"},
       {40U, 6U, NULL, MEDIA_LOSS_RANDOM_2PCT, true, false, 290U,
        "V2(K=40/6)   def erasure"},
-      {40U, 6U, &P4_POL_CAP10, MEDIA_LOSS_RANDOM_2PCT, true, true, 278U,
+      {40U, 6U, &RSB_POL_CAP10, MEDIA_LOSS_RANDOM_2PCT, true, true, 278U,
        "V2(K=40/6)   10% erasure"},
   };
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -443,8 +444,8 @@ static void run_audio_case(uint16_t port, moq_track_type_t track_type,
                            media_loss_mode_t loss, double min_par_pct,
                            double max_par_pct, const char *label) {
   moq_track_id_t trk;
-  media_sim_rig_t *rig = p4_setup_track(port, 10ULL * MEDIA_MS, 64U, pol,
-                                        track_type, "p4-sparse-aud", 60U, &trk);
+  media_sim_rig_t *rig = rsb_setup_track(
+      port, 10ULL * MEDIA_MS, 64U, pol, track_type, "rs-sparse-aud", 60U, &trk);
   transport_t *tx = rig->ep[0].transport;
   transport_t *rx = rig->ep[1].transport;
 
@@ -461,7 +462,7 @@ static void run_audio_case(uint16_t port, moq_track_type_t track_type,
 
   for (unsigned i = 0; i < total_pkts; i++) {
     media_arm_hold_timer(rig, i, rig->net.now_ns);
-    qlinq_send_result_t sr = p4_pub_stamped(
+    qlinq_send_result_t sr = rsb_pub_stamped(
         rig, trk, 0U, i, i, buf, sizeof(buf), QLINQ_DEADLINE_FINITE, budget_us);
     assert(sr == QLINQ_SEND_SENT || sr == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(rig, 0U);
@@ -506,16 +507,16 @@ static void test_sparse_audio(void) {
   } cases[] = {
       {MOQ_TRACK_AUDIO, NULL, MEDIA_LOSS_RANDOM_2PCT, 0.0, 0.1,
        "AUDIO(ungrouped) default"},
-      {MOQ_TRACK_AUDIO, &P4_POL_CAP10, MEDIA_LOSS_RANDOM_2PCT, 5.0, 12.0,
+      {MOQ_TRACK_AUDIO, &RSB_POL_CAP10, MEDIA_LOSS_RANDOM_2PCT, 5.0, 12.0,
        "AUDIO(ungrouped) 10% cap"},
-      {MOQ_TRACK_AUDIO, &P4_POL_MIN1_CONF95, MEDIA_LOSS_RANDOM_2PCT, 99.0,
+      {MOQ_TRACK_AUDIO, &RSB_POL_MIN1_CONF95, MEDIA_LOSS_RANDOM_2PCT, 99.0,
        101.0, "AUDIO(ungrouped) min_par=1"},
-      {MOQ_TRACK_AUDIO, &P4_POL_MIN1_CONF95, MEDIA_LOSS_BURST2_3PCT, 99.0,
+      {MOQ_TRACK_AUDIO, &RSB_POL_MIN1_CONF95, MEDIA_LOSS_BURST2_3PCT, 99.0,
        101.0, "AUDIO(ungrouped) min_par=1"},
-      {MOQ_TRACK_DATA, &P4_POL_CAP10, MEDIA_LOSS_RANDOM_2PCT, 5.0, 12.0,
+      {MOQ_TRACK_DATA, &RSB_POL_CAP10, MEDIA_LOSS_RANDOM_2PCT, 5.0, 12.0,
        "DATA(grouped 3ms) 10% cap"},
-      {MOQ_TRACK_DATA, &P4_POL_MIN1_CONF95, MEDIA_LOSS_RANDOM_2PCT, 99.0, 105.0,
-       "DATA(grouped 3ms) min_par=1"},
+      {MOQ_TRACK_DATA, &RSB_POL_MIN1_CONF95, MEDIA_LOSS_RANDOM_2PCT, 99.0,
+       105.0, "DATA(grouped 3ms) min_par=1"},
   };
   uint16_t port = 19300;
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -529,8 +530,8 @@ static void test_sparse_audio(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(port + 12U, 10ULL * MEDIA_MS, 64U, &P4_POL_CAP10,
-                       MOQ_TRACK_DATA, "p4-sustained-data", 60U, &trk);
+        rsb_setup_track(port + 12U, 10ULL * MEDIA_MS, 64U, &RSB_POL_CAP10,
+                        MOQ_TRACK_DATA, "rs-sustained-data", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     transport_t *rx = rig->ep[1].transport;
     transport_stats_t s0, s1, r1;
@@ -547,7 +548,7 @@ static void test_sparse_audio(void) {
         grp_dl_ns = pub_ns + 40ULL * MEDIA_MS;
       uint64_t rem_us = (grp_dl_ns - pub_ns) / MEDIA_US;
       media_arm_hold_timer(rig, i, pub_ns);
-      qlinq_send_result_t sr = p4_pub_stamped(
+      qlinq_send_result_t sr = rsb_pub_stamped(
           rig, trk, 0U, i, i, pkt, sizeof(pkt), QLINQ_DEADLINE_FINITE, rem_us);
       assert(sr == QLINQ_SEND_SENT || sr == QLINQ_SEND_BUFFERED);
       media_rig_advance_ns(rig, 0U);
@@ -579,14 +580,14 @@ static void test_sparse_audio(void) {
   }
 }
 
-static unsigned p4_run_vbr_gop_trial(uint16_t port, uint64_t owd_ms,
-                                     media_loss_mode_t loss, int mode,
-                                     uint32_t seed, unsigned *out_playable,
-                                     double *out_fec_pct) {
+static unsigned rsb_run_vbr_gop_trial(uint16_t port, uint64_t owd_ms,
+                                      media_loss_mode_t loss, int mode,
+                                      uint32_t seed, unsigned *out_playable,
+                                      double *out_fec_pct) {
   media_sim_rig_t *rig =
-      p4_create_rig_cc(port, owd_ms * MEDIA_MS, 0U, QLINQ_CC_BBR);
+      rsb_create_rig_cc(port, owd_ms * MEDIA_MS, 0U, QLINQ_CC_BBR);
   moq_track_id_t trk = transport_test_track(
-      MOQ_TRACK_VIDEO, mode == 0 ? 0U : MOQ_TRACK_FLAG_FEC_ENABLED, "p4-vbr");
+      MOQ_TRACK_VIDEO, mode == 0 ? 0U : MOQ_TRACK_FLAG_FEC_ENABLED, "rs-vbr");
   if (mode == 2 || mode == 3) {
     qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
                                             QLINQ_REPAIR_MAX_EXTRA |
@@ -604,8 +605,8 @@ static unsigned p4_run_vbr_gop_trial(uint16_t port, uint64_t owd_ms,
   assert(buf != NULL);
 
   /* warm BBR cwnd before enabling full QUIC-wire loss */
-  p4_publish_warmup_burst(rig, trk, 12U * sym, 6U, 100000U, 15U,
-                          (unsigned)(owd_ms * 2U + 20U), -1);
+  rsb_publish_warmup_burst(rig, trk, 12U * sym, 6U, 100000U, 15U,
+                           (unsigned)(owd_ms * 2U + 20U), -1);
 
   transport_stats_t s0, s1;
   assert(transport_get_stats(rig->ep[0].transport, &s0));
@@ -674,10 +675,10 @@ static unsigned p4_run_vbr_gop_trial(uint16_t port, uint64_t owd_ms,
   return on_time;
 }
 
-static void p4_run_3seed_vbr_ab(uint16_t base_port, uint64_t owd_ms,
-                                int coded_mode, unsigned *unc_fr,
-                                unsigned *unc_play, unsigned *cod_fr,
-                                unsigned *cod_play, double *cod_fec) {
+static void rsb_run_3seed_vbr_ab(uint16_t base_port, uint64_t owd_ms,
+                                 int coded_mode, unsigned *unc_fr,
+                                 unsigned *unc_play, unsigned *cod_fr,
+                                 unsigned *cod_play, double *cod_fec) {
   static const uint32_t seeds[3] = {0x10203040U, 0x55667788U, 0x99aabbccU};
   *unc_fr = *unc_play = *cod_fr = *cod_play = 0U;
   double fec_sum = 0.0;
@@ -685,11 +686,11 @@ static void p4_run_3seed_vbr_ab(uint16_t base_port, uint64_t owd_ms,
     unsigned up = 0U, cp = 0U;
     double uf = 0.0, cf = 0.0;
     *unc_fr +=
-        p4_run_vbr_gop_trial((uint16_t)(base_port + s * 4U), owd_ms,
-                             MEDIA_LOSS_RANDOM_2PCT, 0, seeds[s], &up, &uf);
-    *cod_fr += p4_run_vbr_gop_trial((uint16_t)(base_port + 2U + s * 4U), owd_ms,
-                                    MEDIA_LOSS_RANDOM_2PCT, coded_mode,
-                                    seeds[s], &cp, &cf);
+        rsb_run_vbr_gop_trial((uint16_t)(base_port + s * 4U), owd_ms,
+                              MEDIA_LOSS_RANDOM_2PCT, 0, seeds[s], &up, &uf);
+    *cod_fr += rsb_run_vbr_gop_trial((uint16_t)(base_port + 2U + s * 4U),
+                                     owd_ms, MEDIA_LOSS_RANDOM_2PCT, coded_mode,
+                                     seeds[s], &cp, &cf);
     *unc_play += up;
     *cod_play += cp;
     fec_sum += cf;
@@ -703,8 +704,8 @@ static void test_added_value_and_stress(void) {
   /* 5a. 35ms OWD (70ms RTT > 50ms budget: NACK impossible) VBR GOP video */
   unsigned unc_fr, rs_fr, unc_play, rs_play;
   double rs_fec;
-  p4_run_3seed_vbr_ab(19400U, 35U, 2, &unc_fr, &unc_play, &rs_fr, &rs_play,
-                      &rs_fec);
+  rsb_run_3seed_vbr_ab(19400U, 35U, 2, &unc_fr, &unc_play, &rs_fr, &rs_play,
+                       &rs_fec);
   printf("  35ms OWD VBR 2%% QUIC loss (3 seeds): uncoded=%u/450 (GOP %u/450)"
          " -> RS-10%%=%u/450 (GOP %u/450, fec=%.2f%%)\n",
          unc_fr, unc_play, rs_fr, rs_play, rs_fec);
@@ -715,8 +716,8 @@ static void test_added_value_and_stress(void) {
   /* 5b. 10ms OWD hybrid gate-2 + NACK vs uncoded across 3 seeds */
   unsigned unc10_fr, hyb_fr, unc10_play, hyb_play;
   double hyb_fec;
-  p4_run_3seed_vbr_ab(19420U, 10U, 3, &unc10_fr, &unc10_play, &hyb_fr,
-                      &hyb_play, &hyb_fec);
+  rsb_run_3seed_vbr_ab(19420U, 10U, 3, &unc10_fr, &unc10_play, &hyb_fr,
+                       &hyb_play, &hyb_fec);
   printf("  10ms OWD VBR 2%% QUIC loss (3 seeds): uncoded=%u/450 (GOP %u/450)"
          " -> Hybrid=%u/450 (GOP %u/450, fec=%.2f%%)\n",
          unc10_fr, unc10_play, hyb_fr, hyb_play, hyb_fec);
@@ -726,7 +727,7 @@ static void test_added_value_and_stress(void) {
   /* 5c. mid-stream MTU oscillation (1472 <-> 1200) under 2% QUIC-wire loss */
   {
     media_sim_rig_t *rig =
-        p4_create_rig_cc(19440, 10ULL * MEDIA_MS, 0U, QLINQ_CC_BBR);
+        rsb_create_rig_cc(19440, 10ULL * MEDIA_MS, 0U, QLINQ_CC_BBR);
     qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
                                             QLINQ_REPAIR_MAX_EXTRA |
                                             QLINQ_REPAIR_REACTIVE,
@@ -735,7 +736,7 @@ static void test_added_value_and_stress(void) {
                                  .reactive_repair = true};
     media_set_policy_pair(rig, &pol);
     moq_track_id_t trk = transport_test_track(
-        MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "p4-mtu-osc");
+        MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "rs-mtu-osc");
     media_rig_subscribe_ex(rig, trk, 40U);
     rig->loss_mode = MEDIA_LOSS_RANDOM_2PCT;
     rig->loss_at_rx_fec_only = false;
@@ -785,7 +786,7 @@ static void test_added_value_and_stress(void) {
     media_fc3_rig_t *fc =
         media_fc3_create(19442, 8ULL * MEDIA_MS, true, 44298, false);
     moq_track_id_t trk = transport_test_track(
-        MOQ_TRACK_AUDIO, MOQ_TRACK_FLAG_FEC_ENABLED, "p4-mcast-credit");
+        MOQ_TRACK_AUDIO, MOQ_TRACK_FLAG_FEC_ENABLED, "rs-mcast-credit");
     qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_MAX_INITIAL_EXTRA |
                                             QLINQ_REPAIR_MAX_EXTRA,
                                  .max_initial_extra_percent = 10U,
@@ -798,8 +799,8 @@ static void test_added_value_and_stress(void) {
     assert(transport_get_stats(fc->ep[0].transport, &st0));
     uint8_t pay[200];
     for (unsigned i = 0U; i < 100U; i++) {
-      assert(p4_pub_stamped(fc, trk, 0U, i, i, pay, sizeof(pay),
-                            QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_SENT);
+      assert(rsb_pub_stamped(fc, trk, 0U, i, i, pay, sizeof(pay),
+                             QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_SENT);
       media_rig_step_ms(fc, 10U);
     }
     media_rig_step_ms(fc, 40U);
@@ -819,29 +820,29 @@ static void test_added_value_and_stress(void) {
 }
 
 static void test_review_regressions(void) {
-  printf("\n=== 6. PHASE 4 REVIEW REGRESSION SUITE ===\n");
+  printf("\n=== 6. RS BASELINE REGRESSION SUITE ===\n");
 
   /* 6a (P1 #1): short-lived record cannot retire a later record in block */
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19500, 10ULL * MEDIA_MS, 64U, &P4_POL_MIN1,
-                       MOQ_TRACK_DATA, "p4-reg-open-retire", 60U, &trk);
+        rsb_setup_track(19500, 10ULL * MEDIA_MS, 64U, &RSB_POL_MIN1,
+                        MOQ_TRACK_DATA, "rs-reg-open-retire", 60U, &trk);
     transport_t *rx = rig->ep[1].transport;
     rig->measure_active = true;
     rig->obs.drop_specific_seq_once = true;
     rig->obs.drop_target_seq = 1U;
 
     uint8_t r_short[600], r_long[600];
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, r_short, sizeof(r_short),
-                          QLINQ_DEADLINE_FINITE,
-                          11500U) == QLINQ_SEND_BUFFERED);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, r_short, sizeof(r_short),
+                           QLINQ_DEADLINE_FINITE,
+                           11500U) == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(rig, 0U);
     media_rig_step_ms(rig, 1U);
 
     qlinq_send_result_t sr1 =
-        p4_pub_stamped(rig, trk, 0U, 1U, 1U, r_long, sizeof(r_long),
-                       QLINQ_DEADLINE_FINITE, 45000U);
+        rsb_pub_stamped(rig, trk, 0U, 1U, 1U, r_long, sizeof(r_long),
+                        QLINQ_DEADLINE_FINITE, 45000U);
     assert(sr1 == QLINQ_SEND_BUFFERED || sr1 == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 25U);
 
@@ -860,11 +861,11 @@ static void test_review_regressions(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19502, 15ULL * MEDIA_MS, 64U, &P4_POL_CAP10,
-                       MOQ_TRACK_AUDIO, "p4-reg-crowd", 60U, &trk);
+        rsb_setup_track(19502, 15ULL * MEDIA_MS, 64U, &RSB_POL_CAP10,
+                        MOQ_TRACK_AUDIO, "rs-reg-crowd", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
-    p4_publish_warmup_burst(rig, trk, 1100U, 9U, 80000U, 10U, 40U,
-                            QLINQ_SEND_SENT);
+    rsb_publish_warmup_burst(rig, trk, 1100U, 9U, 80000U, 10U, 40U,
+                             QLINQ_SEND_SENT);
     assert(transport_mock_path_state(tx, 0, 150U, 15.0f, 0.05f));
 
     rig->obs.emitted_sys_syms = 0U;
@@ -872,13 +873,13 @@ static void test_review_regressions(void) {
     rig->measure_active = true;
 
     uint8_t frm[1100];
-    assert(p4_pub_stamped(rig, trk, 0U, 100U, 100U, frm, sizeof(frm),
-                          QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 100U, 100U, frm, sizeof(frm),
+                           QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
     media_rig_advance_ns(rig, 0U);
     assert(rig->obs.emitted_sys_syms == 1U && rig->obs.emitted_par_syms == 0U);
 
-    assert(p4_pub_stamped(rig, trk, 0U, 101U, 101U, frm, sizeof(frm),
-                          QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 101U, 101U, frm, sizeof(frm),
+                           QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 30U);
     assert(rig->rx_tracks[0].seen[100] && rig->rx_tracks[0].seen[101] &&
            rig->rx_tracks[0].late == 0U);
@@ -892,8 +893,8 @@ static void test_review_regressions(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19504, 10ULL * MEDIA_MS, 64U, &P4_POL_MIN1,
-                       MOQ_TRACK_DATA, "p4-reg-cap", 60U, &trk);
+        rsb_setup_track(19504, 10ULL * MEDIA_MS, 64U, &RSB_POL_MIN1,
+                        MOQ_TRACK_DATA, "rs-reg-cap", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     transport_t *rx = rig->ep[1].transport;
     transport_conn_t *tx_conn = transport_connection_at(tx, 0);
@@ -901,9 +902,9 @@ static void test_review_regressions(void) {
 
     rig->measure_active = true;
     uint8_t rec[200];
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, rec, sizeof(rec),
-                          QLINQ_DEADLINE_FINITE,
-                          40000U) == QLINQ_SEND_BUFFERED);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, rec, sizeof(rec),
+                           QLINQ_DEADLINE_FINITE,
+                           40000U) == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(rig, 0U);
     assert(transport_publish_flush(tx));
     media_rig_advance_ns(rig, 0U);
@@ -911,9 +912,9 @@ static void test_review_regressions(void) {
     assert(trimmed_wlen == 200U + QLINQ_WIRE_SYMBOL_FRAME_SIZE);
 
     tx_conn->peer_capabilities &= ~QLINQ_WIRE_CAP_TRIMMED_PARITY;
-    assert(p4_pub_stamped(rig, trk, 0U, 1U, 1U, rec, sizeof(rec),
-                          QLINQ_DEADLINE_FINITE,
-                          40000U) == QLINQ_SEND_BUFFERED);
+    assert(rsb_pub_stamped(rig, trk, 0U, 1U, 1U, rec, sizeof(rec),
+                           QLINQ_DEADLINE_FINITE,
+                           40000U) == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(rig, 0U);
     assert(transport_publish_flush(tx));
     media_rig_step_ms(rig, 20U);
@@ -931,17 +932,17 @@ static void test_review_regressions(void) {
   /* 6d (P2 #2): reverse-path congestion suppresses futile NACKs at gate 4 */
   {
     media_sim_rig_t *rig =
-        p4_create_rig_cc(19506, 10ULL * MEDIA_MS, 64U, QLINQ_CC_DEFAULT);
+        rsb_create_rig_cc(19506, 10ULL * MEDIA_MS, 64U, QLINQ_CC_DEFAULT);
     rig->fwd_delay_ns = 10ULL * MEDIA_MS;
     rig->rev_delay_ns = 45ULL * MEDIA_MS;
-    media_set_policy_pair(rig, &P4_POL_REACTIVE_ONLY);
+    media_set_policy_pair(rig, &RSB_POL_REACTIVE_ONLY);
     moq_track_id_t trk = transport_test_track(
-        MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "p4-reg-rev-nack");
+        MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "rs-reg-rev-nack");
     media_rig_subscribe_ex(rig, trk, 120U);
     transport_t *rx = rig->ep[1].transport;
 
-    p4_publish_warmup_burst(rig, trk, 400U, 20U, 200000U, 20U, 80U,
-                            QLINQ_SEND_SENT);
+    rsb_publish_warmup_burst(rig, trk, 400U, 20U, 200000U, 20U, 80U,
+                             QLINQ_SEND_SENT);
 
     transport_stats_t rx0, rx1;
     assert(transport_get_stats(rx, &rx0));
@@ -950,8 +951,8 @@ static void test_review_regressions(void) {
     rig->obs.drop_target_seq = 50U;
 
     uint8_t big[2800];
-    assert(p4_pub_stamped(rig, trk, 1U, 0U, 50U, big, sizeof(big),
-                          QLINQ_DEADLINE_FINITE, 50000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 1U, 0U, 50U, big, sizeof(big),
+                           QLINQ_DEADLINE_FINITE, 50000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 80U);
     assert(transport_get_stats(rx, &rx1));
     uint64_t nacks_sent =
@@ -976,15 +977,16 @@ static void test_review_regressions(void) {
                                  .reactive_repair = true};
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19508, 10ULL * MEDIA_MS, 64U, &pol, MOQ_TRACK_AUDIO,
-                       "p4-reg-gate2-credit", 60U, &trk);
+        rsb_setup_track(19508, 10ULL * MEDIA_MS, 64U, &pol, MOQ_TRACK_AUDIO,
+                        "rs-reg-gate2-credit", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     rig->measure_active = true;
 
     uint8_t pkt[200];
     for (unsigned i = 0U; i < 30U; i++) {
-      assert(p4_pub_stamped(rig, trk, 0U, i, i, pkt, sizeof(pkt),
-                            QLINQ_DEADLINE_FINITE, 250000U) == QLINQ_SEND_SENT);
+      assert(rsb_pub_stamped(rig, trk, 0U, i, i, pkt, sizeof(pkt),
+                             QLINQ_DEADLINE_FINITE,
+                             250000U) == QLINQ_SEND_SENT);
       media_rig_step_ms(rig, 10U);
     }
     media_rig_step_ms(rig, 40U);
@@ -1002,17 +1004,17 @@ static void test_review_regressions(void) {
   /* 6f (P2 #4): variable-size records hit 5-12% actual wire-byte target */
   for (unsigned rev = 0U; rev < 2U; rev++) {
     moq_track_id_t trk;
-    media_sim_rig_t *rig = p4_setup_track(
-        (uint16_t)(19510U + 2U * rev), 10ULL * MEDIA_MS, 64U, &P4_POL_CAP10,
-        MOQ_TRACK_AUDIO, "p4-reg-varsize", 60U, &trk);
+    media_sim_rig_t *rig = rsb_setup_track(
+        (uint16_t)(19510U + 2U * rev), 10ULL * MEDIA_MS, 64U, &RSB_POL_CAP10,
+        MOQ_TRACK_AUDIO, "rs-reg-varsize", 60U, &trk);
     rig->measure_active = true;
 
     uint8_t buf[1150];
     for (unsigned i = 0U; i < 200U; i++) {
       size_t sz =
           (rev == 0U ? ((i % 10U) == 9U) : ((i % 10U) == 0U)) ? 1150U : 60U;
-      assert(p4_pub_stamped(rig, trk, 0U, i, i, buf, sz, QLINQ_DEADLINE_FINITE,
-                            40000U) == QLINQ_SEND_SENT);
+      assert(rsb_pub_stamped(rig, trk, 0U, i, i, buf, sz, QLINQ_DEADLINE_FINITE,
+                             40000U) == QLINQ_SEND_SENT);
       media_rig_step_ms(rig, 5U);
     }
     media_rig_step_ms(rig, 40U);
@@ -1031,13 +1033,13 @@ static void test_review_regressions(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19514, 10ULL * MEDIA_MS, 64U, &P4_POL_CAP10,
-                       MOQ_TRACK_DATA, "p4-reg-3ms-cap", 60U, &trk);
+        rsb_setup_track(19514, 10ULL * MEDIA_MS, 64U, &RSB_POL_CAP10,
+                        MOQ_TRACK_DATA, "rs-reg-3ms-cap", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     uint8_t rec[200];
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, rec, sizeof(rec),
-                          QLINQ_DEADLINE_FINITE,
-                          60000U) == QLINQ_SEND_BUFFERED);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, rec, sizeof(rec),
+                           QLINQ_DEADLINE_FINITE,
+                           60000U) == QLINQ_SEND_BUFFERED);
     media_rig_step_ms(rig, 2U);
     assert(tx->pending_group.size > 0U);
     media_rig_step_ms(rig, 1U);
@@ -1046,26 +1048,26 @@ static void test_review_regressions(void) {
   }
   {
     media_sim_rig_t *rig =
-        p4_create_rig_cc(19516, 15ULL * MEDIA_MS, 64U, QLINQ_CC_DEFAULT);
+        rsb_create_rig_cc(19516, 15ULL * MEDIA_MS, 64U, QLINQ_CC_DEFAULT);
     rig->fwd_delay_ns = 25ULL * MEDIA_MS;
     rig->rev_delay_ns = 5ULL * MEDIA_MS;
-    media_set_policy_pair(rig, &P4_POL_MIN1);
+    media_set_policy_pair(rig, &RSB_POL_MIN1);
     moq_track_id_t trk = transport_test_track(
-        MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "p4-reg-asym-close");
+        MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "rs-reg-asym-close");
     media_rig_subscribe_ex(rig, trk, 90U);
     transport_t *tx = rig->ep[0].transport;
     transport_t *rx = rig->ep[1].transport;
 
-    p4_publish_warmup_burst(rig, trk, 200U, 12U, 90000U, 15U, 60U,
-                            QLINQ_SEND_BUFFERED);
+    rsb_publish_warmup_burst(rig, trk, 200U, 12U, 90000U, 15U, 60U,
+                             QLINQ_SEND_BUFFERED);
     rig->measure_active = true;
     rig->obs.drop_specific_seq_once = true;
     rig->obs.drop_target_seq = 99U;
 
     uint8_t rec[200];
-    assert(p4_pub_stamped(rig, trk, 1U, 0U, 99U, rec, sizeof(rec),
-                          QLINQ_DEADLINE_FINITE,
-                          27000U) == QLINQ_SEND_BUFFERED);
+    assert(rsb_pub_stamped(rig, trk, 1U, 0U, 99U, rec, sizeof(rec),
+                           QLINQ_DEADLINE_FINITE,
+                           27000U) == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(rig, 0U);
     assert(tx->pending_group.size == 0U);
     media_rig_step_ms(rig, 27U);
@@ -1087,23 +1089,23 @@ static void test_review_regressions(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19518, 10ULL * MEDIA_MS, 64U, &P4_POL_MIN1,
-                       MOQ_TRACK_DATA, "p4-reg-signoff", 60U, &trk);
+        rsb_setup_track(19518, 10ULL * MEDIA_MS, 64U, &RSB_POL_MIN1,
+                        MOQ_TRACK_DATA, "rs-reg-signoff", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     rig->measure_active = true;
 
     uint8_t rec[200];
     media_arm_hold_timer(rig, 77U, rig->net.now_ns);
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, rec, sizeof(rec),
-                          QLINQ_DEADLINE_FINITE,
-                          40000U) == QLINQ_SEND_BUFFERED);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, rec, sizeof(rec),
+                           QLINQ_DEADLINE_FINITE,
+                           40000U) == QLINQ_SEND_BUFFERED);
     assert(transport_publish_flush(tx));
     media_rig_step_ms(rig, 5U);
     assert(rig->obs.fwd_udp_pkts >= 2U && rig->obs.awaiting_first_wire);
 
-    assert(p4_pub_stamped(rig, trk, 0U, 1U, 77U, rec, sizeof(rec),
-                          QLINQ_DEADLINE_FINITE,
-                          40000U) == QLINQ_SEND_BUFFERED);
+    assert(rsb_pub_stamped(rig, trk, 0U, 1U, 77U, rec, sizeof(rec),
+                           QLINQ_DEADLINE_FINITE,
+                           40000U) == QLINQ_SEND_BUFFERED);
     media_rig_advance_ns(rig, 0U);
     assert(!rig->obs.awaiting_first_wire &&
            rig->obs.max_sys_hold_ns == 5ULL * MEDIA_MS);
@@ -1134,8 +1136,8 @@ static void test_review_regressions(void) {
                                  .max_initial_extra_percent = 100U};
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19520, 15ULL * MEDIA_MS, 10U, &pol, MOQ_TRACK_VIDEO,
-                       "p4-reg-preack", 60U, &trk);
+        rsb_setup_track(19520, 15ULL * MEDIA_MS, 10U, &pol, MOQ_TRACK_VIDEO,
+                        "rs-reg-preack", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     size_t row_cap =
         transport_get_datagram_symbol_size(tx) - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
@@ -1144,14 +1146,14 @@ static void test_review_regressions(void) {
     assert(f0 && f1);
     rig->measure_active = true;
 
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, f0, 6U * row_cap,
-                          QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, f0, 6U * row_cap,
+                           QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 2U);
     assert(rig->obs.emitted_sys_syms == 6U && rig->obs.emitted_par_syms >= 1U &&
            rig->obs.emitted_par_syms < 6U);
 
-    assert(p4_pub_stamped(rig, trk, 0U, 1U, 1U, f1, 2U * row_cap,
-                          QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 1U, 1U, f1, 2U * row_cap,
+                           QLINQ_DEADLINE_FINITE, 24000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 24U);
     assert(rig->rx_tracks[0].seen[0] && rig->rx_tracks[0].seen[1]);
     assert(rig->rx_tracks[0].on_time == 2U && rig->rx_tracks[0].late == 0U);
@@ -1169,8 +1171,8 @@ static void test_review_regressions(void) {
                                  .max_initial_extra_percent = 100U};
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19521, 15ULL * MEDIA_MS, 10U, &pol, MOQ_TRACK_VIDEO,
-                       "p4-reg-preack-full", 60U, &trk);
+        rsb_setup_track(19521, 15ULL * MEDIA_MS, 10U, &pol, MOQ_TRACK_VIDEO,
+                        "rs-reg-preack-full", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     transport_conn_t *conn = transport_connection_at(tx, 0);
     quicly_path_stats_t qst;
@@ -1184,15 +1186,15 @@ static void test_review_regressions(void) {
     assert(f0 != NULL && k_full >= 9U);
     rig->measure_active = true;
 
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, f0, k_full * row_cap,
-                          QLINQ_DEADLINE_FINITE, 44000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, f0, k_full * row_cap,
+                           QLINQ_DEADLINE_FINITE, 44000U) == QLINQ_SEND_SENT);
     media_rig_advance_ns(rig, 0U);
     assert(transport_conn_num_datagrams_path(conn, 0) == 0U);
     assert(rig->obs.emitted_par_syms == 0U);
 
     media_rig_step_ms(rig, 20U);
-    assert(p4_pub_stamped(rig, trk, 0U, 1U, 1U, f0, 9U * row_cap,
-                          QLINQ_DEADLINE_FINITE, 30000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 1U, 1U, f0, 9U * row_cap,
+                           QLINQ_DEADLINE_FINITE, 30000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 30U);
     assert(rig->rx_tracks[0].seen[0] && rig->rx_tracks[0].seen[1] &&
            rig->rx_tracks[0].late == 0U);
@@ -1204,23 +1206,24 @@ static void test_review_regressions(void) {
    * on-time NACK repair (both active traffic recovery and idle TTL expiry) */
   for (unsigned mode = 0U; mode < 2U; mode++) {
     moq_track_id_t trk;
-    media_sim_rig_t *rig = p4_setup_track(
+    media_sim_rig_t *rig = rsb_setup_track(
         (uint16_t)(19522U + 2U * mode), 10ULL * MEDIA_MS, 64U,
-        &P4_POL_REACTIVE_ONLY, MOQ_TRACK_VIDEO, "p4-reg-stale-rtt", 60U, &trk);
+        &RSB_POL_REACTIVE_ONLY, MOQ_TRACK_VIDEO, "rs-reg-stale-rtt", 60U, &trk);
     transport_t *rx = rig->ep[1].transport;
     transport_conn_t *rx_conn = transport_connection_at(rx, 0);
 
     rig->fwd_delay_ns = 10ULL * MEDIA_MS;
     rig->rev_delay_ns = 90ULL * MEDIA_MS;
-    p4_publish_warmup_burst(rig, trk, 400U, 8U, 300000U, 30U, 110U,
-                            QLINQ_SEND_SENT);
+    rsb_publish_warmup_burst(rig, trk, 400U, 8U, 300000U, 30U, 110U,
+                             QLINQ_SEND_SENT);
     assert(rx_conn->rx_telemetry[0].true_rtt_us >= 70000U);
 
     rig->rev_delay_ns = 10ULL * MEDIA_MS;
     if (mode == 0U) {
       uint8_t warm[400];
-      assert(p4_pub_stamped(rig, trk, 0U, 9U, 9U, warm, sizeof(warm),
-                            QLINQ_DEADLINE_FINITE, 200000U) == QLINQ_SEND_SENT);
+      assert(rsb_pub_stamped(rig, trk, 0U, 9U, 9U, warm, sizeof(warm),
+                             QLINQ_DEADLINE_FINITE,
+                             200000U) == QLINQ_SEND_SENT);
       media_rig_step_ms(rig, 35U);
     } else {
       media_rig_step_ms(rig, 300U);
@@ -1234,8 +1237,8 @@ static void test_review_regressions(void) {
     rig->obs.drop_target_seq = 50U;
 
     uint8_t big[2800];
-    assert(p4_pub_stamped(rig, trk, 1U, 0U, 50U, big, sizeof(big),
-                          QLINQ_DEADLINE_FINITE, 55000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 1U, 0U, 50U, big, sizeof(big),
+                           QLINQ_DEADLINE_FINITE, 55000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 60U);
     assert(transport_get_stats(rx, &rx1));
     uint64_t nacks_sent =
@@ -1263,9 +1266,9 @@ static void test_review_regressions(void) {
                              .wire_obs_active = true,
                              .skip_delivery_log = true};
     media_sim_rig_t *mp = media_rig_create_opts(&opts);
-    media_set_policy_pair(mp, &P4_POL_CAP10);
+    media_set_policy_pair(mp, &RSB_POL_CAP10);
     moq_track_id_t trk = transport_test_track(
-        MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "p4-reg-mixed-cap");
+        MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "rs-reg-mixed-cap");
     assert(transport_subscribe(mp->ep[1].transport, trk));
     assert(transport_subscribe(mp->ep[2].transport, trk));
     media_rig_step_ms(mp, 60U);
@@ -1279,9 +1282,9 @@ static void test_review_regressions(void) {
 
     uint8_t rec[60];
     for (unsigned i = 0; i < 120U; i++) {
-      assert(p4_pub_stamped(mp, trk, 0U, i, i, rec, sizeof(rec),
-                            QLINQ_DEADLINE_FINITE,
-                            40000U) == QLINQ_SEND_BUFFERED);
+      assert(rsb_pub_stamped(mp, trk, 0U, i, i, rec, sizeof(rec),
+                             QLINQ_DEADLINE_FINITE,
+                             40000U) == QLINQ_SEND_BUFFERED);
       sim_advance(&mp->net, 0U);
       assert(transport_publish_flush(tx));
       sim_advance(&mp->net, 4ULL * MEDIA_MS);
@@ -1318,8 +1321,8 @@ static void test_review_regressions(void) {
                                  .proactive_confidence = 95U};
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19528, 10ULL * MEDIA_MS, 64U, &pol, MOQ_TRACK_VIDEO,
-                       "p4-reg-max-extra", 60U, &trk);
+        rsb_setup_track(19528, 10ULL * MEDIA_MS, 64U, &pol, MOQ_TRACK_VIDEO,
+                        "rs-reg-max-extra", 60U, &trk);
     size_t sym = transport_get_datagram_symbol_size(rig->ep[0].transport);
     uint8_t *frm = malloc(12U * sym);
     assert(frm != NULL);
@@ -1328,8 +1331,8 @@ static void test_review_regressions(void) {
     uint64_t max_par_one_frame = 0U;
     for (unsigned i = 0U; i < 20U; i++) {
       uint64_t par_before = rig->obs.emitted_par_syms;
-      assert(p4_pub_stamped(rig, trk, 0U, i, i, frm, 12U * sym,
-                            QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_SENT);
+      assert(rsb_pub_stamped(rig, trk, 0U, i, i, frm, 12U * sym,
+                             QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_SENT);
       media_rig_step_ms(rig, 15U);
       uint64_t par_this = rig->obs.emitted_par_syms - par_before;
       if (par_this > max_par_one_frame)
@@ -1344,8 +1347,8 @@ static void test_review_regressions(void) {
     media_set_policy_pair(rig, &pol_k1);
     uint64_t par_k1_before = rig->obs.emitted_par_syms;
     for (unsigned i = 0U; i < 20U; i++) {
-      assert(p4_pub_stamped(rig, trk, 1U, i, 100U + i, frm, 200U,
-                            QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_SENT);
+      assert(rsb_pub_stamped(rig, trk, 1U, i, 100U + i, frm, 200U,
+                             QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_SENT);
       media_rig_step_ms(rig, 5U);
     }
     media_rig_step_ms(rig, 30U);
@@ -1362,8 +1365,8 @@ static void test_review_regressions(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19530, 10ULL * MEDIA_MS, 64U, &P4_POL_CAP10,
-                       MOQ_TRACK_VIDEO, "p4-reg-deferred-batch", 60U, &trk);
+        rsb_setup_track(19530, 10ULL * MEDIA_MS, 64U, &RSB_POL_CAP10,
+                        MOQ_TRACK_VIDEO, "rs-reg-deferred-batch", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     size_t sym = transport_get_datagram_symbol_size(tx);
     uint8_t *frm = malloc(10U * sym);
@@ -1371,8 +1374,8 @@ static void test_review_regressions(void) {
     rig->measure_active = true;
 
     rig->nodes[0].blocked = true;
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, frm, 10U * sym,
-                          QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, frm, 10U * sym,
+                           QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
     media_rig_advance_ns(rig, 0U);
     assert(tx->sockets[0].egress.count == 11U);
     assert(rig->obs.emitted_sys_syms == 0U && rig->obs.emitted_par_syms == 0U);
@@ -1395,15 +1398,15 @@ static void test_review_regressions(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19532, 10ULL * MEDIA_MS, 64U, &P4_POL_REACTIVE_CAP10,
-                       MOQ_TRACK_VIDEO, "p4-reg-sys-retx", 60U, &trk);
+        rsb_setup_track(19532, 10ULL * MEDIA_MS, 64U, &RSB_POL_REACTIVE_CAP10,
+                        MOQ_TRACK_VIDEO, "rs-reg-sys-retx", 60U, &trk);
     rig->measure_active = true;
     rig->obs.drop_specific_seq_once = true;
     rig->obs.drop_target_seq = 0U;
 
     uint8_t frm[2400];
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, frm, sizeof(frm),
-                          QLINQ_DEADLINE_FINITE, 60000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, frm, sizeof(frm),
+                           QLINQ_DEADLINE_FINITE, 60000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 60U);
 
     assert(rig->obs.dropped_specific_seq);
@@ -1426,17 +1429,17 @@ static void test_review_regressions(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19534, 10ULL * MEDIA_MS, 10U, &P4_POL_CAP10,
-                       MOQ_TRACK_VIDEO, "p4-reg-warm-cwnd", 60U, &trk);
+        rsb_setup_track(19534, 10ULL * MEDIA_MS, 10U, &RSB_POL_CAP10,
+                        MOQ_TRACK_VIDEO, "rs-reg-warm-cwnd", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     transport_conn_t *conn = transport_connection_at(tx, 0);
     size_t sym = transport_get_datagram_symbol_size(tx);
 
-    p4_publish_warmup_burst(rig, trk, 100U, 4U, 80000U, 25U, 0U,
-                            QLINQ_SEND_SENT);
+    rsb_publish_warmup_burst(rig, trk, 100U, 4U, 80000U, 25U, 0U,
+                             QLINQ_SEND_SENT);
     uint8_t small[100];
-    assert(p4_pub_stamped(rig, trk, 0U, 4U, 4U, small, sizeof(small),
-                          QLINQ_DEADLINE_FINITE, 80000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 4U, 4U, small, sizeof(small),
+                           QLINQ_DEADLINE_FINITE, 80000U) == QLINQ_SEND_SENT);
     media_rig_advance_ns(rig, 0U);
 
     quicly_path_stats_t qst;
@@ -1452,10 +1455,10 @@ static void test_review_regressions(void) {
     media_reset_rx_tracks(rig);
     rig->measure_active = true;
 
-    assert(p4_pub_stamped(rig, trk, 1U, 0U, 10U, big, k_fill * row_cap,
-                          QLINQ_DEADLINE_FINITE, 15000U) == QLINQ_SEND_SENT);
-    assert(p4_pub_stamped(rig, trk, 1U, 1U, 11U, small, sizeof(small),
-                          QLINQ_DEADLINE_FINITE, 15000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 1U, 0U, 10U, big, k_fill * row_cap,
+                           QLINQ_DEADLINE_FINITE, 15000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 1U, 1U, 11U, small, sizeof(small),
+                           QLINQ_DEADLINE_FINITE, 15000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 20U);
 
     assert(rig->obs.emitted_par_syms == 0U);
@@ -1476,9 +1479,9 @@ static void test_review_regressions(void) {
     for (unsigned k = 1U; k <= 4U; k++) {
       for (uint32_t bud_us = 12000U; bud_us <= 20000U; bud_us += 4000U) {
         moq_track_id_t trk;
-        media_sim_rig_t *rig = p4_setup_track(
+        media_sim_rig_t *rig = rsb_setup_track(
             (uint16_t)(19536U + cold_cases * 2U), 10ULL * MEDIA_MS, 10U, &pol,
-            MOQ_TRACK_VIDEO, "p4-reg-cold-cwnd", 60U, &trk);
+            MOQ_TRACK_VIDEO, "rs-reg-cold-cwnd", 60U, &trk);
         size_t row_cap =
             transport_get_datagram_symbol_size(rig->ep[0].transport) -
             QLINQ_WIRE_SYMBOL_FRAME_SIZE;
@@ -1490,12 +1493,12 @@ static void test_review_regressions(void) {
         rig->obs.drop_specific_seq_once = true;
         rig->obs.drop_target_seq = 0U;
 
-        assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, f0, (size_t)k * row_cap,
-                              QLINQ_DEADLINE_FINITE,
-                              bud_us) == QLINQ_SEND_SENT);
-        assert(p4_pub_stamped(rig, trk, 0U, 1U, 1U, f1, sizeof(f1),
-                              QLINQ_DEADLINE_FINITE,
-                              bud_us) == QLINQ_SEND_SENT);
+        assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, f0, (size_t)k * row_cap,
+                               QLINQ_DEADLINE_FINITE,
+                               bud_us) == QLINQ_SEND_SENT);
+        assert(rsb_pub_stamped(rig, trk, 0U, 1U, 1U, f1, sizeof(f1),
+                               QLINQ_DEADLINE_FINITE,
+                               bud_us) == QLINQ_SEND_SENT);
         media_rig_step_ms(rig, 25U);
 
         assert(rig->obs.dropped_specific_seq);
@@ -1517,13 +1520,13 @@ static void test_review_regressions(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19562, 5ULL * MEDIA_MS, 64U, &P4_POL_REACTIVE_ONLY,
-                       MOQ_TRACK_VIDEO, "p4-reg-newer-high-rtt", 60U, &trk);
+        rsb_setup_track(19562, 5ULL * MEDIA_MS, 64U, &RSB_POL_REACTIVE_ONLY,
+                        MOQ_TRACK_VIDEO, "rs-reg-newer-high-rtt", 60U, &trk);
     transport_t *rx = rig->ep[1].transport;
     transport_conn_t *rx_conn = transport_connection_at(rx, 0);
 
-    p4_publish_warmup_burst(rig, trk, 400U, 12U, 200000U, 20U, 0U,
-                            QLINQ_SEND_SENT);
+    rsb_publish_warmup_burst(rig, trk, 400U, 12U, 200000U, 20U, 0U,
+                             QLINQ_SEND_SENT);
     assert(rx_conn->rx_telemetry[0].true_rtt_us <= 12000U);
 
     rig->rev_delay_ns = 40ULL * MEDIA_MS;
@@ -1546,8 +1549,8 @@ static void test_review_regressions(void) {
     rig->obs.drop_target_seq = 88U;
 
     uint8_t big[2800];
-    assert(p4_pub_stamped(rig, trk, 1U, 0U, 88U, big, sizeof(big),
-                          QLINQ_DEADLINE_FINITE, 30000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 1U, 0U, 88U, big, sizeof(big),
+                           QLINQ_DEADLINE_FINITE, 30000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 80U);
     assert(transport_get_stats(rx, &rx1));
     uint64_t nacks_sent =
@@ -1573,8 +1576,8 @@ static void test_review_regressions(void) {
                                  .proactive_confidence = 95U};
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19564, 10ULL * MEDIA_MS, 64U, &pol, MOQ_TRACK_VIDEO,
-                       "p4-reg-small-accrual", 60U, &trk);
+        rsb_setup_track(19564, 10ULL * MEDIA_MS, 64U, &pol, MOQ_TRACK_VIDEO,
+                        "rs-reg-small-accrual", 60U, &trk);
     size_t row_cap = transport_get_datagram_symbol_size(rig->ep[0].transport) -
                      QLINQ_WIRE_SYMBOL_FRAME_SIZE;
     uint8_t *big = malloc(4U * row_cap);
@@ -1582,14 +1585,14 @@ static void test_review_regressions(void) {
     rig->measure_active = true;
 
     for (unsigned i = 0U; i < 16U; i++) {
-      assert(p4_pub_stamped(rig, trk, 0U, i, i, big, row_cap,
-                            QLINQ_DEADLINE_FINITE, 45000U) == QLINQ_SEND_SENT);
+      assert(rsb_pub_stamped(rig, trk, 0U, i, i, big, row_cap,
+                             QLINQ_DEADLINE_FINITE, 45000U) == QLINQ_SEND_SENT);
       media_rig_step_ms(rig, 5U);
     }
     assert(rig->obs.emitted_par_syms == 0U);
 
-    assert(p4_pub_stamped(rig, trk, 0U, 20U, 20U, big, 4U * row_cap,
-                          QLINQ_DEADLINE_FINITE, 45000U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 20U, 20U, big, 4U * row_cap,
+                           QLINQ_DEADLINE_FINITE, 45000U) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 25U);
     assert(rig->obs.emitted_par_syms == 1U && rig->rx_tracks[0].on_time == 17U);
     printf("  6q. small K=1 blocks accrue credit for eligible K=4 block: "
@@ -1604,8 +1607,8 @@ static void test_review_regressions(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19566, 10ULL * MEDIA_MS, 10U, &P4_POL_UNCODED,
-                       MOQ_TRACK_VIDEO, "p4-reg-mtu-discard", 60U, &trk);
+        rsb_setup_track(19566, 10ULL * MEDIA_MS, 10U, &RSB_POL_UNCODED,
+                        MOQ_TRACK_VIDEO, "rs-reg-mtu-discard", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     transport_conn_t *conn = transport_connection_at(tx, 0);
     size_t row_cap =
@@ -1614,15 +1617,15 @@ static void test_review_regressions(void) {
     uint8_t over[1220], fits[200];
     assert(fill != NULL);
 
-    assert(p4_pub_stamped(rig, trk, 0U, 0U, 0U, fill, 12U * row_cap,
-                          QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 0U, 0U, fill, 12U * row_cap,
+                           QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
     media_rig_advance_ns(rig, 0U);
 
     rig->measure_active = true;
-    assert(p4_pub_stamped(rig, trk, 0U, 1U, 1U, over, sizeof(over),
-                          QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
-    assert(p4_pub_stamped(rig, trk, 0U, 2U, 2U, fits, sizeof(fits),
-                          QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 1U, 1U, over, sizeof(over),
+                           QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
+    assert(rsb_pub_stamped(rig, trk, 0U, 2U, 2U, fits, sizeof(fits),
+                           QLINQ_DEADLINE_NONE, 0U) == QLINQ_SEND_SENT);
     media_rig_advance_ns(rig, 0U);
     assert(quicly_get_num_datagram_frames_path(conn->quic, 0) >= 2U);
     assert(rig->obs.emitted_sys_syms == 0U);
@@ -1643,8 +1646,8 @@ static void test_review_regressions(void) {
   {
     moq_track_id_t trk;
     media_sim_rig_t *rig =
-        p4_setup_track(19568, 10ULL * MEDIA_MS, 64U, &P4_POL_UNCODED,
-                       MOQ_TRACK_VIDEO, "p4-reg-udp-blocked", 60U, &trk);
+        rsb_setup_track(19568, 10ULL * MEDIA_MS, 64U, &RSB_POL_UNCODED,
+                        MOQ_TRACK_VIDEO, "rs-reg-udp-blocked", 60U, &trk);
     transport_t *tx = rig->ep[0].transport;
     uint64_t pkts0 = tx->sockets[0].egress.packets_sent;
     uint64_t bytes0 = tx->sockets[0].egress.bytes_sent;
@@ -1653,8 +1656,8 @@ static void test_review_regressions(void) {
     rig->nodes[0].blocked = true;
     uint8_t pkt[500];
     for (unsigned i = 0U; i < 3U; i++) {
-      assert(p4_pub_stamped(rig, trk, 0U, i, i, pkt, sizeof(pkt),
-                            QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_SENT);
+      assert(rsb_pub_stamped(rig, trk, 0U, i, i, pkt, sizeof(pkt),
+                             QLINQ_DEADLINE_FINITE, 40000U) == QLINQ_SEND_SENT);
       media_rig_step_ms(rig, 1U);
     }
     media_rig_step_ms(rig, 2U);
@@ -1682,6 +1685,6 @@ int main(void) {
   test_sparse_audio();
   test_added_value_and_stress();
   test_review_regressions();
-  printf("\n===PHASE 4 RS BASELINE OK===\n");
+  printf("\n===RS BASELINE OK===\n");
   return 0;
 }

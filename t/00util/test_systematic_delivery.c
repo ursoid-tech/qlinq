@@ -1,16 +1,16 @@
-/* phase 2 gate tests: early systematic delivery, MTU fragmentation, & dedup */
+/* systematic delivery, MTU fragmentation, and deduplication tests */
 #include "media_sim_fixture.h"
 
 #include <stdio.h>
 
-static const qlinq_repair_policy_t P2_POL_REACTIVE = {
+static const qlinq_repair_policy_t SD_POL_REACTIVE = {
     .present = QLINQ_REPAIR_REACTIVE, .reactive_repair = true};
 
-static void p2_subscribe(media_sim_rig_t *rig, moq_track_id_t track) {
+static void sd_subscribe(media_sim_rig_t *rig, moq_track_id_t track) {
   media_rig_subscribe_ex(rig, track, 20U);
 }
 
-static media_sim_rig_t *p2_setup_track(uint16_t port, size_t max_udp,
+static media_sim_rig_t *sd_setup_track(uint16_t port, size_t max_udp,
                                        size_t max_asm, bool ordered,
                                        bool rateless, bool reactive_track,
                                        moq_track_type_t type, const char *name,
@@ -23,11 +23,11 @@ static media_sim_rig_t *p2_setup_track(uint16_t port, size_t max_udp,
       name);
   if (reactive_track) {
     assert(transport_set_track_repair_policy(rig->ep[0].transport, out_trk,
-                                             &P2_POL_REACTIVE));
+                                             &SD_POL_REACTIVE));
     assert(transport_set_track_repair_policy(rig->ep[1].transport, out_trk,
-                                             &P2_POL_REACTIVE));
+                                             &SD_POL_REACTIVE));
   }
-  p2_subscribe(rig, *out_trk);
+  sd_subscribe(rig, *out_trk);
   if (out_rx_alias) {
     assert(transport_subscriptions_find_alias(
                &rig->ep[1].conn->receive_subscriptions, out_trk,
@@ -36,18 +36,18 @@ static media_sim_rig_t *p2_setup_track(uint16_t port, size_t max_udp,
   return rig;
 }
 
-static void p2_flush_all(media_sim_rig_t *rig, const moq_track_id_t *track) {
+static void sd_flush_all(media_sim_rig_t *rig, const moq_track_id_t *track) {
   while (!transport_publish_flush(rig->ep[0].transport))
     media_rig_step_ms_track(rig, 1, track);
 }
 
-static void p2_flush_grouped(media_sim_rig_t *rig,
+static void sd_flush_grouped(media_sim_rig_t *rig,
                              const moq_track_id_t *track) {
   while (!transport_publish_flush_grouped(rig->ep[0].transport))
     media_rig_step_ms_track(rig, 1, track);
 }
 
-static void p2_set_max_fec_bytes(media_sim_rig_t *rig, size_t max_bytes) {
+static void sd_set_max_fec_bytes(media_sim_rig_t *rig, size_t max_bytes) {
   rig->max_fec_record_bytes = max_bytes;
   rig->ep[0].transport->limits.max_fec_record_bytes = max_bytes;
   rig->ep[1].transport->limits.max_fec_record_bytes = max_bytes;
@@ -55,7 +55,7 @@ static void p2_set_max_fec_bytes(media_sim_rig_t *rig, size_t max_bytes) {
   rig->ep[1].conn->negotiated_limits.max_fec_record_bytes = max_bytes;
 }
 
-static qlinq_send_result_t p2_retry_publish(media_sim_rig_t *rig,
+static qlinq_send_result_t sd_retry_publish(media_sim_rig_t *rig,
                                             const moq_object_t *obj,
                                             const moq_track_id_t *track,
                                             unsigned max_attempts) {
@@ -69,7 +69,7 @@ static qlinq_send_result_t p2_retry_publish(media_sim_rig_t *rig,
   return res;
 }
 
-static moq_object_t p2_alloc_keyframe(moq_track_id_t track, uint64_t gid,
+static moq_object_t sd_alloc_keyframe(moq_track_id_t track, uint64_t gid,
                                       uint64_t oid, size_t len, uint32_t seed,
                                       uint8_t **out_buf) {
   uint8_t *buf = malloc(len);
@@ -82,7 +82,7 @@ static moq_object_t p2_alloc_keyframe(moq_track_id_t track, uint64_t gid,
   return obj;
 }
 
-static void p2_inject_whole(transport_conn_t *conn, uint8_t alias, uint64_t gid,
+static void sd_inject_whole(transport_conn_t *conn, uint8_t alias, uint64_t gid,
                             uint64_t oid, const uint8_t *rec,
                             uint16_t rec_len) {
   media_inject_framed_symbol(conn, alias, gid, oid, 0, 1, 1, 64, false, true,
@@ -126,8 +126,8 @@ static void test_early_systematic_and_ordering(void) {
   {
     moq_track_id_t track;
     media_sim_rig_t *rig =
-        p2_setup_track(19601, 1472, 0, false, false, false, MOQ_TRACK_DATA,
-                       "p2-unordered", &track, NULL);
+        sd_setup_track(19601, 1472, 0, false, false, false, MOQ_TRACK_DATA,
+                       "sd-unordered", &track, NULL);
     assert(
         transport_mock_path_state(rig->ep[0].transport, 0, 100000, 2.0, 0.20f));
 
@@ -178,8 +178,8 @@ static void test_early_systematic_and_ordering(void) {
   {
     moq_track_id_t track;
     media_sim_rig_t *rig =
-        p2_setup_track(19602, 1472, 0, true, false, false, MOQ_TRACK_DATA,
-                       "p2-ordered", &track, NULL);
+        sd_setup_track(19602, 1472, 0, true, false, false, MOQ_TRACK_DATA,
+                       "sd-ordered", &track, NULL);
     assert(
         transport_mock_path_state(rig->ep[0].transport, 0, 100000, 2.0, 0.20f));
 
@@ -249,9 +249,9 @@ static void test_lost_last_source_and_all_parity_idle_tail(void) {
   for (int mode = 0; mode < 2; mode++) {
     bool rateless = (mode == 1);
     moq_track_id_t track;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19610 + mode), 1472, 0, true, rateless, !rateless,
-        MOQ_TRACK_DATA, rateless ? "p2-tail-m0" : "p2-tail-m1", &track, NULL);
+        MOQ_TRACK_DATA, rateless ? "sd-tail-m0" : "sd-tail-m1", &track, NULL);
     if (!rateless) {
       assert(transport_mock_path_state(rig->ep[0].transport, 0, 100000, 2.0,
                                        0.25f));
@@ -290,8 +290,8 @@ static void test_lost_last_source_and_all_parity_idle_tail(void) {
 static void test_fixedrate_mtu_fragmentation_and_length_recovery(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p2_setup_track(19620, 1426, 0, false, false, false, MOQ_TRACK_DATA,
-                     "p2-frag-1380", &track, NULL);
+      sd_setup_track(19620, 1426, 0, false, false, false, MOQ_TRACK_DATA,
+                     "sd-frag-1380", &track, NULL);
   size_t sym_cap = transport_get_datagram_symbol_size(rig->ep[0].transport);
   assert(sym_cap >= 1100U && sym_cap < 1380U);
   assert(
@@ -362,8 +362,8 @@ static void replay_subblock(media_sim_rig_t *rig, const subblock_capture_t *cap,
 static void test_reordered_subblocks(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p2_setup_track(19630, 1472, 0, false, false, false, MOQ_TRACK_VIDEO,
-                     "p2-subblock-video", &track, NULL);
+      sd_setup_track(19630, 1472, 0, false, false, false, MOQ_TRACK_VIDEO,
+                     "sd-subblock-video", &track, NULL);
   rig->ep[0].transport->subblock_max_source_symbols = 4U;
 
   subblock_capture_t cap = {0};
@@ -407,9 +407,9 @@ static void test_forced_assembler_eviction(void) {
     bool rateless = (mode == 1);
     moq_track_id_t track;
     uint8_t alias = 0;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19640 + mode), 1472, 2U, false, rateless, false,
-        MOQ_TRACK_DATA, rateless ? "p2-evict-rateless" : "p2-evict-fixed",
+        MOQ_TRACK_DATA, rateless ? "sd-evict-rateless" : "sd-evict-fixed",
         &track, &alias);
     transport_conn_t *cconn = rig->ep[1].conn;
 
@@ -435,7 +435,7 @@ static void test_forced_assembler_eviction(void) {
 
     if (!rateless) {
       for (uint64_t oid = 3; oid < 270; oid++)
-        p2_inject_whole(cconn, alias, 1, oid, dummy, (uint16_t)sizeof(dummy));
+        sd_inject_whole(cconn, alias, 1, oid, dummy, (uint16_t)sizeof(dummy));
       size_t count_before = rig->delivered_count;
       transport_stats_t st_before, st_after;
       assert(transport_get_stats(rig->ep[1].transport, &st_before));
@@ -466,8 +466,8 @@ static void test_group_rollover_and_ring_wrap(void) {
   moq_track_id_t track;
   uint8_t alias = 0;
   media_sim_rig_t *rig =
-      p2_setup_track(19650, 1472, 0, false, false, false, MOQ_TRACK_DATA,
-                     "p2-group-rollover", &track, &alias);
+      sd_setup_track(19650, 1472, 0, false, false, false, MOQ_TRACK_DATA,
+                     "sd-group-rollover", &track, &alias);
   transport_conn_t *cconn = rig->ep[1].conn;
 
   const uint8_t g0_rec[] = "group0-obj0";
@@ -476,40 +476,40 @@ static void test_group_rollover_and_ring_wrap(void) {
   const uint8_t g2_rec0[] = "group2-obj0";
   const uint8_t filler[] = "ring-wrap";
 
-  p2_inject_whole(cconn, alias, 0, 0, g0_rec, (uint16_t)sizeof(g0_rec));
+  sd_inject_whole(cconn, alias, 0, 0, g0_rec, (uint16_t)sizeof(g0_rec));
   assert(rig->delivered_count == 1U);
 
-  p2_inject_whole(cconn, alias, 1, 0, g1_rec0, (uint16_t)sizeof(g1_rec0));
+  sd_inject_whole(cconn, alias, 1, 0, g1_rec0, (uint16_t)sizeof(g1_rec0));
   assert(rig->delivered_count == 2U && rig->delivered_gids[1] == 1U &&
          rig->delivered_oids[1] == 0U);
   media_assert_delivered(rig, 1, g1_rec0, sizeof(g1_rec0));
 
   for (uint64_t oid = 1; oid <= 300U; oid++)
-    p2_inject_whole(cconn, alias, 1, oid, filler, (uint16_t)sizeof(filler));
+    sd_inject_whole(cconn, alias, 1, oid, filler, (uint16_t)sizeof(filler));
   size_t after_g1 = rig->delivered_count;
   assert(after_g1 == 302U);
 
-  p2_inject_whole(cconn, alias, 1, 0, g1_rec0, (uint16_t)sizeof(g1_rec0));
+  sd_inject_whole(cconn, alias, 1, 0, g1_rec0, (uint16_t)sizeof(g1_rec0));
   assert(rig->delivered_count == after_g1);
 
-  p2_inject_whole(cconn, alias, 2, 0, g2_rec0, (uint16_t)sizeof(g2_rec0));
+  sd_inject_whole(cconn, alias, 2, 0, g2_rec0, (uint16_t)sizeof(g2_rec0));
   assert(rig->delivered_count == after_g1 + 1U &&
          rig->delivered_gids[after_g1] == 2U &&
          rig->delivered_oids[after_g1] == 0U);
 
-  p2_inject_whole(cconn, alias, 1, 301U, g1_tail, (uint16_t)sizeof(g1_tail));
+  sd_inject_whole(cconn, alias, 1, 301U, g1_tail, (uint16_t)sizeof(g1_tail));
   assert(rig->delivered_count == after_g1 + 2U &&
          rig->delivered_gids[after_g1 + 1U] == 1U &&
          rig->delivered_oids[after_g1 + 1U] == 301U);
 
   for (uint64_t oid = 1; oid <= 280U; oid++)
-    p2_inject_whole(cconn, alias, 2, oid, filler, (uint16_t)sizeof(filler));
+    sd_inject_whole(cconn, alias, 2, oid, filler, (uint16_t)sizeof(filler));
   size_t count_before_old = rig->delivered_count;
   transport_stats_t st0, st1;
   assert(transport_get_stats(rig->ep[1].transport, &st0));
 
-  p2_inject_whole(cconn, alias, 0, 0, g0_rec, (uint16_t)sizeof(g0_rec));
-  p2_inject_whole(cconn, alias, 0, 77U, g0_rec, (uint16_t)sizeof(g0_rec));
+  sd_inject_whole(cconn, alias, 0, 0, g0_rec, (uint16_t)sizeof(g0_rec));
+  sd_inject_whole(cconn, alias, 0, 77U, g0_rec, (uint16_t)sizeof(g0_rec));
   assert(rig->delivered_count == count_before_old);
   assert(transport_get_stats(rig->ep[1].transport, &st1));
   assert(st1.fec_duplicate_objects_suppressed ==
@@ -522,9 +522,9 @@ static void test_random_and_burst_loss_zero_duplicates(void) {
   for (int mode = 0; mode < 2; mode++) {
     bool rateless = (mode == 1);
     moq_track_id_t track;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19660 + mode), 1426, 0, false, rateless, !rateless,
-        MOQ_TRACK_DATA, rateless ? "p2-loss-rateless" : "p2-loss-fixed", &track,
+        MOQ_TRACK_DATA, rateless ? "sd-loss-rateless" : "sd-loss-fixed", &track,
         NULL);
     rig->net.delay_ns = 3ULL * MEDIA_MS;
     rig->net.rng = 0x51525354U + (uint32_t)mode;
@@ -588,9 +588,9 @@ static void test_ordered_group_tail_preservation(void) {
   for (int mode = 0; mode < 2; mode++) {
     bool rateless = (mode == 1);
     moq_track_id_t track;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19670 + mode), 1472, 0, true, rateless, false,
-        MOQ_TRACK_DATA, rateless ? "p2-tail-rateless" : "p2-tail-fixed", &track,
+        MOQ_TRACK_DATA, rateless ? "sd-tail-rateless" : "sd-tail-fixed", &track,
         NULL);
 
     uint8_t recs[6][256], g1_tail[256];
@@ -610,7 +610,7 @@ static void test_ordered_group_tail_preservation(void) {
       media_pub(rig->ep[0].transport, track, i < 3U ? 0U : 1U,
                 i < 3U ? i : (i - 3U), recs[i], sizeof(recs[i]),
                 QLINQ_DEADLINE_INHERIT, 0);
-      p2_flush_grouped(rig, &track);
+      sd_flush_grouped(rig, &track);
     }
     media_rig_step_ms_track(rig, 5, &track);
 
@@ -638,7 +638,7 @@ static void test_ordered_group_tail_preservation(void) {
 
     media_pub(rig->ep[0].transport, track, 2, 0, recs[5], sizeof(recs[5]),
               QLINQ_DEADLINE_INHERIT, 0);
-    p2_flush_all(rig, &track);
+    sd_flush_all(rig, &track);
     media_rig_step_ms_track(rig, 5, &track);
 
     assert(rig->delivered_count == 5U && hctx.held_count >= 1U);
@@ -661,8 +661,8 @@ static void test_ordered_group_tail_preservation(void) {
 static void test_timer_closed_idle_block_frontier(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p2_setup_track(19675, 1426, 0, false, true, false, MOQ_TRACK_DATA,
-                     "p2-idle-timer-frontier", &track, NULL);
+      sd_setup_track(19675, 1426, 0, false, true, false, MOQ_TRACK_DATA,
+                     "sd-idle-timer-frontier", &track, NULL);
 
   media_drop_sym_filter_t fctx = {.target_sym = 1U,
                                   .drop_sym = true,
@@ -699,8 +699,8 @@ static void test_timer_closed_idle_block_frontier(void) {
 static void test_unsent_frontier_retained_across_rollover(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p2_setup_track(19676, 1426, 0, false, false, true, MOQ_TRACK_DATA,
-                     "p2-rollover-frontier", &track, NULL);
+      sd_setup_track(19676, 1426, 0, false, false, true, MOQ_TRACK_DATA,
+                     "sd-rollover-frontier", &track, NULL);
   assert(transport_mock_path_state(rig->ep[0].transport, 0, 100000, 2.0, 0.0f));
 
   media_drop_sym_filter_t fctx = {.target_sym = 1U,
@@ -767,8 +767,8 @@ static void test_partial_dedup_ring_wrap_at_most_once(void) {
   moq_track_id_t track;
   uint8_t alias = 0;
   media_sim_rig_t *rig =
-      p2_setup_track(19677, 1472, 2U, false, true, false, MOQ_TRACK_DATA,
-                     "p2-partial-wrap", &track, &alias);
+      sd_setup_track(19677, 1472, 2U, false, true, false, MOQ_TRACK_DATA,
+                     "sd-partial-wrap", &track, &alias);
   transport_conn_t *cconn = rig->ep[1].conn;
 
   const uint8_t target_r0[] = "wrapped-early-0";
@@ -825,8 +825,8 @@ static void test_partial_dedup_ring_wrap_at_most_once(void) {
 static void test_resume_partially_sent_video_frame(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p2_setup_track(19678, 1472, 0, false, false, false, MOQ_TRACK_VIDEO,
-                     "p2-resume-video", &track, NULL);
+      sd_setup_track(19678, 1472, 0, false, false, false, MOQ_TRACK_VIDEO,
+                     "sd-resume-video", &track, NULL);
   rig->ep[0].transport->subblock_max_source_symbols = 10U;
 
   transport_conn_t *sconn = rig->ep[0].transport->conns[0];
@@ -836,7 +836,7 @@ static void test_resume_partially_sent_video_frame(void) {
   enum { VFRAME_BYTES = 60000 };
   uint8_t *frame = NULL;
   moq_object_t obj =
-      p2_alloc_keyframe(track, 4, 0, VFRAME_BYTES, 1200U, &frame);
+      sd_alloc_keyframe(track, 4, 0, VFRAME_BYTES, 1200U, &frame);
 
   uint8_t pad_telemetry[QLINQ_WIRE_TELEMETRY_SIZE] = {0};
   qlinq_wire_telemetry_t tframe = {
@@ -860,7 +860,7 @@ static void test_resume_partially_sent_video_frame(void) {
   for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
     if (rig->ep[0].transport->fec_tracks[i].active &&
         strcmp(rig->ep[0].transport->fec_tracks[i].track_id.name,
-               "p2-resume-video") == 0)
+               "sd-resume-video") == 0)
       vts = &rig->ep[0].transport->fec_tracks[i];
   }
   assert(vts != NULL && vts->subblock_resume.active);
@@ -869,7 +869,7 @@ static void test_resume_partially_sent_video_frame(void) {
              vts->subblock_resume.subblock_count);
   uint8_t total_sb = vts->subblock_resume.subblock_count;
 
-  assert(p2_retry_publish(rig, &obj, &track, 50U) == QLINQ_SEND_SENT);
+  assert(sd_retry_publish(rig, &obj, &track, 50U) == QLINQ_SEND_SENT);
   assert(!vts->subblock_resume.active);
   assert(transport_fec_track_active_group_const(vts)->next_object_id ==
          (uint64_t)total_sb);
@@ -888,8 +888,8 @@ static void test_prearrival_block_frontier(void) {
   moq_track_id_t track;
   uint8_t alias = 0;
   media_sim_rig_t *rig =
-      p2_setup_track(19679, 1426, 0, false, true, false, MOQ_TRACK_DATA,
-                     "p2-prearrival-frontier", &track, &alias);
+      sd_setup_track(19679, 1426, 0, false, true, false, MOQ_TRACK_DATA,
+                     "sd-prearrival-frontier", &track, &alias);
 
   media_hold_dgrams_filter_t hctx = {.active = true,
                                      .match_group = true,
@@ -930,8 +930,8 @@ static void test_unsubscribe_inflight_frontier_isolation(void) {
   moq_track_id_t track;
   uint8_t old_alias = 0;
   media_sim_rig_t *rig =
-      p2_setup_track(19680, 1472, 0, false, false, false, MOQ_TRACK_DATA,
-                     "p2-unsub-frontier", &track, &old_alias);
+      sd_setup_track(19680, 1472, 0, false, false, false, MOQ_TRACK_DATA,
+                     "sd-unsub-frontier", &track, &old_alias);
 
   transport_conn_t *sconn = rig->ep[0].transport->conns[0];
   transport_conn_t *cconn = rig->ep[1].conn;
@@ -942,7 +942,7 @@ static void test_unsubscribe_inflight_frontier_isolation(void) {
   assert(transport_unsubscribe(rig->ep[1].transport, track));
 
   moq_track_id_t rel_track = transport_test_track(
-      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "p2-after-unsub-rel");
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "sd-after-unsub-rel");
   assert(transport_subscribe(rig->ep[1].transport, rel_track));
   uint8_t rel_alias = 0;
   assert(transport_subscriptions_find_alias(&cconn->receive_subscriptions,
@@ -993,9 +993,9 @@ static void test_publisher_return_to_previous_group_no_oid_reuse(void) {
   for (int mode = 0; mode < 2; mode++) {
     bool rateless = (mode == 1);
     moq_track_id_t track;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19681 + mode), 1200, 0, false, rateless, !rateless,
-        MOQ_TRACK_VIDEO, rateless ? "p2-return-grp-rl" : "p2-return-grp-fx",
+        MOQ_TRACK_VIDEO, rateless ? "sd-return-grp-rl" : "sd-return-grp-fx",
         &track, NULL);
     rig->ep[0].transport->subblock_max_source_symbols = 2U;
 
@@ -1009,7 +1009,7 @@ static void test_publisher_return_to_previous_group_no_oid_reuse(void) {
     const uint64_t gseq[4] = {0, 1, 0, 1}, fseq[4] = {0, 0, 1, 1};
     uint8_t *payloads[4];
     for (size_t i = 0; i < 4U; i++) {
-      moq_object_t obj = p2_alloc_keyframe(track, gseq[i], fseq[i], frame_bytes,
+      moq_object_t obj = sd_alloc_keyframe(track, gseq[i], fseq[i], frame_bytes,
                                            (uint32_t)(1500U + i), &payloads[i]);
       assert(transport_publish_ex(rig->ep[0].transport, &obj) ==
              QLINQ_SEND_SENT);
@@ -1037,7 +1037,7 @@ static void test_publisher_return_to_previous_group_no_oid_reuse(void) {
       assert(rx_st.fec_duplicate_objects_suppressed == 0U);
 
     uint8_t *filler = NULL;
-    (void)p2_alloc_keyframe(track, 0, 0, frame_bytes, 1599U, &filler);
+    (void)sd_alloc_keyframe(track, 0, 0, frame_bytes, 1599U, &filler);
     for (uint64_t g = 2U; g <= 5U; g++) {
       assert(media_pub_ex(rig->ep[0].transport, track, g, 0, filler,
                           frame_bytes, QLINQ_DEADLINE_INHERIT,
@@ -1066,8 +1066,8 @@ static void test_publisher_return_to_previous_group_no_oid_reuse(void) {
 static void test_timer_first_idle_block_frontier(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p2_setup_track(19683, 1472, 0, false, false, true, MOQ_TRACK_DATA,
-                     "p2-timer-first-frontier", &track, NULL);
+      sd_setup_track(19683, 1472, 0, false, false, true, MOQ_TRACK_DATA,
+                     "sd-timer-first-frontier", &track, NULL);
 
   media_drop_target_filter_t dctx = {.active = true, .target_oid = 0U};
   rig->filter_ctx = &dctx;
@@ -1098,9 +1098,9 @@ static void test_late_first_ordered_group_preserved(void) {
   for (unsigned mode = 0; mode < 2U; mode++) {
     bool rateless = (mode == 1U);
     moq_track_id_t track;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19684 + mode), 1472, 0, true, rateless, false,
-        MOQ_TRACK_DATA, rateless ? "p2-late-g0-rl" : "p2-late-g0-fx", &track,
+        MOQ_TRACK_DATA, rateless ? "sd-late-g0-rl" : "sd-late-g0-fx", &track,
         NULL);
 
     media_hold_dgrams_filter_t fctx = {
@@ -1114,7 +1114,7 @@ static void test_late_first_ordered_group_preserved(void) {
       media_fill_pattern(recs[i], sizeof(recs[i]), (uint32_t)(1700U + i));
       media_pub(rig->ep[0].transport, track, gids[i], 0, recs[i],
                 sizeof(recs[i]), QLINQ_DEADLINE_INHERIT, 0);
-      p2_flush_grouped(rig, &track);
+      sd_flush_grouped(rig, &track);
     }
 
     media_rig_step_ms_track(rig, 4, &track);
@@ -1139,9 +1139,9 @@ static void test_late_first_ordered_group_preserved(void) {
     bool rateless = (mode == 1U);
     moq_track_id_t track;
     uint8_t alias = 0;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19692 + mode), 1472, 0, true, rateless, false,
-        MOQ_TRACK_DATA, rateless ? "p2-prectrl-g0-rl" : "p2-prectrl-g0-fx",
+        MOQ_TRACK_DATA, rateless ? "sd-prectrl-g0-rl" : "sd-prectrl-g0-fx",
         &track, &alias);
 
     uint8_t rec0[140], rec1[140];
@@ -1156,10 +1156,10 @@ static void test_late_first_ordered_group_preserved(void) {
 
     media_pub(rig->ep[0].transport, track, 0U, 0, rec0, sizeof(rec0),
               QLINQ_DEADLINE_INHERIT, 0);
-    p2_flush_all(rig, &track);
+    sd_flush_all(rig, &track);
     media_pub(rig->ep[0].transport, track, 1U, 0, rec1, sizeof(rec1),
               QLINQ_DEADLINE_INHERIT, 0);
-    p2_flush_all(rig, &track);
+    sd_flush_all(rig, &track);
     media_rig_step_ms_track(rig, 20, &track);
 
     assert(rig->delivered_count == 2U && rig->reorder_lost == 0U);
@@ -1174,9 +1174,9 @@ static void test_late_first_ordered_group_preserved(void) {
   for (unsigned mode = 0; mode < 2U; mode++) {
     bool rateless = (mode == 1U);
     moq_track_id_t track;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19686 + mode), 1472, 0, true, rateless, false,
-        MOQ_TRACK_DATA, rateless ? "p2-start-g17-rl" : "p2-start-g17-fx",
+        MOQ_TRACK_DATA, rateless ? "sd-start-g17-rl" : "sd-start-g17-fx",
         &track, NULL);
 
     uint8_t rec[180];
@@ -1198,13 +1198,13 @@ static void test_late_first_ordered_group_preserved(void) {
 static void test_video_subblock_parity_headroom(void) {
   for (unsigned lossy = 0; lossy < 2U; lossy++) {
     moq_track_id_t track;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19688 + lossy), 1200, 0, false, false, false,
-        MOQ_TRACK_VIDEO, lossy ? "p2-vid-parity-20" : "p2-vid-parity-0", &track,
+        MOQ_TRACK_VIDEO, lossy ? "sd-vid-parity-20" : "sd-vid-parity-0", &track,
         NULL);
     rig->ep[0].transport->subblock_max_source_symbols =
         lossy ? QLINQ_DEFAULT_SUBBLOCK_MAX_SYMBOLS : 64U;
-    p2_set_max_fec_bytes(rig, 90000U);
+    sd_set_max_fec_bytes(rig, 90000U);
     assert(transport_mock_path_state(rig->ep[0].transport, 0, 200000, 10.0,
                                      lossy ? 0.20 : 0.0));
 
@@ -1213,8 +1213,8 @@ static void test_video_subblock_parity_headroom(void) {
     size_t frame_len = lossy ? 62000U : 64U * sym_cap;
     uint8_t *frame = NULL;
     moq_object_t obj =
-        p2_alloc_keyframe(track, 0, 0, frame_len, 1800U + lossy, &frame);
-    assert(p2_retry_publish(rig, &obj, &track, 10U) == QLINQ_SEND_SENT);
+        sd_alloc_keyframe(track, 0, 0, frame_len, 1800U + lossy, &frame);
+    assert(sd_retry_publish(rig, &obj, &track, 10U) == QLINQ_SEND_SENT);
     media_rig_step_ms_track(rig, 30, &track);
 
     assert(rig->delivered_count == 1U);
@@ -1257,8 +1257,8 @@ static bool filter_replace_history(media_sim_rig_t *rig,
 static void test_assembler_replacement_preserves_high_partial_delivery(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p2_setup_track(19690, 1320, 2U, false, true, false, MOQ_TRACK_DATA,
-                     "p2-replace-partial-hist", &track, NULL);
+      sd_setup_track(19690, 1320, 2U, false, true, false, MOQ_TRACK_DATA,
+                     "sd-replace-partial-hist", &track, NULL);
 
   replace_hist_ctx_t rctx = {.drop_obj0_sym0 = true, .hold_evictors = true};
   rig->filter_ctx = &rctx;
@@ -1278,7 +1278,7 @@ static void test_assembler_replacement_preserves_high_partial_delivery(void) {
     media_fill_pattern(ev_rec, sizeof(ev_rec), (uint32_t)(1950U + e));
     media_pub(rig->ep[0].transport, track, 0, 0, ev_rec, sizeof(ev_rec),
               QLINQ_DEADLINE_INHERIT, 0);
-    p2_flush_all(rig, &track);
+    sd_flush_all(rig, &track);
     media_rig_step_ms_track(rig, 2, &track);
   }
   assert(rig->lost_events >= 1U);
@@ -1322,9 +1322,9 @@ static void test_group_closure_binding_for_ordered_delivery(void) {
   for (int mode = 0; mode < 2; mode++) {
     bool rateless = (mode == 1);
     moq_track_id_t track;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19692 + mode), 1472, 0, true, rateless, !rateless,
-        MOQ_TRACK_DATA, rateless ? "p2-bind-close-rl" : "p2-bind-close-fx",
+        MOQ_TRACK_DATA, rateless ? "sd-bind-close-rl" : "sd-bind-close-fx",
         &track, NULL);
 
     wire_id_log_t log = {0};
@@ -1342,7 +1342,7 @@ static void test_group_closure_binding_for_ordered_delivery(void) {
               QLINQ_DEADLINE_INHERIT, 0);
     assert(media_pub_ex(rig->ep[0].transport, track, 0, 0, late0, sizeof(late0),
                         QLINQ_DEADLINE_INHERIT, 0) == QLINQ_SEND_INVALID);
-    p2_flush_all(rig, &track);
+    sd_flush_all(rig, &track);
     media_rig_step_ms_track(rig, 15, &track);
 
     size_t wire_after_g1 = log.seen_count;
@@ -1363,9 +1363,9 @@ static void test_group_closure_binding_for_ordered_delivery(void) {
   for (int mode = 0; mode < 2; mode++) {
     bool rateless = (mode == 1);
     moq_track_id_t track;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19694 + mode), 1472, 0, true, rateless, false,
-        MOQ_TRACK_DATA, rateless ? "p2-unseen-past-rl" : "p2-unseen-past-fx",
+        MOQ_TRACK_DATA, rateless ? "sd-unseen-past-rl" : "sd-unseen-past-fx",
         &track, NULL);
 
     uint8_t rec0[160], rec1[160], rec2[160];
@@ -1379,7 +1379,7 @@ static void test_group_closure_binding_for_ordered_delivery(void) {
               QLINQ_DEADLINE_INHERIT, 0);
     assert(media_pub_ex(rig->ep[0].transport, track, 1U, 0, rec1, sizeof(rec1),
                         QLINQ_DEADLINE_INHERIT, 0) == QLINQ_SEND_INVALID);
-    p2_flush_all(rig, &track);
+    sd_flush_all(rig, &track);
     media_rig_step_ms_track(rig, 20, &track);
     assert(media_pub_ex(rig->ep[0].transport, track, 1U, 0, rec1, sizeof(rec1),
                         QLINQ_DEADLINE_INHERIT, 0) == QLINQ_SEND_INVALID);
@@ -1392,14 +1392,14 @@ static void test_group_closure_binding_for_ordered_delivery(void) {
     moq_track_id_t track_hi = transport_test_track(
         MOQ_TRACK_DATA,
         rateless ? MOQ_TRACK_FLAG_FEC_RATELESS : MOQ_TRACK_FLAG_FEC_ENABLED,
-        rateless ? "p2-unseen-start1-rl" : "p2-unseen-start1-fx");
-    p2_subscribe(rig, track_hi);
+        rateless ? "sd-unseen-start1-rl" : "sd-unseen-start1-fx");
+    sd_subscribe(rig, track_hi);
     media_pub(rig->ep[0].transport, track_hi, 1U, 0, rec1, sizeof(rec1),
               QLINQ_DEADLINE_INHERIT, 0);
     assert(media_pub_ex(rig->ep[0].transport, track_hi, 0U, 0, rec0,
                         sizeof(rec0), QLINQ_DEADLINE_INHERIT,
                         0) == QLINQ_SEND_INVALID);
-    p2_flush_all(rig, &track_hi);
+    sd_flush_all(rig, &track_hi);
     media_rig_step_ms_track(rig, 15, &track_hi);
     assert(media_pub_ex(rig->ep[0].transport, track_hi, 0U, 0, rec0,
                         sizeof(rec0), QLINQ_DEADLINE_INHERIT,
@@ -1413,12 +1413,12 @@ static void test_group_closure_binding_for_ordered_delivery(void) {
 static void test_video_retry_sendable_on_loss_change(void) {
   for (unsigned fixed_repair = 0; fixed_repair < 2U; fixed_repair++) {
     moq_track_id_t track;
-    media_sim_rig_t *rig = p2_setup_track(
+    media_sim_rig_t *rig = sd_setup_track(
         (uint16_t)(19696U + fixed_repair), 1200, 0, false, false,
         fixed_repair != 0U, MOQ_TRACK_VIDEO,
-        fixed_repair ? "p2-vid-fixed-retry" : "p2-vid-loss-resume", &track,
+        fixed_repair ? "sd-vid-fixed-retry" : "sd-vid-loss-resume", &track,
         NULL);
-    p2_set_max_fec_bytes(rig, 120000U);
+    sd_set_max_fec_bytes(rig, 120000U);
     assert(
         transport_mock_path_state(rig->ep[0].transport, 0, 200000, 10.0, 0.0));
 
@@ -1436,13 +1436,13 @@ static void test_video_retry_sendable_on_loss_change(void) {
                      : 96U * (sym_cap - QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE);
     uint8_t *frame = NULL;
     moq_object_t obj =
-        p2_alloc_keyframe(track, 0, 0, frame_len, 2101U + fixed_repair, &frame);
+        sd_alloc_keyframe(track, 0, 0, frame_len, 2101U + fixed_repair, &frame);
     assert(transport_publish_ex(rig->ep[0].transport, &obj) ==
            QLINQ_SEND_WOULD_BLOCK);
 
     assert(
         transport_mock_path_state(rig->ep[0].transport, 0, 200000, 10.0, 0.35));
-    assert(p2_retry_publish(rig, &obj, &track, fixed_repair ? 25U : 20U) ==
+    assert(sd_retry_publish(rig, &obj, &track, fixed_repair ? 25U : 20U) ==
            QLINQ_SEND_SENT);
     media_rig_step_ms_track(rig, 30, &track);
     assert(rig->delivered_count == 1U);
@@ -1455,8 +1455,8 @@ static void test_video_retry_sendable_on_loss_change(void) {
       size_t big_len = 72U * (sym_cap - QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE);
       uint8_t *big = NULL;
       moq_object_t big_obj =
-          p2_alloc_keyframe(track, 1, 0, big_len, 2103U, &big);
-      assert(p2_retry_publish(rig, &big_obj, &track, 80U) == QLINQ_SEND_SENT);
+          sd_alloc_keyframe(track, 1, 0, big_len, 2103U, &big);
+      assert(sd_retry_publish(rig, &big_obj, &track, 80U) == QLINQ_SEND_SENT);
       media_rig_step_ms_track(rig, 40, &track);
       assert(rig->delivered_count == 2U);
       media_assert_delivered(rig, 1, big, big_len);
@@ -1470,11 +1470,11 @@ static void test_video_retry_sendable_on_loss_change(void) {
 static void test_group_lifetime_uint64_max_no_overflow(void) {
   moq_track_id_t dtrack;
   media_sim_rig_t *rig =
-      p2_setup_track(19698, 1472, 0, false, false, false, MOQ_TRACK_DATA,
-                     "p2-u64max-data", &dtrack, NULL);
+      sd_setup_track(19698, 1472, 0, false, false, false, MOQ_TRACK_DATA,
+                     "sd-u64max-data", &dtrack, NULL);
   moq_track_id_t vtrack = transport_test_track(
-      MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "p2-u64max-vid");
-  p2_subscribe(rig, vtrack);
+      MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "sd-u64max-vid");
+  sd_subscribe(rig, vtrack);
 
   uint8_t d0[128], d1[128], v0[300], v1[300];
   media_fill_pattern(d0, sizeof(d0), 2201U);
@@ -1488,7 +1488,7 @@ static void test_group_lifetime_uint64_max_no_overflow(void) {
             QLINQ_DEADLINE_INHERIT, 0);
   media_pub(rig->ep[0].transport, dtrack, UINT64_MAX, 0, d1, sizeof(d1),
             QLINQ_DEADLINE_INHERIT, 0);
-  p2_flush_all(rig, &dtrack);
+  sd_flush_all(rig, &dtrack);
   media_rig_step_ms_track(rig, 3, &dtrack);
   assert(media_pub_ex(rig->ep[0].transport, dtrack, UINT64_MAX - 2U, 0, d0,
                       sizeof(d0), QLINQ_DEADLINE_INHERIT,
@@ -1515,9 +1515,9 @@ static void test_group_lifetime_uint64_max_no_overflow(void) {
 static void test_in_progress_video_frame_smaller_mtu_subscriber_join(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p2_setup_track(19699, 1500, 0, false, false, false, MOQ_TRACK_VIDEO,
-                     "p2-vid-small-mtu-join", &track, NULL);
-  p2_set_max_fec_bytes(rig, 200000U);
+      sd_setup_track(19699, 1500, 0, false, false, false, MOQ_TRACK_VIDEO,
+                     "sd-vid-small-mtu-join", &track, NULL);
+  sd_set_max_fec_bytes(rig, 200000U);
   for (unsigned i = 0; i < 2000U && transport_connection_datagram_symbol_size(
                                         rig->ep[0].conn) < 1350U;
        i++)
@@ -1529,7 +1529,7 @@ static void test_in_progress_video_frame_smaller_mtu_subscriber_join(void) {
   size_t frame0_len = 124U * (sym_cap - QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE);
   uint8_t *frame0 = NULL;
   moq_object_t obj0 =
-      p2_alloc_keyframe(track, 0, 0, frame0_len, 2301U, &frame0);
+      sd_alloc_keyframe(track, 0, 0, frame0_len, 2301U, &frame0);
   assert(transport_publish_ex(rig->ep[0].transport, &obj0) ==
          QLINQ_SEND_WOULD_BLOCK);
 
@@ -1541,7 +1541,7 @@ static void test_in_progress_video_frame_smaller_mtu_subscriber_join(void) {
     media_rig_step_ms_track(rig, 1, &track);
   assert(rig->ep[0].subscriptions == subs_before + 1U);
 
-  assert(p2_retry_publish(rig, &obj0, &track, 20U) == QLINQ_SEND_SENT);
+  assert(sd_retry_publish(rig, &obj0, &track, 20U) == QLINQ_SEND_SENT);
   media_rig_step_ms_track(rig, 30, &track);
 
   assert(rig->delivered_count == 1U && sub2->objects == 0U);
@@ -1550,8 +1550,8 @@ static void test_in_progress_video_frame_smaller_mtu_subscriber_join(void) {
   size_t frame1_len = 50000U;
   uint8_t *frame1 = NULL;
   moq_object_t obj1 =
-      p2_alloc_keyframe(track, 0, 1, frame1_len, 2302U, &frame1);
-  assert(p2_retry_publish(rig, &obj1, &track, 30U) == QLINQ_SEND_SENT);
+      sd_alloc_keyframe(track, 0, 1, frame1_len, 2302U, &frame1);
+  assert(sd_retry_publish(rig, &obj1, &track, 30U) == QLINQ_SEND_SENT);
   media_rig_step_ms_track(rig, 40, &track);
 
   assert(rig->delivered_count == 2U && sub2->objects == 1U);
@@ -1588,6 +1588,6 @@ int main(void) {
   test_video_retry_sendable_on_loss_change();
   test_group_lifetime_uint64_max_no_overflow();
   test_in_progress_video_frame_smaller_mtu_subscriber_join();
-  puts("===PHASE 2 DELIVERY OK===");
+  puts("===SYSTEMATIC DELIVERY OK===");
   return 0;
 }

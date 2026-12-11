@@ -735,7 +735,7 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn(b'forward,reverse CPU indices', result.stderr)
 
-    def test_phase1_telemetry_and_wire_efficiency_fields(self):
+    def test_media_telemetry_and_wire_efficiency_fields(self):
         self.args.mode = 'datagram'
         self.args.scenario = 'loss'
         self.tx[0].update(

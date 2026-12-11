@@ -1,42 +1,43 @@
-/* phase 3 gate tests: stage-specific deadlines, asymmetric OWD, regime switch,
- * mixed-deadline coalescing, fast gap NACKs, BDP limiters, and EDF staging */
+/* media deadline tests: stage-specific deadlines, asymmetric OWD, regime
+ * switch, mixed-deadline coalescing, fast gap NACKs, BDP limiters, and EDF
+ * staging */
 #include "media_sim_fixture.h"
 
 #include <stdio.h>
 
-static const qlinq_repair_policy_t P3_POL_ZERO_CONF = {
+static const qlinq_repair_policy_t DL_POL_ZERO_CONF = {
     .present = QLINQ_REPAIR_CONFIDENCE, .proactive_confidence = 0};
-static const qlinq_repair_policy_t P3_POL_CONS_ZERO_CONF = {
+static const qlinq_repair_policy_t DL_POL_CONS_ZERO_CONF = {
     .present = QLINQ_REPAIR_OWD_MODE | QLINQ_REPAIR_CONFIDENCE,
     .owd_deduction_mode = 1U,
     .proactive_confidence = 0};
-static const qlinq_repair_policy_t P3_POL_REACTIVE_UNLIM = {
+static const qlinq_repair_policy_t DL_POL_REACTIVE_UNLIM = {
     .present = QLINQ_REPAIR_REACTIVE | QLINQ_REPAIR_CONFIDENCE,
     .reactive_repair = true,
     .proactive_confidence = 0};
-static const qlinq_repair_policy_t P3_POL_REACTIVE_AGE8 = {
+static const qlinq_repair_policy_t DL_POL_REACTIVE_AGE8 = {
     .present =
         QLINQ_REPAIR_REACTIVE | QLINQ_REPAIR_MAX_AGE | QLINQ_REPAIR_CONFIDENCE,
     .reactive_repair = true,
     .max_object_age_ms = 8U,
     .proactive_confidence = 0};
-static const qlinq_repair_policy_t P3_POL_REACTIVE_AGE20 = {
+static const qlinq_repair_policy_t DL_POL_REACTIVE_AGE20 = {
     .present =
         QLINQ_REPAIR_REACTIVE | QLINQ_REPAIR_MAX_AGE | QLINQ_REPAIR_CONFIDENCE,
     .reactive_repair = true,
     .max_object_age_ms = 20U,
     .proactive_confidence = 0};
 
-static qlinq_repair_policy_t p3_pol_age(uint32_t ms) {
+static qlinq_repair_policy_t dl_pol_age(uint32_t ms) {
   return (qlinq_repair_policy_t){.present = QLINQ_REPAIR_MAX_AGE,
                                  .max_object_age_ms = ms};
 }
 
-static void p3_subscribe(media_sim_rig_t *rig, moq_track_id_t track) {
+static void dl_subscribe(media_sim_rig_t *rig, moq_track_id_t track) {
   media_rig_subscribe_ex(rig, track, 80U);
 }
 
-static media_sim_rig_t *p3_setup_track_ex(uint16_t port, uint64_t fwd_ns,
+static media_sim_rig_t *dl_setup_track_ex(uint16_t port, uint64_t fwd_ns,
                                           uint64_t rev_ns, int64_t skew_ns,
                                           const qlinq_repair_policy_t *pol,
                                           moq_track_type_t type, uint8_t flags,
@@ -46,20 +47,20 @@ static media_sim_rig_t *p3_setup_track_ex(uint16_t port, uint64_t fwd_ns,
   if (pol)
     media_set_policy_pair(rig, pol);
   *out_trk = transport_test_track(type, flags, name);
-  p3_subscribe(rig, *out_trk);
+  dl_subscribe(rig, *out_trk);
   return rig;
 }
 
-static media_sim_rig_t *p3_setup_track(uint16_t port, uint64_t leg_ms,
+static media_sim_rig_t *dl_setup_track(uint16_t port, uint64_t leg_ms,
                                        const qlinq_repair_policy_t *pol,
                                        moq_track_type_t type, uint8_t flags,
                                        const char *name,
                                        moq_track_id_t *out_trk) {
-  return p3_setup_track_ex(port, leg_ms * MEDIA_MS, leg_ms * MEDIA_MS, 0, pol,
+  return dl_setup_track_ex(port, leg_ms * MEDIA_MS, leg_ms * MEDIA_MS, 0, pol,
                            type, flags, name, out_trk);
 }
 
-static media_sim_rig_t *p3_setup_ordered_rateless_track(
+static media_sim_rig_t *dl_setup_ordered_rateless_track(
     uint16_t port, uint64_t leg_ms, const char *name, qlinq_reorder_t *reorder,
     uint64_t *lost_counter, moq_track_id_t *out_trk) {
   media_sim_rig_t *rig =
@@ -69,11 +70,11 @@ static media_sim_rig_t *p3_setup_ordered_rateless_track(
   assert(qlinq_reorder_init(reorder, 64U, 1024U * 1024U, true, false, true,
                             media_on_reorder_emit, rig, lost_counter));
   media_rig_attach_reorder(rig, reorder, *out_trk);
-  p3_subscribe(rig, *out_trk);
+  dl_subscribe(rig, *out_trk);
   return rig;
 }
 
-static void p3_destroy_ordered_rig(media_sim_rig_t *rig,
+static void dl_destroy_ordered_rig(media_sim_rig_t *rig,
                                    qlinq_reorder_t *reorder,
                                    moq_track_id_t track) {
   media_rig_attach_reorder(rig, NULL, track);
@@ -81,7 +82,7 @@ static void p3_destroy_ordered_rig(media_sim_rig_t *rig,
   media_rig_destroy(rig);
 }
 
-static void p3_arm_drop_target(media_sim_rig_t *rig,
+static void dl_arm_drop_target(media_sim_rig_t *rig,
                                media_drop_target_filter_t *dctx, bool match_grp,
                                uint64_t gid, uint64_t oid, unsigned max_drops) {
   *dctx = (media_drop_target_filter_t){.active = true,
@@ -93,7 +94,7 @@ static void p3_arm_drop_target(media_sim_rig_t *rig,
   rig->filter = media_filter_drop_target;
 }
 
-static void p3_arm_drop_sym0(media_sim_rig_t *rig, media_drop_sym_filter_t *ctx,
+static void dl_arm_drop_sym0(media_sim_rig_t *rig, media_drop_sym_filter_t *ctx,
                              bool drop_sym0, bool drop_parity) {
   *ctx = (media_drop_sym_filter_t){.drop_sym = drop_sym0,
                                    .drop_once = drop_sym0,
@@ -102,21 +103,21 @@ static void p3_arm_drop_sym0(media_sim_rig_t *rig, media_drop_sym_filter_t *ctx,
   rig->filter = media_filter_drop_sym;
 }
 
-static void p3_pub_buf(transport_t *tx, moq_track_id_t track, uint64_t gid,
+static void dl_pub_buf(transport_t *tx, moq_track_id_t track, uint64_t gid,
                        const uint8_t *data, size_t len,
                        qlinq_deadline_mode_t mode, uint64_t budget_us) {
   assert(media_pub_ex(tx, track, gid, 0U, data, len, mode, budget_us) ==
          QLINQ_SEND_BUFFERED);
 }
 
-static void p3_pub_sent(transport_t *tx, moq_track_id_t track, uint64_t gid,
+static void dl_pub_sent(transport_t *tx, moq_track_id_t track, uint64_t gid,
                         uint64_t oid, const uint8_t *data, size_t len,
                         qlinq_deadline_mode_t mode, uint64_t budget_us) {
   assert(media_pub_ex(tx, track, gid, oid, data, len, mode, budget_us) ==
          QLINQ_SEND_SENT);
 }
 
-static void p3_send_rx_nack(media_sim_rig_t *rig, moq_track_id_t track,
+static void dl_send_rx_nack(media_sim_rig_t *rig, moq_track_id_t track,
                             uint64_t gid, uint64_t oid, const uint16_t *missing,
                             size_t count, bool full_object) {
   uint8_t alias = 0;
@@ -126,23 +127,23 @@ static void p3_send_rx_nack(media_sim_rig_t *rig, moq_track_id_t track,
                                       count, full_object));
 }
 
-static uint64_t p3_ep_expired_count(const fixture_endpoint_t *ep) {
+static uint64_t dl_ep_expired_count(const fixture_endpoint_t *ep) {
   transport_stats_t st;
   assert(transport_get_stats(ep->transport, &st));
   return st.ep.records_expired_at_playout;
 }
 
-static uint64_t p3_rx_expired_count(const media_sim_rig_t *rig) {
-  return p3_ep_expired_count(&rig->ep[1]);
+static uint64_t dl_rx_expired_count(const media_sim_rig_t *rig) {
+  return dl_ep_expired_count(&rig->ep[1]);
 }
 
-static uint64_t p3_tx_wire_expired_count(const media_sim_rig_t *rig) {
+static uint64_t dl_tx_wire_expired_count(const media_sim_rig_t *rig) {
   transport_stats_t st;
   assert(transport_get_stats(rig->ep[0].transport, &st));
   return st.ep.publish_expired_before_wire;
 }
 
-static void p3_assert_clean_link(const media_sim_rig_t *rig,
+static void dl_assert_clean_link(const media_sim_rig_t *rig,
                                  transport_stats_t *out_tx,
                                  transport_stats_t *out_rx) {
   transport_stats_t tx_st, rx_st;
@@ -156,20 +157,20 @@ static void p3_assert_clean_link(const media_sim_rig_t *rig,
     *out_rx = rx_st;
 }
 
-static void p3_wait_deliveries(media_sim_rig_t *rig, size_t target,
+static void dl_wait_deliveries(media_sim_rig_t *rig, size_t target,
                                unsigned max_steps, unsigned step_ms) {
   for (unsigned s = 0; s < max_steps && rig->delivered_count < target; s++)
     media_rig_step_ms(rig, step_ms);
 }
 
-static void p3_flush_grouped_retry(media_sim_rig_t *rig) {
+static void dl_flush_grouped_retry(media_sim_rig_t *rig) {
   if (!transport_publish_flush_grouped(rig->ep[0].transport)) {
     media_rig_step_ms(rig, 1);
     assert(transport_publish_flush_grouped(rig->ep[0].transport));
   }
 }
 
-static void p3_advance_time_pair(media_sim_rig_t *rig, uint64_t delta_ns) {
+static void dl_advance_time_pair(media_sim_rig_t *rig, uint64_t delta_ns) {
   rig->net.now_ns += delta_ns;
   assert(transport_drive_time(rig->ep[0].transport,
                               media_rig_node_time_ns(rig, 0)));
@@ -177,7 +178,7 @@ static void p3_advance_time_pair(media_sim_rig_t *rig, uint64_t delta_ns) {
                               media_rig_node_time_ns(rig, 1)));
 }
 
-static void p3_publish_tagged_burst(media_sim_rig_t *rig, moq_track_id_t trk,
+static void dl_publish_tagged_burst(media_sim_rig_t *rig, moq_track_id_t trk,
                                     size_t rec_len, uint32_t seed,
                                     unsigned count, bool per_group,
                                     uint64_t budget_us, bool flush_grouped,
@@ -192,7 +193,7 @@ static void p3_publish_tagged_burst(media_sim_rig_t *rig, moq_track_id_t trk,
     media_pub(tx, trk, per_group ? i : 0U, 0U, msg, rec_len,
               QLINQ_DEADLINE_FINITE, budget_us);
     if (flush_grouped)
-      p3_flush_grouped_retry(rig);
+      dl_flush_grouped_retry(rig);
     else
       assert(transport_publish_flush(tx));
     media_rig_step_ms(rig, step_ms);
@@ -200,11 +201,11 @@ static void p3_publish_tagged_burst(media_sim_rig_t *rig, moq_track_id_t trk,
 }
 
 static void
-p3_saturate_128_windows_missing_oid0(media_sim_rig_t *rig, moq_track_id_t track,
+dl_saturate_128_windows_missing_oid0(media_sim_rig_t *rig, moq_track_id_t track,
                                      media_drop_target_filter_t *dctx,
                                      uint8_t fill_tag, unsigned step_each_ms,
                                      unsigned settle_ms, bool clear_after) {
-  p3_arm_drop_target(rig, dctx, true, 0U, 0U, 0U);
+  dl_arm_drop_target(rig, dctx, true, 0U, 0U, 0U);
   uint8_t msg[96];
   media_fill_pattern(msg, sizeof(msg), 0x7c00U);
   msg[0] = fill_tag;
@@ -220,49 +221,49 @@ p3_saturate_128_windows_missing_oid0(media_sim_rig_t *rig, moq_track_id_t track,
     media_rig_clear_deliveries(rig);
 }
 
-static media_sim_rig_t *p3_setup_saturated_expired_buf_rig(
+static media_sim_rig_t *dl_setup_saturated_expired_buf_rig(
     uint16_t port, const char *name, bool clear_sat,
     media_drop_target_filter_t *dctx, moq_track_id_t *out_trk,
     uint64_t *out_wire_exp_before) {
   media_sim_rig_t *rig =
-      p3_setup_track(port, 3U, NULL, MOQ_TRACK_DATA,
+      dl_setup_track(port, 3U, NULL, MOQ_TRACK_DATA,
                      MOQ_TRACK_FLAG_FEC_RATELESS, name, out_trk);
-  p3_saturate_128_windows_missing_oid0(rig, *out_trk, dctx, 0xddU, 2U, 20U,
+  dl_saturate_128_windows_missing_oid0(rig, *out_trk, dctx, 0xddU, 2U, 20U,
                                        clear_sat);
   if (out_wire_exp_before)
-    *out_wire_exp_before = p3_tx_wire_expired_count(rig);
+    *out_wire_exp_before = dl_tx_wire_expired_count(rig);
   uint8_t rec[88] = {0xfeU};
-  p3_pub_buf(rig->ep[0].transport, *out_trk, 0U, rec, sizeof(rec),
+  dl_pub_buf(rig->ep[0].transport, *out_trk, 0U, rec, sizeof(rec),
              QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(2));
-  p3_advance_time_pair(rig, 5ULL * MEDIA_MS);
+  dl_advance_time_pair(rig, 5ULL * MEDIA_MS);
   return rig;
 }
 
-static void p3_drain_oid0_and_finish(media_sim_rig_t *rig, moq_track_id_t track,
+static void dl_drain_oid0_and_finish(media_sim_rig_t *rig, moq_track_id_t track,
                                      media_drop_target_filter_t *dctx,
                                      size_t target, unsigned post_ms) {
   transport_t *tx = rig->ep[0].transport;
   dctx->active = false;
-  p3_wait_deliveries(rig, target, 300U, 4U);
+  dl_wait_deliveries(rig, target, 300U, 4U);
   assert(rig->delivered_count == target);
   media_rig_step_ms(rig, post_ms);
   assert(transport_publish_flush(tx));
   assert(transport_finish_track(tx, track));
   media_rig_step_ms(rig, 30);
-  p3_assert_clean_link(rig, NULL, NULL);
+  dl_assert_clean_link(rig, NULL, NULL);
 }
 
-static void p3_run_70_record_blackout_case(
+static void dl_run_70_record_blackout_case(
     uint16_t port, const char *name, bool saturate_128,
     qlinq_deadline_mode_t mode, uint64_t budget_us, bool flush_grouped,
     bool flush_end, unsigned step_each_ms, bool verify_tags) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(port, 15U, &P3_POL_REACTIVE_AGE20, MOQ_TRACK_DATA,
+      dl_setup_track(port, 15U, &DL_POL_REACTIVE_AGE20, MOQ_TRACK_DATA,
                      MOQ_TRACK_FLAG_FEC_RATELESS, name, &track);
   media_drop_target_filter_t dctx;
   if (saturate_128)
-    p3_saturate_128_windows_missing_oid0(rig, track, &dctx, 0xffU, 1U, 40U,
+    dl_saturate_128_windows_missing_oid0(rig, track, &dctx, 0xffU, 1U, 40U,
                                          true);
   transport_t *tx = rig->ep[0].transport;
   uint8_t msg[96];
@@ -285,10 +286,10 @@ static void p3_run_70_record_blackout_case(
   while (rig->net.now_ns < outage_end_ns)
     media_rig_step_ms(rig, 5);
 
-  p3_wait_deliveries(rig, 70U, 1200U, 5U);
+  dl_wait_deliveries(rig, 70U, 1200U, 5U);
 
   transport_stats_t rx_st;
-  p3_assert_clean_link(rig, NULL, &rx_st);
+  dl_assert_clean_link(rig, NULL, &rx_st);
   assert(rig->lost_events == 0U && rx_st.ep.fec_objects_lost == 0U);
   assert(rig->delivered_count == 70U);
 
@@ -315,27 +316,27 @@ typedef struct {
   int64_t skew_per_pkt_ns, skew_per_step_ns;
   uint64_t probe_oid, exp_budget_ms, ok_budget_ms;
   bool check_initial_spike, oscillate_rev_delay;
-} p3_cons_owd_case_t;
+} dl_cons_owd_case_t;
 
-static const p3_cons_owd_case_t P3_CONS_OWD_CASES[4] = {
+static const dl_cons_owd_case_t DL_CONS_OWD_CASES[4] = {
     {19821, 2500ULL * MEDIA_US, 20ULL * MEDIA_MS, 5ULL * MEDIA_MS, 2.5,
-     "p3-repro17-sustained-owd", 0x7a00U, 18500U, 10U, 260U, 10U, 64U, 0, 0,
+     "dl-repro17-sustained-owd", 0x7a00U, 18500U, 10U, 260U, 10U, 64U, 0, 0,
      500U, 20U, 40U, true, false},
     {19857, 5ULL * MEDIA_MS, 20ULL * MEDIA_MS, 10ULL * MEDIA_MS, 5.0,
-     "p3-repro23-slow-drift-owd", 0x8400U, 18000U, 15U, 1800U, 10U, 128U,
+     "dl-repro23-slow-drift-owd", 0x8400U, 18000U, 15U, 1800U, 10U, 128U,
      -10000LL, 0, 3000U, 20U, 45U, false, false},
     {19889, 5ULL * MEDIA_MS, 20ULL * MEDIA_MS, 10ULL * MEDIA_MS, 5.0,
-     "p3-repro30-sparse-12s-owd", 0x8b01U, 0U, 15U, 15U, 1200U, 0U, 0, -1000LL,
+     "dl-repro30-sparse-12s-owd", 0x8b01U, 0U, 15U, 15U, 1200U, 0U, 0, -1000LL,
      100U, 20U, 45U, false, false},
     {19893, 2500ULL * MEDIA_US, 22500ULL * MEDIA_US, 10ULL * MEDIA_MS, 2.5,
-     "p3-repro30-var-rev-owd", 0x8b02U, 20500U, 15U, 1800U, 10U, 128U, -10000LL,
+     "dl-repro30-var-rev-owd", 0x8b02U, 20500U, 15U, 1800U, 10U, 128U, -10000LL,
      0, 3000U, 23U, 45U, false, true},
 };
 
-static void p3_run_conservative_owd_case(const p3_cons_owd_case_t *c) {
+static void dl_run_conservative_owd_case(const dl_cons_owd_case_t *c) {
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_track_ex(
-      c->port, c->leg_ns, c->leg_ns, 0, &P3_POL_CONS_ZERO_CONF, MOQ_TRACK_AUDIO,
+  media_sim_rig_t *rig = dl_setup_track_ex(
+      c->port, c->leg_ns, c->leg_ns, 0, &DL_POL_CONS_ZERO_CONF, MOQ_TRACK_AUDIO,
       0, c->track_name, &track);
   transport_t *tx = rig->ep[0].transport;
   assert(transport_mock_path_state(tx, 0, 2000, c->mock_owd_ms, 0));
@@ -379,11 +380,11 @@ static void p3_run_conservative_owd_case(const p3_cons_owd_case_t *c) {
     assert(rig->ep[1].conn->rx_telemetry[0].latest_rel_owd_us >=
            c->min_rel_owd_us);
 
-  uint64_t exp_b = p3_rx_expired_count(rig);
+  uint64_t exp_b = dl_rx_expired_count(rig);
   media_pub(tx, track, 0U, c->probe_oid, msg, sizeof(msg),
             QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(c->exp_budget_ms));
   media_rig_step_ms(rig, 35);
-  assert(p3_rx_expired_count(rig) == exp_b + 1U && rig->delivered_count == 0U);
+  assert(dl_rx_expired_count(rig) == exp_b + 1U && rig->delivered_count == 0U);
 
   media_pub(tx, track, 0U, c->probe_oid + 1U, msg, sizeof(msg),
             QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(c->ok_budget_ms));
@@ -394,11 +395,11 @@ static void p3_run_conservative_owd_case(const p3_cons_owd_case_t *c) {
   media_rig_destroy(rig);
 }
 
-static void p3_run_partial_video_expiry_case(uint16_t port, const char *name,
+static void dl_run_partial_video_expiry_case(uint16_t port, const char *name,
                                              bool full_queue_on_retry) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(port, 5U, NULL, MOQ_TRACK_VIDEO,
+      dl_setup_track(port, 5U, NULL, MOQ_TRACK_VIDEO,
                      MOQ_TRACK_FLAG_FEC_ENABLED, name, &track);
   transport_t *tx = rig->ep[0].transport;
   transport_conn_t *conn = rig->ep[0].conn;
@@ -435,10 +436,10 @@ static void p3_run_partial_video_expiry_case(uint16_t port, const char *name,
     rig->net.now_ns += 30ULL * MEDIA_MS;
     assert(transport_drive_time(tx, media_rig_node_time_ns(rig, 0)));
 
-    uint64_t exp_b = p3_tx_wire_expired_count(rig);
+    uint64_t exp_b = dl_tx_wire_expired_count(rig);
     assert(transport_publish_ex(tx, &obj0) == QLINQ_SEND_PARTIAL);
     assert(!tx->fec_tracks[0].subblock_resume.active);
-    assert(p3_tx_wire_expired_count(rig) == exp_b + 1U);
+    assert(dl_tx_wire_expired_count(rig) == exp_b + 1U);
   } else {
     assert(tx->fec_tracks[0].subblock_resume.next_subblock == 1U &&
            tx->fec_tracks[0].subblock_resume.subblock_count == 5U);
@@ -466,7 +467,7 @@ static void p3_run_partial_video_expiry_case(uint16_t port, const char *name,
 }
 
 #if QUICLY_HAVE_FLEXICAST
-static media_sim_rig_t *p3_setup_fc1_track(uint16_t port, uint64_t rate_bps,
+static media_sim_rig_t *dl_setup_fc1_track(uint16_t port, uint64_t rate_bps,
                                            double loss, moq_track_type_t type,
                                            uint8_t flags, const char *name,
                                            moq_track_id_t *out_trk) {
@@ -477,17 +478,17 @@ static media_sim_rig_t *p3_setup_fc1_track(uint16_t port, uint64_t rate_bps,
   return rig;
 }
 
-static media_fc3_rig_t *p3_setup_fc3_video(uint16_t port, const char *name,
+static media_fc3_rig_t *dl_setup_fc3_video(uint16_t port, const char *name,
                                            moq_track_id_t *out_trk) {
   return media_fc3_setup_track(port, 8ULL * MEDIA_MS, false, 0, false,
                                MOQ_TRACK_VIDEO, 0, name, out_trk);
 }
 
-static void p3_run_fc_blocked_b_case(bool unlim_first) {
+static void dl_run_fc_blocked_b_case(bool unlim_first) {
   moq_track_id_t track;
-  media_fc3_rig_t *rig = p3_setup_fc3_video(
+  media_fc3_rig_t *rig = dl_setup_fc3_video(
       unlim_first ? 19897U : 19817U,
-      unlim_first ? "p3-repro31-fc-unlim-survives" : "p3-repro16-fc-resume",
+      unlim_first ? "dl-repro31-fc-unlim-survives" : "dl-repro16-fc-resume",
       &track);
   transport_t *tx = rig->ep[0].transport;
   uint8_t msg_a[600], msg_b[600];
@@ -498,7 +499,7 @@ static void p3_run_fc_blocked_b_case(bool unlim_first) {
     msg_b[0] = 0xb1U;
   }
 
-  uint64_t exp_b = p3_tx_wire_expired_count(rig);
+  uint64_t exp_b = dl_tx_wire_expired_count(rig);
   rig->block_member_b = true;
   if (unlim_first) {
     media_pub(tx, track, 0U, 0U, msg_a, sizeof(msg_a), QLINQ_DEADLINE_NONE, 0);
@@ -524,7 +525,7 @@ static void p3_run_fc_blocked_b_case(bool unlim_first) {
     assert(rig->delivered_a == 2U && rig->delivered_b == 1U);
     assert(rig->b_oids[0] == 0U && rig->b_tags[0] == 0xa0U);
   } else {
-    assert(p3_tx_wire_expired_count(rig) >= exp_b + 1U &&
+    assert(dl_tx_wire_expired_count(rig) >= exp_b + 1U &&
            rig->delivered_a == 1U && rig->delivered_b == 0U);
     media_pub(tx, track, 0U, 1U, msg_b, sizeof(msg_b), QLINQ_DEADLINE_NONE, 0);
     sim_advance_ms(&rig->net, 25U);
@@ -534,11 +535,11 @@ static void p3_run_fc_blocked_b_case(bool unlim_first) {
   media_fc3_destroy(rig);
 }
 
-static void p3_run_fc_blocked_a_case(bool multi_pub) {
+static void dl_run_fc_blocked_a_case(bool multi_pub) {
   moq_track_id_t track;
-  media_fc3_rig_t *rig = p3_setup_fc3_video(
+  media_fc3_rig_t *rig = dl_setup_fc3_video(
       multi_pub ? 19885U : 19861U,
-      multi_pub ? "p3-repro29-fc-head-hol" : "p3-repro24-fc-order", &track);
+      multi_pub ? "dl-repro29-fc-head-hol" : "dl-repro24-fc-order", &track);
   transport_t *tx = rig->ep[0].transport;
   uint8_t msg[600];
   media_fill_pattern(msg, sizeof(msg), multi_pub ? 0x8a01U : 0x8501U);
@@ -581,14 +582,14 @@ static void p3_run_fc_blocked_a_case(bool multi_pub) {
   media_fc3_destroy(rig);
 }
 
-static void p3_run_fc_mixed_row_case(bool native_mcast) {
+static void dl_run_fc_mixed_row_case(bool native_mcast) {
   moq_track_id_t track;
   media_fc3_rig_t *rig = media_fc3_setup_track(
       native_mcast ? 19901U : 19881U, (native_mcast ? 13ULL : 8ULL) * MEDIA_MS,
       native_mcast, native_mcast ? 19902U : 0U, true, MOQ_TRACK_DATA,
       MOQ_TRACK_FLAG_FEC_ENABLED,
-      native_mcast ? "p3-repro32-native-mcast-retry"
-                   : "p3-repro28-fc-mixed-row",
+      native_mcast ? "dl-repro32-native-mcast-retry"
+                   : "dl-repro28-fc-mixed-row",
       &track);
   transport_t *tx = rig->ep[0].transport;
   if (native_mcast) {
@@ -605,9 +606,9 @@ static void p3_run_fc_mixed_row_case(bool native_mcast) {
   rec22[0] = 0x22U;
   rec_unlim[0] = 0xeeU;
 
-  p3_pub_buf(tx, track, 0U, rec22, sizeof(rec22), QLINQ_DEADLINE_FINITE,
+  dl_pub_buf(tx, track, 0U, rec22, sizeof(rec22), QLINQ_DEADLINE_FINITE,
              QLINQ_DEADLINE_MS(22));
-  p3_pub_buf(tx, track, 0U, rec_unlim, sizeof(rec_unlim), QLINQ_DEADLINE_NONE,
+  dl_pub_buf(tx, track, 0U, rec_unlim, sizeof(rec_unlim), QLINQ_DEADLINE_NONE,
              0U);
   assert(tx->pending_group.symbol_count == 1U);
   assert(transport_publish_flush_grouped(tx));
@@ -631,11 +632,11 @@ static void p3_run_fc_mixed_row_case(bool native_mcast) {
     sim_advance_ms(&rig->net, 25U);
   }
 
-  assert(p3_ep_expired_count(&rig->ep[1]) == (native_mcast ? 1U : 0U));
+  assert(dl_ep_expired_count(&rig->ep[1]) == (native_mcast ? 1U : 0U));
   assert(rig->delivered_a == (native_mcast ? 1U : 2U));
   if (native_mcast)
     assert(rig->a_tags[0] == 0xeeU);
-  assert(p3_ep_expired_count(&rig->ep[2]) == 1U && rig->delivered_b == 1U);
+  assert(dl_ep_expired_count(&rig->ep[2]) == 1U && rig->delivered_b == 1U);
   assert(rig->b_tags[0] == 0xeeU);
 
   media_fc3_destroy(rig);
@@ -646,11 +647,11 @@ static void p3_run_fc_mixed_row_case(bool native_mcast) {
  * Gate 3 playout drop under forward queue spike, and NONE override */
 static void test_playable_below_owd_and_gates1_3(void) {
   moq_track_id_t track;
-  qlinq_repair_policy_t pol20 = p3_pol_age(20U);
+  qlinq_repair_policy_t pol20 = dl_pol_age(20U);
   media_sim_rig_t *rig =
-      p3_setup_track_ex(19701, 15ULL * MEDIA_MS, 15ULL * MEDIA_MS,
+      dl_setup_track_ex(19701, 15ULL * MEDIA_MS, 15ULL * MEDIA_MS,
                         3700LL * (int64_t)MEDIA_MS, &pol20, MOQ_TRACK_VIDEO,
-                        MOQ_TRACK_FLAG_FEC_ENABLED, "p3-gate1-3", &track);
+                        MOQ_TRACK_FLAG_FEC_ENABLED, "dl-gate1-3", &track);
 
   uint8_t warm[256], playable[400], tight[400], late[400], unlim[400];
   media_fill_pattern(warm, sizeof(warm), 1U);
@@ -682,7 +683,7 @@ static void test_playable_below_owd_and_gates1_3(void) {
   media_pub(rig->ep[0].transport, track, 0, 3, late, sizeof(late),
             QLINQ_DEADLINE_INHERIT, 0);
   media_rig_step_ms(rig, 35);
-  assert(rig->delivered_count == 0U && p3_rx_expired_count(rig) >= 1U);
+  assert(rig->delivered_count == 0U && dl_rx_expired_count(rig) >= 1U);
 
   rig->extra_fwd_queue_ns = 30ULL * MEDIA_MS;
   media_pub(rig->ep[0].transport, track, 0, 4, unlim, sizeof(unlim),
@@ -726,9 +727,9 @@ static void test_asymmetric_owd_accuracy(void) {
   }
 
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_track_ex(
+  media_sim_rig_t *rig = dl_setup_track_ex(
       19705, 25ULL * MEDIA_MS, 5ULL * MEDIA_MS, -850LL * (int64_t)MEDIA_MS,
-      NULL, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "p3-asym", &track);
+      NULL, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "dl-asym", &track);
 
   uint8_t payload[300];
   media_fill_pattern(payload, sizeof(payload), 10U);
@@ -744,11 +745,11 @@ static void test_asymmetric_owd_accuracy(void) {
                                     .owd_deduction_mode =
                                         QLINQ_OWD_DEDUCT_CONSERVATIVE};
   assert(transport_set_repair_policy(rig->ep[1].transport, &cons_pol));
-  uint64_t exp_b = p3_rx_expired_count(rig);
+  uint64_t exp_b = dl_rx_expired_count(rig);
   media_pub(rig->ep[0].transport, track, 0, 2, payload, sizeof(payload),
             QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(28));
   media_rig_step_ms(rig, 35);
-  assert(rig->delivered_count == 0U && p3_rx_expired_count(rig) == exp_b + 1U);
+  assert(rig->delivered_count == 0U && dl_rx_expired_count(rig) == exp_b + 1U);
 
   media_pub(rig->ep[0].transport, track, 0, 3, payload, sizeof(payload),
             QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(36));
@@ -759,22 +760,22 @@ static void test_asymmetric_owd_accuracy(void) {
 }
 
 /* 3. mixed-deadline MULTI_RECORD coalescing & OPEN_BLOCK deadline extension */
-static void p3_pub_mixed_trio(transport_t *tx, moq_track_id_t track,
+static void dl_pub_mixed_trio(transport_t *tx, moq_track_id_t track,
                               const uint8_t *r_tight, size_t tight_len,
                               const uint8_t *r_loose, size_t loose_len,
                               const uint8_t *r_unlim, size_t unlim_len) {
-  p3_pub_buf(tx, track, 0, r_tight, tight_len, QLINQ_DEADLINE_FINITE,
+  dl_pub_buf(tx, track, 0, r_tight, tight_len, QLINQ_DEADLINE_FINITE,
              QLINQ_DEADLINE_MS(26));
-  p3_pub_buf(tx, track, 0, r_loose, loose_len, QLINQ_DEADLINE_FINITE,
+  dl_pub_buf(tx, track, 0, r_loose, loose_len, QLINQ_DEADLINE_FINITE,
              QLINQ_DEADLINE_MS(95));
-  p3_pub_buf(tx, track, 0, r_unlim, unlim_len, QLINQ_DEADLINE_NONE, 0);
+  dl_pub_buf(tx, track, 0, r_unlim, unlim_len, QLINQ_DEADLINE_NONE, 0);
 }
 
 static void test_mixed_deadline_coalescing(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19709, 20U, NULL, MOQ_TRACK_DATA,
-                     MOQ_TRACK_FLAG_FEC_ENABLED, "p3-coalesce", &track);
+      dl_setup_track(19709, 20U, NULL, MOQ_TRACK_DATA,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "dl-coalesce", &track);
   transport_t *tx = rig->ep[0].transport;
   qlinq_repair_policy_t min1_pol = {.present = QLINQ_REPAIR_MIN_INITIAL,
                                     .min_initial_parity_symbols = 1};
@@ -787,23 +788,23 @@ static void test_mixed_deadline_coalescing(void) {
   media_fill_pattern(r_second_row, sizeof(r_second_row), 304U);
 
   media_drop_sym_filter_t fctx;
-  p3_arm_drop_sym0(rig, &fctx, false, false);
+  dl_arm_drop_sym0(rig, &fctx, false, false);
   media_warm_owd(rig, track, r_unlim, sizeof(r_unlim), 30U, true);
   rig->extra_fwd_queue_ns = 12ULL * MEDIA_MS;
 
-  p3_pub_mixed_trio(tx, track, r_tight, sizeof(r_tight), r_loose,
+  dl_pub_mixed_trio(tx, track, r_tight, sizeof(r_tight), r_loose,
                     sizeof(r_loose), r_unlim, sizeof(r_unlim));
   assert(transport_publish_flush(tx));
   media_rig_step_ms(rig, 45);
 
   assert(fctx.seen_sym0_budget == QLINQ_WIRE_BUDGET_EXPLICIT_NONE);
-  assert(p3_rx_expired_count(rig) == 1U && rig->delivered_count == 2U);
+  assert(dl_rx_expired_count(rig) == 1U && rig->delivered_count == 2U);
   media_assert_delivered(rig, 0, r_loose, sizeof(r_loose));
   media_assert_delivered(rig, 1, r_unlim, sizeof(r_unlim));
   media_rig_clear_deliveries(rig);
 
-  p3_arm_drop_sym0(rig, &fctx, true, false);
-  p3_pub_mixed_trio(tx, track, r_tight, sizeof(r_tight), r_loose,
+  dl_arm_drop_sym0(rig, &fctx, true, false);
+  dl_pub_mixed_trio(tx, track, r_tight, sizeof(r_tight), r_loose,
                     sizeof(r_loose), r_unlim, sizeof(r_unlim));
   media_rig_advance_ns(rig, MEDIA_MS);
   qlinq_send_result_t sr4 =
@@ -824,10 +825,10 @@ static void test_mixed_deadline_coalescing(void) {
 
   rig->filter = NULL;
   rig->extra_fwd_queue_ns = 0;
-  p3_pub_buf(tx, track, 0, r_second_row, sizeof(r_second_row),
+  dl_pub_buf(tx, track, 0, r_second_row, sizeof(r_second_row),
              QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(60));
   media_rig_advance_ns(rig, MEDIA_MS);
-  p3_pub_buf(tx, track, 0, r_unlim, sizeof(r_unlim), QLINQ_DEADLINE_NONE, 0);
+  dl_pub_buf(tx, track, 0, r_unlim, sizeof(r_unlim), QLINQ_DEADLINE_NONE, 0);
   assert(transport_publish_flush(tx));
   media_rig_step_ms(rig, 30);
   assert(rig->delivered_count == 2U);
@@ -839,8 +840,8 @@ static void test_mixed_deadline_coalescing(void) {
 static void test_gate4_nack_suppression_and_fast_gap(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19713, 15U, NULL, MOQ_TRACK_VIDEO,
-                     MOQ_TRACK_FLAG_FEC_RATELESS, "p3-gate4", &track);
+      dl_setup_track(19713, 15U, NULL, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_RATELESS, "dl-gate4", &track);
 
   uint8_t big_frame[3000];
   media_fill_pattern(big_frame, sizeof(big_frame), 401U);
@@ -848,7 +849,7 @@ static void test_gate4_nack_suppression_and_fast_gap(void) {
   assert(
       transport_mock_path_state(rig->ep[0].transport, 0, 200000, 15.0f, 0.0f));
   media_drop_sym_filter_t fctx;
-  p3_arm_drop_sym0(rig, &fctx, true, true);
+  dl_arm_drop_sym0(rig, &fctx, true, true);
 
   media_pub(rig->ep[0].transport, track, 1, 0, big_frame, sizeof(big_frame),
             QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(34));
@@ -864,7 +865,7 @@ static void test_gate4_nack_suppression_and_fast_gap(void) {
       transport_mock_path_state(rig->ep[0].transport, 0, 200000, 15.0f, 0.12f));
   transport_stats_t tx_before, tx_after;
   assert(transport_get_stats(rig->ep[0].transport, &tx_before));
-  p3_arm_drop_sym0(rig, &fctx, true, false);
+  dl_arm_drop_sym0(rig, &fctx, true, false);
   uint64_t pub_at_ns = rig->net.now_ns;
 
   media_pub(rig->ep[0].transport, track, 1, 1, big_frame, sizeof(big_frame),
@@ -889,10 +890,10 @@ static void test_gate4_nack_suppression_and_fast_gap(void) {
 static void test_regime_switch_fixedrate_and_tight_rateless(void) {
   moq_track_id_t trks[2];
   media_sim_rig_t *rig =
-      p3_setup_track(19717, 15U, NULL, MOQ_TRACK_VIDEO,
-                     MOQ_TRACK_FLAG_FEC_ENABLED, "p3-fixed-loose", &trks[0]);
+      dl_setup_track(19717, 15U, NULL, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "dl-fixed-loose", &trks[0]);
   trks[1] = transport_test_track(MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_RATELESS,
-                                 "p3-rl-tight");
+                                 "dl-rl-tight");
   assert(
       transport_mock_path_state(rig->ep[0].transport, 0, 200000, 15.0f, 0.15f));
 
@@ -903,8 +904,8 @@ static void test_regime_switch_fixedrate_and_tight_rateless(void) {
 
   for (unsigned rl = 0; rl < 2U; rl++) {
     if (rl)
-      p3_subscribe(rig, trks[1]);
-    p3_arm_drop_sym0(rig, &fctx, true, false);
+      dl_subscribe(rig, trks[1]);
+    dl_arm_drop_sym0(rig, &fctx, true, false);
     assert(transport_get_stats(rig->ep[0].transport, &tx_b));
     media_pub(rig->ep[0].transport, trks[rl], 0, 0, frame, sizeof(frame),
               QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(rl ? 28 : 250));
@@ -942,10 +943,10 @@ static bool filter_periodic_loss(media_sim_rig_t *rig,
 
 static void test_bulk_loose_deadline_no_stalls_bdp_and_gate5(void) {
   moq_track_id_t track;
-  qlinq_repair_policy_t pol80 = p3_pol_age(80U);
+  qlinq_repair_policy_t pol80 = dl_pol_age(80U);
   media_sim_rig_t *rig =
-      p3_setup_track(19721, 5U, &pol80, MOQ_TRACK_DATA,
-                     MOQ_TRACK_FLAG_FEC_RATELESS, "p3-bulk-rl", &track);
+      dl_setup_track(19721, 5U, &pol80, MOQ_TRACK_DATA,
+                     MOQ_TRACK_FLAG_FEC_RATELESS, "dl-bulk-rl", &track);
 
   bulk_loss_filter_t fctx = {.drop_mod = 13U};
   rig->filter_ctx = &fctx;
@@ -984,7 +985,7 @@ static void test_bulk_loose_deadline_no_stalls_bdp_and_gate5(void) {
   assert(rx_st.ep.repair_requests_sent > 50U && rig->delivered_count > 4200U);
 
   media_drop_sym_filter_t drop_g5;
-  p3_arm_drop_sym0(rig, &drop_g5, true, false);
+  dl_arm_drop_sym0(rig, &drop_g5, true, false);
   media_fill_pattern(pkt, sizeof(pkt), 9999U);
   uint64_t g5_oid = transport_fec_track_active_group_const(
                         &rig->ep[0].transport->fec_tracks[0])
@@ -993,7 +994,7 @@ static void test_bulk_loose_deadline_no_stalls_bdp_and_gate5(void) {
             QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(10));
   assert(transport_publish_flush(rig->ep[0].transport));
   media_rig_step_ms(rig, 2);
-  p3_send_rx_nack(rig, track, 0, g5_oid, NULL, 0, true);
+  dl_send_rx_nack(rig, track, 0, g5_oid, NULL, 0, true);
   media_rig_step_ms(rig, 8);
   assert(transport_get_stats(rig->ep[0].transport, &tx_st));
   assert(tx_st.ep.repairs_suppressed_by_deadline >= 1U);
@@ -1005,8 +1006,8 @@ static void test_bulk_loose_deadline_no_stalls_bdp_and_gate5(void) {
 static void test_dmtp_staging_edf_and_public_api(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19725, 4U, NULL, MOQ_TRACK_VIDEO,
-                     MOQ_TRACK_FLAG_FEC_ENABLED, "p3-stage-edf", &track);
+      dl_setup_track(19725, 4U, NULL, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "dl-stage-edf", &track);
 
   media_stage_obs_t obs = {0};
   rig->filter_ctx = &obs;
@@ -1035,10 +1036,10 @@ static void test_dmtp_staging_edf_and_public_api(void) {
   assert(conn->dgram_stage_count == 3U);
 
   tx->drive_now_ns = rig->net.now_ns += 8ULL * MEDIA_MS;
-  uint64_t exp_b = p3_tx_wire_expired_count(rig);
+  uint64_t exp_b = dl_tx_wire_expired_count(rig);
   transport_flush_staged_datagrams(tx, conn);
   assert(conn->dgram_stage_count == 0U &&
-         p3_tx_wire_expired_count(rig) == exp_b + 1U);
+         dl_tx_wire_expired_count(rig) == exp_b + 1U);
 
   media_rig_step_ms(rig, 15);
   assert(obs.count == 2U && obs.seen_oids[0] == 102U &&
@@ -1052,9 +1053,9 @@ static void test_dmtp_staging_edf_and_public_api(void) {
   qlinq_context_t *ctx = qlinq_context_create(NULL);
   assert(ctx != NULL);
   qlinq_endpoint_config_t scfg =
-      qlinq_test_endpoint_config(true, 19729, "p3-secret");
+      qlinq_test_endpoint_config(true, 19729, "dl-secret");
   qlinq_endpoint_config_t ccfg =
-      qlinq_test_endpoint_config(false, 19729, "p3-secret");
+      qlinq_test_endpoint_config(false, 19729, "dl-secret");
   scfg.repair_policy.present = QLINQ_REPAIR_MAX_AGE;
   scfg.repair_policy.max_object_age_ms = 50;
   qlinq_endpoint_t *server = qlinq_listen(ctx, &scfg);
@@ -1100,8 +1101,8 @@ static void test_dmtp_staging_edf_and_public_api(void) {
 static void test_repro1_native_quic_queue_restamp_and_drop(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19733, 4U, NULL, MOQ_TRACK_VIDEO,
-                     MOQ_TRACK_FLAG_FEC_ENABLED, "p3-repro1-native", &track);
+      dl_setup_track(19733, 4U, NULL, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "dl-repro1-native", &track);
 
   media_stage_obs_t obs = {0};
   rig->filter_ctx = &obs;
@@ -1114,17 +1115,17 @@ static void test_repro1_native_quic_queue_restamp_and_drop(void) {
   uint8_t msg[256];
   media_fill_pattern(msg, sizeof(msg), 801U);
 
-  uint64_t exp_b = p3_tx_wire_expired_count(rig);
-  p3_pub_sent(tx, track, 0, 0, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
+  uint64_t exp_b = dl_tx_wire_expired_count(rig);
+  dl_pub_sent(tx, track, 0, 0, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
               QLINQ_DEADLINE_MS(30));
-  p3_pub_sent(tx, track, 0, 1, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
+  dl_pub_sent(tx, track, 0, 1, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
               QLINQ_DEADLINE_MS(150));
   assert(conn->dgram_stage_count == 0U &&
          quicly_get_num_datagram_frames_path(conn->quic, 0) >= 2U);
 
-  p3_advance_time_pair(rig, 100ULL * MEDIA_MS);
+  dl_advance_time_pair(rig, 100ULL * MEDIA_MS);
   assert(transport_drive_tick(tx, media_rig_node_time_ns(rig, 0)));
-  assert(p3_tx_wire_expired_count(rig) == exp_b + 1U);
+  assert(dl_tx_wire_expired_count(rig) == exp_b + 1U);
 
   media_rig_step_ms(rig, 10);
   assert(obs.count == 1U && obs.seen_oids[0] == 1U);
@@ -1139,8 +1140,8 @@ static void test_repro1_native_quic_queue_restamp_and_drop(void) {
 static void test_repro2_late_repair_of_mixed_row(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19737, 3U, NULL, MOQ_TRACK_DATA,
-                     MOQ_TRACK_FLAG_FEC_RATELESS, "p3-repro2-mixed", &track);
+      dl_setup_track(19737, 3U, NULL, MOQ_TRACK_DATA,
+                     MOQ_TRACK_FLAG_FEC_RATELESS, "dl-repro2-mixed", &track);
 
   uint8_t r_10ms[44], r_none[60];
   media_fill_pattern(r_10ms, sizeof(r_10ms), 811U);
@@ -1148,16 +1149,16 @@ static void test_repro2_late_repair_of_mixed_row(void) {
   media_warm_owd(rig, track, r_none, sizeof(r_none), 15U, true);
 
   media_drop_target_filter_t fctx;
-  p3_arm_drop_target(rig, &fctx, false, 0U, 1U, 1U);
+  dl_arm_drop_target(rig, &fctx, false, 0U, 1U, 1U);
 
-  p3_pub_buf(rig->ep[0].transport, track, 0, r_10ms, sizeof(r_10ms),
+  dl_pub_buf(rig->ep[0].transport, track, 0, r_10ms, sizeof(r_10ms),
              QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(10));
-  p3_pub_buf(rig->ep[0].transport, track, 0, r_none, sizeof(r_none),
+  dl_pub_buf(rig->ep[0].transport, track, 0, r_none, sizeof(r_none),
              QLINQ_DEADLINE_NONE, 0);
   assert(transport_publish_flush(rig->ep[0].transport));
   media_rig_step_ms(rig, 50);
 
-  assert(fctx.dropped == 1U && p3_rx_expired_count(rig) == 1U &&
+  assert(fctx.dropped == 1U && dl_rx_expired_count(rig) == 1U &&
          rig->delivered_count == 1U);
   media_assert_delivered(rig, 0, r_none, sizeof(r_none));
 
@@ -1168,8 +1169,8 @@ static void test_repro2_late_repair_of_mixed_row(void) {
 static void test_repro3_ordered_playout_reorder_expiry(void) {
   qlinq_reorder_t reorder;
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_ordered_rateless_track(
-      19741, 4U, "p3-repro3-ordered", &reorder, NULL, &track);
+  media_sim_rig_t *rig = dl_setup_ordered_rateless_track(
+      19741, 4U, "dl-repro3-ordered", &reorder, NULL, &track);
 
   uint8_t pred[700], succ_10ms[680], tail[120];
   media_fill_pattern(pred, sizeof(pred), 821U);
@@ -1178,12 +1179,12 @@ static void test_repro3_ordered_playout_reorder_expiry(void) {
   media_warm_owd(rig, track, tail, sizeof(tail), 15U, true);
 
   media_drop_sym_filter_t fctx;
-  p3_arm_drop_sym0(rig, &fctx, true, true);
+  dl_arm_drop_sym0(rig, &fctx, true, true);
 
-  p3_pub_buf(rig->ep[0].transport, track, 0, pred, sizeof(pred),
+  dl_pub_buf(rig->ep[0].transport, track, 0, pred, sizeof(pred),
              QLINQ_DEADLINE_NONE, 0);
   media_rig_advance_ns(rig, MEDIA_MS);
-  p3_pub_buf(rig->ep[0].transport, track, 0, succ_10ms, sizeof(succ_10ms),
+  dl_pub_buf(rig->ep[0].transport, track, 0, succ_10ms, sizeof(succ_10ms),
              QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(10));
   assert(transport_publish_flush(rig->ep[0].transport));
 
@@ -1195,7 +1196,7 @@ static void test_repro3_ordered_playout_reorder_expiry(void) {
   media_rig_step_ms(rig, 25);
 
   assert(qlinq_reorder_pending_records(&reorder) == 0U);
-  assert(p3_rx_expired_count(rig) == 1U && rig->delivered_count == 1U);
+  assert(dl_rx_expired_count(rig) == 1U && rig->delivered_count == 1U);
   media_assert_delivered(rig, 0, pred, sizeof(pred));
 
   rig->filter = NULL;
@@ -1205,17 +1206,17 @@ static void test_repro3_ordered_playout_reorder_expiry(void) {
   media_rig_step_ms(rig, 15);
   assert(rig->delivered_count == 2U && rig->delivered_sizes[1] == sizeof(tail));
 
-  p3_destroy_ordered_rig(rig, &reorder, track);
+  dl_destroy_ordered_rig(rig, &reorder, track);
 }
 
 /* 11. repro 4: recovery when only BLOCK_FRONTIER survives */
 static void test_repro4_frontier_only_recovery_override(void) {
   moq_track_id_t tracks[2];
   media_sim_rig_t *rig =
-      p3_setup_track(19745, 10U, &P3_POL_REACTIVE_AGE8, MOQ_TRACK_DATA,
-                     MOQ_TRACK_FLAG_FEC_ENABLED, "p3-repro4-idx", &tracks[0]);
+      dl_setup_track(19745, 10U, &DL_POL_REACTIVE_AGE8, MOQ_TRACK_DATA,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "dl-repro4-idx", &tracks[0]);
   tracks[1] = transport_test_track(MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS,
-                                   "p3-repro4-rl");
+                                   "dl-repro4-rl");
 
   uint8_t msg[128];
   media_fill_pattern(msg, sizeof(msg), 841U);
@@ -1224,9 +1225,9 @@ static void test_repro4_frontier_only_recovery_override(void) {
 
   for (unsigned rl = 0; rl < 2U; rl++) {
     if (rl)
-      p3_subscribe(rig, tracks[1]);
+      dl_subscribe(rig, tracks[1]);
     uint64_t nacks_before = rx_st.ep.repair_requests_sent;
-    p3_arm_drop_target(rig, &fctx, false, 0U, 0U, 1U);
+    dl_arm_drop_target(rig, &fctx, false, 0U, 0U, 1U);
     media_pub(rig->ep[0].transport, tracks[rl], 0, 0, msg, sizeof(msg),
               QLINQ_DEADLINE_NONE, 0);
     assert(transport_publish_flush(rig->ep[0].transport));
@@ -1239,10 +1240,10 @@ static void test_repro4_frontier_only_recovery_override(void) {
     media_rig_clear_deliveries(rig);
   }
 
-  media_set_policy_pair(rig, &P3_POL_REACTIVE_UNLIM);
+  media_set_policy_pair(rig, &DL_POL_REACTIVE_UNLIM);
   uint64_t nacks_before = rx_st.ep.repair_requests_sent;
   uint64_t supp_before = rx_st.ep.nacks_suppressed_by_deadline;
-  p3_arm_drop_target(rig, &fctx, false, 0U, 1U, 1U);
+  dl_arm_drop_target(rig, &fctx, false, 0U, 1U, 1U);
   media_pub(rig->ep[0].transport, tracks[0], 0, 0, msg, sizeof(msg),
             QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(18));
   assert(transport_publish_flush(rig->ep[0].transport));
@@ -1258,32 +1259,32 @@ static void test_repro4_frontier_only_recovery_override(void) {
 
 /* 12. repro 5: partially sent video frame returns PARTIAL on expiry */
 static void test_repro5_partially_sent_video_terminal_expiry(void) {
-  p3_run_partial_video_expiry_case(19749, "p3-repro5-video", false);
+  dl_run_partial_video_expiry_case(19749, "dl-repro5-video", false);
 }
 
 /* 13. repro 6: coalescing 1 s and 2-hour (> UINT32_MAX us) finite budgets */
 static void test_repro6_long_and_short_finite_budgets(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19753, 32U, NULL, MOQ_TRACK_DATA,
-                     MOQ_TRACK_FLAG_FEC_ENABLED, "p3-repro6-64bit", &track);
+      dl_setup_track(19753, 32U, NULL, MOQ_TRACK_DATA,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "dl-repro6-64bit", &track);
 
   media_drop_sym_filter_t fctx;
-  p3_arm_drop_sym0(rig, &fctx, false, false);
+  dl_arm_drop_sym0(rig, &fctx, false, false);
 
   uint8_t r_1s[52], r_2h[68];
   media_fill_pattern(r_1s, sizeof(r_1s), 861U);
   media_fill_pattern(r_2h, sizeof(r_2h), 862U);
 
-  p3_pub_buf(rig->ep[0].transport, track, 0, r_1s, sizeof(r_1s),
+  dl_pub_buf(rig->ep[0].transport, track, 0, r_1s, sizeof(r_1s),
              QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(1000));
-  p3_pub_buf(rig->ep[0].transport, track, 0, r_2h, sizeof(r_2h),
+  dl_pub_buf(rig->ep[0].transport, track, 0, r_2h, sizeof(r_2h),
              QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(7200000ULL));
   assert(transport_publish_flush(rig->ep[0].transport));
   media_rig_step_ms(rig, 50);
 
   assert(fctx.seen_sym0_budget > UINT64_C(7000000000));
-  assert(p3_rx_expired_count(rig) == 0U && rig->delivered_count == 2U);
+  assert(dl_rx_expired_count(rig) == 0U && rig->delivered_count == 2U);
   media_assert_delivered(rig, 0, r_1s, sizeof(r_1s));
   media_assert_delivered(rig, 1, r_2h, sizeof(r_2h));
 
@@ -1339,8 +1340,8 @@ static void test_review2_ingress_path_rtt_mismatch(void) {
   assert(transport_path_min_rtt_us(&ps0) < 25000U &&
          transport_path_min_rtt_us(&ps1) >= 70000U);
 
-  moq_track_id_t track = transport_test_track(MOQ_TRACK_AUDIO, 0, "p3-rev2-mp");
-  p3_subscribe(rig, track);
+  moq_track_id_t track = transport_test_track(MOQ_TRACK_AUDIO, 0, "dl-rev2-mp");
+  dl_subscribe(rig, track);
 
   transport_conn_t *tx_conn = rig->ep[0].transport->conns[0];
   assert(tx_conn != NULL);
@@ -1368,7 +1369,7 @@ static void test_review2_ingress_path_rtt_mismatch(void) {
   media_rig_step_ms(rig, 120);
 
   assert(!rewrite_next && rig->delivered_count == 0U &&
-         p3_rx_expired_count(rig) == 1U);
+         dl_rx_expired_count(rig) == 1U);
 
   media_rig_destroy(rig);
 }
@@ -1376,20 +1377,20 @@ static void test_review2_ingress_path_rtt_mismatch(void) {
 /* review 3: explicit QLINQ_DEADLINE_NONE records stay recovery_protected */
 static void test_review3_preserve_unacked_unlimited_records(void) {
   moq_track_id_t track;
-  qlinq_repair_policy_t pol12 = p3_pol_age(12U);
+  qlinq_repair_policy_t pol12 = dl_pol_age(12U);
   media_sim_rig_t *rig =
-      p3_setup_track(19732, 4U, &pol12, MOQ_TRACK_DATA,
-                     MOQ_TRACK_FLAG_FEC_RATELESS, "p3-rev3-unlim", &track);
+      dl_setup_track(19732, 4U, &pol12, MOQ_TRACK_DATA,
+                     MOQ_TRACK_FLAG_FEC_RATELESS, "dl-rev3-unlim", &track);
 
   transport_t *tx = rig->ep[0].transport;
   tx->sent_cache.max_payload_bytes = 8192U;
 
   media_drop_target_filter_t fctx;
-  p3_arm_drop_target(rig, &fctx, false, 0U, 0U, 0U);
+  dl_arm_drop_target(rig, &fctx, false, 0U, 0U, 0U);
 
   uint8_t unlim_rec[500], fin_rec[400];
   media_fill_pattern(unlim_rec, sizeof(unlim_rec), 0x3300U);
-  p3_pub_buf(tx, track, 0, unlim_rec, sizeof(unlim_rec), QLINQ_DEADLINE_NONE,
+  dl_pub_buf(tx, track, 0, unlim_rec, sizeof(unlim_rec), QLINQ_DEADLINE_NONE,
              0);
   assert(transport_publish_flush_grouped(tx));
 
@@ -1399,7 +1400,7 @@ static void test_review3_preserve_unacked_unlimited_records(void) {
 
   for (unsigned i = 1; i <= 72; i++) {
     media_fill_pattern(fin_rec, sizeof(fin_rec), 0x3300U + i);
-    p3_pub_buf(tx, track, 0, fin_rec, sizeof(fin_rec), QLINQ_DEADLINE_INHERIT,
+    dl_pub_buf(tx, track, 0, fin_rec, sizeof(fin_rec), QLINQ_DEADLINE_INHERIT,
                0);
     assert(transport_publish_flush_grouped(tx));
     media_rig_step_ms(rig, i == 40U ? 41U : 1U);
@@ -1440,8 +1441,8 @@ static void
 test_review4_defer_row_freeze_and_explicit_unlimited_open_block(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19733, 10U, NULL, MOQ_TRACK_DATA,
-                     MOQ_TRACK_FLAG_FEC_RATELESS, "p3-rev4-open", &track);
+      dl_setup_track(19733, 10U, NULL, MOQ_TRACK_DATA,
+                     MOQ_TRACK_FLAG_FEC_RATELESS, "dl-rev4-open", &track);
 
   transport_t *tx = rig->ep[0].transport;
   transport_conn_t *tx_conn = tx->conns[0];
@@ -1450,13 +1451,13 @@ test_review4_defer_row_freeze_and_explicit_unlimited_open_block(void) {
   uint8_t r0[24], r1[24];
   media_fill_pattern(r0, sizeof(r0), 0x4401U);
   media_fill_pattern(r1, sizeof(r1), 0x4402U);
-  p3_pub_buf(tx, track, 0, r0, sizeof(r0), QLINQ_DEADLINE_FINITE, 60000U);
+  dl_pub_buf(tx, track, 0, r0, sizeof(r0), QLINQ_DEADLINE_FINITE, 60000U);
   assert(tx->pending_group.symbol_count == 1U &&
          tx->pending_group.sealed_symbols == 0U &&
          !tx->pending_group.rows[0].stamped);
 
   moq_track_id_t ctrl_probe =
-      transport_test_track(MOQ_TRACK_AUDIO, 0, "p3-rev4-ctrl");
+      transport_test_track(MOQ_TRACK_AUDIO, 0, "dl-rev4-ctrl");
   assert(transport_subscribe(tx, ctrl_probe));
   assert(transport_stream_control_pending(tx_conn->stream));
   transport_publish_service_open_blocks(tx);
@@ -1464,7 +1465,7 @@ test_review4_defer_row_freeze_and_explicit_unlimited_open_block(void) {
          !tx->pending_group.rows[0].stamped &&
          tx->pending_group.sealed_symbols == 0U);
 
-  p3_pub_buf(tx, track, 0, r1, sizeof(r1), QLINQ_DEADLINE_FINITE, 90000U);
+  dl_pub_buf(tx, track, 0, r1, sizeof(r1), QLINQ_DEADLINE_FINITE, 90000U);
   assert(tx->pending_group.symbol_count == 1U &&
          tx->pending_group.rows[0].subrecords == 2U &&
          !tx->pending_group.rows[0].stamped);
@@ -1475,7 +1476,7 @@ test_review4_defer_row_freeze_and_explicit_unlimited_open_block(void) {
   assert(rig->delivered_count == 2U);
   media_rig_clear_deliveries(rig);
 
-  qlinq_repair_policy_t pol8 = p3_pol_age(8U);
+  qlinq_repair_policy_t pol8 = dl_pol_age(8U);
   assert(transport_set_repair_policy(rig->ep[1].transport, &pol8));
   bool dropped_first[2] = {false, false};
   rig->filter_ctx = dropped_first;
@@ -1484,14 +1485,14 @@ test_review4_defer_row_freeze_and_explicit_unlimited_open_block(void) {
   uint8_t ra[300], rb[300];
   media_fill_pattern(ra, sizeof(ra), 0x4410U);
   media_fill_pattern(rb, sizeof(rb), 0x4411U);
-  p3_pub_buf(tx, track, 1, ra, sizeof(ra), QLINQ_DEADLINE_INHERIT, 0);
+  dl_pub_buf(tx, track, 1, ra, sizeof(ra), QLINQ_DEADLINE_INHERIT, 0);
   transport_publish_service_open_blocks(tx);
   assert(tx->pending_group.open_emitted &&
          tx->pending_group.has_unlimited_record &&
          !tx->pending_group.has_explicit_unlimited_record);
   media_rig_step_ms(rig, 1);
 
-  p3_pub_buf(tx, track, 1, rb, sizeof(rb), QLINQ_DEADLINE_NONE, 0);
+  dl_pub_buf(tx, track, 1, rb, sizeof(rb), QLINQ_DEADLINE_NONE, 0);
   assert(tx->pending_group.has_explicit_unlimited_record &&
          tx->pending_group.record_count == 1U);
   assert(transport_publish_flush(tx));
@@ -1510,9 +1511,9 @@ test_review4_defer_row_freeze_and_explicit_unlimited_open_block(void) {
 static void test_review5_flexicast_repair_regime(void) {
 #if QUICLY_HAVE_FLEXICAST
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_fc1_track(
+  media_sim_rig_t *rig = dl_setup_fc1_track(
       19734, 10000000U, 0.20, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_RATELESS,
-      "p3-rev5-fc-rateless", &track);
+      "dl-rev5-fc-rateless", &track);
   transport_t *tx = rig->ep[0].transport;
 
   uint8_t frame_unlim[3600], frame_fin[3600];
@@ -1552,15 +1553,15 @@ static void test_review5_flexicast_repair_regime(void) {
 static void test_p1_checkpoint_window_sync_10s_missing_oid0(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19773, 3U, NULL, MOQ_TRACK_DATA,
-                     MOQ_TRACK_FLAG_FEC_RATELESS, "p3-p1-ckpt-sync", &track);
+      dl_setup_track(19773, 3U, NULL, MOQ_TRACK_DATA,
+                     MOQ_TRACK_FLAG_FEC_RATELESS, "dl-p1-ckpt-sync", &track);
 
   media_drop_target_filter_t dctx;
-  p3_arm_drop_target(rig, &dctx, false, 0U, 0U, 0U);
-  p3_publish_tagged_burst(rig, track, 96U, 0x6100U, 129U, false,
+  dl_arm_drop_target(rig, &dctx, false, 0U, 0U, 0U);
+  dl_publish_tagged_burst(rig, track, 96U, 0x6100U, 129U, false,
                           QLINQ_DEADLINE_MS(10000), false, 2U);
   media_rig_step_ms(rig, 18);
-  p3_assert_clean_link(rig, NULL, NULL);
+  dl_assert_clean_link(rig, NULL, NULL);
   assert(rig->delivered_count == 128U);
 
   transport_t *tx = rig->ep[0].transport;
@@ -1568,7 +1569,7 @@ static void test_p1_checkpoint_window_sync_10s_missing_oid0(void) {
   media_fill_pattern(msg, sizeof(msg), 0x6100U);
 
   dctx.active = false;
-  p3_wait_deliveries(rig, 129U, 250U, 4U);
+  dl_wait_deliveries(rig, 129U, 250U, 4U);
   assert(rig->delivered_count == 129U);
   media_rig_step_ms(rig, 6);
   assert(transport_publish_flush(tx));
@@ -1579,7 +1580,7 @@ static void test_p1_checkpoint_window_sync_10s_missing_oid0(void) {
             QLINQ_DEADLINE_MS(10000));
   assert(transport_publish_flush(tx));
   media_rig_step_ms(rig, 20);
-  p3_assert_clean_link(rig, NULL, NULL);
+  dl_assert_clean_link(rig, NULL, NULL);
   assert(rig->delivered_count == 130U);
 
   media_rig_clear_deliveries(rig);
@@ -1593,24 +1594,24 @@ static void test_p1_checkpoint_window_sync_10s_missing_oid0(void) {
     media_rig_step_ms(rig, 2);
   }
   media_rig_step_ms(rig, 25);
-  p3_assert_clean_link(rig, NULL, NULL);
+  dl_assert_clean_link(rig, NULL, NULL);
   assert(rig->delivered_count == 129U && rig->lost_events >= 1U);
 
   media_rig_destroy(rig);
 }
 
 /* 19. P1 #2: expired spans advance ordered playout cursor promptly */
-static void p3_pub_ordered_trio(media_sim_rig_t *rig, moq_track_id_t track,
+static void dl_pub_ordered_trio(media_sim_rig_t *rig, moq_track_id_t track,
                                 const uint8_t *r0, const uint8_t *r1_exp,
                                 const uint8_t *r2, bool space_1ms) {
   transport_t *tx = rig->ep[0].transport;
-  p3_pub_buf(tx, track, 0, r0, 800U, QLINQ_DEADLINE_NONE, 0);
+  dl_pub_buf(tx, track, 0, r0, 800U, QLINQ_DEADLINE_NONE, 0);
   if (space_1ms)
     media_rig_advance_ns(rig, MEDIA_MS);
-  p3_pub_buf(tx, track, 0, r1_exp, 800U, QLINQ_DEADLINE_FINITE, 1500U);
+  dl_pub_buf(tx, track, 0, r1_exp, 800U, QLINQ_DEADLINE_FINITE, 1500U);
   if (space_1ms)
     media_rig_advance_ns(rig, MEDIA_MS);
-  p3_pub_buf(tx, track, 0, r2, 800U, QLINQ_DEADLINE_NONE, 0);
+  dl_pub_buf(tx, track, 0, r2, 800U, QLINQ_DEADLINE_NONE, 0);
   assert(transport_publish_flush(tx));
 }
 
@@ -1618,8 +1619,8 @@ static void test_p1_ordered_expired_span_advances_cursor(void) {
   qlinq_reorder_t reorder;
   uint64_t lost_counter = 0;
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_ordered_rateless_track(
-      19777, 6U, "p3-p1-ordered-span", &reorder, &lost_counter, &track);
+  media_sim_rig_t *rig = dl_setup_ordered_rateless_track(
+      19777, 6U, "dl-p1-ordered-span", &reorder, &lost_counter, &track);
   transport_t *tx = rig->ep[0].transport;
 
   uint8_t row0[800], row1_exp[800], row2[800], obj1_buf[300], obj2_buf[300];
@@ -1629,7 +1630,7 @@ static void test_p1_ordered_expired_span_advances_cursor(void) {
   media_fill_pattern(obj1_buf, sizeof(obj1_buf), 0x6203U);
   media_fill_pattern(obj2_buf, sizeof(obj2_buf), 0x6204U);
 
-  p3_pub_ordered_trio(rig, track, row0, row1_exp, row2, false);
+  dl_pub_ordered_trio(rig, track, row0, row1_exp, row2, false);
   media_rig_step_ms(rig, 2);
   media_pub(tx, track, 0, 0, obj1_buf, sizeof(obj1_buf), QLINQ_DEADLINE_NONE,
             0);
@@ -1640,7 +1641,7 @@ static void test_p1_ordered_expired_span_advances_cursor(void) {
   assert(transport_publish_flush(tx));
   media_rig_step_ms(rig, 25);
 
-  assert(p3_rx_expired_count(rig) == 1U &&
+  assert(dl_rx_expired_count(rig) == 1U &&
          qlinq_reorder_pending_records(&reorder) == 0U &&
          rig->delivered_count == 4U);
   media_assert_delivered(rig, 0, row0, sizeof(row0));
@@ -1664,7 +1665,7 @@ static void test_p1_ordered_expired_span_advances_cursor(void) {
   assert(transport_publish_flush(tx));
   media_rig_step_ms(rig, 25);
 
-  assert(p3_rx_expired_count(rig) == 4U &&
+  assert(dl_rx_expired_count(rig) == 4U &&
          qlinq_reorder_pending_records(&reorder) == 0U &&
          rig->delivered_count == 2U);
   media_assert_delivered(rig, 0, lead_ok, sizeof(lead_ok));
@@ -1672,28 +1673,28 @@ static void test_p1_ordered_expired_span_advances_cursor(void) {
   media_rig_clear_deliveries(rig);
 
   media_drop_sym_filter_t gctx;
-  p3_arm_drop_sym0(rig, &gctx, true, true);
-  p3_pub_ordered_trio(rig, track, row0, row1_exp, row2, true);
+  dl_arm_drop_sym0(rig, &gctx, true, true);
+  dl_pub_ordered_trio(rig, track, row0, row1_exp, row2, true);
   media_rig_step_ms(rig, 8);
   gctx.drop_parity = false;
   media_rig_step_ms(rig, 35);
   rig->filter = NULL;
 
-  assert(p3_rx_expired_count(rig) == 5U &&
+  assert(dl_rx_expired_count(rig) == 5U &&
          qlinq_reorder_pending_records(&reorder) == 0U &&
          rig->delivered_count == 2U);
   media_assert_delivered(rig, 0, row0, sizeof(row0));
   media_assert_delivered(rig, 1, row2, sizeof(row2));
 
-  p3_destroy_ordered_rig(rig, &reorder, track);
+  dl_destroy_ordered_rig(rig, &reorder, track);
 }
 
 /* 20. repro 7: UDP socket egress backpressure drops expired & restamps live */
 static void test_repro7_udp_socket_egress_backpressure(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19781, 4U, &P3_POL_ZERO_CONF, MOQ_TRACK_VIDEO,
-                     MOQ_TRACK_FLAG_FEC_ENABLED, "p3-repro7-egress", &track);
+      dl_setup_track(19781, 4U, &DL_POL_ZERO_CONF, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "dl-repro7-egress", &track);
 
   media_stage_obs_t obs = {0};
   rig->filter_ctx = &obs;
@@ -1705,11 +1706,11 @@ static void test_repro7_udp_socket_egress_backpressure(void) {
   uint8_t msg[800];
   media_fill_pattern(msg, sizeof(msg), 0x7001U);
 
-  uint64_t exp_b = p3_tx_wire_expired_count(rig);
+  uint64_t exp_b = dl_tx_wire_expired_count(rig);
   rig->nodes[0].blocked = true;
   const uint64_t budgets_ms[3] = {30U, 90U, 160U};
   for (uint64_t i = 0; i < 3U; i++) {
-    p3_pub_sent(tx, track, 0, i, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
+    dl_pub_sent(tx, track, 0, i, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
                 QLINQ_DEADLINE_MS(budgets_ms[i]));
     if (i == 0U) {
       assert(transport_drive_tick(tx, media_rig_node_time_ns(rig, 0)));
@@ -1724,7 +1725,7 @@ static void test_repro7_udp_socket_egress_backpressure(void) {
   rig->nodes[0].blocked = false;
   media_rig_step_ms(rig, 12);
 
-  assert(p3_tx_wire_expired_count(rig) == exp_b + 2U);
+  assert(dl_tx_wire_expired_count(rig) == exp_b + 2U);
   assert(rig->delivered_count == 1U && rig->delivered_oids[0] == 2U);
   assert(obs.count == 1U && obs.seen_oids[0] == 2U);
   uint64_t wire_exp_ns =
@@ -1739,8 +1740,8 @@ static void test_repro7_udp_socket_egress_backpressure(void) {
 static void test_repro8_flexicast_pacer_expiry_and_restamp(void) {
 #if QUICLY_HAVE_FLEXICAST
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_fc1_track(
-      19785, 100000U, 0.0, MOQ_TRACK_AUDIO, 0, "p3-repro8-fc-pacer", &track);
+  media_sim_rig_t *rig = dl_setup_fc1_track(
+      19785, 100000U, 0.0, MOQ_TRACK_AUDIO, 0, "dl-repro8-fc-pacer", &track);
   transport_t *tx = rig->ep[0].transport;
 
   uint8_t msg[1100];
@@ -1748,14 +1749,14 @@ static void test_repro8_flexicast_pacer_expiry_and_restamp(void) {
   for (unsigned k = 0; k < 10U; k++)
     media_pub(tx, track, 0, k, msg, sizeof(msg), QLINQ_DEADLINE_NONE, 0);
 
-  uint64_t exp_b = p3_tx_wire_expired_count(rig);
+  uint64_t exp_b = dl_tx_wire_expired_count(rig);
   media_pub(tx, track, 0, 10U, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
             QLINQ_DEADLINE_MS(22));
   media_pub(tx, track, 0, 11U, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
             QLINQ_DEADLINE_MS(140));
   media_rig_step_ms(rig, 150);
 
-  assert(p3_tx_wire_expired_count(rig) >= exp_b + 1U);
+  assert(dl_tx_wire_expired_count(rig) >= exp_b + 1U);
   assert(media_count_delivered_id(rig, 0U, 10U) == 0U &&
          media_count_delivered_id(rig, 0U, 11U) > 0U);
 
@@ -1765,18 +1766,18 @@ static void test_repro8_flexicast_pacer_expiry_and_restamp(void) {
 
 /* 22. repro 9: partial video retry with a full native QUIC queue */
 static void test_repro9_partial_video_retry_with_full_native_queue(void) {
-  p3_run_partial_video_expiry_case(19789, "p3-repro9-video-full", true);
+  dl_run_partial_video_expiry_case(19789, "dl-repro9-video-full", true);
 }
 
 /* 23. repro 10: frontier coalescing preserves finite cutoff */
 static void test_repro10_frontier_coalescing_preserves_finite_cutoff(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19793, 10U, &P3_POL_REACTIVE_UNLIM, MOQ_TRACK_DATA,
-                     MOQ_TRACK_FLAG_FEC_ENABLED, "p3-repro10-frontier", &track);
+      dl_setup_track(19793, 10U, &DL_POL_REACTIVE_UNLIM, MOQ_TRACK_DATA,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "dl-repro10-frontier", &track);
 
   media_drop_target_filter_t fctx;
-  p3_arm_drop_target(rig, &fctx, false, 0U, 0U, 4U);
+  dl_arm_drop_target(rig, &fctx, false, 0U, 0U, 4U);
 
   transport_t *tx = rig->ep[0].transport;
   transport_t *rx = rig->ep[1].transport;
@@ -1811,26 +1812,26 @@ static void test_repro10_frontier_coalescing_preserves_finite_cutoff(void) {
 /* 24. repro 11: closing an expired OPEN_BLOCK records sent_cache expiry */
 static void test_repro11_expired_open_block_cache_suppresses_nack_repair(void) {
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_track(
-      19797, 4U, &P3_POL_REACTIVE_UNLIM, MOQ_TRACK_DATA,
-      MOQ_TRACK_FLAG_FEC_ENABLED, "p3-repro11-exp-cache", &track);
+  media_sim_rig_t *rig = dl_setup_track(
+      19797, 4U, &DL_POL_REACTIVE_UNLIM, MOQ_TRACK_DATA,
+      MOQ_TRACK_FLAG_FEC_ENABLED, "dl-repro11-exp-cache", &track);
 
   media_stage_obs_t obs = {0};
   media_drop_sym_filter_t gctx;
-  p3_arm_drop_sym0(rig, &gctx, true, false);
+  dl_arm_drop_sym0(rig, &gctx, true, false);
 
   transport_t *tx = rig->ep[0].transport;
   uint8_t row[900];
   media_fill_pattern(row, sizeof(row), 0x7400U);
-  p3_pub_buf(tx, track, 0, row, sizeof(row), QLINQ_DEADLINE_FINITE,
+  dl_pub_buf(tx, track, 0, row, sizeof(row), QLINQ_DEADLINE_FINITE,
              QLINQ_DEADLINE_MS(20));
-  p3_pub_buf(tx, track, 0, row, sizeof(row), QLINQ_DEADLINE_FINITE,
+  dl_pub_buf(tx, track, 0, row, sizeof(row), QLINQ_DEADLINE_FINITE,
              QLINQ_DEADLINE_MS(20));
   transport_publish_service_open_blocks(tx);
   assert(tx->pending_group.open_emitted &&
          rig->ep[0].conn->fec_block_symbols_sent == 2U);
 
-  p3_advance_time_pair(rig, 22ULL * MEDIA_MS);
+  dl_advance_time_pair(rig, 22ULL * MEDIA_MS);
   assert(transport_publish_flush_grouped(tx));
 
   sent_object_cache_t *ce =
@@ -1842,7 +1843,7 @@ static void test_repro11_expired_open_block_cache_suppresses_nack_repair(void) {
   transport_stats_t tx_b, tx_a;
   assert(transport_get_stats(tx, &tx_b));
   uint16_t missing_sym = 0U;
-  p3_send_rx_nack(rig, track, 0, 0, &missing_sym, 1U, false);
+  dl_send_rx_nack(rig, track, 0, 0, &missing_sym, 1U, false);
   media_rig_step_ms(rig, 15);
 
   assert(transport_get_stats(tx, &tx_a));
@@ -1858,8 +1859,8 @@ static void test_repro11_expired_open_block_cache_suppresses_nack_repair(void) {
 /* 25. repro 12: +100 ppm receiver clock drift over 60 s vs +10 ms spike */
 static void test_repro12_receiver_clock_drift_100ppm(void) {
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_track(19801, 4U, NULL, MOQ_TRACK_AUDIO, 0,
-                                        "p3-repro12-drift", &track);
+  media_sim_rig_t *rig = dl_setup_track(19801, 4U, NULL, MOQ_TRACK_AUDIO, 0,
+                                        "dl-repro12-drift", &track);
 
   transport_t *tx = rig->ep[0].transport;
   uint8_t msg[160];
@@ -1881,11 +1882,11 @@ static void test_repro12_receiver_clock_drift_100ppm(void) {
   }
   media_rig_clear_deliveries(rig);
 
-  uint64_t exp_b = p3_rx_expired_count(rig);
+  uint64_t exp_b = dl_rx_expired_count(rig);
   media_pub(tx, track, 0, 4000U, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
             QLINQ_DEADLINE_MS(8));
   media_rig_step_ms(rig, 10);
-  assert(p3_rx_expired_count(rig) == exp_b && rig->delivered_count == 1U &&
+  assert(dl_rx_expired_count(rig) == exp_b && rig->delivered_count == 1U &&
          rig->delivered_oids[0] == 4000U);
   media_rig_clear_deliveries(rig);
 
@@ -1893,27 +1894,27 @@ static void test_repro12_receiver_clock_drift_100ppm(void) {
   media_pub(tx, track, 0, 4001U, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
             QLINQ_DEADLINE_MS(8));
   media_rig_step_ms(rig, 20);
-  assert(p3_rx_expired_count(rig) == exp_b + 1U && rig->delivered_count == 0U);
+  assert(dl_rx_expired_count(rig) == exp_b + 1U && rig->delivered_count == 0U);
 
   media_rig_destroy(rig);
 }
 
 /* 26. repro 13: 70 NONE records crossing a 240 ms outage wrap frontiers[64] */
 static void test_repro13_unlimited_override_survives_frontier_wrap(void) {
-  p3_run_70_record_blackout_case(19805, "p3-repro13-unlim-70", false,
+  dl_run_70_record_blackout_case(19805, "dl-repro13-unlim-70", false,
                                  QLINQ_DEADLINE_NONE, 0U, true, true, 1U, true);
 }
 
 /* 27. repro 14: missing 10 s record 0 never stalls fresh media past 4,300 */
 static void test_repro14_missing_record0_never_stalls_fresh_media(void) {
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_track(19809, 3U, NULL, MOQ_TRACK_DATA,
+  media_sim_rig_t *rig = dl_setup_track(19809, 3U, NULL, MOQ_TRACK_DATA,
                                         MOQ_TRACK_FLAG_FEC_RATELESS,
-                                        "p3-repro14-no-ckpt-stall", &track);
+                                        "dl-repro14-no-ckpt-stall", &track);
 
   media_drop_target_filter_t dctx;
-  p3_arm_drop_target(rig, &dctx, false, 0U, 0U, 0U);
-  p3_publish_tagged_burst(rig, track, 80U, 0x7700U, 300U, false,
+  dl_arm_drop_target(rig, &dctx, false, 0U, 0U, 0U);
+  dl_publish_tagged_burst(rig, track, 80U, 0x7700U, 300U, false,
                           QLINQ_DEADLINE_MS(10000), false, 4U);
   media_rig_step_ms(rig, 20);
   assert(rig->delivered_count == 299U);
@@ -1941,7 +1942,7 @@ static void test_repro14_missing_record0_never_stalls_fresh_media(void) {
   total_delivered += rig->delivered_count;
 
   transport_stats_t tx_st;
-  p3_assert_clean_link(rig, &tx_st, NULL);
+  dl_assert_clean_link(rig, &tx_st, NULL);
   assert(tx_st.ep.publish_blocked_sent_cache == 0U && total_delivered == 4299U);
 
   media_rig_destroy(rig);
@@ -1952,14 +1953,14 @@ static void
 test_repro15_finite_and_unlimited_packet_siblings_backpressure(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig =
-      p3_setup_track(19813, 5U, NULL, MOQ_TRACK_VIDEO,
-                     MOQ_TRACK_FLAG_FEC_ENABLED, "p3-repro15-siblings", &track);
-  assert(transport_set_repair_policy(rig->ep[0].transport, &P3_POL_ZERO_CONF));
+      dl_setup_track(19813, 5U, NULL, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "dl-repro15-siblings", &track);
+  assert(transport_set_repair_policy(rig->ep[0].transport, &DL_POL_ZERO_CONF));
 
   transport_t *tx = rig->ep[0].transport;
   uint8_t msg[200];
   media_fill_pattern(msg, sizeof(msg), 0x7801U);
-  uint64_t exp_b = p3_tx_wire_expired_count(rig);
+  uint64_t exp_b = dl_tx_wire_expired_count(rig);
 
   for (unsigned order = 0; order < 2U; order++) {
     uint64_t fin_oid = order == 0U ? 0U : 3U;
@@ -1967,7 +1968,7 @@ test_repro15_finite_and_unlimited_packet_siblings_backpressure(void) {
     rig->nodes[0].blocked = true;
     for (unsigned step = 0; step < 2U; step++) {
       bool fin = (step == order);
-      p3_pub_sent(tx, track, 0, fin ? fin_oid : unl_oid, msg, sizeof(msg),
+      dl_pub_sent(tx, track, 0, fin ? fin_oid : unl_oid, msg, sizeof(msg),
                   fin ? QLINQ_DEADLINE_FINITE : QLINQ_DEADLINE_NONE,
                   fin ? QLINQ_DEADLINE_MS(30) : 0U);
     }
@@ -1977,9 +1978,9 @@ test_repro15_finite_and_unlimited_packet_siblings_backpressure(void) {
     rig->nodes[0].blocked = false;
     media_rig_step_ms(rig, 12);
 
-    assert(p3_tx_wire_expired_count(rig) == exp_b + 1U + order);
+    assert(dl_tx_wire_expired_count(rig) == exp_b + 1U + order);
     if (order == 0U)
-      assert(p3_rx_expired_count(rig) == 0U);
+      assert(dl_rx_expired_count(rig) == 0U);
     assert(rig->delivered_count == 1U && rig->delivered_oids[0] == unl_oid);
     media_rig_clear_deliveries(rig);
   }
@@ -1990,23 +1991,23 @@ test_repro15_finite_and_unlimited_packet_siblings_backpressure(void) {
 /* 29. repro 16: flexicast per-recipient deadline check on resumed dispatch */
 static void test_repro16_flexicast_per_recipient_deadline_on_resume(void) {
 #if QUICLY_HAVE_FLEXICAST
-  p3_run_fc_blocked_b_case(false);
+  dl_run_fc_blocked_b_case(false);
 #endif
 }
 
 /* 30. repro 17: sustained +20 ms forward queue delay over >12 s retained */
 static void
 test_repro17_sustained_forward_delay_retained_with_conservative_mode(void) {
-  p3_run_conservative_owd_case(&P3_CONS_OWD_CASES[0]);
+  dl_run_conservative_owd_case(&DL_CONS_OWD_CASES[0]);
 }
 
 /* 31. repro 18: open-stream uncheckpointed tail and frontier wrap */
 static void
 test_repro18_open_stream_uncheckpointed_tail_and_frontier_wrap(void) {
-  p3_run_70_record_blackout_case(19821, "p3-repro18-open-tail", false,
+  dl_run_70_record_blackout_case(19821, "dl-repro18-open-tail", false,
                                  QLINQ_DEADLINE_NONE, 0U, false, false, 3U,
                                  true);
-  p3_run_70_record_blackout_case(19825, "p3-repro18-unckpt-70", true,
+  dl_run_70_record_blackout_case(19825, "dl-repro18-unckpt-70", true,
                                  QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(8000),
                                  true, false, 1U, false);
 }
@@ -2016,50 +2017,50 @@ static void
 test_repro19_decouple_finite_publication_from_checkpoint_emission(void) {
   {
     moq_track_id_t track;
-    media_sim_rig_t *rig = p3_setup_track(19829, 3U, NULL, MOQ_TRACK_DATA,
+    media_sim_rig_t *rig = dl_setup_track(19829, 3U, NULL, MOQ_TRACK_DATA,
                                           MOQ_TRACK_FLAG_FEC_RATELESS,
-                                          "p3-repro19-mixed-decouple", &track);
+                                          "dl-repro19-mixed-decouple", &track);
     media_drop_target_filter_t dctx;
-    p3_saturate_128_windows_missing_oid0(rig, track, &dctx, 0xeeU, 2U, 20U,
+    dl_saturate_128_windows_missing_oid0(rig, track, &dctx, 0xeeU, 2U, 20U,
                                          true);
-    p3_publish_tagged_burst(rig, track, 88U, 0x7d00U, 200U, false,
+    dl_publish_tagged_burst(rig, track, 88U, 0x7d00U, 200U, false,
                             QLINQ_DEADLINE_MS(40), true, 4U);
     media_rig_step_ms(rig, 20);
 
     transport_stats_t tx_st;
-    p3_assert_clean_link(rig, &tx_st, NULL);
+    dl_assert_clean_link(rig, &tx_st, NULL);
     assert(tx_st.ep.publish_blocked_sent_cache == 0U);
     assert(rig->lost_events == 0U && rig->delivered_count == 200U);
 
-    p3_drain_oid0_and_finish(rig, track, &dctx, 201U, 20U);
+    dl_drain_oid0_and_finish(rig, track, &dctx, 201U, 20U);
     media_rig_destroy(rig);
   }
 
   for (unsigned multi_group = 0; multi_group < 2U; multi_group++) {
     moq_track_id_t track;
     media_sim_rig_t *rig =
-        p3_setup_track((uint16_t)(19833U + 4U * multi_group), 3U, NULL,
+        dl_setup_track((uint16_t)(19833U + 4U * multi_group), 3U, NULL,
                        MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS,
-                       multi_group ? "p3-repro19-multigroup-10s"
-                                   : "p3-repro19-no-early-retire",
+                       multi_group ? "dl-repro19-multigroup-10s"
+                                   : "dl-repro19-no-early-retire",
                        &track);
 
     media_drop_target_filter_t dctx;
-    p3_arm_drop_target(rig, &dctx, true, 0U, 0U, 0U);
-    p3_publish_tagged_burst(rig, track, 88U, 0x7e00U + multi_group, 200U,
+    dl_arm_drop_target(rig, &dctx, true, 0U, 0U, 0U);
+    dl_publish_tagged_burst(rig, track, 88U, 0x7e00U + multi_group, 200U,
                             multi_group != 0U, QLINQ_DEADLINE_MS(10000),
                             multi_group != 0U, 4U);
     media_rig_step_ms(rig, 20);
 
     transport_stats_t tx_st;
-    p3_assert_clean_link(rig, &tx_st, NULL);
+    dl_assert_clean_link(rig, &tx_st, NULL);
     assert(tx_st.ep.publish_blocked_sent_cache == 0U &&
            rig->delivered_count == 199U);
 
     if (!multi_group) {
       assert(rig->lost_events == 0U);
       dctx.active = false;
-      p3_wait_deliveries(rig, 200U, 300U, 4U);
+      dl_wait_deliveries(rig, 200U, 300U, 4U);
       assert(rig->lost_events == 0U && rig->delivered_count == 200U);
     }
 
@@ -2073,8 +2074,8 @@ test_repro20_expired_buffered_record_releases_slot_under_full_windows(void) {
   moq_track_id_t track;
   media_drop_target_filter_t dctx;
   uint64_t exp_b = 0;
-  media_sim_rig_t *rig = p3_setup_saturated_expired_buf_rig(
-      19841, "p3-repro20-deferred-retire", true, &dctx, &track, &exp_b);
+  media_sim_rig_t *rig = dl_setup_saturated_expired_buf_rig(
+      19841, "dl-repro20-deferred-retire", true, &dctx, &track, &exp_b);
   assert(quicly_get_num_datagram_frames_path(rig->ep[0].conn->quic, 0) == 0U);
 
   transport_t *tx = rig->ep[0].transport;
@@ -2090,11 +2091,11 @@ test_repro20_expired_buffered_record_releases_slot_under_full_windows(void) {
   }
   media_rig_step_ms(rig, 25);
 
-  p3_assert_clean_link(rig, NULL, NULL);
-  assert(p3_tx_wire_expired_count(rig) >= exp_b + 1U &&
+  dl_assert_clean_link(rig, NULL, NULL);
+  assert(dl_tx_wire_expired_count(rig) >= exp_b + 1U &&
          rig->delivered_count == 200U);
 
-  p3_drain_oid0_and_finish(rig, track, &dctx, 201U, 25U);
+  dl_drain_oid0_and_finish(rig, track, &dctx, 201U, 25U);
   media_rig_destroy(rig);
 }
 
@@ -2103,17 +2104,17 @@ static void
 test_repro21_group_rollover_preserves_previous_group_tail_recovery(void) {
   for (unsigned sat = 0; sat < 2U; sat++) {
     moq_track_id_t track;
-    media_sim_rig_t *rig = p3_setup_track(
-        (uint16_t)(19845U + 4U * sat), 5U, &P3_POL_REACTIVE_AGE20,
+    media_sim_rig_t *rig = dl_setup_track(
+        (uint16_t)(19845U + 4U * sat), 5U, &DL_POL_REACTIVE_AGE20,
         MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS,
-        sat ? "p3-repro21-rollover-b" : "p3-repro21-rollover-a", &track);
+        sat ? "dl-repro21-rollover-b" : "dl-repro21-rollover-a", &track);
 
     media_drop_target_filter_t dctx;
     if (sat)
-      p3_saturate_128_windows_missing_oid0(rig, track, &dctx, 0xccU, 1U, 25U,
+      dl_saturate_128_windows_missing_oid0(rig, track, &dctx, 0xccU, 1U, 25U,
                                            true);
     else
-      p3_arm_drop_target(rig, &dctx, true, 0U, 3U, 0U);
+      dl_arm_drop_target(rig, &dctx, true, 0U, 3U, 0U);
 
     transport_t *tx = rig->ep[0].transport;
     uint8_t msg[96];
@@ -2126,7 +2127,7 @@ test_repro21_group_rollover_preserves_previous_group_tail_recovery(void) {
         msg[0] = (uint8_t)((g ? (sat ? 200U : 10U) : (sat ? 128U : 0U)) + i);
         media_pub(tx, track, g, 0, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
                   QLINQ_DEADLINE_MS(3500));
-        p3_flush_grouped_retry(rig);
+        dl_flush_grouped_retry(rig);
         media_rig_step_ms(rig, g ? (sat ? 4U : 5U) : (sat ? 2U : 3U));
       }
     }
@@ -2138,10 +2139,10 @@ test_repro21_group_rollover_preserves_previous_group_tail_recovery(void) {
 
     dctx.active = false;
     size_t exp_total = sat ? 9U : 8U;
-    p3_wait_deliveries(rig, exp_total, 300U, 5U);
+    dl_wait_deliveries(rig, exp_total, 300U, 5U);
 
     transport_stats_t rx_st;
-    p3_assert_clean_link(rig, NULL, &rx_st);
+    dl_assert_clean_link(rig, NULL, &rx_st);
     assert(rig->lost_events == 0U && rx_st.ep.fec_objects_lost == 0U);
     assert(media_count_delivered_id(rig, 0U, tail_oid) == 1U);
     if (sat)
@@ -2158,10 +2159,10 @@ static void run_fresh_coalesced_egress_case(uint16_t port, bool parity_path) {
   static const qlinq_repair_policy_t pol99 = {
       .present = QLINQ_REPAIR_CONFIDENCE, .proactive_confidence = 99U};
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_track(
-      port, 5U, parity_path ? &pol99 : &P3_POL_ZERO_CONF, MOQ_TRACK_DATA,
+  media_sim_rig_t *rig = dl_setup_track(
+      port, 5U, parity_path ? &pol99 : &DL_POL_ZERO_CONF, MOQ_TRACK_DATA,
       parity_path ? MOQ_TRACK_FLAG_FEC_ENABLED : MOQ_TRACK_FLAG_FEC_RATELESS,
-      parity_path ? "p3-repro26-parity-egress" : "p3-repro22-coalesced-egress",
+      parity_path ? "dl-repro26-parity-egress" : "dl-repro22-coalesced-egress",
       &track);
 
   transport_t *tx = rig->ep[0].transport;
@@ -2178,9 +2179,9 @@ static void run_fresh_coalesced_egress_case(uint16_t port, bool parity_path) {
     rig->nodes[0].blocked = true;
   }
 
-  p3_pub_buf(tx, track, 0U, rec30, sizeof(rec30), QLINQ_DEADLINE_FINITE,
+  dl_pub_buf(tx, track, 0U, rec30, sizeof(rec30), QLINQ_DEADLINE_FINITE,
              QLINQ_DEADLINE_MS(30));
-  p3_pub_buf(tx, track, 0U, rec_unlim, sizeof(rec_unlim), QLINQ_DEADLINE_NONE,
+  dl_pub_buf(tx, track, 0U, rec_unlim, sizeof(rec_unlim), QLINQ_DEADLINE_NONE,
              0);
   assert(tx->pending_group.symbol_count == 1U);
   assert(transport_publish_flush_grouped(tx));
@@ -2196,7 +2197,7 @@ static void run_fresh_coalesced_egress_case(uint16_t port, bool parity_path) {
     assert(transport_get_stats(rig->ep[1].transport, &rx_st) &&
            rx_st.ep.fec_objects_decoded >= 1U);
   }
-  assert(p3_rx_expired_count(rig) == 1U && rig->delivered_count == 1U);
+  assert(dl_rx_expired_count(rig) == 1U && rig->delivered_count == 1U);
   media_assert_delivered(rig, 0, rec_unlim, sizeof(rec_unlim));
 
   media_rig_destroy(rig);
@@ -2211,23 +2212,23 @@ test_repro22_coalesced_mixed_row_backpressure_expires_stale_subrecord(void) {
 static void
 test_repro23_conservative_playout_under_slow_clock_drift_and_steady_queue(
     void) {
-  p3_run_conservative_owd_case(&P3_CONS_OWD_CASES[1]);
+  dl_run_conservative_owd_case(&DL_CONS_OWD_CASES[1]);
 }
 
 /* 37. repro 24: flexicast delivery does not depend on recipient order */
 static void
 test_repro24_flexicast_member_order_independence_when_first_blocked(void) {
 #if QUICLY_HAVE_FLEXICAST
-  p3_run_fc_blocked_a_case(false);
+  dl_run_fc_blocked_a_case(false);
 #endif
 }
 
 /* 38. repro 25: sole-path recovery across 240 ms outage after 2 PTOs */
 static void test_repro25_sole_path_outage_recovery_15ms_leg(void) {
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_track(
-      19865, 15U, &P3_POL_REACTIVE_AGE20, MOQ_TRACK_DATA,
-      MOQ_TRACK_FLAG_FEC_RATELESS, "p3-repro25-sole-1rec", &track);
+  media_sim_rig_t *rig = dl_setup_track(
+      19865, 15U, &DL_POL_REACTIVE_AGE20, MOQ_TRACK_DATA,
+      MOQ_TRACK_FLAG_FEC_RATELESS, "dl-repro25-sole-1rec", &track);
 
   transport_t *tx = rig->ep[0].transport;
   uint8_t msg[96];
@@ -2257,8 +2258,8 @@ static void test_repro25_sole_path_outage_recovery_15ms_leg(void) {
   assert(quicly_get_path_stats(rig->ep[0].conn->quic, 0, &pst) == 0 &&
          pst.pto_count >= 2);
 
-  p3_wait_deliveries(rig, 1U, 600U, 5U);
-  p3_assert_clean_link(rig, NULL, NULL);
+  dl_wait_deliveries(rig, 1U, 600U, 5U);
+  dl_assert_clean_link(rig, NULL, NULL);
   assert(rig->lost_events == 0U && rig->delivered_count == 1U);
 
   media_rig_destroy(rig);
@@ -2275,11 +2276,11 @@ static void
 test_repro27_submicrosecond_socket_retries_preserve_exact_elapsed_age(void) {
   for (unsigned single_vid = 0; single_vid < 2U; single_vid++) {
     moq_track_id_t track;
-    media_sim_rig_t *rig = p3_setup_track(
-        (uint16_t)(19873U + 4U * single_vid), 4U, &P3_POL_ZERO_CONF,
+    media_sim_rig_t *rig = dl_setup_track(
+        (uint16_t)(19873U + 4U * single_vid), 4U, &DL_POL_ZERO_CONF,
         single_vid ? MOQ_TRACK_VIDEO : MOQ_TRACK_DATA,
         single_vid ? MOQ_TRACK_FLAG_FEC_ENABLED : MOQ_TRACK_FLAG_FEC_RATELESS,
-        single_vid ? "p3-repro27-retry-single" : "p3-repro27-retry-mixed",
+        single_vid ? "dl-repro27-retry-single" : "dl-repro27-retry-mixed",
         &track);
 
     transport_t *tx = rig->ep[0].transport;
@@ -2296,8 +2297,8 @@ test_repro27_submicrosecond_socket_retries_preserve_exact_elapsed_age(void) {
       media_pub(tx, track, 0U, 1U, rec1036, 320U, QLINQ_DEADLINE_FINITE,
                 103600U);
     } else {
-      p3_pub_buf(tx, track, 0U, rec1036, 80U, QLINQ_DEADLINE_FINITE, 103600U);
-      p3_pub_buf(tx, track, 0U, rec_unlim, sizeof(rec_unlim),
+      dl_pub_buf(tx, track, 0U, rec1036, 80U, QLINQ_DEADLINE_FINITE, 103600U);
+      dl_pub_buf(tx, track, 0U, rec_unlim, sizeof(rec_unlim),
                  QLINQ_DEADLINE_NONE, 0);
       assert(tx->pending_group.symbol_count == 1U);
       assert(transport_publish_flush_grouped(tx));
@@ -2311,7 +2312,7 @@ test_repro27_submicrosecond_socket_retries_preserve_exact_elapsed_age(void) {
     rig->nodes[0].blocked = false;
     media_rig_step_ms(rig, 10);
 
-    assert(p3_rx_expired_count(rig) == 1U);
+    assert(dl_rx_expired_count(rig) == 1U);
     if (single_vid) {
       assert(rig->delivered_count == 0U);
     } else {
@@ -2327,7 +2328,7 @@ test_repro27_submicrosecond_socket_retries_preserve_exact_elapsed_age(void) {
 static void
 test_repro28_flexicast_mixed_row_stalled_member_expires_stale_subrecord(void) {
 #if QUICLY_HAVE_FLEXICAST
-  p3_run_fc_mixed_row_case(false);
+  dl_run_fc_mixed_row_case(false);
 #endif
 }
 
@@ -2335,7 +2336,7 @@ test_repro28_flexicast_mixed_row_stalled_member_expires_stale_subrecord(void) {
 static void
 test_repro29_flexicast_stalled_member_does_not_block_next_record(void) {
 #if QUICLY_HAVE_FLEXICAST
-  p3_run_fc_blocked_a_case(true);
+  dl_run_fc_blocked_a_case(true);
 #endif
 }
 
@@ -2343,15 +2344,15 @@ test_repro29_flexicast_stalled_member_does_not_block_next_record(void) {
 static void
 test_repro30_conservative_owd_sparse_12s_samples_and_varying_reverse_delay(
     void) {
-  p3_run_conservative_owd_case(&P3_CONS_OWD_CASES[2]);
-  p3_run_conservative_owd_case(&P3_CONS_OWD_CASES[3]);
+  dl_run_conservative_owd_case(&DL_CONS_OWD_CASES[2]);
+  dl_run_conservative_owd_case(&DL_CONS_OWD_CASES[3]);
 }
 
 /* 44. repro 31: newer flexicast expiry preserves older unlimited record */
 static void
 test_repro31_flexicast_newer_expiry_preserves_older_unlimited_record(void) {
 #if QUICLY_HAVE_FLEXICAST
-  p3_run_fc_blocked_b_case(true);
+  dl_run_fc_blocked_b_case(true);
 #endif
 }
 
@@ -2359,12 +2360,12 @@ test_repro31_flexicast_newer_expiry_preserves_older_unlimited_record(void) {
 static void
 test_repro32_native_multicast_socket_retry_expires_stale_subrecord(void) {
 #if QUICLY_HAVE_FLEXICAST
-  p3_run_fc_mixed_row_case(true);
+  dl_run_fc_mixed_row_case(true);
 #endif
 }
 
 static const transport_group_checkpoint_t *
-p3_find_receiver_group_checkpoint(transport_conn_t *conn, moq_track_id_t track,
+dl_find_receiver_group_checkpoint(transport_conn_t *conn, moq_track_id_t track,
                                   uint64_t group_id) {
   const track_subscription_t *sub =
       transport_subscriptions_find(&conn->receive_subscriptions, &track);
@@ -2380,11 +2381,11 @@ p3_find_receiver_group_checkpoint(transport_conn_t *conn, moq_track_id_t track,
   return NULL;
 }
 
-static void p3_assert_rx_group_ckpt(transport_conn_t *conn, moq_track_id_t trk,
+static void dl_assert_rx_group_ckpt(transport_conn_t *conn, moq_track_id_t trk,
                                     uint64_t gid, bool present,
                                     uint64_t last_oid, bool check_acked) {
   const transport_group_checkpoint_t *gc =
-      p3_find_receiver_group_checkpoint(conn, trk, gid);
+      dl_find_receiver_group_checkpoint(conn, trk, gid);
   if (!present) {
     assert(gc == NULL);
     return;
@@ -2398,13 +2399,13 @@ static void p3_assert_rx_group_ckpt(transport_conn_t *conn, moq_track_id_t trk,
  * checkpoint catchup */
 static void test_repro33_late_subscriber_join_after_group_rollover(void) {
   moq_track_id_t track;
-  media_sim_rig_t *rig = p3_setup_track(19919U, 3U, NULL, MOQ_TRACK_DATA,
+  media_sim_rig_t *rig = dl_setup_track(19919U, 3U, NULL, MOQ_TRACK_DATA,
                                         MOQ_TRACK_FLAG_FEC_RATELESS,
-                                        "p3-repro33-late-rollover", &track);
+                                        "dl-repro33-late-rollover", &track);
   fixture_endpoint_t *late = media_rig_add_client(rig, "127.0.0.3", 0U, NULL);
 
   media_drop_target_filter_t drop;
-  p3_saturate_128_windows_missing_oid0(rig, track, &drop, 0x11U, 2U, 20U,
+  dl_saturate_128_windows_missing_oid0(rig, track, &drop, 0x11U, 2U, 20U,
                                        false);
 
   transport_t *tx = rig->ep[0].transport;
@@ -2436,10 +2437,10 @@ static void test_repro33_late_subscriber_join_after_group_rollover(void) {
   assert(!late->failed && late->objects == 1U);
   assert(transport_connection_count(tx) == 2U && rig->delivered_count == 131U);
 
-  p3_assert_rx_group_ckpt(rig->ep[1].conn, track, 0U, true, 128U, true);
-  p3_assert_rx_group_ckpt(rig->ep[1].conn, track, 1U, true, 1U, false);
-  p3_assert_rx_group_ckpt(late->conn, track, 0U, false, 0U, false);
-  p3_assert_rx_group_ckpt(late->conn, track, 1U, true, 1U, false);
+  dl_assert_rx_group_ckpt(rig->ep[1].conn, track, 0U, true, 128U, true);
+  dl_assert_rx_group_ckpt(rig->ep[1].conn, track, 1U, true, 1U, false);
+  dl_assert_rx_group_ckpt(late->conn, track, 0U, false, 0U, false);
+  dl_assert_rx_group_ckpt(late->conn, track, 1U, true, 1U, false);
 
   media_rig_destroy(rig);
 }
@@ -2449,8 +2450,8 @@ static void test_repro33_late_subscriber_join_after_group_rollover(void) {
 static void test_repro34_deferred_retire_across_two_group_rollovers(void) {
   moq_track_id_t track;
   media_drop_target_filter_t drop;
-  media_sim_rig_t *rig = p3_setup_saturated_expired_buf_rig(
-      19925U, "p3-repro34-two-rollovers", false, &drop, &track, NULL);
+  media_sim_rig_t *rig = dl_setup_saturated_expired_buf_rig(
+      19925U, "dl-repro34-two-rollovers", false, &drop, &track, NULL);
   transport_t *tx = rig->ep[0].transport;
   uint8_t record[88] = {0};
 
@@ -2520,6 +2521,6 @@ int main(void) {
   test_repro32_native_multicast_socket_retry_expires_stale_subrecord();
   test_repro33_late_subscriber_join_after_group_rollover();
   test_repro34_deferred_retire_across_two_group_rollovers();
-  puts("===PHASE 3 DEADLINES OK===");
+  puts("===MEDIA DEADLINES OK===");
   return 0;
 }
