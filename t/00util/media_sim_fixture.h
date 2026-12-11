@@ -12,7 +12,6 @@
 #include "transport_wire.h"
 
 #include <assert.h>
-#include <endian.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -225,25 +224,31 @@ static inline bool media_should_drop_pkt(media_sim_rig_t *rig) {
 }
 
 static inline void media_write_be32(uint8_t *p, uint32_t v) {
-  uint32_t be = htobe32(v);
-  memcpy(p, &be, sizeof(be));
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
 }
 
 static inline void media_write_be64(uint8_t *p, uint64_t v) {
-  uint64_t be = htobe64(v);
-  memcpy(p, &be, sizeof(be));
+  p[0] = (uint8_t)(v >> 56);
+  p[1] = (uint8_t)(v >> 48);
+  p[2] = (uint8_t)(v >> 40);
+  p[3] = (uint8_t)(v >> 32);
+  p[4] = (uint8_t)(v >> 24);
+  p[5] = (uint8_t)(v >> 16);
+  p[6] = (uint8_t)(v >> 8);
+  p[7] = (uint8_t)v;
 }
 
 static inline uint32_t media_read_be32(const uint8_t *p) {
-  uint32_t be;
-  memcpy(&be, p, sizeof(be));
-  return be32toh(be);
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
 static inline uint64_t media_read_be64(const uint8_t *p) {
-  uint64_t be;
-  memcpy(&be, p, sizeof(be));
-  return be64toh(be);
+  return ((uint64_t)media_read_be32(p) << 32) |
+         (uint64_t)media_read_be32(p + 4);
 }
 
 static inline void media_stamp_payload_track(uint8_t *buf, size_t len,

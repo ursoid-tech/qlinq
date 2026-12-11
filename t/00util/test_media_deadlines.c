@@ -2473,6 +2473,208 @@ static void test_repro34_deferred_retire_across_two_group_rollovers(void) {
   media_rig_destroy(rig);
 }
 
+static void dl_seed_refill_gap(transport_conn_t *rx_conn, uint8_t alias,
+                               transport_subscription_state_t *sub_st,
+                               int64_t now_ms, uint64_t deadline_ns) {
+  transport_object_gap_state_t *gap = &sub_st->object_gap;
+  transport_recovery_observe_at(gap, now_ms, 0U, 1U);
+  transport_recovery_observe_frontier(gap, now_ms, 0U, 40U, false);
+  for (uint64_t oid = 1U; oid <= 40U; oid++) {
+    if (oid == 5U || oid == 33U || oid == 39U)
+      continue;
+    transport_recovery_delivered(rx_conn, alias, 0U, oid);
+  }
+  transport_recovery_refill_frontier_gaps(rx_conn, alias, now_ms);
+  /* late arrival of oid 0 leaves pending_base == 0 with only bit 5 set while
+   * oids 33 (bit 0) and 39 (bit 6) wait behind frontier_scan_next == 32 */
+  transport_recovery_delivered(rx_conn, alias, 0U, 0U);
+  transport_recovery_note_object_deadline(sub_st, 0U, 5U, false, deadline_ns);
+  transport_recovery_note_object_deadline(sub_st, 0U, 33U, false, deadline_ns);
+  transport_recovery_note_object_deadline(sub_st, 0U, 39U, false, deadline_ns);
+  transport_recovery_sync_gap_deadlines(sub_st);
+}
+
+/* 48. review 6: gap refill restarts retirement/NACK scans, preserves first
+ * known frontier deadline, and drops staged datagrams on unavailable paths */
+static void test_review6_recovery_refill_frontier_and_unavailable_stage(void) {
+  /* part 1a: retirement scan restarts from bit 0 when gap refills mid-loop */
+  {
+    moq_track_id_t track;
+    media_sim_rig_t *rig =
+        dl_setup_track(19929U, 3U, &DL_POL_REACTIVE_UNLIM, MOQ_TRACK_DATA,
+                       MOQ_TRACK_FLAG_FEC_RATELESS, "dl-rev6-retire", &track);
+    transport_t *rx = rig->ep[1].transport;
+    transport_conn_t *rx_conn = rig->ep[1].conn;
+
+    uint8_t alias = 0;
+    assert(transport_subscriptions_find_alias(&rx_conn->receive_subscriptions,
+                                              &track, &alias) == 0);
+    transport_subscription_state_t *sub_st = transport_subscriptions_get_state(
+        &rx_conn->receive_subscriptions, alias);
+    assert(sub_st != NULL);
+
+    dl_seed_refill_gap(rx_conn, alias, sub_st, transport_now_ms(rx),
+                       transport_now_ns(rx) + 5ULL * MEDIA_MS);
+    transport_group_gap_slot_t *gslot =
+        transport_gap_find_slot(&sub_st->object_gap, 0U);
+    assert(gslot != NULL && gslot->pending_base == 0U &&
+           gslot->pending.mask == (UINT32_C(1) << 5));
+
+    /* advance past 5 ms deadline and run one tick: retiring oid 5 (bit 5)
+     * refills gslot to base 33 (oids 33 at bit 0 and 39 at bit 6); both 33 and
+     * 39 must retire in the same tick and delivered oid 6 (old_base + 6) must
+     * never be retired */
+    dl_advance_time_pair(rig, 10ULL * MEDIA_MS);
+    transport_recovery_tick(rx, transport_now_ms(rx));
+
+    assert(rig->lost_events == 3U);
+    assert(transport_recovery_was_retired(&sub_st->object_gap, 5U));
+    assert(transport_recovery_was_retired(&sub_st->object_gap, 33U));
+    assert(transport_recovery_was_retired(&sub_st->object_gap, 39U));
+    assert(!transport_recovery_was_retired(&sub_st->object_gap, 6U));
+    assert(transport_recovery_was_delivered(&sub_st->object_gap, 6U));
+    assert(gslot->pending.mask == 0U);
+
+    /* part 2: preserve first known frontier deadline across later updates */
+    bool unlim = true;
+    uint64_t exp_ns = 0;
+    transport_recovery_note_object_deadline(sub_st, 7U, 11U, false,
+                                            123456000ULL);
+    assert(transport_dedup_remember_frontier_ex(
+        &sub_st->dedup, 7U, 11U, 4U, false, true, false, 999999000ULL));
+    assert(transport_dedup_remember_frontier_ex(&sub_st->dedup, 7U, 11U, 4U,
+                                                false, true, true, 0ULL));
+    assert(transport_dedup_lookup_frontier(&sub_st->dedup, 7U, 11U) == 4U);
+    assert(transport_dedup_lookup_frontier_deadline(&sub_st->dedup, 7U, 11U,
+                                                    &unlim, &exp_ns) &&
+           !unlim && exp_ns == 123456000ULL);
+
+    assert(transport_dedup_remember_frontier_ex(&sub_st->dedup, 7U, 12U, 3U,
+                                                false, true, true, 0ULL));
+    assert(transport_dedup_remember_frontier_ex(
+        &sub_st->dedup, 7U, 12U, 3U, false, true, false, 555000000ULL));
+    assert(transport_dedup_lookup_frontier_deadline(&sub_st->dedup, 7U, 12U,
+                                                    &unlim, &exp_ns) &&
+           unlim && exp_ns == 0ULL);
+
+    assert(
+        transport_dedup_remember_frontier(&sub_st->dedup, 7U, 13U, 2U, false));
+    assert(transport_dedup_remember_frontier_ex(
+        &sub_st->dedup, 7U, 13U, 2U, false, true, false, 777000000ULL));
+    assert(transport_dedup_lookup_frontier_deadline(&sub_st->dedup, 7U, 13U,
+                                                    &unlim, &exp_ns) &&
+           !unlim && exp_ns == 777000000ULL);
+
+    media_rig_destroy(rig);
+  }
+
+  /* part 1b: NACK scan handles dedup-triggered retirement refill cleanly */
+  {
+    moq_track_id_t track;
+    media_sim_rig_t *rig = dl_setup_track(
+        19933U, 3U, &DL_POL_REACTIVE_UNLIM, MOQ_TRACK_DATA,
+        MOQ_TRACK_FLAG_FEC_RATELESS, "dl-rev6-nack-refill", &track);
+    transport_t *tx = rig->ep[0].transport;
+    transport_t *rx = rig->ep[1].transport;
+    transport_conn_t *rx_conn = rig->ep[1].conn;
+
+    uint8_t alias = 0;
+    assert(transport_subscriptions_find_alias(&rx_conn->receive_subscriptions,
+                                              &track, &alias) == 0);
+    transport_subscription_state_t *sub_st = transport_subscriptions_get_state(
+        &rx_conn->receive_subscriptions, alias);
+    assert(sub_st != NULL);
+
+    dl_seed_refill_gap(rx_conn, alias, sub_st, transport_now_ms(rx),
+                       transport_now_ns(rx) + 5000ULL * MEDIA_MS);
+    transport_group_gap_slot_t *gslot =
+        transport_gap_find_slot(&sub_st->object_gap, 0U);
+    assert(gslot != NULL && gslot->pending_base == 0U &&
+           gslot->pending.mask == (UINT32_C(1) << 5));
+
+    /* seed only oids 33 and 39 in sender cache so only exact NACKs for 33 and
+     * 39 (not stale old_base + 6 == 6) can produce repairs */
+    uint8_t p33[64], p39[64];
+    media_fill_pattern(p33, sizeof(p33), 0x9233U);
+    media_fill_pattern(p39, sizeof(p39), 0x9239U);
+    const uint64_t cache_oids[2] = {33U, 39U};
+    const uint8_t *cache_bufs[2] = {p33, p39};
+    for (size_t k = 0; k < 2U; k++) {
+      moq_object_t obj = {.track_id = track,
+                          .group_id = 0U,
+                          .object_id = cache_oids[k],
+                          .data = cache_bufs[k],
+                          .size = sizeof(p33)};
+      assert(transport_sent_cache_store(&tx->sent_cache, &obj, 1U, 1U,
+                                        (uint16_t)sizeof(p33), true));
+      sent_object_cache_t *ce =
+          transport_sent_cache_find(&tx->sent_cache, &track, 0U, cache_oids[k]);
+      assert(ce != NULL);
+      ce->remaining_repair_symbols = 8U;
+      assert(transport_sent_recipient_store(ce, rig->ep[0].conn->id, 1U));
+    }
+
+    /* mark oid 5 terminal in dedup so retire_due_objects skips it (5 s budget)
+     * and missing_set32_send_nacks retires oid 5, refills gslot to [33..40],
+     * and NACKs both oid 33 (bit 0) and oid 39 (bit 6) in the same tick */
+    transport_dedup_mark_terminal(&sub_st->dedup, 0U, 5U);
+    transport_stats_t tx_b, tx_a, rx_b, rx_a;
+    assert(transport_get_stats(tx, &tx_b) && transport_get_stats(rx, &rx_b));
+    dl_advance_time_pair(rig, 30ULL * MEDIA_MS);
+    transport_recovery_tick(rx, transport_now_ms(rx));
+    assert(transport_get_stats(rx, &rx_a));
+    assert(rx_a.ep.repair_requests_sent == rx_b.ep.repair_requests_sent + 2U);
+    assert(gslot->pending_base == 33U && gslot->pending.cursor == 7U);
+    assert(!transport_recovery_was_retired(&sub_st->object_gap, 6U));
+
+    media_rig_step_ms(rig, 15);
+    assert(transport_get_stats(tx, &tx_a));
+    assert(tx_a.ep.repair_rateless_requests_received ==
+           tx_b.ep.repair_rateless_requests_received + 2U);
+    assert(tx_a.ep.repair_cache_misses == tx_b.ep.repair_cache_misses);
+    dl_assert_clean_link(rig, NULL, NULL);
+
+    media_rig_destroy(rig);
+  }
+
+  /* part 3: drop staged datagrams on unavailable paths before OWD read */
+  {
+    moq_track_id_t track;
+    media_sim_rig_t *rig = dl_setup_track(
+        19937U, 4U, &DL_POL_ZERO_CONF, MOQ_TRACK_VIDEO,
+        MOQ_TRACK_FLAG_FEC_ENABLED, "dl-rev6-unavail-stage", &track);
+    transport_t *tx = rig->ep[0].transport;
+    transport_conn_t *conn = rig->ep[0].conn;
+
+    uint8_t msg[600];
+    media_fill_pattern(msg, sizeof(msg), 0x9300U);
+    rig->nodes[0].blocked = true;
+    dl_pub_sent(tx, track, 0U, 0U, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
+                QLINQ_DEADLINE_MS(120));
+    assert(transport_drive_tick(tx, media_rig_node_time_ns(rig, 0)));
+    dl_pub_sent(tx, track, 0U, 1U, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
+                QLINQ_DEADLINE_MS(120));
+    assert(transport_drive_tick(tx, media_rig_node_time_ns(rig, 0)));
+    assert(conn->dgram_stage_count == 1U);
+
+    size_t slot = conn->dgram_stage_head % conn->dgram_stage_capacity;
+    assert(conn->dgram_stage[slot].quic_path == 0U &&
+           conn->dgram_stage[slot].deadline.expires_at_ns != 0U);
+    assert(!quicly_is_path_available(conn->quic, 1U));
+    conn->dgram_stage_path_counts[0]--;
+    conn->dgram_stage_path_counts[1]++;
+    conn->dgram_stage[slot].quic_path = 1U;
+
+    uint64_t exp_before = dl_tx_wire_expired_count(rig);
+    transport_flush_staged_datagrams(tx, conn);
+    assert(conn->dgram_stage_count == 0U &&
+           conn->dgram_stage_path_counts[1] == 0U);
+    assert(dl_tx_wire_expired_count(rig) == exp_before);
+
+    media_rig_destroy(rig);
+  }
+}
+
 int main(void) {
   test_playable_below_owd_and_gates1_3();
   test_asymmetric_owd_accuracy();
@@ -2521,6 +2723,7 @@ int main(void) {
   test_repro32_native_multicast_socket_retry_expires_stale_subrecord();
   test_repro33_late_subscriber_join_after_group_rollover();
   test_repro34_deferred_retire_across_two_group_rollovers();
+  test_review6_recovery_refill_frontier_and_unavailable_stage();
   puts("===MEDIA DEADLINES OK===");
   return 0;
 }

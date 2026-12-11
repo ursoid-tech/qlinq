@@ -1576,12 +1576,16 @@ void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
                        quicly_is_path_available(conn->quic, path) &&
                        quicly_get_path_stats(conn->quic, path, &stats) == 0 &&
                        !stats.abandoned && !transport_path_is_suspect(&stats);
+    if (!path_usable) {
+      remove_staged_datagram_at(conn, idx);
+      continue;
+    }
     uint64_t owd_us = entry->deadline.expires_at_ns != 0
                           ? staged_path_owd_us(t, conn, path, &stats)
                           : 0U;
     /* gate 1 dequeue head-drop: avoid charging DRR deficit on stale data */
-    if (!path_usable || fec_deadline_should_drop(t, conn, &entry->deadline,
-                                                 now_ns, owd_us, path_usable)) {
+    if (fec_deadline_should_drop(t, conn, &entry->deadline, now_ns, owd_us,
+                                 true)) {
       remove_staged_datagram_at(conn, idx);
       continue;
     }
