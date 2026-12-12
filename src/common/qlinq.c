@@ -861,10 +861,6 @@ bool qlinq_validate_endpoint_config(const qlinq_endpoint_config_t *config,
        !config->security.shared_secret) ||
       config->security.shared_secret_size > UINT16_MAX)
     return false;
-  for (size_t i = 0; i < config->path_interface_count; i++) {
-    if (!config->path_interface_names[i][0])
-      return false;
-  }
   return true;
 }
 

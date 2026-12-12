@@ -363,6 +363,56 @@ int main(void) {
          (server->transport->tls_hybrid_available ? PTLS_GROUP_X25519MLKEM768
                                                   : PTLS_GROUP_SECP256R1));
 
+  /* duplicate path_interface_names are rejected with QLINQ_STATUS_INVALID */
+  qlinq_endpoint_config_t dup_iface_cfg = client_config;
+  dup_iface_cfg.port = 20205;
+  dup_iface_cfg.path_interface_names[0] = "eth0";
+  dup_iface_cfg.path_interface_names[1] = "eth0";
+  dup_iface_cfg.path_interface_count = 2;
+  assert(!qlinq_connect(context, &dup_iface_cfg));
+  assert(qlinq_context_last_status(context) == QLINQ_STATUS_INVALID);
+
+  /* missing first uplink at startup preserves uplink IDs and masks */
+  transport_drive_path_t loopback;
+  assert(transport_drive_paths(client->transport, &loopback, 1) == 1);
+  assert(loopback.interface_name[0] && loopback.interface_index != 0);
+  qlinq_endpoint_config_t uplink_cfg = client_config;
+  uplink_cfg.port = 20206;
+  uplink_cfg.bind_addresses[0] = "127.0.0.1";
+  uplink_cfg.bind_address_count = 1;
+  uplink_cfg.path_interface_names[0] = "qlinq-missing99";
+  uplink_cfg.path_interface_names[1] = loopback.interface_name;
+  uplink_cfg.path_interface_count = 2;
+  qlinq_endpoint_t *uplink_ep = qlinq_connect(context, &uplink_cfg);
+  assert(uplink_ep);
+  qlinq_endpoint_stats_t ep_stats = {0};
+  assert(qlinq_endpoint_get_stats(uplink_ep, &ep_stats));
+  assert(ep_stats.configured_uplink_mask == 0x3U);
+  assert(ep_stats.active_uplink_mask == (1U << 1));
+  uint64_t initial_gen = ep_stats.topology_generation;
+  assert(initial_gen >= 1U);
+
+  qlinq_path_info_t lo_pinfo = {0};
+  assert(qlinq_endpoint_get_path(uplink_ep, 0, &lo_pinfo));
+  assert(lo_pinfo.uplink_id == 1U);
+  assert(lo_pinfo.incarnation > 0U && lo_pinfo.egress_confined);
+
+  struct sockaddr_storage lo2_addr = {0};
+  struct sockaddr_in *lo2_sin = (struct sockaddr_in *)&lo2_addr;
+  lo2_sin->sin_family = AF_INET;
+  assert(inet_pton(AF_INET, "127.0.0.3", &lo2_sin->sin_addr) == 1);
+  assert(transport_drive_interface(uplink_ep->transport, true, &lo2_addr,
+                                   loopback.interface_index,
+                                   loopback.interface_name));
+  assert(qlinq_endpoint_get_stats(uplink_ep, &ep_stats));
+  assert(ep_stats.active_uplink_mask == (1U << 1));
+  assert(ep_stats.topology_generation > initial_gen);
+  qlinq_path_info_t lo2_pinfo = {0};
+  assert(qlinq_endpoint_get_path(uplink_ep, 1, &lo2_pinfo));
+  assert(lo2_pinfo.uplink_id == 1U && lo2_pinfo.egress_confined);
+  assert(lo2_pinfo.incarnation > lo_pinfo.incarnation);
+  qlinq_endpoint_close(uplink_ep);
+
   /* test synchronous interface filter callback on hot-added interfaces */
   iface_filter_state_t filter_state = {.context = context, .valid = true};
   qlinq_endpoint_config_t filter_config = client_config;

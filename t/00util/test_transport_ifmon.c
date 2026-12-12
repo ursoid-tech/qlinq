@@ -456,6 +456,107 @@ static void large_snapshot_and_queued_updates(void) {
   fixture_dispose(&f);
 }
 
+static void stable_uplink_identity_and_incarnation(void) {
+  ifmon_fixture_t f = {0};
+  atomic_init(&f.host.interface_updates, NULL);
+  f.host.multihome = true;
+  f.host.custom_iface_filter = true;
+  f.accept_candidates = true;
+  assert(pipe(f.host.ifmon_pipe) == 0);
+  assert(set_fd_nonblocking(f.host.ifmon_pipe[0]));
+  assert(set_fd_nonblocking(f.host.ifmon_pipe[1]));
+  transport_drive_host_t adapter = {.context = &f,
+                                    .initial_time_ns = 1000000000U,
+                                    .open = fixture_open,
+                                    .close = fixture_close,
+                                    .send = fixture_send};
+  /* duplicate or empty interface names are rejected */
+  transport_config_t config = {
+      .ep = {.bind_addresses = {"0.0.0.0"},
+             .bind_address_count = 1,
+             .port = 19867,
+             .path_interface_names = {"eth0", "eth0", "eth2"},
+             .path_interface_count = 3,
+             .security = {.certificate_file = "t/assets/server.crt",
+                          .private_key_file = "t/assets/server.key",
+                          .allow_insecure_peer = true}},
+      .callback = fixture_event,
+      .log_callback = fixture_log,
+      .drive_host = &adapter};
+  assert(!transport_drive_create(&config));
+  config.ep.path_interface_names[1] = "";
+  assert(!transport_drive_create(&config));
+  config.ep.path_interface_names[1] = "eth1";
+  f.transport = transport_drive_create(&config);
+  assert(f.transport);
+  f.host.transport = f.transport;
+  f.transport->host_context = &f.host;
+  assert(transport_configured_uplink_mask(f.transport) == 0x7U);
+  assert(transport_active_uplink_mask(f.transport) == 0U);
+  assert(f.transport->sockets[0].uplink_id == UINT8_MAX);
+  uint64_t gen0 = f.transport->topology_generation;
+  assert(gen0 == 1U);
+
+  /* missing first uplink at startup: eth1 and eth2 keep IDs 1 and 2 */
+  ifmon_iface_t interfaces[] = {fixture_iface(11, "eth1", "192.0.2.11"),
+                                fixture_iface(12, "eth2", "192.0.2.12")};
+  ifmon_list_t list = {.ifaces = interfaces, .count = 2};
+  ifmon_update_t update = {.is_initial = 1, .interfaces = &list};
+  fixture_apply(&f, &update);
+  assert(f.transport->socket_count == 3);
+  assert(f.transport->sockets[1].uplink_id == 1U);
+  assert(f.transport->sockets[2].uplink_id == 2U);
+  assert(transport_active_uplink_mask(f.transport) == ((1U << 1) | (1U << 2)));
+  uint64_t eth1_inc1 = f.transport->sockets[1].incarnation;
+  uint64_t eth2_inc1 = f.transport->sockets[2].incarnation;
+  assert(eth1_inc1 > 0 && eth2_inc1 > eth1_inc1);
+  assert(f.transport->topology_generation > gen0);
+
+  /* removing eth1 compacts sockets[], but eth2 retains uplink_id 2 */
+  uint32_t removed_idx = 11;
+  update = (ifmon_update_t){
+      .interfaces = &list, .removed = &removed_idx, .removed_count = 1};
+  uint64_t gen_before_remove = f.transport->topology_generation;
+  fixture_apply(&f, &update);
+  assert(f.transport->socket_count == 2);
+  assert(f.transport->sockets[1].uplink_id == 2U);
+  assert(f.transport->sockets[1].incarnation == eth2_inc1);
+  assert(transport_active_uplink_mask(f.transport) == (1U << 2));
+  assert(f.transport->topology_generation > gen_before_remove);
+
+  /* late-arriving eth0 recovers uplink_id 0; recreated eth1 reuses ifindex 11
+   * with a new monotonic incarnation and recovers uplink_id 1 */
+  ifmon_iface_t restored[] = {fixture_iface(10, "eth0", "192.0.2.10"),
+                              fixture_iface(11, "eth1", "192.0.2.21"),
+                              fixture_iface(12, "eth2", "192.0.2.12")};
+  uint32_t added_indices[] = {10, 11};
+  list = (ifmon_list_t){.ifaces = restored, .count = 3};
+  update = (ifmon_update_t){
+      .interfaces = &list, .added = added_indices, .added_count = 2};
+  fixture_apply(&f, &update);
+  assert(f.transport->socket_count == 4);
+  assert(f.transport->sockets[2].uplink_id == 0U);
+  assert(f.transport->sockets[3].uplink_id == 1U);
+  assert(f.transport->sockets[3].interface_index == 11U);
+  assert(f.transport->sockets[3].incarnation > eth2_inc1);
+  assert(transport_active_uplink_mask(f.transport) == 0x7U);
+
+  transport_stats_t t_stats = {0};
+  assert(transport_get_stats(f.transport, &t_stats));
+  assert(t_stats.ep.topology_generation == f.transport->topology_generation);
+  assert(t_stats.ep.configured_uplink_mask == 0x7U);
+  assert(t_stats.ep.active_uplink_mask == 0x7U);
+
+  transport_path_stats_t p_stats = {0};
+  assert(transport_get_path_stats(f.transport, 2, &p_stats));
+  assert(p_stats.uplink_id == 0U);
+  assert(p_stats.incarnation == f.transport->sockets[2].incarnation);
+  assert(transport_get_path_stats(f.transport, 3, &p_stats));
+  assert(p_stats.uplink_id == 1U);
+  assert(p_stats.incarnation == f.transport->sockets[3].incarnation);
+  fixture_dispose(&f);
+}
+
 int main(void) {
   initial_loopback_policy();
   renamed_interface_policy();
@@ -469,6 +570,7 @@ int main(void) {
   wildcard_is_not_an_exception("0.0.0.0", "192.0.2.7");
   wildcard_is_not_an_exception("::", "2001:db8::7");
   large_snapshot_and_queued_updates();
+  stable_uplink_identity_and_incarnation();
   puts("===TRANSPORT IFMON OK===");
   return 0;
 }

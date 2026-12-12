@@ -759,9 +759,11 @@ static void abandon_removed_paths(transport_conn_t *conn) {
       continue;
     if (quicly_get_num_datagram_frames_path(conn->quic, path) != 0)
       quicly_discard_datagram_frames(conn->quic, path);
-    if (!stats.abandoned)
-      (void)quicly_abandon_path(conn->quic, stats.path_id,
-                                QUICLY_PATH_ABANDON_ERROR_APPLICATION);
+    if (!stats.abandoned &&
+        quicly_abandon_path(conn->quic, stats.path_id,
+                            QUICLY_PATH_ABANDON_ERROR_APPLICATION) == 0 &&
+        conn->transport)
+      conn->transport->topology_generation++;
   }
 }
 
@@ -1034,7 +1036,8 @@ static void close_local_path(transport_local_path_t *socket) {
     t->host_callback_active = false;
   }
   transport_egress_destroy(&socket->egress);
-  *socket = (transport_local_path_t){.egress_id = -1, .remote_index = SIZE_MAX};
+  *socket = (transport_local_path_t){
+      .egress_id = -1, .uplink_id = UINT8_MAX, .remote_index = SIZE_MAX};
 }
 
 static ssize_t submit_to_host(void *context, int fd,
@@ -1050,6 +1053,15 @@ static ssize_t submit_to_host(void *context, int fd,
       transport_drive_path_t path = transport_local_path_info(socket);
       if (!source || source->sa_family == AF_UNSPEC)
         source = (const struct sockaddr *)&path.local;
+      if (ifindex == 0)
+        ifindex = path.interface_index;
+      if (path.restrict_egress &&
+          (!path.egress_confined || ifindex == 0 ||
+           (path.interface_index != 0 && ifindex != path.interface_index) ||
+           transport_address_is_wildcard(source))) {
+        errno = ENETUNREACH;
+        return -1;
+      }
       t->host_callback_active = true;
       ssize_t n = t->drive_host.send(t->drive_host.context, &path, source,
                                      destination, destination_len, ifindex, ecn,
@@ -1057,7 +1069,55 @@ static ssize_t submit_to_host(void *context, int fd,
       t->host_callback_active = false;
       return n;
     }
+  errno = ENODEV;
   return -1;
+}
+
+static size_t configured_address_index(const transport_t *t,
+                                       const struct sockaddr_storage *address) {
+  for (size_t i = 0; i < t->num_configured_bind_addrs; i++) {
+    const struct sockaddr *configured =
+        (const struct sockaddr *)&t->configured_bind_addrs[i];
+    if (!transport_address_is_wildcard(configured) &&
+        transport_address_equal(configured, (const struct sockaddr *)address))
+      return i;
+  }
+  return SIZE_MAX;
+}
+
+uint8_t transport_resolve_uplink_id(const transport_t *t, const char *name) {
+  if (!t || !name || !name[0])
+    return UINT8_MAX;
+  for (size_t i = 0; i < t->num_path_interface_names; i++) {
+    if (strcmp(t->path_interface_names[i], name) == 0)
+      return (uint8_t)i;
+  }
+  return UINT8_MAX;
+}
+
+uint32_t transport_configured_uplink_mask(const transport_t *t) {
+  if (!t)
+    return 0;
+  if (t->num_path_interface_names > 0)
+    return (uint32_t)((UINT64_C(1) << t->num_path_interface_names) - 1U);
+  uint32_t mask = 0;
+  for (size_t i = 0; i < t->num_configured_bind_addrs && i < 32U; i++) {
+    if (!transport_address_is_wildcard(
+            (const struct sockaddr *)&t->configured_bind_addrs[i]))
+      mask |= UINT32_C(1) << i;
+  }
+  return mask;
+}
+
+uint32_t transport_active_uplink_mask(const transport_t *t) {
+  if (!t)
+    return 0;
+  uint32_t mask = 0;
+  for (size_t i = 0; i < t->socket_count; i++) {
+    if (t->sockets[i].uplink_id < TRANSPORT_MAX_PATHS)
+      mask |= UINT32_C(1) << t->sockets[i].uplink_id;
+  }
+  return mask;
 }
 
 /* install logical path after host open and egress allocation succeed */
@@ -1067,28 +1127,61 @@ const char *transport_engine_open_path(transport_t *t,
   socket->owner = t;
   if (t->next_drive_id >= INT_MAX)
     return "path identity space exhausted";
-  transport_drive_path_t path = {.id = ++t->next_drive_id,
+  uint64_t identity = ++t->next_drive_id;
+  uint8_t uplink_id = transport_resolve_uplink_id(t, socket->interface_name);
+  if (uplink_id == UINT8_MAX && t->num_path_interface_names == 0) {
+    size_t cfg_idx = configured_address_index(t, &socket->local_addr);
+    if (cfg_idx < TRANSPORT_MAX_PATHS)
+      uplink_id = (uint8_t)cfg_idx;
+  }
+  bool restrict_egress = socket->restrict_egress ||
+                         (t->num_path_interface_names > 0 &&
+                          t->drive_host.supports_egress_confinement &&
+                          !transport_address_is_wildcard(
+                              (const struct sockaddr *)&socket->local_addr));
+  transport_drive_path_t path = {.id = identity,
                                  .local = socket->local_addr,
                                  .local_len = socket->local_addr_len,
-                                 .interface_index = socket->interface_index};
+                                 .interface_index = socket->interface_index,
+                                 .uplink_id = uplink_id,
+                                 .incarnation = identity,
+                                 .restrict_egress = restrict_egress};
   copy_interface_name(path.interface_name, socket->interface_name);
   t->host_callback_active = true;
-  uint64_t identity = path.id;
   sa_family_t family = path.local.ss_family;
   bool opened = t->drive_host.open(t->drive_host.context, &path);
   t->host_callback_active = false;
   if (!opened)
     return error;
-  if (path.id != identity || path.local.ss_family != family ||
+  if (path.id != identity || path.incarnation != identity ||
+      path.local.ss_family != family ||
       path.local_len != (family == AF_INET ? sizeof(struct sockaddr_in)
                                            : sizeof(struct sockaddr_in6)) ||
       !memchr(path.interface_name, 0, sizeof(path.interface_name))) {
+    path.id = path.incarnation = identity;
     t->host_callback_active = true;
     t->drive_host.close(t->drive_host.context, &path);
     t->host_callback_active = false;
     return "invalid host path metadata";
   }
+  uplink_id = transport_resolve_uplink_id(t, path.interface_name);
+  if (uplink_id == UINT8_MAX && t->num_path_interface_names == 0) {
+    size_t cfg_idx = configured_address_index(t, &path.local);
+    if (cfg_idx < TRANSPORT_MAX_PATHS)
+      uplink_id = (uint8_t)cfg_idx;
+  }
+  if (restrict_egress && (!path.egress_confined || path.interface_index == 0 ||
+                          !path.interface_name[0])) {
+    t->host_callback_active = true;
+    t->drive_host.close(t->drive_host.context, &path);
+    t->host_callback_active = false;
+    return "restricted host path is not confined";
+  }
   socket->drive_id = identity;
+  socket->incarnation = identity;
+  socket->uplink_id = uplink_id;
+  socket->restrict_egress = restrict_egress;
+  socket->egress_confined = path.egress_confined;
   socket->egress_id =
       (int)path.id; /* opaque incarnation; never a real descriptor */
   socket->local_addr = path.local;
@@ -1124,18 +1217,6 @@ static bool path_interface_allowed(const transport_t *t, const char *name) {
       return true;
   }
   return false;
-}
-
-static size_t configured_address_index(const transport_t *t,
-                                       const struct sockaddr_storage *address) {
-  for (size_t i = 0; i < t->num_configured_bind_addrs; i++) {
-    const struct sockaddr *configured =
-        (const struct sockaddr *)&t->configured_bind_addrs[i];
-    if (!transport_address_is_wildcard(configured) &&
-        transport_address_equal(configured, (const struct sockaddr *)address))
-      return i;
-  }
-  return SIZE_MAX;
 }
 
 bool transport_is_configured_address(const transport_t *t,
@@ -1250,6 +1331,7 @@ static void try_open_pending_paths(transport_t *t, transport_conn_t *conn,
     quicly_error_t ret = quicly_open_path(conn->quic, remote, local);
     if (ret == 0) {
       t->sockets[local_index].open_pending = false;
+      t->topology_generation++;
     } else if (ret == QUICLY_ERROR_PACKET_IGNORED) {
       /* The peer may not have supplied a path ID or CID yet. */
       t->sockets[local_index].open_retry_at_ms = now + QLINQ_PATH_OPEN_RETRY_MS;
@@ -1320,6 +1402,7 @@ static bool start_client_connection(transport_t *t) {
   }
 
   t->client_conn = conn;
+  t->topology_generation++;
   for (size_t i = 0; i < t->socket_count; i++) {
     t->sockets[i].open_pending = i != 0;
     t->sockets[i].open_retry_at_ms = 0;
@@ -1403,8 +1486,10 @@ transport_t *transport_drive_create(const transport_config_t *config) {
 
   for (size_t i = 0; i < TRANSPORT_MAX_PATHS; i++) {
     t->sockets[i].egress_id = -1;
+    t->sockets[i].uplink_id = UINT8_MAX;
     t->sockets[i].remote_index = SIZE_MAX;
   }
+  t->topology_generation = 1;
   for (size_t i = 0; i < 2; i++)
     t->flexicast_fds[i] = -1;
   t->owner_thread = pthread_self();
@@ -1910,6 +1995,11 @@ static void add_interface(transport_t *t,
   if ((!configured && !path_interface_allowed(t, msg->name)) ||
       t->socket_count >= TRANSPORT_MAX_PATHS)
     return;
+  if (!configured && !t->interface_callback &&
+      msg->addr.ss_family == AF_INET6 &&
+      IN6_IS_ADDR_LINKLOCAL(
+          &((const struct sockaddr_in6 *)&msg->addr)->sin6_addr))
+    return;
   for (size_t i = 0; i < t->socket_count; i++)
     if (transport_address_equal(
             (const struct sockaddr *)&t->sockets[i].local_addr,
@@ -1959,6 +2049,7 @@ static void add_interface(transport_t *t,
     }
     socket->open_pending = true;
   }
+  t->topology_generation++;
 
   transport_log(t, QLINQ_LOG_INFO, "ifmon", 0, local_index,
                 "opened socket for local IP %s", ip_str);
@@ -1984,9 +2075,10 @@ static void remove_interface(transport_t *t,
     remove_connection_physical_slot(t, i);
     for (size_t j = i; j + 1 < t->socket_count; j++)
       t->sockets[j] = t->sockets[j + 1];
-    t->sockets[--t->socket_count] =
-        (transport_local_path_t){.egress_id = -1, .remote_index = SIZE_MAX};
+    t->sockets[--t->socket_count] = (transport_local_path_t){
+        .egress_id = -1, .uplink_id = UINT8_MAX, .remote_index = SIZE_MAX};
     t->interface_generation++;
+    t->topology_generation++;
     transport_log(t, QLINQ_LOG_INFO, "ifmon", 0, i,
                   "removed socket for local IP");
     /* A returning client socket gets a new ephemeral port. With no surviving
@@ -2106,6 +2198,7 @@ static void discard_connection(transport_conn_t *conn, quicly_error_t error,
   transport_publish_checkpoint_connection_removed(t, conn);
   transport_connection_cache_forget(t, conn);
   destroy_connection(conn);
+  t->topology_generation++;
 
   if (t->is_server) {
     memmove(t->conns + index, t->conns + index + 1,
@@ -2240,6 +2333,7 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
           }
           *quicly_get_data(new_quic) = target;
           t->conns[t->conn_count++] = target;
+          t->topology_generation++;
           transport_connection_cache_remember(t, target);
           t->stats.ep.connections_accepted++;
         }
@@ -2549,6 +2643,10 @@ static void service_connections(transport_t *t, uint64_t now) {
           }
           if (egress_ifindex == 0)
             egress_ifindex = t->sockets[out_fd_index].interface_index;
+        } else if (t->sockets[out_fd_index].restrict_egress) {
+          egress_source =
+              (const struct sockaddr *)&t->sockets[out_fd_index].local_addr;
+          egress_ifindex = t->sockets[out_fd_index].interface_index;
         }
 
         if (!transport_egress_submit_pktinfo(
@@ -3093,6 +3191,9 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
   }
   stats->ep.udp_packets_sent = stats->udp_packets_sent;
   stats->ep.udp_bytes_sent = stats->udp_bytes_sent;
+  stats->ep.topology_generation = t->topology_generation;
+  stats->ep.configured_uplink_mask = transport_configured_uplink_mask(t);
+  stats->ep.active_uplink_mask = transport_active_uplink_mask(t);
   return true;
 }
 
@@ -3186,6 +3287,9 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
     return false;
 
   memset(stats, 0, sizeof(*stats));
+  stats->uplink_id = t->sockets[path_idx].uplink_id;
+  stats->egress_confined = t->sockets[path_idx].egress_confined;
+  stats->incarnation = t->sockets[path_idx].incarnation;
   copy_interface_name(stats->interface_name,
                       t->sockets[path_idx].interface_name);
   const void *address = NULL;

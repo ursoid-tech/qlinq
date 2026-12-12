@@ -12,6 +12,10 @@ typedef struct {
   socklen_t local_len;
   uint32_t interface_index;
   char interface_name[64];
+  uint8_t uplink_id;
+  uint64_t incarnation;
+  bool restrict_egress;
+  bool egress_confined;
 } transport_drive_path_t;
 
 struct transport_flexicast_io;
@@ -21,6 +25,8 @@ typedef struct transport_drive_host {
   const struct transport_flexicast_io *flexicast_io;
   /* quicly reserves 0 ms for an unlocked clock; start >= 1 ms */
   uint64_t initial_time_ns;
+  /* true when open/send enforce interface and source address confinement */
+  bool supports_egress_confinement;
   /* open may assign ephemeral port and ifindex while preserving identity/family
    */
   bool (*open)(void *context, transport_drive_path_t *path);

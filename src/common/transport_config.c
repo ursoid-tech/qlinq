@@ -46,10 +46,13 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
       return false;
   }
   for (size_t i = 0; i < ep->path_interface_count; i++) {
-    if (!ep->path_interface_names[i] ||
+    if (!ep->path_interface_names[i] || !ep->path_interface_names[i][0] ||
         strlen(ep->path_interface_names[i]) >=
             sizeof(((transport_t *)0)->path_interface_names[0]))
       return false;
+    for (size_t j = 0; j < i; j++)
+      if (strcmp(ep->path_interface_names[i], ep->path_interface_names[j]) == 0)
+        return false;
   }
   return true;
 }

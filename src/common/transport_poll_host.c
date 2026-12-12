@@ -54,31 +54,43 @@ static socklen_t ifmon_socket_address(struct sockaddr_storage *out,
     v6->sin6_scope_id = interface_index;
   return sizeof(*v6);
 }
-static void bind_to_device(int fd, uint32_t index) {
-  if (index == 0)
-    return;
+static bool bind_to_device(int fd, int family, uint32_t index,
+                           const char *name) {
+  (void)fd;
+  (void)family;
+  (void)name;
 #if defined(__linux__)
-  char ifname[IF_NAMESIZE];
-  if (if_indextoname(index, ifname)) {
-    setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, strlen(ifname));
+  char current[IF_NAMESIZE];
+  if (!if_indextoname(index, current))
+    return false;
+  if (strcmp(name, current) != 0) {
+    errno = ENODEV;
+    return false;
   }
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) ||    \
-    defined(__NetBSD__)
-#ifndef IP_BOUND_IF
-#define IP_BOUND_IF 25
-#endif
-#ifndef IPV6_BOUND_IF
-#define IPV6_BOUND_IF 125
-#endif
-  unsigned int idx = index;
-  setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof(idx));
-  setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, sizeof(idx));
+  return setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, current,
+                    (socklen_t)strlen(current) + 1U) == 0;
 #elif defined(_WIN32)
-  DWORD idx = index;
-  setsockopt(fd, IPPROTO_IP, IP_UNICAST_IF, (const char *)&idx, sizeof(idx));
-  setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_IF, (const char *)&idx,
-             sizeof(idx));
+  DWORD idx = family == AF_INET ? htonl(index) : index;
+  if (family == AF_INET)
+    return setsockopt(fd, IPPROTO_IP, IP_UNICAST_IF, (const char *)&idx,
+                      sizeof(idx)) == 0;
+  if (family == AF_INET6)
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_IF, (const char *)&idx,
+                      sizeof(idx)) == 0;
+#else
+#if defined(IP_BOUND_IF)
+  if (family == AF_INET)
+    return setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index)) == 0;
 #endif
+#if defined(IPV6_BOUND_IF)
+  if (family == AF_INET6)
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &index, sizeof(index)) ==
+           0;
+#endif
+  (void)index;
+#endif
+  errno = ENOTSUP;
+  return false;
 }
 static bool host_iface_allowed(const transport_poll_host_t *t,
                                const char *name) {
@@ -230,7 +242,9 @@ static bool set_fd_nonblocking(int fd) {
   int flags = fcntl(fd, F_GETFL, 0);
   return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
-static int open_unicast_socket(int family) {
+static int open_unicast_socket(int family, bool *pktinfo_ok) {
+  if (pktinfo_ok)
+    *pktinfo_ok = false;
   int fd = socket(family, SOCK_DGRAM, 0);
   if (fd >= 0 && family == AF_INET6) {
     /* wildcard IPv6 path must not claim a separately configured IPv4 port */
@@ -243,7 +257,9 @@ static int open_unicast_socket(int family) {
   }
   if (fd >= 0) {
     (void)transport_udp_enable_recv_ecn(fd, family);
-    (void)transport_udp_enable_recv_pktinfo(fd, family);
+    bool enabled = transport_udp_enable_recv_pktinfo(fd, family);
+    if (pktinfo_ok)
+      *pktinfo_ok = enabled;
   }
   return fd;
 }
@@ -291,35 +307,89 @@ static void configure_socket_buffers(transport_poll_host_t *t, int fd) {
 }
 
 static void resolve_interface(transport_drive_path_t *path) {
-  if (path->interface_index)
-    return;
   ifmon_list_t list = {0};
   uint8_t scratch[IFMON_SCRATCHPAD_SIZE];
-  if (ifmon_list_get(&list, scratch, sizeof(scratch))) {
-    ifmon_list_dispose(&list);
-    return;
-  }
-  for (int i = 0; i < list.count; i++)
-    for (int a = 0; a < list.ifaces[i].addr_count; a++) {
-      struct sockaddr_storage address;
-      ifmon_socket_address(&address, &list.ifaces[i].addrs[a],
-                           list.ifaces[i].index);
-      if (transport_address_equal((struct sockaddr *)&address,
-                                  (struct sockaddr *)&path->local)) {
-        path->interface_index = list.ifaces[i].index;
-        copy_interface_name(path->interface_name, list.ifaces[i].name);
-        ifmon_list_dispose(&list);
-        return;
+  bool have_list = ifmon_list_get(&list, scratch, sizeof(scratch)) == 0;
+  if (!transport_address_is_wildcard((const struct sockaddr *)&path->local) &&
+      have_list) {
+    const ifmon_iface_t *matched = NULL;
+    for (int i = 0; i < list.count && !matched; i++)
+      for (int a = 0; a < list.ifaces[i].addr_count; a++) {
+        struct sockaddr_storage address;
+        ifmon_socket_address(&address, &list.ifaces[i].addrs[a],
+                             list.ifaces[i].index);
+        if (transport_address_equal((const struct sockaddr *)&address,
+                                    (const struct sockaddr *)&path->local)) {
+          matched = &list.ifaces[i];
+          break;
+        }
+      }
+    if (!matched && path->local.ss_family == AF_INET) {
+      uint32_t ip =
+          ntohl(((const struct sockaddr_in *)&path->local)->sin_addr.s_addr);
+      if ((ip >> 24) == 127U) {
+        for (int i = 0; i < list.count && !matched; i++)
+          for (int a = 0; a < list.ifaces[i].addr_count; a++)
+            if (list.ifaces[i].addrs[a].family == AF_INET &&
+                (ntohl(list.ifaces[i].addrs[a].ip.v4.s_addr) >> 24) == 127U) {
+              matched = &list.ifaces[i];
+              break;
+            }
       }
     }
-  ifmon_list_dispose(&list);
+    if (matched) {
+      if ((path->interface_index == 0 ||
+           path->interface_index == matched->index) &&
+          (!path->interface_name[0] ||
+           strcmp(path->interface_name, matched->name) == 0)) {
+        path->interface_index = matched->index;
+        copy_interface_name(path->interface_name, matched->name);
+      } else {
+        path->interface_index = 0;
+      }
+      ifmon_list_dispose(&list);
+      return;
+    }
+  }
+  if (path->interface_index == 0 && path->interface_name[0] != '\0' &&
+      transport_address_is_wildcard((const struct sockaddr *)&path->local)) {
+    if (have_list) {
+      for (int i = 0; i < list.count; i++)
+        if (strcmp(list.ifaces[i].name, path->interface_name) == 0) {
+          path->interface_index = list.ifaces[i].index;
+          break;
+        }
+    }
+#ifndef _WIN32
+    if (path->interface_index == 0)
+      path->interface_index = if_nametoindex(path->interface_name);
+#endif
+  } else if (path->interface_index != 0 && !path->interface_name[0]) {
+    if (have_list) {
+      for (int i = 0; i < list.count; i++)
+        if (list.ifaces[i].index == path->interface_index) {
+          copy_interface_name(path->interface_name, list.ifaces[i].name);
+          break;
+        }
+    }
+#ifndef _WIN32
+    if (!path->interface_name[0]) {
+      char ifname[IF_NAMESIZE];
+      if (if_indextoname(path->interface_index, ifname))
+        copy_interface_name(path->interface_name, ifname);
+    }
+#endif
+  }
+  if (have_list)
+    ifmon_list_dispose(&list);
 }
 /* keep unicast tuples exclusive; SO_REUSEADDR can steal QUIC replies */
 static bool host_open(void *context, transport_drive_path_t *path) {
   transport_poll_host_t *host = context;
   if (host->socket_count == TRANSPORT_MAX_PATHS)
     return false;
-  int fd = open_unicast_socket(path->local.ss_family);
+  bool pktinfo_ok = false;
+  int fd = open_unicast_socket(path->local.ss_family, &pktinfo_ok);
   if (fd < 0)
     return false;
   if (bind(fd, (struct sockaddr *)&path->local, path->local_len))
@@ -330,10 +400,34 @@ static bool host_open(void *context, transport_drive_path_t *path) {
   configure_socket_buffers(host, fd);
   if (!set_fd_nonblocking(fd))
     goto Fail;
-  /* hot-added addresses carry an interface index */
-  if (path->interface_index)
-    bind_to_device(fd, path->interface_index);
+  /* resolve interface before device binding so initial and hot-add match */
   resolve_interface(path);
+  bool device_bound = false;
+  int bind_err = ENODEV;
+  if (path->interface_index && path->interface_name[0]) {
+    device_bound = bind_to_device(fd, path->local.ss_family,
+                                  path->interface_index, path->interface_name);
+    if (!device_bound)
+      bind_err = errno ? errno : ENODEV;
+  }
+  /* linux can confine outgoing datagrams with pktinfo when device bind needs
+   * privilege */
+  bool pktinfo_confines = false;
+#if defined(__linux__) && defined(IP_PKTINFO) && defined(IPV6_PKTINFO)
+  pktinfo_confines =
+      pktinfo_ok && (bind_err == EPERM || bind_err == EACCES) &&
+      !transport_address_is_wildcard((const struct sockaddr *)&path->local);
+#endif
+  path->egress_confined = device_bound || pktinfo_confines;
+  if (path->restrict_egress && !path->egress_confined) {
+    host_log(host, QLINQ_LOG_ERROR, "udp", 0, SIZE_MAX,
+             "cannot confine egress to ifindex=%u name=%s: %s",
+             path->interface_index,
+             path->interface_name[0] ? path->interface_name : "<unnamed>",
+             strerror(bind_err));
+    errno = bind_err;
+    goto Fail;
+  }
   transport_poll_socket_t *socket = &host->sockets[host->socket_count++];
   *socket = (transport_poll_socket_t){
       .path = *path, .fd = fd, .gro = transport_udp_gro_create(fd)};
@@ -376,14 +470,45 @@ static ssize_t host_send(void *context, const transport_drive_path_t *path,
   transport_poll_host_t *host = context;
   for (size_t i = 0; i < host->socket_count; i++)
     if (host->sockets[i].path.id == path->id) {
+      const transport_drive_path_t *installed = &host->sockets[i].path;
+      if (installed->incarnation != path->incarnation) {
+        errno = ESTALE;
+        return -1;
+      }
+      uint32_t effective_ifindex =
+          ifindex ? ifindex : installed->interface_index;
+      const struct sockaddr *effective_source =
+          (source && source->sa_family != AF_UNSPEC)
+              ? source
+              : (const struct sockaddr *)&installed->local;
+      if ((path->restrict_egress || installed->restrict_egress) &&
+          !installed->egress_confined) {
+        errno = ENETUNREACH;
+        return -1;
+      }
+      if (installed->egress_confined &&
+          (effective_ifindex != installed->interface_index ||
+           effective_source->sa_family != installed->local.ss_family ||
+           transport_address_is_wildcard(effective_source) ||
+           (!transport_address_is_wildcard(
+                (const struct sockaddr *)&installed->local) &&
+            !transport_address_equal((const struct sockaddr *)&installed->local,
+                                     effective_source)))) {
+        errno = ENETUNREACH;
+        return -1;
+      }
       int fd = host->sockets[i].fd;
-      if (transport_address_is_wildcard((struct sockaddr *)&path->local) &&
-          source && source->sa_family != AF_UNSPEC)
+      if ((installed->egress_confined && effective_ifindex != 0) ||
+          (transport_address_is_wildcard(
+               (const struct sockaddr *)&installed->local) &&
+           effective_source && effective_source->sa_family != AF_UNSPEC))
         return transport_udp_send_batch_pktinfo(
-            fd, destination, len, source, ifindex, datagrams, count, gso, ecn);
+            fd, destination, len, effective_source, effective_ifindex,
+            datagrams, count, gso, ecn);
       return transport_udp_send_batch_ecn(fd, destination, len, datagrams,
                                           count, gso, ecn);
     }
+  errno = ENODEV;
   return -1;
 }
 static uint64_t host_now(void *context) {
@@ -418,6 +543,7 @@ transport_poll_host_adapter(transport_poll_host_t *host) {
   return (transport_drive_host_t){.context = host,
                                   .flexicast_io = qlinq_fc_get_poll_io(),
                                   .initial_time_ns = host_now(host),
+                                  .supports_egress_confinement = true,
                                   .open = host_open,
                                   .close = host_close,
                                   .send = host_send,

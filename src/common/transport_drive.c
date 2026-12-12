@@ -109,6 +109,10 @@ bool transport_drive_receive(transport_t *t, uint64_t id, void *bytes,
            !transport_address_equal(local,
                                     (const struct sockaddr *)destination)))
         return false;
+      if (t->sockets[i].egress_confined && t->sockets[i].interface_index != 0 &&
+          interface_index != 0 &&
+          interface_index != t->sockets[i].interface_index)
+        return false;
       struct sockaddr_storage mutable_source = *source;
       t->tick_active = true;
       transport_drive_dispatch(t, i, bytes, size, &mutable_source, destination,

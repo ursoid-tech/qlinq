@@ -165,6 +165,10 @@ typedef enum {
 typedef struct {
   int egress_id; /* bounded opaque incarnation used by retained egress */
   uint64_t drive_id;
+  uint64_t incarnation;
+  uint8_t uplink_id;
+  bool restrict_egress;
+  bool egress_confined;
   transport_t *owner;
   struct sockaddr_storage local_addr;
   socklen_t local_addr_len;
@@ -182,7 +186,11 @@ transport_local_path_info(const transport_local_path_t *path) {
   transport_drive_path_t info = {.id = path->drive_id,
                                  .local = path->local_addr,
                                  .local_len = path->local_addr_len,
-                                 .interface_index = path->interface_index};
+                                 .interface_index = path->interface_index,
+                                 .uplink_id = path->uplink_id,
+                                 .incarnation = path->incarnation,
+                                 .restrict_egress = path->restrict_egress,
+                                 .egress_confined = path->egress_confined};
   memcpy(info.interface_name, path->interface_name,
          sizeof(info.interface_name));
   return info;
@@ -275,6 +283,7 @@ struct transport_t {
   size_t num_configured_bind_addrs;
   char path_interface_names[TRANSPORT_MAX_PATHS][64];
   size_t num_path_interface_names;
+  uint64_t topology_generation;
   qlinq_limits_t limits;
   transport_stats_t stats;
   atomic_uint_fast64_t cross_thread_violations;
@@ -583,6 +592,9 @@ typedef struct {
 } transport_interface_event_t;
 bool transport_is_configured_address(const transport_t *,
                                      const struct sockaddr_storage *);
+uint8_t transport_resolve_uplink_id(const transport_t *t, const char *name);
+uint32_t transport_configured_uplink_mask(const transport_t *t);
+uint32_t transport_active_uplink_mask(const transport_t *t);
 const char *transport_engine_open_path(transport_t *, transport_local_path_t *);
 bool transport_drive_input_pending(transport_t *t);
 bool transport_engine_begin_turn(transport_t *t);

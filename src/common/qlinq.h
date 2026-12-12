@@ -534,6 +534,11 @@ typedef struct {
   uint64_t publish_blocked_control_pending;
   /* Records delivered from systematic symbols before block completion. */
   uint64_t early_records_delivered;
+  /* changes when local paths or connection bindings change */
+  uint64_t topology_generation;
+  /* bits identify configured uplinks; active means an open local path */
+  uint32_t configured_uplink_mask;
+  uint32_t active_uplink_mask;
 } qlinq_endpoint_stats_t;
 
 typedef struct {
@@ -618,6 +623,11 @@ typedef struct {
   uint32_t bytes_in_flight;
   double relative_one_way_delay_ms;
   double ewma_latency_ms;
+  /* index in path_interface_names or bind_addresses; UINT8_MAX if unmatched */
+  uint8_t uplink_id;
+  bool egress_confined;
+  /* stable for this socket's lifetime, including after slot compaction */
+  uint64_t incarnation;
 } qlinq_path_info_t;
 
 bool qlinq_endpoint_get_path(qlinq_endpoint_t *endpoint, size_t path_index,
