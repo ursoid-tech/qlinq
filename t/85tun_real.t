@@ -112,10 +112,13 @@ my $ok = eval {
     }
     my @ns = ('nsenter', '-t', $peer_pid, '-n');
 
+    run_checked('ip', 'link', 'add', 'br_srv', 'type', 'bridge');
     run_checked('ip', 'link', 'add', 'veth_a', 'type', 'veth', 'peer', 'name', 'veth_b');
     run_checked('ip', 'link', 'set', 'veth_b', 'netns', $peer_pid);
-    run_checked('ip', 'addr', 'add', '172.30.77.1/24', 'dev', 'veth_a');
+    run_checked('ip', 'link', 'set', 'veth_a', 'master', 'br_srv');
+    run_checked('ip', 'addr', 'add', '172.30.77.1/24', 'dev', 'br_srv');
     run_checked('ip', 'link', 'set', 'veth_a', 'up');
+    run_checked('ip', 'link', 'set', 'br_srv', 'up');
     run_checked(@ns, 'ip', 'link', 'set', 'lo', 'up');
     run_checked(@ns, 'ip', 'addr', 'add', '172.30.77.2/24', 'dev', 'veth_b');
     run_checked(@ns, 'ip', 'link', 'set', 'veth_b', 'up');
@@ -157,7 +160,7 @@ my $ok = eval {
         die "traffic did not recover after $label\n";
     };
 
-    $cli->(0, 'init', 'server', '--listen', '172.30.77.1:19888', '--uplink', 'veth_a',
+    $cli->(0, 'init', 'server', '--listen', '172.30.77.1:19888', '--uplink', 'br_srv',
            '--interface', 'qt_a', '--run-as', 'nobody');
     $cli->(1, 'init', 'client', '--invite', "$dir/server/invite.json",
            '--uplink', 'veth_b', '--uplink', 'veth_c',
@@ -232,7 +235,8 @@ my $ok = eval {
 
         run_checked('ip', 'link', 'add', 'veth_d', 'type', 'veth', 'peer', 'name', 'veth_c');
         run_checked('ip', 'link', 'set', 'veth_c', 'netns', $peer_pid);
-        run_checked('ip', 'addr', 'add', '172.31.77.1/24', 'dev', 'veth_d');
+        run_checked('ip', 'link', 'set', 'veth_d', 'master', 'br_srv');
+        run_checked('ip', 'addr', 'add', '172.31.77.1/24', 'dev', 'br_srv');
         run_checked('ip', 'link', 'set', 'veth_d', 'up');
         run_checked(@ns, 'ip', 'addr', 'add', '172.31.77.2/24', 'dev', 'veth_c');
         run_checked(@ns, 'ip', 'link', 'set', 'veth_c', 'up');
