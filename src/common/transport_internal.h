@@ -49,7 +49,6 @@ typedef struct {
   uint64_t sbd_cooldown_until_ms;
   uint64_t hysteresis_last_suppressed_ms;
   uint8_t sbd_leader;
-  uint8_t sbd_demote_streak;
   uint8_t hysteresis_win_streak;
   bool initialized;
 } transport_sched_path_t;
@@ -522,6 +521,7 @@ typedef struct {
   uint64_t last_ms;
   uint64_t consumed_ms;
   uint8_t score;
+  uint8_t demote_streak;
 } transport_sbd_pair_t;
 
 struct transport_conn_t {

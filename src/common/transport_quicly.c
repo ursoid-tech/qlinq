@@ -3802,10 +3802,8 @@ void transport_sched_refresh_paths(transport_t *t, transport_conn_t *conn,
             ab->consumed_ms = ep_a;
           if (b_hot)
             ba->consumed_ms = ep_b;
-          if (ab->score == 0) {
-            pa->sbd_demote_streak = 0;
-            pb->sbd_demote_streak = 0;
-          }
+          if (ab->score == 0)
+            ab->demote_streak = ba->demote_streak = 0;
         }
 
         if (ab->score >= QLINQ_SBD_SCORE_THRESHOLD) {
@@ -3815,8 +3813,7 @@ void transport_sched_refresh_paths(transport_t *t, transport_conn_t *conn,
           size_t winner = a_wins ? a : b;
           size_t loser = a_wins ? b : a;
           transport_sched_path_t *pl = &conn->sched_paths[loser];
-          uint32_t shift =
-              pl->sbd_demote_streak < 2U ? pl->sbd_demote_streak : 2U;
+          uint32_t shift = ab->demote_streak < 2U ? ab->demote_streak : 2U;
           uint32_t base_cd = QLINQ_SBD_BASE_COOLDOWN_MS << shift;
           if (base_cd > QLINQ_SBD_MAX_COOLDOWN_MS)
             base_cd = QLINQ_SBD_MAX_COOLDOWN_MS;
@@ -3828,8 +3825,9 @@ void transport_sched_refresh_paths(transport_t *t, transport_conn_t *conn,
           }
           pl->sbd_cooldown_until_ms = now_ms + cd_ms;
           pl->sbd_leader = (uint8_t)winner;
-          if (pl->sbd_demote_streak < 4U)
-            pl->sbd_demote_streak++;
+          if (ab->demote_streak < 4U)
+            ab->demote_streak++;
+          ba->demote_streak = ab->demote_streak;
           pa->last_owd_spike_ms = 0;
           pa->last_cong_drop_ms = 0;
           pb->last_owd_spike_ms = 0;
