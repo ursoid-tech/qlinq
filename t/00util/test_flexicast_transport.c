@@ -61,6 +61,59 @@ static void drive(transport_t *server, transport_t *a, transport_t *b) {
     transport_tick(b);
 }
 
+/* Both members receive each source while the native flow spends one budget. */
+static void test_native_parity_credit(transport_t *server,
+                                      flexicast_test_state_t *a,
+                                      flexicast_test_state_t *b,
+                                      const moq_track_id_t *track) {
+  const qlinq_repair_policy_t policy = {
+      .present = QLINQ_REPAIR_MAX_INITIAL_EXTRA | QLINQ_REPAIR_MAX_EXTRA,
+      .max_initial_extra_percent = 10U,
+      .max_extra_percent = 100U};
+  assert(transport_set_track_repair_policy(server, track, &policy));
+  size_t a_before = a->objects_received, b_before = b->objects_received;
+  transport_stats_t before, after;
+  assert(transport_get_stats(server, &before));
+  uint8_t payload[200] = {0};
+  for (unsigned i = 0; i < 100U; i++) {
+    payload[0] = (uint8_t)i;
+    moq_object_t object = {.track_id = *track,
+                           .group_id = 8,
+                           .object_id = i,
+                           .data = payload,
+                           .size = sizeof(payload)};
+    qlinq_send_result_t result = QLINQ_SEND_WOULD_BLOCK;
+    for (unsigned attempt = 0;
+         attempt < 200 && result == QLINQ_SEND_WOULD_BLOCK; attempt++) {
+      result = transport_publish_ex(server, &object);
+      drive(server, a->transport, b->transport);
+      usleep(1000);
+    }
+    assert(result == QLINQ_SEND_SENT);
+  }
+  for (unsigned i = 0; i < 400; i++) {
+    drive(server, a->transport, b->transport);
+    assert(transport_get_stats(server, &after));
+    if (a->objects_received == a_before + 100U &&
+        b->objects_received == b_before + 100U &&
+        after.ep.group_native_packets_sent >=
+            before.ep.group_native_packets_sent + 110U)
+      break;
+    usleep(5000);
+  }
+  assert(a->objects_received == a_before + 100U);
+  assert(b->objects_received == b_before + 100U);
+  assert(after.ep.proactive_source_symbols_sent -
+             before.ep.proactive_source_symbols_sent ==
+         100U);
+  assert(after.ep.proactive_parity_symbols_sent -
+             before.ep.proactive_parity_symbols_sent ==
+         10U);
+  assert(after.ep.group_native_packets_sent -
+             before.ep.group_native_packets_sent ==
+         110U);
+}
+
 static void test_fallback_recovery(transport_t *server,
                                    flexicast_test_state_t *client) {
   moq_track_id_t track = {.type = MOQ_TRACK_DATA,
@@ -948,6 +1001,9 @@ int main(int argc, char **argv) {
             source_stats.flexicast_acks_received);
     goto Fail;
   }
+
+  if (mode && strcmp(mode, "--native") == 0)
+    test_native_parity_credit(server, &client_a_state, &client_b_state, &track);
 
   if (join_fallback)
     test_fallback_recovery(server, &client_a_state);

@@ -170,11 +170,19 @@ static void note_admission_retry(transport_conn_t *conn,
 }
 
 typedef struct {
+  transport_parity_credit_t *account;
+  uint64_t accrual, cost;
+  size_t budget;
+} publication_credit_t;
+
+typedef struct {
   transport_publication_path_t paths[TRANSPORT_POLICY_PATHS];
   size_t path_count;
   transport_schedule_t schedule;
   size_t symbol_size, estimate_symbol_size, data_symbols, total_symbols;
   size_t skip_prefix;
+  publication_credit_t credit;
+  uint16_t trimmed_parity_size;
   bool multipath_budget;
 } publication_plan_t;
 
@@ -483,24 +491,289 @@ static bool conn_has_queue_full_send_path(const transport_t *t,
   return false;
 }
 
+static uint16_t longest_row(const publication_frame_meta_t *meta, size_t first,
+                            size_t end) {
+  uint16_t largest = 0;
+  if (meta && meta->symbol_framed && meta->row_lens)
+    for (size_t i = first; i < end; i++)
+      if (meta->row_lens[i] > largest)
+        largest = meta->row_lens[i];
+  return largest;
+}
+
+static transport_parity_credit_t *
+connection_parity_credit(const transport_conn_t *conn,
+                         const moq_track_id_t *track) {
+  const track_subscription_t *sub = matching_send_subscription(conn, track);
+  transport_subscription_state_t *state =
+      sub ? transport_subscriptions_get_state(&conn->send_subscriptions,
+                                              sub->alias)
+          : NULL;
+  return state ? &state->parity_credit : NULL;
+}
+
+static publication_credit_t prepare_parity_credit(
+    transport_parity_credit_t *account, const moq_object_t *obj,
+    const transport_track_profile_t *profile, size_t k, size_t symbol_size,
+    uint16_t trimmed_size, const publication_frame_meta_t *meta,
+    uint16_t retained_total) {
+  const qlinq_effective_repair_policy_t *policy = &profile->policy;
+  bool same = account && account->valid && account->last_gid == obj->group_id &&
+              account->last_oid == obj->object_id;
+  if (!account || !profile->fec_enabled || profile->fec_rateless ||
+      !profile->proactive_fec || !policy->enabled ||
+      !(policy->present & QLINQ_REPAIR_MAX_INITIAL_EXTRA) ||
+      (policy->present & QLINQ_REPAIR_MIN_INITIAL) ||
+      policy->max_initial_extra_percent == 0 ||
+      policy->max_initial_extra_percent >= 100U ||
+      policy->proactive_confidence == 0 ||
+      ((policy->present & QLINQ_REPAIR_MAX_EXTRA) &&
+       policy->max_extra_percent == 0) ||
+      (retained_total && !same))
+    return (publication_credit_t){0};
+
+  const size_t overhead =
+      QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES;
+  uint64_t payload = obj->size;
+  if (meta && meta->symbol_framed) {
+    payload = 0;
+    for (size_t i = 0; i < k; i++)
+      payload += meta->row_lens[i];
+  }
+  publication_credit_t credit = {
+      .account = account,
+      .accrual = (payload + k * overhead) * policy->max_initial_extra_percent,
+      .cost = ((trimmed_size ? trimmed_size : symbol_size) + overhead) *
+              UINT64_C(100)};
+  if (same) {
+    credit.budget = account->last_granted;
+  } else {
+    credit.budget = (size_t)((account->balance + credit.accrual) / credit.cost);
+    /* Carry may round one block up. A run of tiny blocks cannot fund a burst.
+     */
+    size_t ceiling = (size_t)(credit.accrual / credit.cost) + 1U;
+    if (credit.budget > ceiling)
+      credit.budget = ceiling;
+    if (credit.budget > UINT8_MAX)
+      credit.budget = UINT8_MAX;
+    if (policy->present & QLINQ_REPAIR_MAX_EXTRA) {
+      size_t hard_cap = k * policy->max_extra_percent / 100U;
+      if (credit.budget > hard_cap)
+        credit.budget = hard_cap;
+    }
+  }
+  return credit;
+}
+
+static void settle_parity_credit(publication_credit_t credit,
+                                 const moq_object_t *obj, size_t granted,
+                                 size_t emitted) {
+  transport_parity_credit_t *account = credit.account;
+  if (!account)
+    return;
+  if (!account->valid || account->last_gid != obj->group_id ||
+      account->last_oid != obj->object_id) {
+    account->balance += credit.accrual;
+    account->last_gid = obj->group_id;
+    account->last_oid = obj->object_id;
+    account->last_granted = (uint8_t)granted;
+    account->last_charged = 0;
+    account->valid = true;
+  }
+  if (emitted > account->last_charged) {
+    uint64_t spent = (emitted - account->last_charged) * credit.cost;
+    account->balance = spent < account->balance ? account->balance - spent : 0;
+    account->last_charged = (uint8_t)emitted;
+  }
+  /* Reserve the outstanding prefix on partial enqueue, plus at most one
+   * full-size parity packet of carry for the next block. */
+  uint64_t carry =
+      (QLINQ_FEC_MAX_SYMBOL_SIZE + QLINQ_WIRE_FEC_HEADER_SIZE +
+       QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES) *
+          UINT64_C(100) +
+      (account->last_granted - account->last_charged) * credit.cost;
+  if (account->balance > carry)
+    account->balance = carry;
+}
+
+static size_t single_path_feasible_parity_cap(
+    transport_conn_t *conn, const transport_publication_path_t *path,
+    const path_state_t *st, size_t estimate_symbol_size, size_t data_symbols,
+    fp_t horizon) {
+  if (horizon == FP_MAX)
+    return QLINQ_FEC_MAX_TOTAL_SYMBOLS;
+  if (horizon <= st->l_ewma || st->b_ewma <= 0)
+    return 0;
+  fp_t rem = horizon - st->l_ewma;
+  quicly_path_stats_t qst;
+  bool have_qst = conn && conn->quic && estimate_symbol_size > 0 &&
+                  quicly_get_path_stats(conn->quic, path->quic, &qst) == 0;
+  fp_t srtt_fp =
+      (have_qst && isfinite(qst.rtt.smoothed) && qst.rtt.smoothed > 0.0f)
+          ? FP_FROM_FLOAT(qst.rtt.smoothed / 1000.0f)
+          : (st->l_ewma > 0 ? st->l_ewma * 2 : FP_ONE / 10);
+  size_t sym_wire = estimate_symbol_size + QLINQ_WIRE_FEC_HEADER_SIZE +
+                    QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES;
+  uint64_t avail = (have_qst && qst.cwnd > qst.bytes_in_flight)
+                       ? (qst.cwnd - qst.bytes_in_flight)
+                       : 0U;
+  size_t cwnd_syms =
+      (have_qst && sym_wire > 0) ? (size_t)(qst.cwnd / sym_wire) : 0U;
+  size_t free_cwnd = (sym_wire > 0 && avail > 0)
+                         ? ((data_symbols > 0 && rem <= srtt_fp)
+                                ? (size_t)((avail - 1U) / sym_wire)
+                                : (size_t)(avail / sym_wire))
+                         : 0U;
+  const fp_t min_open_step = FP_ONE / 10000; /* 100 us pacing floor */
+  fp_t ack_step = FP_DIV(FP_ONE, st->b_ewma);
+  fp_t open_step = min_open_step < ack_step ? min_open_step : ack_step;
+  if (open_step <= 0)
+    open_step = 1;
+  size_t open_fit = (size_t)(rem / open_step);
+  size_t total_fit = 0;
+  if (open_fit <= free_cwnd) {
+    total_fit = open_fit;
+  } else if (data_symbols == 0U) {
+    fp_t wait_before_ack = (fp_t)(free_cwnd * (size_t)open_step);
+    if ((!have_qst || qst.bytes_in_flight == 0) && srtt_fp > wait_before_ack)
+      wait_before_ack = srtt_fp;
+    fp_t rem_after = rem - wait_before_ack;
+    size_t ack_fit =
+        rem_after > 0 ? (size_t)FP_TO_INT(FP_MUL(rem_after, st->b_ewma)) : 0U;
+    total_fit = free_cwnd + ack_fit;
+  } else if (rem <= srtt_fp) {
+    /* in-flight bytes may have just departed; never count unguaranteed sub-RTT
+     * ACKs or close CWND with proactive parity under a sub-RTT budget */
+    total_fit = free_cwnd;
+  } else {
+    fp_t t_open = (fp_t)(free_cwnd * (size_t)open_step);
+    size_t pre_rtt_ack = 0U;
+    if (have_qst && qst.bytes_in_flight > 0 && cwnd_syms > free_cwnd) {
+      fp_t pre_end = rem < srtt_fp ? rem : srtt_fp;
+      if (pre_end > t_open) {
+        size_t rate_syms =
+            (size_t)FP_TO_INT(FP_MUL(pre_end - t_open, st->b_ewma));
+        size_t flight_syms = cwnd_syms - free_cwnd;
+        pre_rtt_ack = rate_syms < flight_syms ? rate_syms : flight_syms;
+      }
+    }
+    fp_t post_start = srtt_fp > t_open ? srtt_fp : t_open;
+    size_t post_rtt_ack =
+        rem > post_start
+            ? (size_t)FP_TO_INT(FP_MUL(rem - post_start, st->b_ewma))
+            : 0U;
+    total_fit = free_cwnd + pre_rtt_ack + post_rtt_ack;
+  }
+  size_t q_syms = st->q_ewma > 0 ? st->q_ewma : 0U;
+  if (total_fit <= q_syms + data_symbols)
+    return 0;
+  return total_fit - q_syms - data_symbols;
+}
+
+static bool adjust_publication_parity(const transport_track_profile_t *profile,
+                                      size_t data_symbols, size_t max_total,
+                                      size_t active_paths, const size_t *caps,
+                                      fp_t horizon, size_t parity_cap,
+                                      uint16_t retained_total,
+                                      const publication_credit_t *credit,
+                                      transport_schedule_t *schedule) {
+  if (retained_total)
+    return retained_total >= data_symbols &&
+           resize_schedule_parity(schedule, active_paths,
+                                  retained_total - data_symbols, caps, horizon,
+                                  true);
+  if (!credit->account) {
+    size_t target = schedule->parity_symbols;
+    if (target > parity_cap)
+      target = parity_cap;
+    return (horizon == FP_MAX && target == schedule->parity_symbols) ||
+           resize_schedule_parity(schedule, active_paths, target, caps, horizon,
+                                  false);
+  }
+  size_t demand = 0, room = 0;
+  fp_t floor_loss = transport_path_default_sample().p;
+  for (size_t i = 0; i < active_paths; i++) {
+    const path_t *path = &schedule->paths[i];
+    if (!path->m)
+      continue;
+    fp_t loss = path->p > floor_loss ? path->p : floor_loss;
+    size_t requested = transport_policy_estimate_parity(
+        path->m, loss, profile->policy.proactive_confidence);
+    if (requested != SIZE_MAX)
+      demand += requested;
+    if (caps && caps[i] > path->m)
+      room += caps[i] - path->m;
+  }
+  size_t target = credit->budget < demand ? credit->budget : demand;
+  if (target > max_total - data_symbols)
+    target = max_total - data_symbols;
+  if (target > parity_cap)
+    target = parity_cap;
+  if (caps && target > room)
+    target = room;
+  return resize_schedule_parity(schedule, active_paths, target, caps, horizon,
+                                false);
+}
+
+static bool trim_schedule_prefix(transport_schedule_t *schedule,
+                                 size_t active_paths, size_t skip_prefix) {
+  for (size_t i = 0; i < active_paths && skip_prefix; i++) {
+    size_t take =
+        schedule->paths[i].x < skip_prefix ? schedule->paths[i].x : skip_prefix;
+    schedule->paths[i].x -= take;
+    schedule->paths[i].m =
+        schedule->paths[i].m > take ? schedule->paths[i].m - take : 0;
+    skip_prefix -= take;
+  }
+  return skip_prefix == 0;
+}
+
 static qlinq_send_result_t
 plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                const transport_track_profile_t *profile,
                publication_plan_t *plan, uint16_t retained_total,
                const publication_frame_meta_t *meta, bool grouped) {
-  size_t skip_prefix = grouped ? conn->fec_block_symbols_sent : 0;
-  if (skip_prefix > plan->data_symbols)
-    skip_prefix = plan->data_symbols;
-  plan->skip_prefix = skip_prefix;
-  if (grouped && conn->fec_block_total_planned != 0 && !retained_total)
+  size_t data_symbols = plan->data_symbols;
+  if (grouped && conn->fec_block_total_planned && !retained_total)
     retained_total = conn->fec_block_total_planned;
+  const sent_object_cache_t *retained =
+      (profile->reactive_repair || profile->checkpoint_recovery)
+          ? transport_sent_cache_find(&t->sent_cache, &obj->track_id,
+                                      obj->group_id, obj->object_id)
+          : NULL;
+  if (retained && retained->symbol_framed != (meta && meta->symbol_framed))
+    retained = NULL;
+  if (!retained_total && profile->reactive_repair && !profile->fec_rateless)
+    retained_total = transport_sent_recipient_total(retained, conn->id);
+  if (retained_total && retained_total < data_symbols)
+    return QLINQ_SEND_INVALID;
+  size_t skip_prefix = grouped ? conn->fec_block_symbols_sent : 0;
+  if (skip_prefix > (retained_total ? retained_total : data_symbols))
+    return QLINQ_SEND_INVALID;
+  plan->skip_prefix = skip_prefix;
+  uint16_t max_row = longest_row(meta, 0, data_symbols);
+  /* Under a fractional initial parity budget, K <= 127 always fits RS.
+   * When the codeword has been frozen, check its actual geometry. */
+  uint16_t candidate_total = retained_total ? retained_total
+                             : data_symbols <= 127U
+                                 ? (uint16_t)(2U * data_symbols)
+                                 : 0;
+  if (max_row < plan->symbol_size &&
+      transport_can_trim_rs_parity(conn->peer_capabilities, &obj->track_id,
+                                   candidate_total))
+    plan->trimmed_parity_size = max_row;
+  plan->credit =
+      prepare_parity_credit(connection_parity_credit(conn, &obj->track_id), obj,
+                            profile, data_symbols, plan->symbol_size,
+                            plan->trimmed_parity_size, meta, retained_total);
 
   /* if all source symbols were already sent and no proactive parity applies,
    * no additional datagram queue capacity is required to close this block */
-  if (skip_prefix == plan->data_symbols && !profile->proactive_fec &&
-      (!retained_total || retained_total == plan->data_symbols)) {
+  if ((retained_total && skip_prefix == retained_total) ||
+      (!retained_total && skip_prefix == data_symbols &&
+       !profile->proactive_fec)) {
     plan->path_count = 0;
-    plan->total_symbols = plan->data_symbols;
+    plan->total_symbols = skip_prefix;
     return QLINQ_SEND_SENT;
   }
 
@@ -512,24 +785,37 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   uint64_t admission_now = transport_now_ns(t);
   size_t symbol_size = plan->symbol_size;
   size_t estimate_symbol_size = plan->estimate_symbol_size;
-  size_t data_symbols = plan->data_symbols;
   transport_publication_path_t *paths = plan->paths;
-  size_t required_wire_bytes = QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size;
-  if (meta && meta->symbol_framed && meta->row_lens &&
-      !profile->proactive_fec &&
-      (!retained_total || retained_total == data_symbols) &&
-      skip_prefix < data_symbols) {
-    uint16_t max_rem_row = 0;
-    for (size_t s = skip_prefix; s < data_symbols; s++) {
-      if (meta->row_lens[s] > max_rem_row)
-        max_rem_row = meta->row_lens[s];
-    }
-    if (max_rem_row > 0)
-      required_wire_bytes = QLINQ_WIRE_FEC_HEADER_SIZE + max_rem_row;
-  }
+  bool source_only =
+      retained_total ? retained_total == data_symbols : !profile->proactive_fec;
+  uint16_t remaining_row = longest_row(meta, skip_prefix, data_symbols);
+  /* Before a peer has accepted its first source row it must admit the
+   * frozen stride, as advertised by transport_is_track_ready(). */
+  uint16_t required_row = source_only   ? remaining_row
+                          : skip_prefix ? plan->trimmed_parity_size
+                                        : 0;
+  size_t required_wire_bytes =
+      QLINQ_WIRE_FEC_HEADER_SIZE + (required_row ? required_row : symbol_size);
   conn->admission_retry_at_ns = 0;
   size_t active_paths = transport_publish_collect_paths(
       t, conn, estimate_symbol_size, required_wire_bytes, admission_now, paths);
+  transport_track_profile_t source_profile;
+  if (active_paths == 0 && skip_prefix && !retained_total && remaining_row &&
+      QLINQ_WIRE_FEC_HEADER_SIZE + remaining_row < required_wire_bytes) {
+    /* MTU fell during an open block. The remaining systematic rows can still
+     * close it even if the longest protected row cannot travel as parity. */
+    active_paths = transport_publish_collect_paths(
+        t, conn, estimate_symbol_size,
+        QLINQ_WIRE_FEC_HEADER_SIZE + remaining_row, admission_now, paths);
+    if (active_paths) {
+      source_profile = *profile;
+      source_profile.proactive_fec = false;
+      profile = &source_profile;
+      plan->credit = (publication_credit_t){0};
+      source_only = true;
+      required_row = remaining_row;
+    }
+  }
   if (active_paths == 0) {
     if (skip_prefix == plan->data_symbols &&
         (!retained_total || retained_total == plan->data_symbols)) {
@@ -546,15 +832,12 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   /* single native path: let QUIC handle pacing */
   plan->multipath_budget = active_paths > 1;
   bool use_fec = profile->fec_enabled || profile->fec_rateless;
-  const sent_object_cache_t *retained =
-      (profile->reactive_repair || profile->checkpoint_recovery)
-          ? transport_sent_cache_find(&t->sent_cache, &obj->track_id,
-                                      obj->group_id, obj->object_id)
-          : NULL;
-  if (retained && retained->symbol_framed != (meta && meta->symbol_framed))
-    retained = NULL;
-  if (!retained_total && profile->reactive_repair && !profile->fec_rateless)
-    retained_total = transport_sent_recipient_total(retained, conn->id);
+  size_t max_total = QLINQ_FEC_MAX_TOTAL_SYMBOLS;
+  if (plan->trimmed_parity_size && !source_only)
+    for (size_t i = 0; i < active_paths; i++)
+      if (paths[i].payload_limit < QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size)
+        max_total =
+            255U; /* a longer codeword would require full RaptorQ rows */
   fp_t horizon = publication_horizon(t, profile, retained, grouped);
   if (horizon < 0)
     return QLINQ_SEND_WOULD_BLOCK;
@@ -572,19 +855,23 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       max_caps[i] =
           quicly_get_max_datagram_frames_path(conn->quic, paths[i].quic);
     }
+    size_t parity_cap = SIZE_MAX;
+    if (use_fec && active_paths == 1 && horizon != FP_MAX &&
+        !transport_conn_slot_for_native(conn, paths[0].physical, paths[0].quic)
+             ->state_overridden)
+      parity_cap = single_path_feasible_parity_cap(
+          conn, paths, states,
+          required_row ? required_row : estimate_symbol_size,
+          data_symbols > skip_prefix ? data_symbols - skip_prefix : 0, horizon);
+    fp_t parity_horizon = parity_cap < SIZE_MAX ? FP_MAX : horizon;
     size_t next_rr = conn->round_robin_path;
-    if (!transport_policy_build_schedule(
-            profile, states, NULL, active_paths, data_symbols,
-            QLINQ_FEC_MAX_TOTAL_SYMBOLS, obj->priority, FP_MAX, &next_rr,
-            &plan->schedule) ||
-        (horizon != FP_MAX &&
-         !resize_schedule_parity(&plan->schedule, active_paths,
-                                 plan->schedule.parity_symbols, NULL, horizon,
-                                 false)) ||
-        (retained_total &&
-         !resize_schedule_parity(&plan->schedule, active_paths,
-                                 retained_total - data_symbols, NULL, horizon,
-                                 true)))
+    if (!transport_policy_build_schedule(profile, states, NULL, active_paths,
+                                         data_symbols, max_total, obj->priority,
+                                         FP_MAX, &next_rr, &plan->schedule) ||
+        !adjust_publication_parity(profile, data_symbols, max_total,
+                                   active_paths, NULL, parity_horizon,
+                                   parity_cap, retained_total, &plan->credit,
+                                   &plan->schedule))
       return QLINQ_SEND_FAILED;
 
     /* if unconstrained parity exceeds the connection's full empty-queue path
@@ -606,34 +893,18 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
         size_t hw_rr = conn->round_robin_path;
         if (transport_policy_build_schedule(
                 profile, states, max_caps, active_paths, data_symbols,
-                QLINQ_FEC_MAX_TOTAL_SYMBOLS, obj->priority, FP_MAX, &hw_rr,
-                &hw_sched) &&
-            (horizon == FP_MAX ||
-             resize_schedule_parity(&hw_sched, active_paths,
-                                    hw_sched.parity_symbols, max_caps, horizon,
-                                    false))) {
+                max_total, obj->priority, FP_MAX, &hw_rr, &hw_sched) &&
+            adjust_publication_parity(
+                profile, data_symbols, max_total, active_paths, max_caps,
+                parity_horizon, parity_cap, 0, &plan->credit, &hw_sched)) {
           plan->schedule = hw_sched;
           next_rr = hw_rr;
         }
       }
     }
 
-    if (skip_prefix > 0) {
-      size_t to_trim = skip_prefix;
-      for (size_t i = 0; i < active_paths && to_trim > 0; i++) {
-        size_t take = plan->schedule.paths[i].x < to_trim
-                          ? plan->schedule.paths[i].x
-                          : to_trim;
-        plan->schedule.paths[i].x -= take;
-        if (plan->schedule.paths[i].m >= take)
-          plan->schedule.paths[i].m -= take;
-        else
-          plan->schedule.paths[i].m = 0;
-        to_trim -= take;
-      }
-      if (to_trim != 0)
-        return QLINQ_SEND_FAILED;
-    }
+    if (!trim_schedule_prefix(&plan->schedule, active_paths, skip_prefix))
+      return QLINQ_SEND_FAILED;
 
     size_t blocked = active_paths;
     for (size_t i = 0; i < active_paths; i++) {
@@ -653,9 +924,22 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       } else if (symbols > paths[i].available) {
         note_queue_block(t, path_cwnd_full(conn, paths[i].quic));
       }
-      bool over_deadline =
-          horizon != FP_MAX &&
-          schedule_path_finish(&plan->schedule.paths[i], symbols) > horizon;
+      bool over_deadline = false;
+      if (horizon != FP_MAX && symbols) {
+        if (parity_cap == SIZE_MAX) {
+          over_deadline =
+              schedule_path_finish(&plan->schedule.paths[i], symbols) > horizon;
+        } else if (paths[i].available < max_caps[i]) {
+          size_t can_send = single_path_feasible_parity_cap(
+              conn, &paths[i], &states[i],
+              required_row ? required_row : estimate_symbol_size, 0, horizon);
+          over_deadline = symbols > can_send;
+        } else {
+          /* Send systematic rows into an empty native queue while the CWND
+           * grows. The parity allocation above already reserves their space. */
+          over_deadline = plan->schedule.paths[i].l >= horizon;
+        }
+      }
       if (symbols > capacities[i] || over_deadline) {
         blocked = i;
         break;
@@ -675,31 +959,16 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       uint32_t fatal_reasons = TRANSPORT_PROTECTION_QUEUE_LIMIT;
       if (horizon == FP_MAX)
         fatal_reasons |= TRANSPORT_PROTECTION_MINIMUM_UNMET;
-      if (transport_policy_build_schedule(
-              profile, states, capacities, active_paths, data_symbols,
-              QLINQ_FEC_MAX_TOTAL_SYMBOLS, obj->priority, horizon,
-              &constrained_rr, &constrained) &&
+      if (transport_policy_build_schedule(profile, states, capacities,
+                                          active_paths, data_symbols, max_total,
+                                          obj->priority, horizon,
+                                          &constrained_rr, &constrained) &&
           (constrained.reasons & fatal_reasons) == 0 &&
-          (!retained_total ||
-           resize_schedule_parity(&constrained, active_paths,
-                                  retained_total - data_symbols, capacities,
-                                  horizon, true))) {
-        if (skip_prefix > 0) {
-          size_t to_trim = skip_prefix;
-          for (size_t i = 0; i < active_paths && to_trim > 0; i++) {
-            size_t take = constrained.paths[i].x < to_trim
-                              ? constrained.paths[i].x
-                              : to_trim;
-            constrained.paths[i].x -= take;
-            if (constrained.paths[i].m >= take)
-              constrained.paths[i].m -= take;
-            else
-              constrained.paths[i].m = 0;
-            to_trim -= take;
-          }
-          if (to_trim != 0)
-            return QLINQ_SEND_FAILED;
-        }
+          adjust_publication_parity(profile, data_symbols, max_total,
+                                    active_paths, capacities, parity_horizon,
+                                    parity_cap, retained_total, &plan->credit,
+                                    &constrained) &&
+          trim_schedule_prefix(&constrained, active_paths, skip_prefix)) {
         plan->schedule = constrained;
         conn->round_robin_path = constrained_rr;
         break;
@@ -745,6 +1014,12 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     allocated += plan->schedule.paths[i].x;
   if (allocated + skip_prefix != total_symbols)
     return QLINQ_SEND_FAILED;
+  plan->trimmed_parity_size =
+      max_row < symbol_size && transport_can_trim_rs_parity(
+                                   conn->peer_capabilities, &obj->track_id,
+                                   (uint16_t)total_symbols)
+          ? max_row
+          : 0;
   plan->path_count = active_paths;
   plan->total_symbols = total_symbols;
   return QLINQ_SEND_SENT;
@@ -862,7 +1137,8 @@ static qlinq_send_result_t
 enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                 const publication_plan_t *plan,
                 const publication_symbols_t *symbols,
-                const publication_frame_meta_t *meta, bool grouped) {
+                const publication_frame_meta_t *meta, bool grouped,
+                size_t *emitted_parity) {
   size_t symbol_size = plan->symbol_size;
   size_t data_symbols = plan->data_symbols;
   size_t total_symbols = plan->total_symbols;
@@ -885,6 +1161,8 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                                     .total_symbols = (uint16_t)total_symbols,
                                     .data_symbols = (uint16_t)data_symbols,
                                     .symbol_size = (uint16_t)symbol_size};
+  header.wire_payload_size = plan->trimmed_parity_size;
+  *emitted_parity = skip_prefix > data_symbols ? skip_prefix - data_symbols : 0;
   size_t queued = 0;
   for (size_t s = skip_prefix; s < total_symbols; s++) {
     size_t scheduled = transport_path_select_physical(
@@ -909,6 +1187,8 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       return (queued > 0 || skip_prefix > 0) ? QLINQ_SEND_PARTIAL
                                              : QLINQ_SEND_WOULD_BLOCK;
     }
+    if (s >= data_symbols)
+      *emitted_parity = s + 1U - data_symbols;
     if (grouped)
       conn->fec_block_symbols_sent = (uint16_t)(s + 1U);
     count_publication_symbol(t, s < data_symbols,
@@ -965,11 +1245,6 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
   if (!fc || flow->listening_count == 0 ||
       (grouped && !flexicast_group_needs_admission(t, flow, &obj->track_id)))
     return QLINQ_SEND_NO_SUBSCRIBERS;
-  size_t packet_size = QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size;
-  size_t protected_size = fc->datagram_size(flow, packet_size);
-  if (protected_size == 0 || protected_size > t->limits.max_udp_payload_bytes)
-    return QLINQ_SEND_INVALID;
-
   size_t parity_symbols = 0;
   bool scheduled = false;
   uint16_t retained_total = 0;
@@ -991,6 +1266,21 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
         retained_total = total;
     }
   }
+  uint32_t cohort_caps = UINT32_MAX;
+  for (size_t i = 0; i < flow->member_count; i++)
+    if (flow->members[i].listening)
+      cohort_caps &=
+          flow->members[i].conn ? flow->members[i].conn->peer_capabilities : 0;
+  uint16_t max_row = longest_row(meta, 0, data_symbols);
+  uint16_t credit_trim =
+      max_row < symbol_size && transport_can_trim_rs_parity(
+                                   cohort_caps, &obj->track_id,
+                                   (uint16_t)QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY)
+          ? max_row
+          : 0;
+  publication_credit_t credit =
+      prepare_parity_credit(&flow->parity_credit, obj, profile, data_symbols,
+                            symbol_size, credit_trim, meta, retained_total);
   fp_t horizon = publication_horizon(t, profile, retained, grouped);
   if (horizon < 0)
     return QLINQ_SEND_WOULD_BLOCK;
@@ -1090,10 +1380,9 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
     if (!transport_policy_build_schedule(
             profile, &worst_state, NULL, 1, data_symbols, fc_max_total,
             obj->priority, FP_MAX, &scratch_round_robin, &cohort_schedule) ||
-        (horizon != FP_MAX &&
-         !resize_schedule_parity(&cohort_schedule, 1,
-                                 cohort_schedule.parity_symbols, NULL, horizon,
-                                 false)))
+        !adjust_publication_parity(profile, data_symbols, fc_max_total, 1, NULL,
+                                   horizon, SIZE_MAX, retained_total, &credit,
+                                   &cohort_schedule))
       return QLINQ_SEND_FAILED;
     parity_symbols = cohort_schedule.parity_symbols;
   }
@@ -1104,6 +1393,18 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
     return QLINQ_SEND_INVALID;
   if (sent_total_symbols)
     *sent_total_symbols = (uint16_t)total_symbols;
+  uint16_t trimmed = max_row < symbol_size && transport_can_trim_rs_parity(
+                                                  cohort_caps, &obj->track_id,
+                                                  (uint16_t)total_symbols)
+                         ? max_row
+                         : 0;
+  size_t wire_row = (total_symbols == data_symbols && max_row)
+                        ? max_row
+                        : (trimmed ? trimmed : symbol_size);
+  size_t packet_size = QLINQ_WIRE_FEC_HEADER_SIZE + wire_row;
+  size_t protected_size = fc->datagram_size(flow, packet_size);
+  if (protected_size == 0 || protected_size > t->limits.max_udp_payload_bytes)
+    return QLINQ_SEND_INVALID;
   /* preserve per-publication backpressure bound and atomic object admission */
   if (total_symbols > QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY ||
       packet_size > SIZE_MAX / total_symbols ||
@@ -1127,6 +1428,7 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
   qlinq_wire_fec_header_t header = {.total_symbols = (uint16_t)total_symbols,
                                     .data_symbols = (uint16_t)data_symbols,
                                     .symbol_size = (uint16_t)symbol_size};
+  header.wire_payload_size = trimmed;
   size_t sent = 0;
   for (size_t s = 0; s < total_symbols; s++) {
     header.symbol_index = (uint16_t)s;
@@ -1143,6 +1445,9 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
   fc->drain_paced_payloads(t, flow);
   if (flow->data_queue.count != 0)
     t->stats.flexicast_pacing_delays++;
+  if (sent)
+    settle_parity_credit(credit, obj, total_symbols - data_symbols,
+                         sent > data_symbols ? sent - data_symbols : 0);
   if (sent == total_symbols)
     return QLINQ_SEND_SENT;
   return sent > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
@@ -1166,6 +1471,8 @@ static qlinq_send_result_t publish_datagram_to_conn(
   if (sent_total_symbols)
     *sent_total_symbols = (uint16_t)plan.total_symbols;
   if (plan.skip_prefix >= plan.total_symbols) {
+    size_t parity = plan.total_symbols - data_symbols;
+    settle_parity_credit(plan.credit, obj, parity, parity);
     conn->admission_retry_at_ns = 0;
     return QLINQ_SEND_SENT;
   }
@@ -1173,7 +1480,12 @@ static qlinq_send_result_t publish_datagram_to_conn(
   if (!ensure_encoded_symbols(t, obj, profile, symbol_size, data_symbols,
                               plan.total_symbols, cached, cached_total_symbols))
     return QLINQ_SEND_FAILED;
-  result = enqueue_symbols(t, conn, obj, &plan, cached, meta, grouped);
+  size_t emitted_parity = 0;
+  result = enqueue_symbols(t, conn, obj, &plan, cached, meta, grouped,
+                           &emitted_parity);
+  if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL)
+    settle_parity_credit(plan.credit, obj, plan.total_symbols - data_symbols,
+                         emitted_parity);
   if (result == QLINQ_SEND_SENT)
     conn->admission_retry_at_ns = 0;
   return result;
@@ -2307,6 +2619,9 @@ static void emit_open_systematic_symbols(transport_t *t) {
     if (cap != group->row_stride && !repack_pending_group_rows(group, cap))
       return;
   }
+  if (profile.fec_enabled && !profile.fec_rateless &&
+      group->symbol_count > QLINQ_RS_SUBBLOCK_MAX_SYMBOLS)
+    return;
   size_t sym_size = group->symbol_size ? group->symbol_size : group->row_stride;
   if (profile.checkpoint_recovery) {
     bool protect = checkpoint_cache_is_protected(t, &group->track_id);
@@ -2635,6 +2950,7 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
               &t->sent_cache, &obj.track_id, obj.group_id, obj.object_id);
           if (ce) {
             ce->symbol_framed = true;
+            ce->max_framed_row_len = longest_row(&meta, 0, group->symbol_count);
             ce->prev_block_k = prev_k;
           }
         }
@@ -2654,6 +2970,7 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
               &t->sent_cache, &obj.track_id, obj.group_id, obj.object_id);
           if (ce) {
             ce->symbol_framed = true;
+            ce->max_framed_row_len = longest_row(&meta, 0, group->symbol_count);
             ce->prev_block_k = prev_k;
           }
         }
@@ -2818,12 +3135,19 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
       frags = 0;
       framed_add = growth;
     }
+    /* A single large DATA record still uses the PR3 closed-block limit.
+     * Bound only growth of the open systematic window. */
+    size_t window_limit =
+        (obj->track_id.flags & MOQ_TRACK_FLAG_FEC_ENABLED) &&
+                !(obj->track_id.flags & MOQ_TRACK_FLAG_FEC_RATELESS)
+            ? QLINQ_RS_SUBBLOCK_MAX_SYMBOLS
+            : QLINQ_MAX_PENDING_GROUP_SYMBOLS;
     must_flush =
         group->pending || pending_group_expired(t) ||
         !transport_track_id_equal(&group->track_id, &obj->track_id) ||
         group->group_id != obj->group_id || group->priority != obj->priority ||
         group->record_count >= QLINQ_MAX_PENDING_GROUP_RECORDS ||
-        group->symbol_count + frags > QLINQ_MAX_PENDING_GROUP_SYMBOLS ||
+        group->symbol_count + frags > window_limit ||
         framed_add > group_limit || group->size > group_limit - framed_add;
   }
 
@@ -3352,11 +3676,12 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
       if (sub && sub->track_id.flags == obj->track_id.flags)
         sub->subblock_cohort_id = cohort_id;
     }
-    size_t eff_max = effective_subblock_max_source_symbols(
-        t, obj, &profile, plan_symbol_size, subblock_max);
     size_t plan_chunk =
         plan_symbol_size - QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE;
     size_t plan_k = (obj->size + plan_chunk - 1U) / plan_chunk;
+    size_t eff_max = effective_subblock_max_source_symbols(
+        t, obj, &profile, plan_symbol_size,
+        plan_k < subblock_max ? plan_k : subblock_max);
     size_t min_slice_k = (plan_k + QLINQ_MAX_SUBBLOCKS_PER_FRAME - 1U) /
                          QLINQ_MAX_SUBBLOCKS_PER_FRAME;
     if (eff_max < min_slice_k)
@@ -3633,6 +3958,9 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
     if (data_symbols == 0)
       data_symbols = 1;
     uint16_t subblock_max = t->subblock_max_source_symbols;
+    if (profile.fec_enabled && !profile.fec_rateless &&
+        subblock_max > QLINQ_RS_SUBBLOCK_MAX_SYMBOLS)
+      subblock_max = QLINQ_RS_SUBBLOCK_MAX_SYMBOLS;
     if (!grouped && (profile.fec_enabled || profile.fec_rateless)) {
       transport_fec_track_state_t *ts =
           find_fec_track_state(t, &obj->track_id, false);
@@ -3650,11 +3978,12 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
           gs->subblocked_group;
       if (subblock_max > 0 &&
           estimate_symbol_size > QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE) {
-        size_t eff_max = effective_subblock_max_source_symbols(
-            t, obj, &profile, estimate_symbol_size, subblock_max);
         size_t max_chunk =
             estimate_symbol_size - QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE;
         size_t sub_k = (data_size + max_chunk - 1U) / max_chunk;
+        size_t eff_max = effective_subblock_max_source_symbols(
+            t, obj, &profile, estimate_symbol_size,
+            sub_k < subblock_max ? sub_k : subblock_max);
         size_t min_slice_k = (sub_k + QLINQ_MAX_SUBBLOCKS_PER_FRAME - 1U) /
                              QLINQ_MAX_SUBBLOCKS_PER_FRAME;
         if (eff_max < min_slice_k)
@@ -3683,6 +4012,7 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
         &t->sent_cache, &obj->track_id, obj->group_id, obj->object_id);
     if (entry && symbol_framed) {
       entry->symbol_framed = true;
+      entry->max_framed_row_len = longest_row(meta, 0, data_symbols);
       entry->prev_block_k = meta->prev_block_k;
     }
     size_t capacity = entry->recipient_count;
@@ -3843,6 +4173,7 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
           &t->sent_cache, &obj->track_id, obj->group_id, obj->object_id);
       if (cached_entry && symbol_framed) {
         cached_entry->symbol_framed = true;
+        cached_entry->max_framed_row_len = longest_row(meta, 0, data_symbols);
         cached_entry->prev_block_k = meta->prev_block_k;
       }
       if (fixed_repair)

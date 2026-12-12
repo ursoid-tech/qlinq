@@ -1,11 +1,23 @@
 #include "transport_fec_state.h"
 #include "transport_tracks.h"
+#include "transport_wire.h"
 
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
 uint64_t transport_get_monotonic_ns(void);
+
+bool transport_can_trim_rs_parity(uint32_t peer_capabilities,
+                                  const moq_track_id_t *track,
+                                  uint16_t total_symbols) {
+  return (peer_capabilities & QLINQ_WIRE_CAP_TRIMMED_PARITY) != 0 &&
+         (track->flags & MOQ_TRACK_FLAG_FEC_ENABLED) != 0 &&
+         (track->flags &
+          (MOQ_TRACK_FLAG_RELIABLE | MOQ_TRACK_FLAG_FEC_RATELESS)) == 0 &&
+         total_symbols > 0 &&
+         fec_select_type(false, total_symbols) == FEC_REED_SOLOMON;
+}
 
 uint16_t transport_sent_recipient_total(const sent_object_cache_t *object,
                                         uint32_t connection_id) {

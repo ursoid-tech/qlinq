@@ -18,6 +18,10 @@
 #define TRANSPORT_SENT_CACHE_MAX_SIZE TRANSPORT_RECOVERY_MAX_OBJECTS
 #define TRANSPORT_FEC_CACHE_SIZE 8U
 
+bool transport_can_trim_rs_parity(uint32_t peer_capabilities,
+                                  const moq_track_id_t *track,
+                                  uint16_t total_symbols);
+
 typedef struct {
   uint32_t connection_id;
   uint16_t total_symbols;
@@ -35,6 +39,7 @@ typedef struct {
   uint16_t data_symbols;
   uint16_t symbol_size;
   uint16_t prev_block_k;
+  uint16_t max_framed_row_len;
   bool symbol_framed;
   uint16_t next_repair_symbol;
   uint16_t next_systematic_repair_symbol;

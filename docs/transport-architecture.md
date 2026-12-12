@@ -256,12 +256,35 @@ Larger records span MTU-sized rows and deliver when all fragments are available.
 Receivers restore the implicit zero tail before decoding parity and suppress
 repeat delivery when the rest of a block arrives. The endpoint counter
 `early_records_delivered` counts records emitted before block completion.
+An open RS group holds at most 48 source rows. A single larger DATA record
+uses the closed-block path and can occupy up to 64 rows. Native Flexicast
+also waits for the group to close before sending the shared codeword.
 
 The sender announces the final source-symbol count in a closing row or a
 reliable block frontier. Indexed group state lets the receiver finish an older
 group after a newer one starts. Ordered streams hold later records behind
 missing rows. Retirement and checkpoint acknowledgments advance the recovery
 window for the group named on the wire.
+
+A fixed-FEC track with an explicit initial parity percentage from 1 through
+99 and no explicit minimum can carry unused parity credit into the next
+block. Each unicast subscription keeps its own balance. A native Flexicast
+flow keeps one balance for its shared transmission. The sender credits the
+actual source row lengths and charges the parity width used on that path.
+Both include the 58-byte FEC header and the transport's 36-byte estimate for
+QUIC overhead. A configured total-extra limit still caps parity per block,
+so a small block can earn credit even when its limit allows zero parity rows.
+
+For example, ten equal-size one-row blocks at 10% can fund one parity row
+when the peer accepts trimmed RS parity. A peer requiring full-width parity
+can take more blocks to fund the same row. Indexed repairs use the original
+recipient's codeword geometry and its negotiated parity width.
+
+The fixed-FEC sender targets at most 48 source rows per sub-block when it
+partitions a large frame. It can choose a smaller block to leave queue slots
+for parity. With a 64-slot path, an 80-row frame can fill part of the queue,
+yield, and continue on the next publish call from its saved sub-block index.
+The receiver delivers the reassembled application frame once.
 
 Finite rateless publishers call `transport_finish_track` after their final
 application record. Publication assigns internal FEC object IDs, emits a

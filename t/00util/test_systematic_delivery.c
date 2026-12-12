@@ -47,14 +47,6 @@ static void sd_flush_grouped(media_sim_rig_t *rig,
     media_rig_step_ms_track(rig, 1, track);
 }
 
-static void sd_set_max_fec_bytes(media_sim_rig_t *rig, size_t max_bytes) {
-  rig->max_fec_record_bytes = max_bytes;
-  rig->ep[0].transport->limits.max_fec_record_bytes = max_bytes;
-  rig->ep[1].transport->limits.max_fec_record_bytes = max_bytes;
-  rig->ep[0].conn->negotiated_limits.max_fec_record_bytes = max_bytes;
-  rig->ep[1].conn->negotiated_limits.max_fec_record_bytes = max_bytes;
-}
-
 static qlinq_send_result_t sd_retry_publish(media_sim_rig_t *rig,
                                             const moq_object_t *obj,
                                             const moq_track_id_t *track,
@@ -1187,7 +1179,7 @@ static void test_video_subblock_parity_headroom(void) {
         NULL);
     rig->ep[0].transport->subblock_max_source_symbols =
         lossy ? QLINQ_DEFAULT_SUBBLOCK_MAX_SYMBOLS : 64U;
-    sd_set_max_fec_bytes(rig, 90000U);
+    media_set_max_fec_bytes(rig, 90000U);
     assert(transport_mock_path_state(rig->ep[0].transport, 0, 200000, 10.0,
                                      lossy ? 0.20 : 0.0));
 
@@ -1394,7 +1386,7 @@ static void test_video_retry_sendable_on_loss_change(void) {
         fixed_repair != 0U, MOQ_TRACK_VIDEO,
         fixed_repair ? "sd-vid-fixed-retry" : "sd-vid-loss-resume", &track,
         NULL);
-    sd_set_max_fec_bytes(rig, 120000U);
+    media_set_max_fec_bytes(rig, 120000U);
     assert(
         transport_mock_path_state(rig->ep[0].transport, 0, 200000, 10.0, 0.0));
 
@@ -1486,7 +1478,7 @@ static void test_in_progress_video_frame_smaller_mtu_subscriber_join(void) {
   media_sim_rig_t *rig =
       sd_setup_track(19699, 1500, 0, false, false, false, MOQ_TRACK_VIDEO,
                      "sd-vid-small-mtu-join", &track, NULL);
-  sd_set_max_fec_bytes(rig, 200000U);
+  media_set_max_fec_bytes(rig, 200000U);
   for (unsigned i = 0; i < 2000U && transport_connection_datagram_symbol_size(
                                         rig->ep[0].conn) < 1350U;
        i++)

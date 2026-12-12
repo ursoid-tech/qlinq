@@ -68,7 +68,8 @@ Defined capabilities are reliable objects (`0x01`), datagrams (`0x02`),
 Reed-Solomon FEC (`0x04`), rateless FEC (`0x08`), multipath (`0x10`),
 application authentication (`0x20`), Flexicast datagrams (`0x40`), rolling
 recovery checkpoints (`0x80`), degree-of-freedom rateless repair (`0x100`),
-individual object retirement (`0x200`), and block frontiers (`0x400`).
+individual object retirement (`0x200`), block frontiers (`0x400`), and
+trimmed Reed–Solomon parity (`0x800`).
 Every peer must advertise reliable objects, datagrams, and block frontiers.
 Unknown capability bits, duplicate HELLO frames, a peer with the wrong role,
 or an application frame before HELLO are protocol errors. Each
@@ -160,9 +161,18 @@ repair equations and source-cache strides use the full symbol size.
 A symbol-framed source row carries exactly the number of bytes in its wire
 payload size field, from 9 through `S`. While the block is open, both symbol
 counts are zero and the sender sets the open-block flag. A closing source row
-may set end-of-block at index `K - 1`. Parity rows occupy the full `S` bytes.
-Receivers restore omitted padding before decoding. Each source row protects
-its own content length so recovered rows can be unpacked after a loss.
+may set end-of-block at index `K - 1`. Each source row protects its own
+content length so recovered rows can be unpacked after a loss.
+
+For symbol-framed Reed–Solomon blocks, a sender can trim each parity row to
+the longest framed source row in the block, including that row's protected
+header. Every source row is zero beyond that width, so every RS parity row
+has the same zero tail. A shortened row sets the parity flag (`0x10`) and
+puts the transmitted width in the existing wire payload size field. The
+receiver zero-fills the tail to `S` before decoding. Trimming requires the
+receiver's `0x800` capability. On a shared Flexicast flow every participating
+receiver must support it. Full-width rows remain valid. Rateless parity
+always uses the full symbol width.
 
 | Row offset | Size | Field |
 | ---: | ---: | --- |

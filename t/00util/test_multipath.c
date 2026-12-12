@@ -396,13 +396,15 @@ int main(void) {
   }
 
   size_t symbol_size = transport_get_datagram_symbol_size(server);
-  size_t chunk_size = 50 * symbol_size;
+  /* Keep each publication in one RS codeword. The 40 source symbols split
+   * 24/2/4/10, with one proactive parity symbol on the fastest path. */
+  size_t chunk_size = 40 * symbol_size;
   uint8_t *chunk_payload = malloc(chunk_size);
   if (!chunk_payload)
     goto cleanup;
   memset(chunk_payload, 'A', chunk_size);
-  const size_t expected[4] = {31, 2, 5, 13};
-  for (int chunk = 0; chunk < 20; chunk++) {
+  const size_t expected[4] = {25, 2, 4, 10};
+  for (int chunk = 0; chunk < 25; chunk++) {
     size_t want_objects = f.client.objects + 1;
     moq_object_t chunk_obj = {.track_id = t_video,
                               .group_id = 2 + chunk,
