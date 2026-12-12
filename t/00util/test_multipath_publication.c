@@ -170,9 +170,8 @@ static void check_constrained_multipath(void) {
 
   sent_object_cache_t *deadline_cached =
       transport_sent_cache_find(&t->sent_cache, &track, 2, 0);
-  assert(deadline_cached && deadline_cached->expires_at_ms > 0);
-  deadline_cached->expires_at_ms =
-      (int64_t)(transport_get_monotonic_ns() / 1000000ULL) + 20;
+  assert(deadline_cached && deadline_cached->expires_at_ns > 0);
+  deadline_cached->expires_at_ns = transport_now_ns(t) + UINT64_C(20000000);
   uint32_t budget_before = deadline_cached->remaining_repair_symbols;
   assert(budget_before >= 2U);
 
@@ -189,8 +188,7 @@ static void check_constrained_multipath(void) {
   assert(deadline_cached->remaining_repair_symbols == budget_before);
 
   /* cap repair burst to the 1 symbol that can finish before deadline */
-  deadline_cached->expires_at_ms =
-      (int64_t)(transport_get_monotonic_ns() / 1000000ULL) + 20;
+  deadline_cached->expires_at_ns = transport_now_ns(t) + UINT64_C(20000000);
   conn->paths[1].state.b_ewma = FP_FROM_INT(100);
   conn->paths[1].state.l_ewma = FP_FROM_FLOAT(0.005f);
   conn->paths[1].state.p_ewma = 0;
@@ -258,15 +256,16 @@ static void check_constrained_multipath(void) {
     assert(transport_queue_datagram(conn, paths[1].quic, frame));
   p0_before = quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic);
   budget_before = pinned_cache->remaining_repair_symbols;
-  int64_t expiry = pinned_cache->expires_at_ms;
+  uint64_t expiry = pinned_cache->expires_at_ns;
   for (int finite = 0; finite <= 1; finite++) {
-    pinned_cache->expires_at_ms = finite ? transport_now_ms(t) + 50 : 0;
+    pinned_cache->expires_at_ns =
+        finite ? transport_now_ns(t) + UINT64_C(50000000) : 0;
     inject_nack(conn->stream, alias, 3, 0, missing, 1);
     assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic) ==
            p0_before);
     assert(pinned_cache->remaining_repair_symbols == budget_before);
   }
-  pinned_cache->expires_at_ms = expiry;
+  pinned_cache->expires_at_ns = expiry;
   quicly_discard_datagram_frames(conn->quic, paths[1].quic);
 
   /* Policy-partitioned grouping buckets: records with incompatible route_policy
@@ -386,7 +385,7 @@ static void check_shared_socket_repair_deadline(void) {
   sent_object_cache_t *cached =
       transport_sent_cache_find(&t->sent_cache, &track, 1, 0);
   assert(cached && transport_sent_recipient_store(cached, conn->id, 2));
-  cached->expires_at_ms = transport_now_ms(t) + 1000;
+  cached->expires_at_ns = transport_now_ns(t) + UINT64_C(1000000000);
   cached->remaining_repair_symbols = 3;
   uint8_t alias;
   assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,
@@ -483,7 +482,7 @@ static void check_feedback(transport_fixture_t *f,
                          ptls_iovec_init(packet, sizeof(packet)));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
   assert(quicly_get_num_datagram_frames_path(conn->quic, last_id) == 0);
-  conn->telemetry_reply_at_ns[last_id] =
+  conn->rx_telemetry[last_id].reply_at_ns =
       transport_get_monotonic_ns() + 1000000000U;
   for (size_t i = 0; i < 100; i++)
     t->receive_datagram.cb(&t->receive_datagram, conn->quic,

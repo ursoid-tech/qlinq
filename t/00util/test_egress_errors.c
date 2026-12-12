@@ -409,7 +409,37 @@ static void test_retained_meta_validation(void) {
   transport_egress_destroy(&egress);
 }
 
+static void test_expiry_behind_blocked_head(void) {
+  transport_egress_t egress;
+  assert(transport_egress_init(&egress, 4, 4096));
+  meta_test_ctx_t ctx = {0};
+  egress.sender = test_sender;
+  egress.sender_context = &ctx;
+  egress.outcome = test_meta_outcome;
+  struct sockaddr_in destination = {.sin_family = AF_INET};
+  uint8_t byte = 0;
+  struct iovec packet = {.iov_base = &byte, .iov_len = 1};
+  uint64_t cutoffs[] = {0, 10, 20};
+  failure = EAGAIN;
+  for (size_t i = 0; i < 3; i++) {
+    transport_egress_meta_t meta = {
+        .has_app_payload = true, .work_id = i + 1, .cutoff_ns = cutoffs[i]};
+    assert(transport_egress_submit_pktinfo_meta(
+        &egress, 1, (struct sockaddr *)&destination, sizeof(destination), NULL,
+        0, &packet, &meta, 1, 0, 0));
+  }
+  transport_egress_expire(&egress, 1, 10);
+  assert(egress.count == 2 && egress.bytes == 2 &&
+         egress.earliest_cutoff_ns == 20);
+  assert(ctx.canceled_work == (1U << 2) && ctx.canceled_packets == 1);
+  failure = 0;
+  assert(transport_egress_flush(&egress, 1));
+  assert(ctx.sent_work == ((1U << 1) | (1U << 3)) && ctx.sent_packets == 2);
+  transport_egress_destroy(&egress);
+}
+
 int main(void) {
+  test_expiry_behind_blocked_head();
   test_retained_ecn();
   test_retained_meta_validation();
   test_queue_pressure(false);

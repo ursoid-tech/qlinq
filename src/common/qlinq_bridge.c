@@ -304,8 +304,12 @@ static bool sync_reorder_baseline(qlinq_bridge_t *bridge) {
 
 static bool receive_upstream_object(qlinq_bridge_t *bridge,
                                     const transport_event_t *ev) {
-  bridge->upstream_transport_objects++;
+  bool is_expired = ev->type == TRANSPORT_EVENT_OBJECT_EXPIRED;
+  if (!is_expired)
+    bridge->upstream_transport_objects++;
   if (!bridge->ordered_fec_data || !bridge->upstream_grouped_data) {
+    if (is_expired)
+      return true;
     return unpack_and_enqueue(bridge, ev->object.group_id, ev->object.data,
                               ev->object.size, ev->object.is_keyframe,
                               ev->object.priority);
@@ -526,6 +530,7 @@ static void on_transport_event(void *user_data, const transport_event_t *ev) {
     reconcile_subscriptions(bridge);
     break;
   case TRANSPORT_EVENT_OBJECT:
+  case TRANSPORT_EVENT_OBJECT_EXPIRED:
     if (leg->is_upstream &&
         transport_track_id_equal(&ev->track_id, &bridge->upstream_track)) {
       if (ignored_after_one_shot_end(bridge, ev->object.group_id,
@@ -696,7 +701,7 @@ static bool upstream_recovery_settled(const qlinq_bridge_t *bridge) {
       return false;
     for (size_t w = 0; w < QLINQ_RECOVERY_MAX_WINDOWS; w++) {
       if (st->object_gap.recovery_windows[w].active &&
-          st->object_gap.recovery_windows[w].missing_mask != 0)
+          st->object_gap.recovery_windows[w].missing.mask != 0)
         return false;
     }
     for (size_t a = transport_next_assembler(conn, 0);

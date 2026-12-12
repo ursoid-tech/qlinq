@@ -272,11 +272,6 @@ int main(void) {
             qlinq_wire_decode_fec_header(payload, 57, &decoded_fec) ==
                 QLINQ_WIRE_NEED_MORE,
         "extended version 2 FEC layout");
-  payload[57] = 1;
-  CHECK(qlinq_wire_decode_fec_header(payload, 58, &decoded_fec) ==
-            QLINQ_WIRE_INVALID,
-        "FEC reserved fields");
-  payload[57] = 0;
   CHECK(qlinq_wire_decode_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
                                      &decoded_fec) == QLINQ_WIRE_OK,
         "FEC decode");
@@ -298,6 +293,27 @@ int main(void) {
             decoded_fec.original_size == fec.original_size &&
             decoded_fec.send_time_ns == fec.send_time_ns,
         "FEC roundtrip");
+  const uint64_t budgets[] = {QLINQ_WIRE_BUDGET_NONE,
+                              QLINQ_WIRE_BUDGET_EXPLICIT_NONE,
+                              QLINQ_WIRE_BUDGET_EXPIRED, UINT64_C(7200000000)};
+  for (size_t i = 0; i < sizeof(budgets) / sizeof(budgets[0]); i++) {
+    uint8_t stamped[QLINQ_WIRE_FEC_HEADER_SIZE];
+    qlinq_wire_fec_header_t timed = fec;
+    timed.origin_time_ns = timed.send_time_ns - UINT64_C(76000);
+    timed.remaining_budget_us = budgets[i];
+    CHECK(qlinq_wire_encode_fec_header(stamped, sizeof(stamped), &timed) ==
+                  QLINQ_WIRE_OK &&
+              qlinq_wire_decode_fec_header(stamped, sizeof(stamped),
+                                           &decoded_fec) == QLINQ_WIRE_OK &&
+              decoded_fec.remaining_budget_us == budgets[i] &&
+              decoded_fec.origin_time_ns == timed.origin_time_ns,
+          "v2 origin and deadline roundtrip");
+    stamped[54] |= 0xc0;
+    CHECK(qlinq_wire_decode_fec_header(stamped, sizeof(stamped),
+                                       &decoded_fec) == QLINQ_WIRE_INVALID,
+          "reserved elapsed-time scale");
+  }
+
   payload[5] = 0x80;
   CHECK(qlinq_wire_decode_fec_header(payload, QLINQ_WIRE_FEC_HEADER_SIZE,
                                      &decoded_fec) == QLINQ_WIRE_INVALID,
@@ -606,10 +622,34 @@ int main(void) {
             sym_content == payload + QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE,
         "symbol frame subblock decode");
 
+  uint8_t sub_buf[48] = {0};
+  qlinq_wire_write_subrecord_header(sub_buf, 3U, UINT64_C(7200000000));
+  memcpy(sub_buf + QLINQ_WIRE_SUBRECORD_HEADER_SIZE, "abc", 3U);
+  qlinq_wire_write_subrecord_header(sub_buf + QLINQ_WIRE_SUBRECORD_HEADER_SIZE +
+                                        3U,
+                                    2U, QLINQ_WIRE_BUDGET_NONE);
+  memcpy(sub_buf + 2U * QLINQ_WIRE_SUBRECORD_HEADER_SIZE + 3U, "xy", 2U);
+  qlinq_wire_cursor_t sub_cur = {sub_buf,
+                                 2U * QLINQ_WIRE_SUBRECORD_HEADER_SIZE + 5U};
+  const uint8_t *sub_rec = NULL;
+  size_t sub_len = 0;
+  uint64_t sub_delta = 0;
+  CHECK(
+      qlinq_wire_next_subrecord(&sub_cur, &sub_rec, &sub_len, &sub_delta) &&
+          sub_len == 3U && sub_delta == UINT64_C(7200000000) &&
+          memcmp(sub_rec, "abc", 3U) == 0 &&
+          qlinq_wire_next_subrecord(&sub_cur, &sub_rec, &sub_len, &sub_delta) &&
+          sub_len == 2U && sub_delta == QLINQ_WIRE_BUDGET_NONE &&
+          memcmp(sub_rec, "xy", 2U) == 0 && sub_cur.remaining == 0,
+      "coalesced subrecord 64-bit budget header roundtrip");
+
   qlinq_wire_block_frontier_t frontier = {.alias = 9,
                                           .group_id = large_group_id,
                                           .object_id = large_object_id,
-                                          .final_k = 4};
+                                          .final_k = 4,
+                                          .send_time_ns = UINT64_C(1234567890),
+                                          .remaining_budget_us =
+                                              UINT64_C(7200000000)};
   qlinq_wire_block_frontier_t decoded_frontier = {0};
   CHECK(qlinq_wire_encode_block_frontier(payload, sizeof(payload), &frontier) ==
                 QLINQ_WIRE_OK &&
@@ -619,30 +659,20 @@ int main(void) {
             decoded_frontier.alias == frontier.alias &&
             decoded_frontier.group_id == frontier.group_id &&
             decoded_frontier.object_id == frontier.object_id &&
-            decoded_frontier.final_k == 4,
-        "block frontier roundtrip");
+            decoded_frontier.final_k == 4 &&
+            decoded_frontier.send_time_ns == UINT64_C(1234567890) &&
+            decoded_frontier.remaining_budget_us == UINT64_C(7200000000),
+        "block frontier roundtrip with recovery cutoff");
   frontier.final_k = 0;
   CHECK(qlinq_wire_encode_block_frontier(payload, sizeof(payload), &frontier) ==
             QLINQ_WIRE_INVALID,
         "block frontier rejects zero final_k");
 
-  uint8_t packed[QLINQ_WIRE_SUBRECORD_HEADER_SIZE + 1];
-  memset(packed, 0xff, sizeof(packed));
-  qlinq_wire_write_subrecord_header(packed, 1);
-  packed[8] = 0x51;
-  qlinq_wire_cursor_t packed_cursor = {packed, sizeof(packed)};
-  CHECK(qlinq_wire_next_subrecord(&packed_cursor, &decoded_payload,
-                                  &decoded_payload_len) &&
-            decoded_payload_len == 1 && *decoded_payload == 0x51 &&
-            packed_cursor.remaining == 0,
-        "packed subrecord length and reserved bytes");
-  packed[7] = 1;
-  packed_cursor = (qlinq_wire_cursor_t){packed, sizeof(packed)};
-  CHECK(!qlinq_wire_next_subrecord(&packed_cursor, &decoded_payload,
-                                   &decoded_payload_len) &&
-            packed_cursor.data == packed,
-        "invalid packed subrecord leaves cursor in place");
-
+  qlinq_wire_cursor_t truncated = {sub_buf, QLINQ_WIRE_SUBRECORD_HEADER_SIZE};
+  CHECK(!qlinq_wire_next_subrecord(&truncated, &decoded_payload,
+                                   &decoded_payload_len, NULL) &&
+            truncated.data == sub_buf,
+        "truncated subrecord preserves cursor");
   printf("===TRANSPORT WIRE OK===\n");
   return 0;
 }

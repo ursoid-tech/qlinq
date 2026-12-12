@@ -43,7 +43,7 @@ a 20-byte metadata header followed by application data.
 | 13 | Recovery checkpoint ACK | Alias, group ID, and final FEC object ID |
 | 14 | Object retire | Alias, group ID, and retired FEC object ID (17 bytes) |
 | 15 | Object retire ACK | Alias, group ID, and retired FEC object ID (17 bytes) |
-| 16 | Block frontier | Alias, group ID, object ID, final source-symbol count and group-end flag, and 14 reserved zero bytes (33 bytes) |
+| 16 | Block frontier | Alias, group ID, object ID, final source-symbol count and group-end flag, followed by an eight-byte send timestamp and six-byte remaining budget (33 bytes) |
 | 17–255 | Reserved | Rejected by this version |
 
 `HELLO` is the first frame on the bidirectional control stream in each
@@ -103,7 +103,8 @@ return a 17-byte cumulative checkpoint ACK when a window is resolved.
 The block frontier identifies a block by alias (one byte), group ID (eight
 bytes), and object ID (eight bytes). The low 15 bits of the following
 two-byte field carry the final source-symbol count, from 1 through 1,024.
-The high bit marks the end of the group. A frontier can close a block even
+The high bit marks the end of the group. The final 14 bytes convey the send
+time in nanoseconds and the remaining lifetime in microseconds. A frontier can close a block even
 when the last source symbol is lost or arrived before the sender knew the
 final count.
 
@@ -144,9 +145,15 @@ The FEC header occupies 58 bytes.
 | 36 | 8 | Send timestamp in nanoseconds |
 | 44 | 2 | Wire payload size |
 | 46 | 2 | Source-symbol count of the previous block (zero if absent) |
-| 48 | 6 | Reserved for remaining budget, sent as zero |
-| 54 | 4 | Reserved for elapsed time since origin, sent as zero |
+| 48 | 6 | Remaining lifetime in microseconds |
+| 54 | 4 | Elapsed time since admission on the sender clock |
 | 58 | variable | One symbol payload |
+
+The 48-bit budget is a relative duration. Zero selects the track default,
+`0xFFFFFFFFFFFE` explicitly disables expiry, and `0xFFFFFFFFFFFF` means
+expired. The elapsed field uses its low 30 bits for the magnitude. High bits
+`00` select microseconds, `01` milliseconds, and `10` units of 100 ms.
+Receivers reject the reserved scale `11`.
 
 Let `K` be data symbols, `S` symbol size, `N` original object size, and `i`
 symbol index. Unframed symbols use a zero wire payload size field and require
@@ -178,13 +185,15 @@ always uses the full symbol width.
 | ---: | ---: | --- |
 | 0 | 1 | Kind (1 whole record, 2 fragment start, 3 continuation, 4 end, 5 packed records) and optional sub-block bit `0x10` |
 | 1 | 2 | Content length |
-| 3 | 6 | Reserved, sent as zero |
+| 3 | 6 | Record lifetime from the block origin in microseconds |
 | 9 | 8 | Frame ID, only for sub-blocks |
 | 17 | 1 | Sub-block index, only for sub-blocks |
 | 18 | 1 | Sub-block count, only for sub-blocks |
 
 Content starts at byte 9, or byte 19 for sub-blocks. Each record in a
-packed row has a two-byte length and six reserved zero bytes before its data.
+packed row has a two-byte length and its own six-byte lifetime from the block
+origin before its data. This lets the receiver skip a stale record and play
+the next record in the same row.
 
 Ordinary QUIC packets retain their actual lengths in mixed-size UDP batches;
 required Initial, validation and PMTU probe padding is preserved. Hosts group

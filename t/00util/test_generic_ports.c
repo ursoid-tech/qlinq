@@ -292,7 +292,7 @@ static void transport_regressions(void) {
         transport_gap_active_slot(transport_object_gap(t->conns[i], 8));
     assert(gslot);
     gslot->active = true;
-    gslot->pending_mask = 1;
+    gslot->pending.mask = 1;
     gslot->pending_base = 200;
     gslot->detected_at_ms = transport_get_time_ms() - 1000;
   }

@@ -503,6 +503,8 @@ typedef struct {
   bool keyframe;
   uint8_t priority;
   qlinq_route_policy_t route_policy;
+  uint8_t deadline_mode;       /* qlinq_deadline_mode_t, defaults to INHERIT */
+  uint64_t deadline_budget_us; /* relative lifetime for FINITE */
 } qlinq_record_t;
 
 typedef enum {
@@ -525,7 +527,8 @@ typedef enum {
   QLINQ_EVENT_RECORD_LOST,
   QLINQ_EVENT_KEYFRAME_REQUESTED,
   QLINQ_EVENT_STREAM_WRITABLE,
-  QLINQ_EVENT_ERROR
+  QLINQ_EVENT_ERROR,
+  QLINQ_EVENT_RECORD_EXPIRED
 } qlinq_event_type_t;
 
 typedef struct {
@@ -712,6 +715,11 @@ typedef struct {
   uint64_t scheduler_commits;
   uint64_t scheduler_defers;
   uint64_t scheduler_validation_errors;
+  uint64_t publish_expired_before_wire;
+  uint64_t records_expired_at_playout;
+  uint64_t nacks_suppressed_by_deadline;
+  uint64_t repairs_suppressed_by_deadline;
+  uint64_t obsolete_repairs_dropped;
 } qlinq_endpoint_stats_t;
 
 typedef struct {

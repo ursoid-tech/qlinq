@@ -918,7 +918,7 @@ static void test_unsubscribe_inflight_frontier_isolation(void) {
   assert(sconn != NULL && cconn != NULL);
 
   assert(transport_stream_write_block_frontier_frame(sconn->stream, old_alias,
-                                                     0, 0, 2, false));
+                                                     0, 0, 2, false, 0, 0));
   assert(transport_unsubscribe(rig->ep[1].transport, track));
 
   moq_track_id_t rel_track = transport_test_track(

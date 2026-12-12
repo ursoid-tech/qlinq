@@ -74,6 +74,7 @@ static bool queue_remaining(transport_egress_t *egress, int path_token,
     return false;
   }
 
+  uint64_t prev_earliest = egress->earliest_cutoff_ns;
   size_t queued = 0;
   for (size_t i = first; i < count; i++) {
     uint8_t *copy = malloc(datagrams[i].iov_len);
@@ -86,17 +87,26 @@ static bool queue_remaining(transport_egress_t *egress, int path_token,
         egress->count--;
         queued--;
       }
+      egress->earliest_cutoff_ns = prev_earliest;
       egress->packets_dropped += count - first;
       emit_outcomes(egress, path_token, datagrams, meta, first, count, false);
       return false;
     }
-    memcpy(copy, datagrams[i].iov_base, datagrams[i].iov_len);
+
     size_t tail = (egress->head + egress->count) % egress->capacity;
     transport_egress_packet_t *packet = &egress->packets[tail];
     packet->destination_len = destination_len;
     packet->max_gso_segments = max_gso_segments;
     packet->ecn = ecn;
     packet->meta = meta ? meta[i] : (transport_egress_meta_t){0};
+    if (packet->meta.fec_size) {
+      /* original ciphertext was not accepted; retain plaintext for fresh retry
+       */
+      memcpy(copy, packet->meta.fec_data, packet->meta.fec_size);
+      packet->meta.fec_data = copy;
+    } else {
+      memcpy(copy, datagrams[i].iov_base, datagrams[i].iov_len);
+    }
     memcpy(&packet->destination, destination, destination_len);
     if (source && source->sa_family != AF_UNSPEC) {
       memcpy(&packet->source, source,
@@ -109,6 +119,10 @@ static bool queue_remaining(transport_egress_t *egress, int path_token,
     packet->data = copy;
     packet->size = datagrams[i].iov_len;
     egress->count++;
+    if (packet->meta.cutoff_ns &&
+        (!egress->earliest_cutoff_ns ||
+         packet->meta.cutoff_ns < egress->earliest_cutoff_ns))
+      egress->earliest_cutoff_ns = packet->meta.cutoff_ns;
     egress->bytes += packet->size;
     queued++;
   }
@@ -186,6 +200,14 @@ bool transport_egress_submit_pktinfo_meta(
   if (count == 0)
     return true;
 
+  for (size_t i = 0; meta && i < count; i++) {
+    if (meta[i].fec_size && (!egress->retry_fec || !meta[i].fec_data ||
+                             meta[i].fec_size > datagrams[i].iov_len)) {
+      emit_outcomes(egress, path_token, datagrams, meta, 0, count, false);
+      return false;
+    }
+  }
+
   bool success = true;
   for (size_t first = 0; first < count;) {
     size_t end = first;
@@ -243,6 +265,16 @@ bool transport_egress_submit(transport_egress_t *egress, int path_token,
                                      max_gso_segments, 0);
 }
 
+static void release_head(transport_egress_t *egress) {
+  transport_egress_packet_t *packet = &egress->packets[egress->head];
+  egress->bytes -= packet->size;
+  free(packet->data);
+  memset(packet, 0, sizeof(*packet));
+  egress->head = (egress->head + 1U) % egress->capacity;
+  if (--egress->count == 0)
+    egress->earliest_cutoff_ns = 0;
+}
+
 static void pop_head_packet(transport_egress_t *egress, int path_token,
                             bool sent) {
   transport_egress_packet_t *packet = &egress->packets[egress->head];
@@ -252,14 +284,45 @@ static void pop_head_packet(transport_egress_t *egress, int path_token,
   } else {
     egress->packets_dropped++;
   }
-  egress->bytes -= packet->size;
   if (egress->outcome && packet->meta.has_app_payload)
     egress->outcome(egress->sender_context, path_token, &packet->meta, 1,
                     packet->size, sent);
-  free(packet->data);
-  memset(packet, 0, sizeof(*packet));
-  egress->head = (egress->head + 1U) % egress->capacity;
-  egress->count--;
+  release_head(egress);
+}
+
+/* An unbounded head can remain blocked after a later packet's useful life.
+ * Compact the ring only when its next recorded cutoff has arrived. */
+void transport_egress_expire(transport_egress_t *egress, int path_token,
+                             uint64_t now_ns) {
+  if (!egress || !egress->earliest_cutoff_ns ||
+      now_ns < egress->earliest_cutoff_ns)
+    return;
+  size_t kept = 0;
+  egress->earliest_cutoff_ns = 0;
+  for (size_t i = 0; i < egress->count; i++) {
+    transport_egress_packet_t *packet =
+        &egress->packets[(egress->head + i) % egress->capacity];
+    uint64_t cutoff = packet->meta.cutoff_ns;
+    if (cutoff && now_ns >= cutoff) {
+      if (egress->outcome && packet->meta.has_app_payload)
+        egress->outcome(egress->sender_context, path_token, &packet->meta, 1,
+                        packet->size, false);
+      egress->packets_dropped++;
+      egress->bytes -= packet->size;
+      free(packet->data);
+      memset(packet, 0, sizeof(*packet));
+      continue;
+    }
+    if (cutoff &&
+        (!egress->earliest_cutoff_ns || cutoff < egress->earliest_cutoff_ns))
+      egress->earliest_cutoff_ns = cutoff;
+    if (kept != i) {
+      egress->packets[(egress->head + kept) % egress->capacity] = *packet;
+      memset(packet, 0, sizeof(*packet));
+    }
+    kept++;
+  }
+  egress->count = kept;
 }
 
 bool transport_egress_flush(transport_egress_t *egress, int path_token) {
@@ -278,12 +341,27 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
       success = false;
       continue;
     }
+    if (first->meta.fec_size) {
+      int retried = egress->retry_fec(egress->sender_context, &first->meta);
+      if (!retried)
+        return success;
+      if (retried > 0) {
+        release_head(egress);
+      } else {
+        pop_head_packet(egress, path_token, false);
+        success = false;
+      }
+      budget--;
+      continue;
+    }
     datagrams[0].iov_base = first->data;
     datagrams[0].iov_len = first->size;
     size_t compatible = 1;
     while (compatible < batch) {
       size_t slot = (egress->head + compatible) % egress->capacity;
       transport_egress_packet_t *packet = &egress->packets[slot];
+      if (packet->meta.fec_size)
+        break;
       if (egress->validator &&
           !egress->validator(egress->sender_context, path_token, &packet->meta))
         break;

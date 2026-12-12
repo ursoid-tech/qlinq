@@ -354,6 +354,10 @@ static void handle_app_events(app_t *app) {
                     ? event.disconnect.reason
                     : "none");
       break;
+    case QLINQ_EVENT_RECORD_EXPIRED:
+      if (options->verbose)
+        fprintf(stderr, "qlinq-app: record expired before playout\n");
+      break;
     case QLINQ_EVENT_RECORD_LOST:
       if (options->verbose)
         fprintf(stderr, "qlinq-app: object recovery failed\n");

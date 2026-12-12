@@ -299,6 +299,22 @@ group after a newer one starts. Ordered streams hold later records behind
 missing rows. Retirement and checkpoint acknowledgments advance the recovery
 window for the group named on the wire.
 
+A datagram record can inherit the stream repair policy, request a finite
+lifetime in microseconds, or disable expiry with `QLINQ_DEADLINE_NONE`.
+A finite lifetime starts when the publisher accepts the record. The sender
+uses the same cutoff for systematic rows, parity, and reactive repair. It
+stamps the remaining time at transmission and checks it again when retrying
+a blocked socket on the selected uplink. Reliable streams reject explicit
+finite deadlines.
+
+The receiver deducts an estimate of forward delay from the transmitted
+budget, then uses its local monotonic clock for playout. Conservative OWD
+deduction also accounts for clock drift. A record that expires during
+recovery, ordered buffering, or a wait in the application event queue yields
+`QLINQ_EVENT_RECORD_EXPIRED` with its stream, group, and sequence. A receiver
+only requests a repair when its remaining time can accommodate the feedback
+round trip and decode margin.
+
 A fixed-FEC track with an explicit initial parity percentage from 1 through
 99 and no explicit minimum can carry unused parity credit into the next
 block. Each unicast subscription keeps its own balance. A native Flexicast

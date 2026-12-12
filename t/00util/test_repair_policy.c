@@ -329,18 +329,27 @@ int main(void) {
   assert(plan.initial_parity == 0 && plan.total_extra_limit == 16 &&
          plan.reasons == TRANSPORT_PROTECTION_DISABLED);
   uint64_t expiry;
-  assert(transport_repair_policy_expiry(&e, 1000, 0, &expiry) && expiry == 0);
-  assert(transport_repair_policy_expiry(&e, 1000, 1050, &expiry) &&
-         expiry == 1050);
-  assert(!transport_repair_policy_expiry(&e, 1000, 1000, &expiry));
+  const uint64_t accepted_ns = UINT64_C(1000000000);
+  assert(transport_repair_policy_record_expiry_ns(&e, QLINQ_DEADLINE_INHERIT, 0,
+                                                  accepted_ns, &expiry) &&
+         expiry == 0);
   assert(qlinq_repair_policy_resolve(&p, NULL, &e, NULL, 0));
-  assert(transport_repair_policy_expiry(&e, 1000, 0, &expiry) &&
-         expiry == 1100);
-  assert(transport_repair_policy_expiry(&e, 1000, 1050, &expiry) &&
-         expiry == 1050);
-  assert(transport_repair_policy_expiry(&e, 1000, 1200, &expiry) &&
-         expiry == 1100);
-  assert(!transport_repair_policy_expiry(&e, UINT64_MAX - 99, 0, &expiry));
+  assert(transport_repair_policy_record_expiry_ns(&e, QLINQ_DEADLINE_INHERIT, 0,
+                                                  accepted_ns, &expiry) &&
+         expiry == accepted_ns + UINT64_C(100000000));
+  assert(transport_repair_policy_record_expiry_ns(&e, QLINQ_DEADLINE_FINITE, 50,
+                                                  accepted_ns, &expiry) &&
+         expiry == accepted_ns + 50000);
+  assert(transport_repair_policy_record_expiry_ns(&e, QLINQ_DEADLINE_FINITE, 0,
+                                                  accepted_ns, &expiry) &&
+         expiry == accepted_ns);
+  assert(transport_repair_policy_record_expiry_ns(&e, QLINQ_DEADLINE_NONE, 0,
+                                                  accepted_ns, &expiry) &&
+         expiry == 0);
+  assert(!transport_repair_policy_record_expiry_ns(
+      &e, QLINQ_DEADLINE_INHERIT, 0, UINT64_MAX - 99, &expiry));
+  assert(!transport_repair_policy_record_expiry_ns(
+      &e, QLINQ_DEADLINE_FINITE, UINT64_MAX, accepted_ns, &expiry));
   assert(transport_repair_policy_plan(&e, 32, SIZE_MAX, 35, &plan));
   assert(plan.initial_parity == 3 &&
          (plan.reasons & TRANSPORT_PROTECTION_CODEC_LIMIT));
@@ -409,6 +418,29 @@ int main(void) {
   override.max_initial_extra_percent = 0;
   assert(qlinq_repair_policy_resolve(&p, &override, &e, NULL, 0));
   assert(e.max_extra_percent == 25 && e.max_initial_extra_percent == 0);
+
+  /* single-row FEC fast path must leave unused paths with zero symbol counts */
+  {
+    transport_track_profile_t fec_profile = {.fec_enabled = true};
+    path_state_t states[2] = {
+        {.b_ewma = FP_FROM_INT(100),
+         .l_ewma = FP_FROM_FLOAT(0.010f),
+         .p_ewma = FP_FROM_FLOAT(0.01f),
+         .initialized = 1},
+        {.b_ewma = FP_FROM_INT(100),
+         .l_ewma = FP_FROM_FLOAT(0.080f),
+         .p_ewma = FP_FROM_FLOAT(0.01f),
+         .initialized = 1},
+    };
+    size_t caps[2] = {8, 8};
+    size_t rr = 0;
+    transport_schedule_t sched;
+    memset(&sched, 0xA5, sizeof(sched));
+    assert(transport_policy_build_schedule_ex(&fec_profile, states, caps, 2, 1,
+                                              8, 1, FP_MAX, NULL, &rr, &sched));
+    assert(sched.paths[0].x == 1 && sched.paths[0].m == 1);
+    assert(sched.paths[1].x == 0 && sched.paths[1].m == 0);
+  }
   puts("===REPAIR POLICY OK===");
   return 0;
 }

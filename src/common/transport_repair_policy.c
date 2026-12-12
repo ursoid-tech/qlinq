@@ -37,6 +37,9 @@ bool qlinq_repair_policy_validate(const qlinq_repair_policy_t *p, char *error,
   if ((p->present & QLINQ_REPAIR_MIN_INITIAL) &&
       p->min_initial_parity_symbols > QLINQ_REPAIR_MAX_SYMBOLS)
     return invalid(error, cap, "minimum initial parity exceeds codec bound");
+  if ((p->present & QLINQ_REPAIR_OWD_MODE) &&
+      p->owd_deduction_mode > QLINQ_OWD_DEDUCT_CONSERVATIVE)
+    return invalid(error, cap, "invalid OWD deduction mode");
   return true;
 }
 
@@ -68,6 +71,7 @@ bool qlinq_repair_policy_resolve(const qlinq_repair_policy_t *endpoint,
     OVERLAY(QLINQ_REPAIR_MAX_EXTRA, max_extra_percent);
     OVERLAY(QLINQ_REPAIR_MIN_INITIAL, min_initial_parity_symbols);
     OVERLAY(QLINQ_REPAIR_MAX_INITIAL_EXTRA, max_initial_extra_percent);
+    OVERLAY(QLINQ_REPAIR_OWD_MODE, owd_deduction_mode);
 #undef OVERLAY
     merged.present |= p->present;
   }
@@ -90,6 +94,7 @@ bool qlinq_repair_policy_resolve(const qlinq_repair_policy_t *endpoint,
             : (uint16_t)merged.min_initial_parity_symbols;
     result.max_initial_extra_percent =
         (uint32_t)merged.max_initial_extra_percent;
+    result.owd_deduction_mode = merged.owd_deduction_mode;
   }
   *effective = result;
   if (error && capacity)
@@ -140,20 +145,34 @@ bool transport_repair_policy_plan(const qlinq_effective_repair_policy_t *policy,
   return true;
 }
 
-bool transport_repair_policy_expiry(
-    const qlinq_effective_repair_policy_t *policy, uint64_t accepted_ms,
-    uint64_t earlier_expiry_ms, uint64_t *expiry_ms) {
-  if (!policy || !policy->enabled || !expiry_ms ||
-      (earlier_expiry_ms != 0 && earlier_expiry_ms <= accepted_ms))
+bool transport_repair_policy_record_expiry_ns(
+    const qlinq_effective_repair_policy_t *policy, uint8_t deadline_mode,
+    uint64_t deadline_budget_us, uint64_t accepted_ns, uint64_t *expiry_ns) {
+  if (!expiry_ns || deadline_mode > QLINQ_DEADLINE_NONE)
     return false;
-  uint64_t expiry = 0;
-  if (policy->max_object_age_ms != 0) {
-    if (accepted_ms > UINT64_MAX - policy->max_object_age_ms)
-      return false;
-    expiry = accepted_ms + policy->max_object_age_ms;
+  uint64_t budget_ns = 0;
+  if (deadline_mode == QLINQ_DEADLINE_NONE) {
+    *expiry_ns = 0;
+    return true;
   }
-  if (earlier_expiry_ms != 0 && (expiry == 0 || earlier_expiry_ms < expiry))
-    expiry = earlier_expiry_ms;
-  *expiry_ms = expiry;
+  if (deadline_mode == QLINQ_DEADLINE_FINITE) {
+    if (deadline_budget_us == 0) {
+      /* explicit finite 0 us is immediately expired */
+      *expiry_ns = accepted_ns > 0 ? accepted_ns : 1U;
+      return true;
+    }
+    if (deadline_budget_us > UINT64_MAX / UINT64_C(1000))
+      return false;
+    budget_ns = deadline_budget_us * UINT64_C(1000);
+  } else if (policy && policy->enabled && policy->max_object_age_ms != 0) {
+    budget_ns = (uint64_t)policy->max_object_age_ms * UINT64_C(1000000);
+  }
+  if (budget_ns == 0) {
+    *expiry_ns = 0;
+    return true;
+  }
+  if (accepted_ns > UINT64_MAX - budget_ns)
+    return false;
+  *expiry_ns = accepted_ns + budget_ns;
   return true;
 }

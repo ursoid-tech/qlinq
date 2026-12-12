@@ -15,10 +15,24 @@ extern "C" {
 #define QLINQ_REPAIR_MAX_EXTRA (1U << 3)
 #define QLINQ_REPAIR_MIN_INITIAL (1U << 4)
 #define QLINQ_REPAIR_MAX_INITIAL_EXTRA (1U << 5)
+#define QLINQ_REPAIR_OWD_MODE (1U << 6)
 #define QLINQ_REPAIR_PRIMARY_FIELDS 0x0fU
-#define QLINQ_REPAIR_ALL_FIELDS 0x3fU
+#define QLINQ_REPAIR_ALL_FIELDS 0x7fU
 #define QLINQ_REPAIR_MAX_PERCENT 10000U
 #define QLINQ_REPAIR_MAX_SYMBOLS 1024U
+
+typedef enum {
+  QLINQ_OWD_DEDUCT_NOMINAL = 0,
+  QLINQ_OWD_DEDUCT_CONSERVATIVE = 1
+} qlinq_owd_deduction_mode_t;
+
+typedef enum {
+  QLINQ_DEADLINE_INHERIT = 0,
+  QLINQ_DEADLINE_FINITE = 1,
+  QLINQ_DEADLINE_NONE = 2
+} qlinq_deadline_mode_t;
+
+#define QLINQ_DEADLINE_MS(ms) ((uint64_t)(ms) * UINT64_C(1000))
 
 /* Defaults for standalone policy resolution, before applying a delivery mode.
  */
@@ -49,6 +63,7 @@ typedef struct {
   uint64_t max_extra_percent;
   uint64_t min_initial_parity_symbols;
   uint64_t max_initial_extra_percent;
+  uint8_t owd_deduction_mode;
 } qlinq_repair_policy_t;
 
 typedef struct {
@@ -64,6 +79,7 @@ typedef struct {
   uint32_t max_extra_percent;
   uint16_t min_initial_parity_symbols; /* effective zero at confidence zero */
   uint32_t max_initial_extra_percent;
+  uint8_t owd_deduction_mode;
 } qlinq_effective_repair_policy_t;
 
 #ifndef QLINQ_MAX_PATHS

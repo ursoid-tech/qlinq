@@ -7,10 +7,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   qlinq_wire_cursor_t cursor = {data, size};
   const uint8_t *record;
   size_t record_size;
-  while (qlinq_wire_next_record(&cursor, &record, &record_size))
+  while (qlinq_wire_next_record(&cursor, &record, &record_size, NULL))
     ;
   cursor = (qlinq_wire_cursor_t){data, size};
-  while (qlinq_wire_next_subrecord(&cursor, &record, &record_size))
+  while (qlinq_wire_next_subrecord(&cursor, &record, &record_size, NULL))
     ;
 
   qlinq_wire_frame_t frame;
