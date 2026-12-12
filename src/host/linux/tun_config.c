@@ -609,8 +609,8 @@ done:
   return result;
 }
 
-unsigned tc_addresses(const tc_config *c, char addresses[4][16],
-                      bool found[4]) {
+unsigned tc_addresses(const tc_config *c, int family,
+                      char addresses[4][INET6_ADDRSTRLEN], bool found[4]) {
   struct ifaddrs *list;
   memset(found, 0, 4 * sizeof(bool));
   unsigned count = 0;
@@ -618,10 +618,21 @@ unsigned tc_addresses(const tc_config *c, char addresses[4][16],
     return 0;
   for (unsigned i = 0; i < c->uplink_count; i++) {
     for (struct ifaddrs *p = list; p; p = p->ifa_next) {
-      if (p->ifa_addr && p->ifa_addr->sa_family == AF_INET &&
-          (p->ifa_flags & IFF_UP) && !strcmp(p->ifa_name, c->uplinks[i])) {
-        struct sockaddr_in *sin = (struct sockaddr_in *)p->ifa_addr;
-        inet_ntop(AF_INET, &sin->sin_addr, addresses[count++], 16);
+      if (!p->ifa_addr || p->ifa_addr->sa_family != family ||
+          !(p->ifa_flags & IFF_UP) || strcmp(p->ifa_name, c->uplinks[i]))
+        continue;
+      const void *addr;
+      if (family == AF_INET6) {
+        const struct in6_addr *v6 =
+            &((const struct sockaddr_in6 *)p->ifa_addr)->sin6_addr;
+        if (IN6_IS_ADDR_LINKLOCAL(v6))
+          continue;
+        addr = v6;
+      } else {
+        addr = &((const struct sockaddr_in *)p->ifa_addr)->sin_addr;
+      }
+      if (inet_ntop(family, addr, addresses[count], sizeof(addresses[count]))) {
+        count++;
         found[i] = true;
         break;
       }
@@ -755,9 +766,9 @@ void tc_check(const char *dir, const tc_config *c, bool mock, bool running,
   struct passwd *account = getpwnam(c->run_as);
   if (!account || account->pw_uid == 0)
     ERROR("run_as must name an existing unprivileged account");
-  char addresses[4][16];
+  char addresses[4][INET6_ADDRSTRLEN];
   bool found[4];
-  unsigned count = tc_addresses(c, addresses, found);
+  unsigned count = tc_addresses(c, AF_INET, addresses, found);
   if (!count)
     ERROR("no selected uplink has an active IPv4 address");
   for (unsigned i = 0; i < c->uplink_count; i++)

@@ -66,6 +66,21 @@ state and receive-backlog flags. Each connection keeps separate path measurement
 telemetry, and admission budgets indexed by the local-path slot. QUIC path IDs
 are resolved separately. Removing an interface compacts both views together;
 monotonic path incarnation IDs reject deferred input for retired paths.
+
+Configured interface names have stable uplink IDs in declaration order. When
+only concrete bind addresses are configured, their original positions supply
+the IDs. A missing uplink keeps its slot in the configured mask. The active
+mask identifies uplinks with installed sockets. Path diagnostics report the
+uplink ID, the socket incarnation and whether the host confines egress.
+Reopening a socket on the same interface gives it a new incarnation.
+
+The Linux polling host resolves the interface for a concrete source before
+binding the socket to the device. When device binding lacks permission, a
+concrete source and per-datagram packet info can enforce the output interface.
+For a restricted path, a stale socket incarnation or conflicting interface
+causes the send to fail. The IPv4 and IPv6 dual-uplink test exercises this
+path with an ordinary default route that prefers a different interface.
+
 Several remote QUIC paths may share one local socket. The send loop snapshots
 their socket ownership once per connection service pass, then scores every
 owned QUIC path using live congestion and health information. Physical-path

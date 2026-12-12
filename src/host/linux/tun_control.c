@@ -341,7 +341,7 @@ static int worker(const tc_args *a, const char *dir, const tc_config *c,
                               .parent_pid = (uint64_t)parent,
                               .delivery = delivery,
                               .tls_group_policy = c->tls_group_policy};
-  char addresses[4][16];
+  char addresses[4][INET6_ADDRSTRLEN];
   bool found[4];
   if (a->mock) {
     wcfg.binds[0] = "127.0.0.1";
@@ -349,7 +349,7 @@ static int worker(const tc_args *a, const char *dir, const tc_config *c,
     wcfg.uplinks[0] = "lo";
     wcfg.uplink_count = 1;
   } else {
-    unsigned count = tc_addresses(c, addresses, found);
+    unsigned count = tc_addresses(c, AF_INET, addresses, found);
     if (!count) {
       tc_error("all selected uplinks disappeared during startup");
       return 1;

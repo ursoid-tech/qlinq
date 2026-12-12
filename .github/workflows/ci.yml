@@ -39,4 +39,4 @@ jobs:
         run: make check
 
       - name: Real TUN and multipath acceptance (isolated network namespaces)
-        run: sudo QLINQ_REQUIRE_REAL_TUN=1 prove -I. -v t/85tun_real.t
+        run: sudo QLINQ_REQUIRE_REAL_TUN=1 prove -I. -v t/04uplink_egress.t t/85tun_real.t

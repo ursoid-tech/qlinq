@@ -3,6 +3,7 @@
 
 #include "tun_json.h"
 #include "qlinq.h"
+#include <arpa/inet.h>
 #include <limits.h>
 #include <stddef.h>
 
@@ -69,8 +70,8 @@ bool tc_load(const char *directory, tc_config *config);
 void tc_write(FILE *out, const tc_config *config, bool redacted);
 int tc_init(const tc_args *args, const char *dir);
 int tc_pair(const tc_args *args, const char *dir, const tc_config *config);
-unsigned tc_addresses(const tc_config *config, char addresses[4][16],
-                      bool found[4]);
+unsigned tc_addresses(const tc_config *config, int family,
+                      char addresses[4][INET6_ADDRSTRLEN], bool found[4]);
 void tc_check(const char *directory, const tc_config *config, bool mock,
               bool running, tc_report *report);
 uint64_t tc_now_ms(void);

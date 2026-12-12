@@ -238,7 +238,11 @@ libqlinq_unicast.a: $(TRANSPORT_UNICAST_OBJS) .build-config
 qlinq-app: $(APP_OBJS) libqlinq.a
 	$(CC) -o $@ $(APP_OBJS) libqlinq.a $(LDFLAGS)
 
-qlinq-tun: src/host/linux/tun_metrics.o src/host/linux/tun_control.o src/host/linux/tun_config.o src/host/linux/tun_json.o src/host/linux/tun_direct.o src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq_unicast.a
+TUN_WORKER_OBJS = src/host/linux/tun_config.o src/host/linux/tun_json.o \
+	src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o \
+	src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o
+
+qlinq-tun: src/host/linux/tun_metrics.o src/host/linux/tun_control.o src/host/linux/tun_direct.o $(TUN_WORKER_OBJS) libqlinq_unicast.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 PREFIX ?= /usr/local
@@ -253,7 +257,7 @@ install-tun: qlinq-tun
 
 t/00util/test_tun_queue.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_queue: t/00util/test_tun_queue.o src/host/linux/tun_device.o src/host/linux/tun_json.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq_unicast.a
+t/00util/test_tun_queue: t/00util/test_tun_queue.o $(TUN_WORKER_OBJS) libqlinq_unicast.a
 	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=tun_write,--wrap=tun_read_vnet,--wrap=tun_write_vnet,--wrap=tun_write_offload,--wrap=tun_write_offload_iov
 
 t/00util/test_tun_segment: t/00util/test_tun_segment.o src/host/linux/tun_segment.o src/host/linux/tun_packet.o
@@ -270,12 +274,12 @@ endif
 
 t/00util/test_tun_tx_kernel.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_tx_kernel: t/00util/test_tun_tx_kernel.o src/host/linux/tun_device.o src/host/linux/tun_json.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq_unicast.a
+t/00util/test_tun_tx_kernel: t/00util/test_tun_tx_kernel.o $(TUN_WORKER_OBJS) libqlinq_unicast.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 t/00util/test_tun_rx_kernel.o: src/host/linux/tun_direct.c
 
-t/00util/test_tun_rx_kernel: t/00util/test_tun_rx_kernel.o src/host/linux/tun_device.o src/host/linux/tun_json.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o libqlinq_unicast.a
+t/00util/test_tun_rx_kernel: t/00util/test_tun_rx_kernel.o $(TUN_WORKER_OBJS) libqlinq_unicast.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check-tun-offloads: qlinq-tun t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel

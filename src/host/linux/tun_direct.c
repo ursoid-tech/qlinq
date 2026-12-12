@@ -168,6 +168,9 @@ static bool parse_options(int argc, char **argv, options_t *options) {
         if (options->uplink_count == QLINQ_MAX_PATHS || !value[0] ||
             strlen(value) >= IFNAMSIZ)
           return false;
+        for (size_t j = 0; j < options->uplink_count; j++)
+          if (strcmp(options->uplinks[j], value) == 0)
+            return false;
         options->uplinks[options->uplink_count++] = value;
       } else if (strcmp(arg, "--peer-ip") == 0) {
         options->peer_ip = value;
@@ -677,7 +680,9 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
          "\"rx_coalesced_packets\":%llu,\"rx_aggregate_copy_bytes\":%llu,"
          "\"tx_tun_reads\":%llu,\"tx_tun_frames\":%llu,"
          "\"tx_gso_reads\":%llu,\"tx_gso_packets\":%llu,"
-         "\"tx_csum_packets\":%llu,\"tx_gso_pending_packets\":%zu,\"paths\":[",
+         "\"tx_csum_packets\":%llu,\"tx_gso_pending_packets\":%zu,"
+         "\"topology_generation\":%llu,\"configured_uplink_mask\":%u,"
+         "\"active_uplink_mask\":%u,\"paths\":[",
          state, (unsigned long long)sent, (unsigned long long)received,
          (unsigned long long)tx_bytes, (unsigned long long)rx_bytes, tx_rate,
          rx_rate, (unsigned long long)dropped,
@@ -693,7 +698,9 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
          (unsigned long long)rx->copied_bytes,
          (unsigned long long)tx->read_calls, (unsigned long long)tx->frames,
          (unsigned long long)tx->gso_reads, (unsigned long long)tx->gso_packets,
-         (unsigned long long)tx->checksums, tun_segment_remaining(&tx->plan));
+         (unsigned long long)tx->checksums, tun_segment_remaining(&tx->plan),
+         (unsigned long long)stats.topology_generation,
+         stats.configured_uplink_mask, stats.active_uplink_mask);
   bool first = true;
   for (size_t i = 0; i < QLINQ_MAX_PATHS; i++) {
     qlinq_path_info_t path;
@@ -706,8 +713,13 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
     tj_quote(stdout, interface_name);
     printf(",\"address\":");
     tj_quote(stdout, path.local_address);
-    printf(",\"active\":%s,\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"rtt_ms\":%u,"
+    if (path.uplink_id < QLINQ_MAX_PATHS)
+      printf(",\"uplink_id\":%u", (unsigned)path.uplink_id);
+    printf(",\"egress_confined\":%s,\"incarnation\":%llu,"
+           "\"active\":%s,\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"rtt_ms\":%u,"
            "\"packets_lost\":%llu}",
+           path.egress_confined ? "true" : "false",
+           (unsigned long long)path.incarnation,
            path.state == QLINQ_PATH_ACTIVE ? "true" : "false",
            (unsigned long long)path.bytes_sent,
            (unsigned long long)path.bytes_received, path.smoothed_rtt_ms,
@@ -719,6 +731,23 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
 
 static int run_tunnel(const options_t *options) {
   int tun_fd = -1;
+  bool ipv6_peer = !options->listen && strchr(options->peer, ':') != NULL;
+  char uplink_binds[QLINQ_MAX_PATHS][INET6_ADDRSTRLEN];
+  unsigned resolved = 0;
+  if (!options->bind_count && options->uplink_count) {
+    tc_config lookup = {.uplink_count = (unsigned)options->uplink_count};
+    for (size_t i = 0; i < options->uplink_count; i++)
+      snprintf(lookup.uplinks[i], sizeof(lookup.uplinks[i]), "%s",
+               options->uplinks[i]);
+    bool found[QLINQ_MAX_PATHS];
+    resolved = tc_addresses(&lookup, ipv6_peer ? AF_INET6 : AF_INET,
+                            uplink_binds, found);
+    if (!resolved) {
+      fprintf(stderr, "no selected uplink has a usable %s address\n",
+              ipv6_peer ? "IPv6" : "IPv4");
+      return 1;
+    }
+  }
   tunnel_transmitter_t tx = {0};
   uint8_t tx_frame[TUN_TX_FRAME_CAPACITY + 1];
   char interface_name[IFNAMSIZ];
@@ -790,9 +819,8 @@ static int run_tunnel(const options_t *options) {
     return 1;
   }
   const char *bind = options->bind ? options->bind
-                     : (!options->listen && strchr(options->peer, ':'))
-                         ? "::"
-                         : "0.0.0.0";
+                     : ipv6_peer   ? "::"
+                                   : "0.0.0.0";
   qlinq_endpoint_config_t config = {
       .bind_addresses = {bind},
       .bind_address_count = 1,
@@ -814,7 +842,12 @@ static int run_tunnel(const options_t *options) {
     config.bind_address_count = options->bind_count;
     for (size_t i = 0; i < options->bind_count; i++)
       config.bind_addresses[i] = options->binds[i];
+  } else if (resolved) {
+    config.bind_address_count = resolved;
+    for (unsigned i = 0; i < resolved; i++)
+      config.bind_addresses[i] = uplink_binds[i];
   }
+  config.multihome = options->uplink_count > 0 && !options->mock;
   config.path_interface_count = options->uplink_count;
   for (size_t i = 0; i < options->uplink_count; i++)
     config.path_interface_names[i] = options->uplinks[i];

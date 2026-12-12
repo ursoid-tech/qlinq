@@ -161,6 +161,10 @@ with_fixture('lifecycle, reconnect, and redaction', sub {
         my $snap = $wait_connected->($name);
         cmp_ok($snap->{sent}, '>', 0, "$name sent packets");
         ok($snap->{paths} && @{$snap->{paths}} > 0, "$name has active paths");
+        is($snap->{configured_uplink_mask}, 1, "$name configured uplink is lo");
+        is($snap->{active_uplink_mask}, 1, "$name configured uplink is active");
+        is($snap->{paths}[0]{uplink_id}, 0, "$name lo keeps its configured ID");
+        cmp_ok($snap->{paths}[0]{incarnation}, '>', 0, "$name path has an incarnation");
         ok(!$snap->{rx_gro_active}, "$name rx_gro_active false in mock mode");
         ok(!$snap->{tx_gso_active}, "$name tx_gso_active false in mock mode");
     }
@@ -218,11 +222,18 @@ subtest 'engine rejects bad network options' => sub {
         ['--mtu', '9000'],
         ['--ip', '10.88.0.1', '--peer-ip', '10.88.0.1'],
         ['--ip', '10.88.0.1', '--peer-ip', '10.88.0.2', '--route', '0.0.0.0/0'],
+        ['--uplink', 'lo', '--uplink', 'lo'],
     ) {
         my ($rc) = run_cmd_env(undef, $CLI, '--peer', '127.0.0.1', '--auth-token',
                                'test', '--insecure-no-verify', '--mock', @$opts);
         isnt($rc, 0, "rejects options: @$opts");
     }
+    my ($rc, $out, $err) = run_cmd_env(undef, $CLI, '--peer', '127.0.0.1',
+                                       '--uplink', 'qlinq-missing99', '--auth-token', 'test',
+                                       '--insecure-no-verify', '--mock', '--run-ms', '100');
+    isnt($rc, 0, 'missing configured uplink fails startup');
+    like($err, qr/uplink/i, 'missing uplink diagnostic identifies the problem');
+    unlike($out, qr/direct TUN summary/, 'missing uplink never enters the send loop');
 };
 
 with_fixture('JSON rejection and legacy whitespace', sub {
