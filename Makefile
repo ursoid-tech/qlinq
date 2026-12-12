@@ -240,7 +240,7 @@ qlinq-app: $(APP_OBJS) libqlinq.a
 	$(CC) -o $@ $(APP_OBJS) libqlinq.a $(LDFLAGS)
 
 TUN_WORKER_OBJS = src/host/linux/tun_config.o src/host/linux/tun_json.o \
-	src/host/linux/tun_device.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o \
+	src/host/linux/tun_device.o src/host/linux/tun_policy.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o \
 	src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o
 
 qlinq-tun: src/host/linux/tun_metrics.o src/host/linux/tun_control.o src/host/linux/tun_direct.o $(TUN_WORKER_OBJS) libqlinq_unicast.a
@@ -259,7 +259,7 @@ install-tun: qlinq-tun
 t/00util/test_tun_queue.o: src/host/linux/tun_direct.c
 
 t/00util/test_tun_queue: t/00util/test_tun_queue.o $(TUN_WORKER_OBJS) libqlinq_unicast.a
-	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=tun_write,--wrap=tun_read_vnet,--wrap=tun_write_vnet,--wrap=tun_write_offload,--wrap=tun_write_offload_iov
+	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=tun_write,--wrap=tun_read_vnet,--wrap=tun_write_vnet,--wrap=tun_write_offload,--wrap=tun_write_offload_iov,--wrap=qlinq_stream_send,--wrap=qlinq_stream_is_writable
 
 t/00util/test_tun_segment: t/00util/test_tun_segment.o src/host/linux/tun_segment.o src/host/linux/tun_packet.o
 	$(CC) -o $@ $^ $(LDFLAGS)
@@ -296,11 +296,15 @@ check-tun-offloads: qlinq-tun t/00util/test_tun_tx_kernel t/00util/test_tun_rx_k
 t/00util/test_tun_packet: t/00util/test_tun_packet.o src/host/linux/tun_packet.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
+t/00util/test_tun_policy: t/00util/test_tun_policy.o src/host/linux/tun_policy.o src/host/linux/tun_packet.o src/common/cli_parse.o
+	$(CC) -o $@ $^ $(LDFLAGS)
+
 t/00util/test_tun_receive_batch: t/00util/test_tun_receive_batch.o src/host/linux/tun_receive_batch.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-check-tun-tool: qlinq-tun t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST)
+check-tun-tool: qlinq-tun t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_policy t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST)
 	./t/00util/test_tun_packet
+	./t/00util/test_tun_policy
 	./t/00util/test_tun_segment
 	./t/00util/test_tun_coalesce
 	$(if $(TUN_VNET_TEST),./$(TUN_VNET_TEST),true)
@@ -477,7 +481,7 @@ t/00util/test_recovery_latency: t/00util/test_recovery_latency.o $(ENGINE_OBJS)
 t/00util/test_publication_deadlines: t/00util/test_publication_deadlines.o $(ENGINE_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-CHECK_BINARIES = $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) t/00util/test_tls_groups t/00util/test_recovery_latency t/00util/test_transport_engine t/00util/test_transport_drive $(QUICLY_INTEGRATION_TEST) t/00util/test_repair_policy t/00util/test_xfer_file t/00util/test_xfer_protocol t/00util/test_fec t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST) \
+CHECK_BINARIES = $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) t/00util/test_tls_groups t/00util/test_recovery_latency t/00util/test_transport_engine t/00util/test_transport_drive $(QUICLY_INTEGRATION_TEST) t/00util/test_repair_policy t/00util/test_xfer_file t/00util/test_xfer_protocol t/00util/test_fec t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_policy t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST) \
 	t/00util/test_publication_deadlines \
 	t/00util/test_datagram_mtu \
 	t/00util/test_path_probe \

@@ -11,9 +11,14 @@ use JSON::PP qw(decode_json encode_json);
 use Symbol qw(gensym);
 use Test::More;
 use Time::HiRes qw(sleep time);
+use t::Util;
 
 my $ROOT = getcwd();
 my $CLI  = "$ROOT/qlinq-tun";
+
+my ($policy_stderr, $policy_stdout) = run_prog('./t/00util/test_tun_policy');
+like($policy_stdout, qr/===TUN POLICY OK===/, 'static classifier, cache and route resolution')
+    or diag($policy_stderr);
 
 sub slurp_raw {
     my ($path) = @_;
@@ -260,6 +265,92 @@ with_fixture('JSON rejection and legacy whitespace', sub {
     $pretty =~ s/"listen"/"li\\u0073ten"/;
     write_raw($path, "$pretty\n");
     $call->(0, 'diag', 'server', '--mock', '--json');
+});
+
+with_fixture('route classes, diagnostics and policy drops', sub {
+    my ($dir, $call, $status_of, $wait_connected) = @_;
+    my $path = "$dir/server/config.json";
+    my $policy = {
+        %{decode_json(slurp_raw($path))},
+        scheduler => 'default', default_class => 'blocked', fragment_class => 'drop',
+        classes => [
+            { name => 'loopback', allowed_uplinks => ['lo'], priority => 2 },
+            { name => 'blocked', allowed_uplinks => [], priority => 1 },
+        ],
+        rules => [{ pref => 100, proto => 'udp', dport => '9000', class => 'loopback' }],
+    };
+    my @classes = map { {name => "class$_", allowed_uplinks => ['lo']} } 1 .. 16;
+    my @rules = map {
+        {pref => $_, family => 4, src => '10.0.0.0/8', dst => '192.0.2.0/24',
+         proto => 'udp', sport => '1-65535', dport => 9000, dscp => $_ - 1,
+         class => $classes[($_ - 1) % @classes]{name}}
+    } 1 .. 64;
+    my %max = (%$policy, default_class => 'class1', classes => \@classes, rules => \@rules);
+    write_raw($path, encode_json(\%max));
+    $call->(0, 'diag', 'server', '--mock');
+    for my $extra ({classes => [@classes, {name => 'class17'}]},
+                   {rules => [@rules, {pref => 65, class => 'class1'}]}) {
+        write_raw($path, encode_json({%max, %$extra}));
+        $call->(1, 'diag', 'server', '--mock');
+    }
+    for my $bad (
+        { scheduler => 'unknown' }, { default_class => 'missing' }, { fragment_class => 'missing' },
+        { classes => [{ name => 'loopback', allowed_uplinks => ['missing'] }, $policy->{classes}[1]] },
+        { rules => [($policy->{rules}[0]) x 2] },
+        { rules => [{ pref => 100, dport => '22', class => 'loopback' }] },
+        { rules => [{ pref => 100, src => '10.0.0.1/24', class => 'loopback' }] },
+        { rules => [{ pref => 100, dscp => 46, class => 'missing' }] },
+        { rules => [{ pref => 100, action => 'pass', class => 'drop' }] },
+        { mode => 'reliable', default_class => 'second',
+          classes => [@{$policy->{classes}}, { name => 'second', allowed_uplinks => ['lo'] }] },
+    ) {
+        write_raw($path, encode_json({%$policy, %$bad}));
+        $call->(1, 'diag', 'server', '--mock');
+    }
+    write_raw($path, encode_json($policy));
+    my (undef, $diagnose) = $call->(0, 'diagnose', 'server');
+    my $conf = decode_json($diagnose)->{config};
+    is($conf->{scheduler}, 'default', 'diagnose reports the scheduler');
+    is($conf->{default_class}, 'blocked', 'diagnose reports the default class');
+    is(scalar @{$conf->{classes}}, 2, 'diagnose reports both classes');
+    unlike($diagnose, qr/\Q$policy->{token}\E/, 'diagnose redacts the token');
+    $call->(0, 'up', 'server', '--mock');
+    $call->(0, 'up', 'client', '--mock');
+    my $st = $wait_connected->('server');
+    my $cl = $wait_connected->('client');
+    ok($st->{policy_enabled} && !$cl->{policy_enabled}, 'only the sender needs the routing classes');
+    is($st->{route_policy_generation}, 1, 'worker reports policy generation');
+    my %classes = map { $_->{name} => $_ } @{$st->{classes}};
+    is($classes{loopback}{allowed_uplink_mask}, 1, 'loopback class resolved to stable uplink 0');
+    cmp_ok($classes{loopback}{sent}, '>', 0, 'UDP selector admitted and sent matching mock packets');
+    is($classes{blocked}{sent}, 0, 'default class did not admit matching UDP');
+    $call->(0, 'down', 'server');
+
+    write_raw($path, encode_json({%$policy, rules => []}));
+    $call->(0, 'up', 'server', '--mock');
+    for (1 .. 100) {
+        $st = $status_of->('server');
+        last if $st->{policy_no_allowed_path_drops};
+        sleep(0.1);
+    }
+    ($cl) = grep { $_->{name} eq 'blocked' } @{$st->{classes}};
+    cmp_ok($st->{policy_no_allowed_path_drops}, '>', 0, 'empty uplink set drops at the worker');
+    cmp_ok($cl->{dropped_no_allowed_path}, '>', 0, 'drop is attributed to the class');
+    is($cl->{sent}, 0, 'empty class never sends');
+    $call->(0, 'down', 'server');
+    $call->(0, 'down', 'client');
+
+    # A reliable wire track has one persistent route policy. Its transmitting
+    # class can coexist with a rule that discards other traffic locally.
+    write_raw($path, encode_json({%$policy, mode => 'reliable', default_class => 'drop'}));
+    my $client_path = "$dir/client/config.json";
+    write_raw($client_path, encode_json({%{decode_json(slurp_raw($client_path))}, mode => 'reliable'}));
+    $call->(0, 'up', 'server', '--mock');
+    $call->(0, 'up', 'client', '--mock');
+    $wait_connected->('client');
+    $st = $wait_connected->('server');
+    ($cl) = grep { $_->{name} eq 'loopback' } @{$st->{classes}};
+    cmp_ok($cl->{sent}, '>', 0, 'single reachable reliable class sends');
 });
 
 done_testing();

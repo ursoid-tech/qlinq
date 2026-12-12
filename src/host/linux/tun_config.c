@@ -104,7 +104,7 @@ static bool hex_string(const char *s, size_t n) {
   return strlen(s) == n && strspn(s, "0123456789abcdef") == n;
 }
 
-bool tc_validate(const tc_config *c) {
+bool tc_validate(tc_config *c) {
   uint32_t endpoint, local, peer;
   if (!qlinq_tls_group_policy_name(c->tls_group_policy))
     return tc_error("invalid TLS group policy");
@@ -142,6 +142,32 @@ bool tc_validate(const tc_config *c) {
         return tc_error("configured routes overlap");
     }
   }
+  char err[192] = {0};
+  if (!tun_policy_resolve(&c->policy, c->uplinks, c->uplink_count, err,
+                          sizeof(err)))
+    return tc_error("%s", err[0] ? err : "invalid routing policy");
+  c->reliable_route_policy = (qlinq_route_policy_t){0};
+  if (c->policy.enabled && strcmp(c->mode, "reliable") == 0) {
+    /* a reliable track keeps the same tag and mask through retransmission; only
+     * classes that can send consume the track's policy */
+    int sending_class = -1;
+    int targets[TUN_POLICY_MAX_RULES + 2] = {c->policy.default_class_index,
+                                             c->policy.fragment_class_index};
+    for (size_t i = 0; i < c->policy.rule_count; i++)
+      targets[i + 2] = c->policy.rules[i].class_index;
+    for (size_t i = 0; i < c->policy.rule_count + 2; i++) {
+      int index = targets[i];
+      if (index < 0 || !c->policy.classes[index].allowed_uplinks)
+        continue;
+      if (sending_class >= 0 && sending_class != index)
+        return tc_error(
+            "a reliable tunnel supports one transmitting routing class");
+      sending_class = index;
+    }
+    if (sending_class >= 0)
+      c->reliable_route_policy =
+          tun_policy_class_route(&c->policy, sending_class);
+  }
   return true;
 }
 
@@ -152,16 +178,223 @@ static bool copy_string(char *out, size_t size, const char *s) {
   return true;
 }
 
+static unsigned count_object_fields(const tj_doc *d, const tj_node *obj) {
+  unsigned fields = 0;
+  for (int i = obj->child; i >= 0; i = d->nodes[d->nodes[i].next].next)
+    fields++;
+  return fields;
+}
+
+static bool decode_port_range(const tj_node *node, const char *field,
+                              tun_policy_port_range_t *out) {
+  uint64_t port_num = 0;
+  if (node->type == TJ_STRING) {
+    if (!tun_policy_parse_port_range(node->text, out))
+      return tc_error("invalid rule %s", field);
+    return true;
+  }
+  if (tj_u64(node, &port_num) && port_num <= 65535) {
+    out->enabled = true;
+    out->low = out->high = (uint16_t)port_num;
+    return true;
+  }
+  return tc_error("invalid rule %s", field);
+}
+
+static bool decode_policy(const tj_doc *d, const tj_node *sched_node,
+                          const tj_node *def_class_node,
+                          const tj_node *frag_class_node,
+                          const tj_node *classes_node,
+                          const tj_node *rules_node, tun_policy_t *p) {
+  tun_policy_init(p);
+  if (sched_node) {
+    if (sched_node->type != TJ_STRING ||
+        !copy_string(p->scheduler, sizeof(p->scheduler), sched_node->text))
+      return tc_error("invalid scheduler name");
+  }
+  if (!def_class_node && !frag_class_node && !classes_node && !rules_node)
+    return true;
+  p->enabled = true;
+  if (!def_class_node || def_class_node->type != TJ_STRING ||
+      !copy_string(p->default_class, sizeof(p->default_class),
+                   def_class_node->text))
+    return tc_error("invalid or missing default_class");
+  if (frag_class_node) {
+    if (frag_class_node->type != TJ_STRING ||
+        !copy_string(p->fragment_class, sizeof(p->fragment_class),
+                     frag_class_node->text))
+      return tc_error("invalid fragment_class");
+    p->has_fragment_class = true;
+  }
+  if (!classes_node || classes_node->type != TJ_ARRAY)
+    return tc_error("classes must be an array");
+  for (int i = classes_node->child; i >= 0; i = d->nodes[i].next) {
+    if (p->class_count == TUN_POLICY_MAX_CLASSES ||
+        d->nodes[i].type != TJ_OBJECT)
+      return tc_error("invalid class entry");
+    const tj_node *cnode = &d->nodes[i];
+    tun_policy_class_t *cls = &p->classes[p->class_count++];
+    cls->priority = 1;
+    const tj_node *name_node = tj_get(d, cnode, "name");
+    const tj_node *up_node = tj_get(d, cnode, "allowed_uplinks");
+    const tj_node *prio_node = tj_get(d, cnode, "priority");
+    unsigned expected = 1U + (up_node ? 1U : 0U) + (prio_node ? 1U : 0U);
+    if (!name_node || name_node->type != TJ_STRING ||
+        count_object_fields(d, cnode) != expected ||
+        !copy_string(cls->name, sizeof(cls->name), name_node->text))
+      return tc_error("invalid class definition");
+    if (prio_node) {
+      uint64_t prio = 0;
+      if (!tj_u64(prio_node, &prio) || prio > 255)
+        return tc_error("invalid class priority");
+      cls->priority = (uint8_t)prio;
+    }
+    if (up_node) {
+      if (up_node->type != TJ_ARRAY)
+        return tc_error("allowed_uplinks must be an array");
+      cls->has_allowed_uplinks = true;
+      for (int u = up_node->child; u >= 0; u = d->nodes[u].next) {
+        if (cls->uplink_name_count == QLINQ_MAX_PATHS ||
+            d->nodes[u].type != TJ_STRING ||
+            !copy_string(cls->uplink_names[cls->uplink_name_count++], 16,
+                         d->nodes[u].text))
+          return tc_error("invalid allowed_uplinks list");
+      }
+    }
+  }
+  if (rules_node) {
+    if (rules_node->type != TJ_ARRAY)
+      return tc_error("rules must be an array");
+    for (int i = rules_node->child; i >= 0; i = d->nodes[i].next) {
+      if (p->rule_count == TUN_POLICY_MAX_RULES ||
+          d->nodes[i].type != TJ_OBJECT)
+        return tc_error("invalid rule entry");
+      const tj_node *rnode = &d->nodes[i];
+      tun_policy_rule_t *rule = &p->rules[p->rule_count++];
+      rule->class_index = -1;
+      const tj_node *pref_node = tj_get(d, rnode, "pref");
+      const tj_node *fam_node = tj_get(d, rnode, "family");
+      const tj_node *src_node = tj_get(d, rnode, "src");
+      const tj_node *dst_node = tj_get(d, rnode, "dst");
+      const tj_node *proto_node = tj_get(d, rnode, "proto");
+      const tj_node *sport_node = tj_get(d, rnode, "sport");
+      const tj_node *dport_node = tj_get(d, rnode, "dport");
+      const tj_node *dscp_node = tj_get(d, rnode, "dscp");
+      const tj_node *class_node = tj_get(d, rnode, "class");
+      const tj_node *action_node = tj_get(d, rnode, "action");
+      unsigned expected = 1U + (fam_node ? 1U : 0U) + (src_node ? 1U : 0U) +
+                          (dst_node ? 1U : 0U) + (proto_node ? 1U : 0U) +
+                          (sport_node ? 1U : 0U) + (dport_node ? 1U : 0U) +
+                          (dscp_node ? 1U : 0U) + (class_node ? 1U : 0U) +
+                          (action_node ? 1U : 0U);
+      uint64_t pref = 0;
+      if (!pref_node || !tj_u64(pref_node, &pref) || pref == 0 ||
+          pref > UINT32_MAX || (!class_node && !action_node) ||
+          count_object_fields(d, rnode) != expected)
+        return tc_error("invalid rule definition");
+      rule->pref = (uint32_t)pref;
+      if (fam_node) {
+        uint64_t fam_num = 0;
+        if (fam_node->type == TJ_STRING) {
+          if (!strcmp(fam_node->text, "ipv4") ||
+              !strcmp(fam_node->text, "inet"))
+            rule->family = 4;
+          else if (!strcmp(fam_node->text, "ipv6") ||
+                   !strcmp(fam_node->text, "inet6"))
+            rule->family = 6;
+          else
+            return tc_error("invalid rule family");
+        } else if (tj_u64(fam_node, &fam_num) &&
+                   (fam_num == 4 || fam_num == 6)) {
+          rule->family = (uint8_t)fam_num;
+        } else {
+          return tc_error("invalid rule family");
+        }
+      }
+      if (src_node) {
+        if (src_node->type != TJ_STRING ||
+            !tun_policy_parse_cidr(src_node->text, &rule->src))
+          return tc_error("invalid rule src CIDR");
+        rule->has_src = true;
+      }
+      if (dst_node) {
+        if (dst_node->type != TJ_STRING ||
+            !tun_policy_parse_cidr(dst_node->text, &rule->dst))
+          return tc_error("invalid rule dst CIDR");
+        rule->has_dst = true;
+      }
+      if (proto_node) {
+        uint8_t fam_hint = 0;
+        uint64_t pnum = 0;
+        if (proto_node->type == TJ_STRING) {
+          if (!tun_policy_parse_proto(proto_node->text, &rule->proto,
+                                      &fam_hint))
+            return tc_error("invalid rule proto");
+        } else if (tj_u64(proto_node, &pnum) && pnum >= 1 && pnum <= 255) {
+          rule->proto = (uint8_t)pnum;
+          if (pnum == 1)
+            fam_hint = 4;
+          else if (pnum == 58)
+            fam_hint = 6;
+        } else {
+          return tc_error("invalid rule proto");
+        }
+        if (fam_hint != 0 && rule->family != 0 && rule->family != fam_hint)
+          return tc_error("rule proto/family mismatch");
+        if (rule->family == 0)
+          rule->family = fam_hint;
+        rule->has_proto = true;
+      }
+      if (sport_node && !decode_port_range(sport_node, "sport", &rule->sport))
+        return false;
+      if (dport_node && !decode_port_range(dport_node, "dport", &rule->dport))
+        return false;
+      if (dscp_node) {
+        uint64_t dscp = 0;
+        if (!tj_u64(dscp_node, &dscp) || dscp > 63)
+          return tc_error("invalid rule dscp");
+        rule->has_dscp = true;
+        rule->dscp = (uint8_t)dscp;
+      }
+      if (class_node) {
+        if (class_node->type != TJ_STRING || !class_node->text[0] ||
+            !copy_string(rule->class_name, sizeof(rule->class_name),
+                         class_node->text))
+          return tc_error("invalid rule class");
+      }
+      if (action_node) {
+        if (action_node->type != TJ_STRING)
+          return tc_error("invalid rule action");
+        if (!strcmp(action_node->text, "drop"))
+          rule->action = TUN_POLICY_ACTION_DROP;
+        else if (!strcmp(action_node->text, "pass") &&
+                 strcmp(rule->class_name, "drop"))
+          rule->action = TUN_POLICY_ACTION_PASS;
+        else
+          return tc_error("invalid rule action");
+      }
+    }
+  }
+  return true;
+}
+
 bool tc_decode(const tj_doc *d, const tj_node *obj, tc_config *c) {
   if (!obj || obj->type != TJ_OBJECT)
     return tc_error("expected a configuration object");
   memset(c, 0, sizeof(*c));
-  unsigned fields = 0;
-  for (int i = obj->child; i >= 0; i = d->nodes[d->nodes[i].next].next)
-    fields++;
+  unsigned fields = count_object_fields(d, obj);
   uint64_t v;
   const tj_node *policy = tj_get(d, obj, "tls_group_policy");
-  if (fields != (policy ? 16U : 15U) || !tj_u64(tj_get(d, obj, "schema"), &v) ||
+  const tj_node *sched_node = tj_get(d, obj, "scheduler");
+  const tj_node *def_class_node = tj_get(d, obj, "default_class");
+  const tj_node *frag_class_node = tj_get(d, obj, "fragment_class");
+  const tj_node *classes_node = tj_get(d, obj, "classes");
+  const tj_node *rules_node = tj_get(d, obj, "rules");
+  unsigned expected_fields = 15U + (policy ? 1U : 0U) + (sched_node ? 1U : 0U) +
+                             (def_class_node ? 1U : 0U) +
+                             (frag_class_node ? 1U : 0U) +
+                             (classes_node ? 1U : 0U) + (rules_node ? 1U : 0U);
+  if (fields != expected_fields || !tj_u64(tj_get(d, obj, "schema"), &v) ||
       v != 1)
     return tc_error("unsupported or incomplete profile schema");
   if (policy &&
@@ -205,6 +438,9 @@ bool tc_decode(const tj_doc *d, const tj_node *obj, tc_config *c) {
         !copy_string(c->routes[c->route_count++], 32, d->nodes[i].text))
       return tc_error("invalid route list");
   }
+  if (!decode_policy(d, sched_node, def_class_node, frag_class_node,
+                     classes_node, rules_node, &c->policy))
+    return false;
   return tc_validate(c);
 }
 
@@ -218,6 +454,24 @@ bool tc_load(const char *directory, tc_config *config) {
     ok = tc_decode(d, &d->nodes[0], config);
   free(d);
   return ok;
+}
+
+static void write_cidr(FILE *f, const tun_policy_cidr_t *cidr) {
+  char ip_str[INET6_ADDRSTRLEN] = {0};
+  inet_ntop(cidr->family == 6 ? AF_INET6 : AF_INET, cidr->addr, ip_str,
+            sizeof(ip_str));
+  char full[96];
+  snprintf(full, sizeof(full), "%s/%u", ip_str, (unsigned)cidr->prefix_len);
+  tj_quote(f, full);
+}
+
+static void write_port_range(FILE *f, const tun_policy_port_range_t *pr) {
+  char buf[32];
+  if (pr->low == pr->high)
+    snprintf(buf, sizeof(buf), "%u", (unsigned)pr->low);
+  else
+    snprintf(buf, sizeof(buf), "%u-%u", (unsigned)pr->low, (unsigned)pr->high);
+  tj_quote(f, buf);
 }
 
 void tc_write(FILE *f, const tc_config *c, bool redacted) {
@@ -252,7 +506,81 @@ void tc_write(FILE *f, const tc_config *c, bool redacted) {
       fputc(',', f);
     tj_quote(f, c->routes[i]);
   }
-  fputs("]}", f);
+  fputc(']', f);
+  if (c->policy.enabled) {
+    fputs(",\"scheduler\":", f);
+    tj_quote(f, c->policy.scheduler[0] ? c->policy.scheduler : "default");
+    fputs(",\"default_class\":", f);
+    tj_quote(f, c->policy.default_class);
+    if (c->policy.has_fragment_class) {
+      fputs(",\"fragment_class\":", f);
+      tj_quote(f, c->policy.fragment_class);
+    }
+    fputs(",\"classes\":[", f);
+    for (size_t i = 0; i < c->policy.class_count; i++) {
+      const tun_policy_class_t *cls = &c->policy.classes[i];
+      if (i)
+        fputc(',', f);
+      fputs("{\"name\":", f);
+      tj_quote(f, cls->name);
+      if (cls->has_allowed_uplinks) {
+        fputs(",\"allowed_uplinks\":[", f);
+        for (size_t u = 0; u < cls->uplink_name_count; u++) {
+          if (u)
+            fputc(',', f);
+          tj_quote(f, cls->uplink_names[u]);
+        }
+        fputc(']', f);
+      }
+      fprintf(f, ",\"priority\":%u}", (unsigned)cls->priority);
+    }
+    fputs("],\"rules\":[", f);
+    for (size_t i = 0; i < c->policy.rule_count; i++) {
+      const tun_policy_rule_t *r = &c->policy.rules[i];
+      if (i)
+        fputc(',', f);
+      fprintf(f, "{\"pref\":%u", (unsigned)r->pref);
+      if (r->family == 4)
+        fputs(",\"family\":\"ipv4\"", f);
+      else if (r->family == 6)
+        fputs(",\"family\":\"ipv6\"", f);
+      if (r->has_src) {
+        fputs(",\"src\":", f);
+        write_cidr(f, &r->src);
+      }
+      if (r->has_dst) {
+        fputs(",\"dst\":", f);
+        write_cidr(f, &r->dst);
+      }
+      if (r->has_proto) {
+        if (r->proto == 6)
+          fputs(",\"proto\":\"tcp\"", f);
+        else if (r->proto == 17)
+          fputs(",\"proto\":\"udp\"", f);
+        else if (r->proto == 1)
+          fputs(",\"proto\":\"icmp\"", f);
+        else if (r->proto == 58)
+          fputs(",\"proto\":\"icmpv6\"", f);
+        else
+          fprintf(f, ",\"proto\":%u", (unsigned)r->proto);
+      }
+      if (r->sport.enabled) {
+        fputs(",\"sport\":", f);
+        write_port_range(f, &r->sport);
+      }
+      if (r->dport.enabled) {
+        fputs(",\"dport\":", f);
+        write_port_range(f, &r->dport);
+      }
+      if (r->has_dscp)
+        fprintf(f, ",\"dscp\":%u", (unsigned)r->dscp);
+      fputs(",\"class\":", f);
+      tj_quote(f, r->action == TUN_POLICY_ACTION_DROP ? "drop" : r->class_name);
+      fputc('}', f);
+    }
+    fputc(']', f);
+  }
+  fputc('}', f);
 }
 
 static FILE *new_file(const char *dir, const char *name) {
@@ -471,6 +799,7 @@ int tc_init(const tc_args *a, const char *dir) {
     goto invalid;
   if (!copy_string(c.run_as, sizeof(c.run_as), a->run_as))
     goto invalid;
+  tun_policy_init(&c.policy);
   c.uplink_count = a->uplink_count;
   c.route_count = a->route_count;
   for (unsigned i = 0; i < c.uplink_count; i++)
@@ -757,8 +1086,16 @@ void tc_check(const char *dir, const tc_config *c, bool mock, bool running,
   BIO_free(b);
   EVP_PKEY_free(key);
   X509_free(identity);
-  if (mock)
+  if (mock) {
+    if (c->policy.enabled) {
+      bool have_loopback = false;
+      for (unsigned i = 0; i < c->uplink_count; i++)
+        have_loopback |= strcmp(c->uplinks[i], "lo") == 0;
+      if (!have_loopback)
+        ERROR("mock routing policy requires lo in the configured uplinks");
+    }
     return;
+  }
   if (geteuid())
     ERROR("real TUN setup requires root; use sudo");
   if (access("/dev/net/tun", F_OK))

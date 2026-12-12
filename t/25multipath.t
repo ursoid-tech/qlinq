@@ -45,4 +45,11 @@ subtest "native DATAGRAM limits and path MTU discovery" => sub {
 		"FEC publication and repairs respect per-path capacity and changing MTUs";
 };
 
+subtest "route policy and custom scheduler" => sub {
+	my ($stderr, $stdout) = run_prog("./t/00util/test_qlinq_policy");
+	diag "STDERR:\n$stderr" if $stderr;
+	like $stdout, qr/===QLINQ POLICY OK===/,
+		"route inheritance, scheduler validation, and reliable uplink eligibility";
+};
+
 done_testing();

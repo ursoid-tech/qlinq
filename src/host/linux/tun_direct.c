@@ -3,6 +3,7 @@
 #include "tun_control.h"
 #include "tun_device.h"
 #include "tun_packet.h"
+#include "tun_policy.h"
 #include "tun_receive_batch.h"
 #include "tun_coalesce.h"
 
@@ -68,6 +69,8 @@ typedef struct {
   uint64_t run_ms;
   qlinq_delivery_t delivery;
   qlinq_congestion_control_t congestion_control;
+  const tun_policy_t *policy;
+  qlinq_route_policy_t reliable_route_policy;
   qlinq_tls_group_policy_t tls_group_policy;
 } options_t;
 
@@ -263,6 +266,8 @@ static bool validate_options(const options_t *options, bool have_role) {
       return false;
     }
   }
+  if (options->policy && options->policy->class_count > TUN_POLICY_MAX_CLASSES)
+    return false;
   return options->token[0] && strlen(options->token) <= UINT16_MAX &&
          strlen(options->interface_name) < IFNAMSIZ &&
          strlen(options->track) > 0 &&
@@ -535,7 +540,10 @@ static void make_mock_packet(packet_t *packet, uint64_t sequence) {
   packet->bytes[3] = (uint8_t)packet->size;
   packet->bytes[8] = 64;
   packet->bytes[9] = 17;
-  memcpy(packet->bytes + 20, &sequence, sizeof(sequence));
+  uint16_t udp[] = {htons(8999), htons(9000),
+                    htons((uint16_t)(packet->size - 20)), 0};
+  memcpy(packet->bytes + 20, udp, sizeof(udp));
+  memcpy(packet->bytes + 28, &sequence, sizeof(sequence));
 }
 
 typedef struct {
@@ -655,7 +663,9 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
                         uint64_t sent, uint64_t received, uint64_t tx_bytes,
                         uint64_t rx_bytes, double tx_rate, double rx_rate,
                         uint64_t dropped, const tunnel_transmitter_t *tx,
-                        const tunnel_receiver_t *rx) {
+                        const tunnel_receiver_t *rx,
+                        const tun_policy_t *route_policy,
+                        const tun_policy_stats_t *policy_stats) {
   qlinq_endpoint_stats_t stats = {0};
   qlinq_endpoint_get_stats(endpoint, &stats);
   bool have_active_path = false;
@@ -681,8 +691,9 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
          "\"tx_tun_reads\":%llu,\"tx_tun_frames\":%llu,"
          "\"tx_gso_reads\":%llu,\"tx_gso_packets\":%llu,"
          "\"tx_csum_packets\":%llu,\"tx_gso_pending_packets\":%zu,"
-         "\"topology_generation\":%llu,\"configured_uplink_mask\":%u,"
-         "\"active_uplink_mask\":%u,\"paths\":[",
+         "\"topology_generation\":%llu,\"route_policy_generation\":%u,"
+         "\"configured_uplink_mask\":%u,\"active_uplink_mask\":%u,"
+         "\"scheduler\":",
          state, (unsigned long long)sent, (unsigned long long)received,
          (unsigned long long)tx_bytes, (unsigned long long)rx_bytes, tx_rate,
          rx_rate, (unsigned long long)dropped,
@@ -700,7 +711,45 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
          (unsigned long long)tx->gso_reads, (unsigned long long)tx->gso_packets,
          (unsigned long long)tx->checksums, tun_segment_remaining(&tx->plan),
          (unsigned long long)stats.topology_generation,
-         stats.configured_uplink_mask, stats.active_uplink_mask);
+         route_policy->generation, stats.configured_uplink_mask,
+         stats.active_uplink_mask);
+  tj_quote(stdout, route_policy->scheduler);
+  printf(",\"policy_enabled\":%s,"
+         "\"policy_malformed_drops\":%llu,"
+         "\"policy_fragment_drops\":%llu,"
+         "\"policy_rule_drops\":%llu,"
+         "\"policy_no_allowed_path_drops\":%llu,"
+         "\"policy_queue_age_drops\":%llu,"
+         "\"classes\":[",
+         route_policy->enabled ? "true" : "false",
+         (unsigned long long)policy_stats->malformed_drops,
+         (unsigned long long)policy_stats->fragment_drops,
+         (unsigned long long)policy_stats->rule_drops,
+         (unsigned long long)policy_stats->no_allowed_path_drops,
+         (unsigned long long)policy_stats->queue_age_drops);
+  if (route_policy->enabled) {
+    for (size_t i = 0; i < route_policy->class_count; i++) {
+      const tun_policy_class_t *cls = &route_policy->classes[i];
+      const tun_policy_class_stats_t *cs = &policy_stats->classes[i];
+      printf("%s{\"name\":", i ? "," : "");
+      tj_quote(stdout, cls->name);
+      printf(",\"priority\":%u,\"allowed_uplink_mask\":%u,"
+             "\"admitted\":%llu,\"sent\":%llu,\"tx_bytes\":%llu,"
+             "\"dropped\":%llu,\"dropped_no_allowed_path\":%llu,"
+             "\"dropped_queue_age\":%llu,\"dropped_queue_full\":%llu,"
+             "\"deferred\":%llu}",
+             (unsigned)cls->priority, cls->allowed_uplinks,
+             (unsigned long long)cs->admitted_packets,
+             (unsigned long long)cs->sent_packets,
+             (unsigned long long)cs->tx_bytes,
+             (unsigned long long)cs->dropped_packets,
+             (unsigned long long)cs->dropped_no_allowed_path,
+             (unsigned long long)cs->dropped_queue_age,
+             (unsigned long long)cs->dropped_queue_full,
+             (unsigned long long)cs->deferred_packets);
+    }
+  }
+  fputs("],\"paths\":[", stdout);
   bool first = true;
   for (size_t i = 0; i < QLINQ_MAX_PATHS; i++) {
     qlinq_path_info_t path;
@@ -727,6 +776,144 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
     first = false;
   }
   puts("]}");
+}
+
+typedef struct {
+  packet_t packet;
+  tun_policy_decision_t decision;
+} tun_deferred_t;
+
+typedef struct {
+  uint64_t sent, bytes, partial, dropped;
+  tun_policy_stats_t policy;
+  tun_deferred_t held[TUN_POLICY_MAX_CLASSES];
+} tunnel_output_t;
+
+typedef enum {
+  TUN_SEND_DONE,
+  TUN_SEND_BLOCKED,
+  TUN_SEND_NO_SUBSCRIBERS,
+  TUN_SEND_ERROR
+} tun_send_result_t;
+
+static tun_policy_class_stats_t *tun_class_stats(tunnel_output_t *out,
+                                                 int class_index) {
+  if (class_index < 0 || (size_t)class_index >= TUN_POLICY_MAX_CLASSES)
+    return NULL;
+  return &out->policy.classes[class_index];
+}
+
+static tun_send_result_t publish_tun_packet(
+    tunnel_output_t *out, qlinq_stream_t *publisher, uint32_t active_uplinks,
+    const tun_policy_decision_t *decision, const uint8_t *data, size_t size) {
+  tun_policy_class_stats_t *cls = tun_class_stats(out, decision->class_index);
+  if (decision->route_policy.enabled &&
+      !(decision->route_policy.allowed_uplinks & active_uplinks)) {
+    out->policy.no_allowed_path_drops++;
+    if (cls) {
+      cls->dropped_no_allowed_path++;
+      cls->dropped_packets++;
+    }
+    out->dropped++;
+    return TUN_SEND_DONE;
+  }
+  if (!qlinq_stream_is_writable(publisher))
+    return TUN_SEND_BLOCKED;
+  qlinq_record_t record = {.data = data,
+                           .size = size,
+                           .sequence = out->sent + 1,
+                           .priority = decision->priority,
+                           .route_policy = decision->route_policy};
+  qlinq_send_result_t result = qlinq_stream_send(publisher, &record);
+  switch (result) {
+  case QLINQ_SEND_WOULD_BLOCK:
+    return TUN_SEND_BLOCKED;
+  case QLINQ_SEND_NO_SUBSCRIBERS:
+    if (cls)
+      cls->dropped_packets++;
+    out->dropped++;
+    return TUN_SEND_NO_SUBSCRIBERS;
+  case QLINQ_SEND_PARTIAL:
+    out->partial++;
+    break;
+  case QLINQ_SEND_SENT:
+  case QLINQ_SEND_BUFFERED:
+    break;
+  default:
+    fprintf(stderr, "packet send failed: %d\n", result);
+    return TUN_SEND_ERROR;
+  }
+  if (cls) {
+    cls->sent_packets++;
+    cls->tx_bytes += size;
+  }
+  out->sent++;
+  out->bytes += size;
+  return TUN_SEND_DONE;
+}
+
+/* a blocked class keeps one normalized packet so other classes can publish */
+static tun_send_result_t
+submit_tun_packet(tunnel_output_t *out, qlinq_stream_t *publisher,
+                  uint32_t active_uplinks,
+                  const tun_policy_decision_t *decision, const uint8_t *data,
+                  size_t size, uint64_t queued_ms) {
+  tun_policy_class_stats_t *cls = tun_class_stats(out, decision->class_index);
+  tun_deferred_t *slot = cls ? &out->held[decision->class_index] : NULL;
+  if (slot && slot->packet.size) {
+    cls->dropped_queue_full++;
+    cls->dropped_packets++;
+    out->dropped++;
+    return TUN_SEND_DONE;
+  }
+  tun_send_result_t result =
+      publish_tun_packet(out, publisher, active_uplinks, decision, data, size);
+  if (result != TUN_SEND_BLOCKED || !slot)
+    return result;
+  if (size > sizeof(slot->packet.bytes))
+    return TUN_SEND_ERROR;
+  memcpy(slot->packet.bytes, data, size);
+  slot->packet.size = size;
+  slot->packet.queued_ms = queued_ms;
+  slot->decision = *decision;
+  cls->deferred_packets++;
+  return TUN_SEND_DONE;
+}
+
+static bool retry_tun_classes(tunnel_output_t *out, qlinq_stream_t *publisher,
+                              uint32_t active_uplinks, size_t class_count,
+                              uint64_t now, uint64_t max_age) {
+  for (size_t i = 0; i < class_count; i++) {
+    tun_deferred_t *slot = &out->held[i];
+    packet_t *p = &slot->packet;
+    if (!p->size)
+      continue;
+    if (now - p->queued_ms >= max_age) {
+      out->policy.queue_age_drops++;
+      out->policy.classes[i].dropped_queue_age++;
+      out->policy.classes[i].dropped_packets++;
+      out->dropped++;
+    } else {
+      tun_send_result_t result = publish_tun_packet(
+          out, publisher, active_uplinks, &slot->decision, p->bytes, p->size);
+      if (result == TUN_SEND_BLOCKED)
+        continue;
+      if (result == TUN_SEND_ERROR)
+        return false;
+    }
+    p->size = 0;
+  }
+  return true;
+}
+
+static void cancel_tun_classes(tunnel_output_t *out, size_t class_count) {
+  for (size_t i = 0; i < class_count; i++) {
+    if (out->held[i].packet.size) {
+      out->held[i].packet.size = 0;
+      out->policy.classes[i].dropped_packets++;
+      out->dropped++;
+    }
+  }
 }
 
 static int run_tunnel(const options_t *options) {
@@ -861,8 +1048,10 @@ static int run_tunnel(const options_t *options) {
   qlinq_stream_config_t stream_config = {.content_type = QLINQ_CONTENT_DATA,
                                          .delivery = options->delivery,
                                          .name = options->track};
+  stream_config.route_policy = options->reliable_route_policy;
   qlinq_stream_t *publisher =
       endpoint ? qlinq_publish(endpoint, &stream_config) : NULL;
+  stream_config.route_policy = (qlinq_route_policy_t){0};
   qlinq_stream_t *subscriber =
       endpoint ? qlinq_subscribe(endpoint, &stream_config) : NULL;
   receiver.subscriber = subscriber;
@@ -900,13 +1089,20 @@ static int run_tunnel(const options_t *options) {
 
   fprintf(stderr, "qlinq-tun: tls-group-policy=%s\n",
           qlinq_tls_group_policy_name(options->tls_group_policy));
+  tun_policy_t default_policy;
+  tun_policy_init(&default_policy);
+  const tun_policy_t *route_policy =
+      options->policy ? options->policy : &default_policy;
+  tun_policy_cache_t policy_cache;
+  tun_policy_cache_init(&policy_cache, TUN_POLICY_CACHE_DEFAULT_TTL_MS);
+  tunnel_output_t output = {0};
   packet_t pending = {0};
-  /* pending_output borrows pending.bytes until sent, expired, or cancelled */
+  tun_policy_decision_t pending_decision = {0};
+  /* pending_output borrows the current input or segment buffer. */
   tun_packet_output_t pending_output = {0};
   tun_packet_config_t packet_config = {.mtu = options->mtu,
                                        .max_packet_size = PACKET_CAPACITY};
-  uint64_t sent = 0, partial = 0;
-  uint64_t tx_bytes = 0, tx_dropped = 0, last_stats = 0;
+  uint64_t last_stats = 0;
   uint64_t prev_tx_bytes = 0, prev_rx_bytes = 0;
   uint32_t peer_id = 0;
   const char *state = options->listen ? "listening" : "connecting";
@@ -922,8 +1118,12 @@ static int run_tunnel(const options_t *options) {
     /* handle disconnect events before closing or flushing the receive batch */
     if (!pending.size && tx.plan.pending)
       timeout_ms = 0; /* buffered segments need service without fd readiness */
-    if (pending.size) {
-      uint64_t age = turn_now - pending.queued_ms;
+    for (size_t i = 0; i <= route_policy->class_count; i++) {
+      const packet_t *p =
+          i == route_policy->class_count ? &pending : &output.held[i].packet;
+      if (!p->size)
+        continue;
+      uint64_t age = turn_now - p->queued_ms;
       uint64_t left = age < options->queue_ms ? options->queue_ms - age : 0;
       if (left < (uint64_t)timeout_ms)
         timeout_ms = (int)left;
@@ -959,14 +1159,21 @@ static int run_tunnel(const options_t *options) {
         if (event.type == QLINQ_EVENT_PEER_DISCONNECTED)
           peer_id = 0;
         if (pending.size)
-          tx_dropped++;
+          output.dropped++;
         pending.size = 0;
+        cancel_tun_classes(&output, route_policy->class_count);
         tx.dropped += tun_segment_cancel(&tx.plan);
         tun_rx_batch_cancel(&queue);
         state = options->listen ? "listening" : "reconnecting";
       } else if (event.type == QLINQ_EVENT_PEER_REJECTED) {
         if (peer_id == 0 || event.peer_id == peer_id) {
           peer_id = 0;
+          if (pending.size)
+            output.dropped++;
+          pending.size = 0;
+          cancel_tun_classes(&output, route_policy->class_count);
+          tx.dropped += tun_segment_cancel(&tx.plan);
+          tun_rx_batch_cancel(&queue);
           state = "error";
         }
         fprintf(stderr, "peer error: %s (status=%d)\n",
@@ -985,23 +1192,24 @@ static int run_tunnel(const options_t *options) {
       double elapsed =
           now_ms > prev_stats ? (double)(now_ms - prev_stats) : 1.0;
       double tx_rate =
-          tx_bytes >= prev_tx_bytes
-              ? (double)(tx_bytes - prev_tx_bytes) * 0.008 / elapsed
+          output.bytes >= prev_tx_bytes
+              ? (double)(output.bytes - prev_tx_bytes) * 0.008 / elapsed
               : 0.0;
       double rx_rate =
           receiver.bytes >= prev_rx_bytes
               ? (double)(receiver.bytes - prev_rx_bytes) * 0.008 / elapsed
               : 0.0;
-      prev_tx_bytes = tx_bytes;
+      prev_tx_bytes = output.bytes;
       prev_rx_bytes = receiver.bytes;
-      print_stats(endpoint, peer_id, options->tls_group_policy, state, sent,
-                  receiver.received, tx_bytes, receiver.bytes, tx_rate, rx_rate,
-                  queue.dropped + tx_dropped + tx.dropped, &tx, &receiver);
+      print_stats(endpoint, peer_id, options->tls_group_policy, state,
+                  output.sent, receiver.received, output.bytes, receiver.bytes,
+                  tx_rate, rx_rate, queue.dropped + output.dropped + tx.dropped,
+                  &tx, &receiver, route_policy, &output.policy);
       last_stats = now_ms;
     }
     if (pending.size && now_ms - pending.queued_ms >= options->queue_ms) {
       pending.size = 0;
-      tx_dropped++;
+      output.dropped++;
     }
     if ((requested_events & POLLOUT) != 0 && status == QLINQ_STATUS_OK &&
         (ready_events & (POLLOUT | POLLERR | POLLHUP)) == 0)
@@ -1009,6 +1217,18 @@ static int run_tunnel(const options_t *options) {
     if (!end_receive_batch(&receiver, now_ms)) {
       result = 1;
       break;
+    }
+    uint32_t active_uplinks = 0;
+    if (route_policy->enabled && strcmp(state, "connected") == 0) {
+      qlinq_endpoint_stats_t stats;
+      if (!qlinq_endpoint_get_stats(endpoint, &stats) ||
+          !retry_tun_classes(&output, publisher, stats.active_uplink_mask,
+                             route_policy->class_count, now_ms,
+                             options->queue_ms)) {
+        result = 1;
+        break;
+      }
+      active_uplinks = stats.active_uplink_mask;
     }
     bool can_read_tun = options->mock || (requested_events & POLLIN) == 0 ||
                         status != QLINQ_STATUS_OK ||
@@ -1021,7 +1241,7 @@ static int run_tunnel(const options_t *options) {
           uint64_t now = packet_now;
           if (now - last_mock < 100)
             break;
-          make_mock_packet(&pending, sent + 1);
+          make_mock_packet(&pending, output.sent + 1);
           pending.queued_ms = now;
           last_mock = now;
         } else {
@@ -1030,8 +1250,11 @@ static int run_tunnel(const options_t *options) {
           ssize_t count =
               read_transmit(&tx, tun_fd, tx_frame, &pending, &pending_output,
                             &packet_config, packet_now);
-          if (count < 0 && errno == EBADMSG)
+          if (count < 0 && errno == EBADMSG) {
+            if (route_policy->enabled)
+              output.policy.malformed_drops++;
             continue;
+          }
           if (count < 0 && errno == EINTR)
             continue;
           if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -1051,75 +1274,99 @@ static int run_tunnel(const options_t *options) {
           tun_packet_result_t processed =
               tun_packet_process(&packet_config, &input, &pending_output, 1);
           if (processed.status != TUN_PACKET_OK) {
+            if (route_policy->enabled)
+              output.policy.malformed_drops++;
             pending.size = 0;
-            tx_dropped++;
+            output.dropped++;
             continue;
           }
         }
+        pending_decision = tun_policy_classify_view(
+            route_policy, &policy_cache, &pending_output.packet, packet_now);
+        if (pending_decision.action == TUN_POLICY_ACTION_DROP) {
+          if (pending_decision.drop_reason == TUN_POLICY_DROP_MALFORMED ||
+              pending_decision.drop_reason == TUN_POLICY_DROP_UNSUPPORTED_EXT)
+            output.policy.malformed_drops++;
+          else if (pending_decision.drop_reason == TUN_POLICY_DROP_FRAGMENT)
+            output.policy.fragment_drops++;
+          else
+            output.policy.rule_drops++;
+          pending.size = 0;
+          output.dropped++;
+          if (options->mock)
+            break;
+          continue;
+        }
+        if (pending_decision.class_index >= 0)
+          output.policy.classes[pending_decision.class_index]
+              .admitted_packets++;
       }
+      tun_policy_class_stats_t *cls =
+          pending_decision.class_index < 0
+              ? NULL
+              : &output.policy.classes[pending_decision.class_index];
       if (monotonic_ms() - pending.queued_ms >= options->queue_ms) {
+        if (cls) {
+          output.policy.queue_age_drops++;
+          cls->dropped_queue_age++;
+          cls->dropped_packets++;
+        }
         pending.size = 0;
-        tx_dropped++;
+        output.dropped++;
         continue;
       }
       if (strcmp(state, "connected") != 0) {
-        /* drain kernel packets while disconnected instead of replaying a
-         * stale burst when connectivity returns */
+        /* Drain kernel packets while disconnected. */
+        if (cls)
+          cls->dropped_packets++;
         pending.size = 0;
-        tx_dropped++;
+        output.dropped++;
         tx.dropped += tun_segment_cancel(&tx.plan);
         if (options->mock)
           break;
         continue;
       }
-      if (!qlinq_stream_is_writable(publisher))
-        break; /* preserve pending until the configured queue age expires */
-      qlinq_record_t record = {.data = pending_output.packet.data,
-                               .size = pending_output.packet.size,
-                               .sequence = sent + 1,
-                               .priority = 1};
-      qlinq_send_result_t send_result = qlinq_stream_send(publisher, &record);
-      if (send_result == QLINQ_SEND_WOULD_BLOCK)
-        break;
-      if (send_result == QLINQ_SEND_NO_SUBSCRIBERS) {
-        /* drop packet and segment tail when peer has no subscribers */
-        pending.size = 0;
-        tx_dropped++;
-        tx.dropped += tun_segment_cancel(&tx.plan);
-        break;
-      }
-      if (send_result == QLINQ_SEND_INVALID ||
-          send_result == QLINQ_SEND_FAILED) {
-        fprintf(stderr, "packet send failed: %d\n", send_result);
+      tun_send_result_t send_result =
+          submit_tun_packet(&output, publisher, active_uplinks,
+                            &pending_decision, pending_output.packet.data,
+                            pending_output.packet.size, pending.queued_ms);
+      if (send_result == TUN_SEND_BLOCKED)
+        break; /* The legacy unclassified packet remains in the input buffer. */
+      if (send_result == TUN_SEND_ERROR) {
+        if (cls)
+          cls->dropped_packets++;
         result = 1;
         stopping = 1;
         break;
       }
-      if (send_result == QLINQ_SEND_PARTIAL)
-        partial++;
-      sent++;
-      tx_bytes += pending_output.packet.size;
+      if (send_result == TUN_SEND_NO_SUBSCRIBERS) {
+        pending.size = 0;
+        tx.dropped += tun_segment_cancel(&tx.plan);
+        break;
+      }
       pending.size = 0;
       if (options->mock)
         break;
     }
   }
   if (pending.size) {
-    tx_dropped++;
+    output.dropped++;
     pending.size = 0;
   }
+  cancel_tun_classes(&output, route_policy->class_count);
   tx.dropped += tun_segment_cancel(&tx.plan);
   receiver.stopped = true;
   tun_rx_batch_cancel(&queue);
   if (options->stats_ms)
-    print_stats(endpoint, peer_id, options->tls_group_policy, "stopped", sent,
-                receiver.received, tx_bytes, receiver.bytes, 0.0, 0.0,
-                queue.dropped + tx_dropped + tx.dropped, &tx, &receiver);
+    print_stats(endpoint, peer_id, options->tls_group_policy, "stopped",
+                output.sent, receiver.received, output.bytes, receiver.bytes,
+                0.0, 0.0, queue.dropped + output.dropped + tx.dropped, &tx,
+                &receiver, route_policy, &output.policy);
   printf("direct TUN summary: sent=%llu received=%llu partial=%llu "
          "dropped=%llu\n",
-         (unsigned long long)sent, (unsigned long long)receiver.received,
-         (unsigned long long)partial,
-         (unsigned long long)(queue.dropped + tx_dropped + tx.dropped));
+         (unsigned long long)output.sent, (unsigned long long)receiver.received,
+         (unsigned long long)output.partial,
+         (unsigned long long)(queue.dropped + output.dropped + tx.dropped));
   printf("TUN RX: coalescing=%u write_calls=%llu packets=%llu aggregates=%llu "
          "coalesced_packets=%llu aggregate_copy_bytes=%llu\n",
          receiver.coalesce, (unsigned long long)receiver.write_calls,
@@ -1132,7 +1379,7 @@ static int run_tunnel(const options_t *options) {
          tx.offload, (unsigned long long)tx.read_calls,
          (unsigned long long)tx.frames, (unsigned long long)tx.gso_reads,
          (unsigned long long)tx.gso_packets, (unsigned long long)tx.checksums);
-  if (options->mock && options->run_ms && (!sent || !receiver.received))
+  if (options->mock && options->run_ms && (!output.sent || !receiver.received))
     result = 1;
   qlinq_endpoint_shutdown(endpoint, "tunnel stopped");
   uint64_t drain_until = monotonic_ms() + 250;
@@ -1171,6 +1418,8 @@ int tun_worker_run(const tun_worker_config_t *config) {
                        .queue_ms = config->queue_ms ? config->queue_ms : 100,
                        .parent_pid = config->parent_pid,
                        .delivery = config->delivery,
+                       .policy = config->policy,
+                       .reliable_route_policy = config->reliable_route_policy,
                        .tls_group_policy = config->tls_group_policy};
   if (!config->listen) {
     if (strlen(config->peer) >= sizeof(options.peer))

@@ -6,6 +6,86 @@ static bool blocked, fail_write;
 static unsigned writes, expected, calls, interrupts;
 static bool short_write;
 static const void *last_data;
+
+bool __real_qlinq_stream_is_writable(qlinq_stream_t *stream);
+qlinq_send_result_t __real_qlinq_stream_send(qlinq_stream_t *stream,
+                                             const qlinq_record_t *record);
+static bool wired_blocked;
+static size_t policy_sends;
+
+bool __wrap_qlinq_stream_is_writable(qlinq_stream_t *stream) {
+  return stream ? __real_qlinq_stream_is_writable(stream) : true;
+}
+
+qlinq_send_result_t __wrap_qlinq_stream_send(qlinq_stream_t *stream,
+                                             const qlinq_record_t *record) {
+  if (stream)
+    return __real_qlinq_stream_send(stream, record);
+  if (record->route_policy.tag == 1 && wired_blocked)
+    return QLINQ_SEND_WOULD_BLOCK;
+  assert(record->route_policy.enabled && record->size == 1);
+  uint8_t payload = *(const uint8_t *)record->data;
+  if (policy_sends == 0) {
+    assert(payload == 22 && record->route_policy.allowed_uplinks == 2 &&
+           record->route_policy.tag == 2 && record->priority == 9);
+  } else {
+    assert(policy_sends == 1 && payload == 11 &&
+           record->route_policy.allowed_uplinks == 1 &&
+           record->route_policy.tag == 1 && record->priority == 7);
+  }
+  policy_sends++;
+  assert(record->sequence == policy_sends);
+  return QLINQ_SEND_SENT;
+}
+
+static void classified_transmit_backpressure(void) {
+  tunnel_output_t out = {0};
+  tun_policy_decision_t wired = {
+      .class_index = 0, .priority = 7, .route_policy = {true, 1, 1}};
+  tun_policy_decision_t other = {
+      .class_index = 1, .priority = 9, .route_policy = {true, 2, 2}};
+  uint8_t packet = 11;
+  wired_blocked = true;
+  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 10) ==
+         TUN_SEND_DONE);
+  packet = 33;
+  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 11) ==
+         TUN_SEND_DONE);
+  packet = 22;
+  assert(submit_tun_packet(&out, NULL, 3, &other, &packet, 1, 12) ==
+         TUN_SEND_DONE);
+  assert(out.sent == 1 && out.policy.classes[0].dropped_queue_full == 1);
+  /* Reuse the ingress buffer and decision before the first class can send. */
+  packet = 99;
+  wired.priority = 1;
+  assert(retry_tun_classes(&out, NULL, 3, 2, 13, 100));
+  assert(out.sent == 1);
+  wired_blocked = false;
+  assert(retry_tun_classes(&out, NULL, 3, 2, 14, 100));
+  assert(out.sent == 2 && out.policy.classes[0].sent_packets == 1);
+
+  wired_blocked = true;
+  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 20) ==
+         TUN_SEND_DONE);
+  assert(retry_tun_classes(&out, NULL, 3, 2, 120, 100));
+  assert(out.policy.classes[0].dropped_queue_age == 1);
+  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 121) ==
+         TUN_SEND_DONE);
+  assert(retry_tun_classes(&out, NULL, 2, 2, 122, 100));
+  assert(out.policy.classes[0].dropped_no_allowed_path == 1);
+  wired_blocked = false;
+  assert(retry_tun_classes(&out, NULL, 3, 2, 123, 100));
+  assert(out.sent == 2 && out.dropped == 3);
+
+  wired_blocked = true;
+  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 124) ==
+         TUN_SEND_DONE);
+  cancel_tun_classes(&out, 2);
+  wired_blocked = false;
+  assert(retry_tun_classes(&out, NULL, 3, 2, 125, 100));
+  assert(out.sent == 2 && out.dropped == 4);
+}
+
 ssize_t __wrap_tun_write(int fd, const void *data, size_t size) {
   (void)fd;
   calls++;
@@ -413,6 +493,7 @@ static void pressure_transport(bool coalesce) {
 }
 
 int main(void) {
+  classified_transmit_backpressure();
   tun_rx_batch_t queue;
   tun_rx_limits_t limits = {.packets = TUN_RX_BATCH_CAPACITY,
                             .bytes = TUN_RX_BATCH_CAPACITY * 1400,

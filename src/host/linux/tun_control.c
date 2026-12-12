@@ -340,14 +340,19 @@ static int worker(const tc_args *a, const char *dir, const tc_config *c,
                               .queue_ms = c->queue_ms,
                               .parent_pid = (uint64_t)parent,
                               .delivery = delivery,
+                              .policy = &c->policy,
+                              .reliable_route_policy = c->reliable_route_policy,
                               .tls_group_policy = c->tls_group_policy};
   char addresses[4][INET6_ADDRSTRLEN];
   bool found[4];
+  if (!a->mock || c->policy.enabled) {
+    for (unsigned i = 0; i < c->uplink_count; i++)
+      wcfg.uplinks[wcfg.uplink_count++] = c->uplinks[i];
+  } else {
+    wcfg.uplinks[wcfg.uplink_count++] = "lo";
+  }
   if (a->mock) {
-    wcfg.binds[0] = "127.0.0.1";
-    wcfg.bind_count = 1;
-    wcfg.uplinks[0] = "lo";
-    wcfg.uplink_count = 1;
+    wcfg.binds[wcfg.bind_count++] = "127.0.0.1";
   } else {
     unsigned count = tc_addresses(c, AF_INET, addresses, found);
     if (!count) {
@@ -356,8 +361,6 @@ static int worker(const tc_args *a, const char *dir, const tc_config *c,
     }
     for (unsigned i = 0; i < count; i++)
       wcfg.binds[wcfg.bind_count++] = addresses[i];
-    for (unsigned i = 0; i < c->uplink_count; i++)
-      wcfg.uplinks[wcfg.uplink_count++] = c->uplinks[i];
     for (unsigned i = 0; i < c->route_count; i++)
       wcfg.routes[wcfg.route_count++] = c->routes[i];
     wcfg.run_as = c->run_as;
