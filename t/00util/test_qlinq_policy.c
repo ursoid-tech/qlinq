@@ -203,7 +203,7 @@ int main(void) {
     assert(quicly_get_stats(endpoint->transport->client_conn->quic, &stats) ==
            0);
     assert(stats.cc.type == &quicly_cc_type_bbr);
-    assert(stats.cc.state.bbr.stats.pacing_interval_m != 0);
+    assert(stats.cc.state.bbr.pacing_interval_m != 0);
     qlinq_endpoint_close(endpoint);
   }
   config.congestion_control = QLINQ_CC_CUBIC;

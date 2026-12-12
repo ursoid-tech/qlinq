@@ -42,8 +42,8 @@ static inline path_t transport_path_default_sample(void) {
 #define TRANSPORT_MAX_QUIC_PATHS                                               \
   (TRANSPORT_MAX_SEND_PATHS * (size_t)QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT)
 #define TRANSPORT_INITIAL_MAX_PATH_ID                                          \
-  ((uint32_t)QUICLY_MAX_PATHS * 2U <= (uint32_t)QUICLY_MAX_PATH_ID             \
-       ? (uint32_t)QUICLY_MAX_PATHS * 2U                                       \
+  ((uint32_t)QUICLY_MAX_PATHS - 1U <= (uint32_t)QUICLY_MAX_PATH_ID             \
+       ? (uint32_t)QUICLY_MAX_PATHS - 1U                                       \
        : (uint32_t)QUICLY_MAX_PATH_ID)
 _Static_assert(TRANSPORT_MAX_SEND_PATHS > 0 &&
                    TRANSPORT_MAX_SEND_PATHS <= TRANSPORT_MAX_QUIC_PATHS,

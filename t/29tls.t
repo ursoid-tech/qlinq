@@ -3,7 +3,6 @@ use warnings;
 use Cwd qw(getcwd);
 use Digest::SHA qw(sha256_hex);
 use File::Basename qw(dirname);
-use File::Copy qw(copy);
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use IO::Select;
@@ -30,21 +29,6 @@ sub write_bytes {
 	open my $fh, '>:raw', $path or die "open $path: $!";
 	print {$fh} $bytes or die "write $path: $!";
 	close $fh or die "close $path: $!";
-}
-
-sub run_cmd_in {
-	my ($cwd, @cmd) = @_;
-	my $err = gensym;
-	my $pid = fork();
-	die "fork failed: $!" unless defined $pid;
-	if ($pid == 0) {
-		chdir $cwd or die "chdir $cwd: $!";
-		open STDIN, '<', '/dev/null' or die "open /dev/null: $!";
-		exec @cmd;
-		die "exec $cmd[0]: $!";
-	}
-	waitpid($pid, 0);
-	return $?;
 }
 
 sub capture_cmd_in {
@@ -116,53 +100,6 @@ subtest "Fusion TLS group and barrier compatibility" => sub {
 	} else {
 		like $stdout, qr/===TLS BARRIER OK===/,
 		  "explicit backend selection preserves policy and application barrier";
-	}
-};
-
-subtest "recorded Picotls patch preparation" => sub {
-	my $root     = getcwd();
-	my $original = "$root/deps/quicly/deps/picotls";
-	my $fixture  = tempdir("qlinq-picotls-patch-XXXXXX", TMPDIR => 1, CLEANUP => 1);
-	my $dep      = "$fixture/deps/quicly/deps/picotls";
-	make_path($dep);
-
-	for my $name ("include/picotls.h", "lib/picotls.c", "lib/openssl.c") {
-		my ($rc, $contents, $err) = capture_cmd_in($original, "git", "show", "HEAD:$name");
-		is($rc, 0, "read baseline $name") or diag($err);
-		write_bytes("$dep/$name", $contents);
-	}
-	is(run_cmd_in($dep, "git", "init", "--quiet", "--template="), 0, "git init fixture");
-	is(run_cmd_in($dep, "git", "add", "."), 0, "git add fixture");
-	is(run_cmd_in($dep, "git", "-c", "user.name=qlinq test",
-		"-c", "user.email=test\@example.invalid",
-		"-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
-		"commit", "--quiet", "-m", "fixture baseline"), 0, "git commit fixture");
-
-	for my $name ("scripts/prepare_picotls.py", "patches/picotls-negotiated-group.patch") {
-		make_path(dirname("$fixture/$name"));
-		copy("$root/$name", "$fixture/$name") or die "copy $name: $!";
-	}
-
-	my @prepare = ("python3", "$fixture/scripts/prepare_picotls.py");
-	is(run_cmd_in($fixture, @prepare, "--check"), 0, "initial --check succeeds");
-	is(run_cmd_in($fixture, @prepare), 0, "initial apply succeeds");
-
-	my $expected = slurp_bytes("$fixture/patches/picotls-negotiated-group.patch");
-	my ($diff_rc, $actual_diff, $diff_err) = capture_cmd_in($dep, "git", "diff", "HEAD", "--binary");
-	is($diff_rc, 0, "git diff succeeds") or diag($diff_err);
-	is($actual_diff, $expected, "applied diff matches recorded patch");
-
-	is(run_cmd_in($fixture, @prepare), 0, "idempotent apply succeeds");
-	is(run_cmd_in($fixture, @prepare, "--check"), 0, "patched --check succeeds");
-
-	my $header     = "$dep/include/picotls.h";
-	my $unexpected = slurp_bytes($header) . "\n/* preserve unrelated edit */\n";
-	write_bytes($header, $unexpected);
-	for my $args ([@prepare], [@prepare, "--check"]) {
-		my ($rc, undef, $stderr) = capture_cmd_in($fixture, @$args);
-		isnt($rc, 0, "rejects unexpected tracked edits");
-		like($stderr, qr/unexpected tracked edits/, "reports unexpected tracked edits");
-		is(slurp_bytes($header), $unexpected, "preserves unrelated header edit");
 	}
 };
 

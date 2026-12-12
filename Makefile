@@ -83,8 +83,6 @@ QUICLY_SRCS = deps/quicly/lib/quicly.c \
               deps/quicly/lib/cc-cubic.c \
               deps/quicly/lib/cc-pico.c \
               deps/quicly/lib/cc-bbr.c \
-              deps/quicly/lib/cc-bbr-engine.c \
-              deps/quicly/lib/cc-bbr-sampler.c \
               deps/quicly/deps/picotls/lib/picotls.c \
               deps/quicly/deps/picotls/lib/openssl.c \
               deps/quicly/deps/picotls/lib/pembase64.c \
@@ -196,11 +194,7 @@ TRANSPORT_OBJS=$(TRANSPORT_OBJS)
 FLEXICAST_OBJS=$(FLEXICAST_OBJS)
 endef
 
-.PHONY: prepare-picotls
-prepare-picotls:
-	python3 scripts/prepare_picotls.py
-
-.build-config: FORCE | prepare-picotls
+.build-config: FORCE
 	$(file >$@.tmp,$(BUILD_CONFIG))
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
