@@ -525,13 +525,17 @@ bool transport_stream_write_track_checkpoint_ack_frame(
 
 bool transport_stream_write_block_frontier_frame(
     quicly_stream_t *stream, uint8_t alias, uint64_t group_id,
-    uint64_t object_id, uint16_t final_k, bool group_end) {
+    uint64_t object_id, uint16_t final_k, bool group_end, uint64_t send_time_ns,
+    uint64_t remaining_budget_us) {
   uint8_t payload[QLINQ_WIRE_BLOCK_FRONTIER_SIZE];
   qlinq_wire_block_frontier_t frontier = {.alias = alias,
                                           .group_id = group_id,
                                           .object_id = object_id,
                                           .final_k = final_k,
-                                          .group_end = group_end};
+                                          .group_end = group_end,
+                                          .send_time_ns = send_time_ns,
+                                          .remaining_budget_us =
+                                              remaining_budget_us};
   if (qlinq_wire_encode_block_frontier(payload, sizeof(payload), &frontier) !=
       QLINQ_WIRE_OK)
     return false;

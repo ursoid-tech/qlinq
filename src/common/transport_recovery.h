@@ -17,6 +17,11 @@ bool transport_recovery_send_retire(transport_conn_t *conn, uint8_t alias,
                                     uint64_t group_id, uint64_t object_id);
 bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
                                uint64_t group_id, uint64_t object_id);
+void transport_recovery_note_object_deadline(
+    transport_subscription_state_t *sub_state, uint64_t group_id,
+    uint64_t object_id, bool unlimited, uint64_t expires_at_ns);
+void transport_recovery_sync_gap_deadlines(
+    transport_subscription_state_t *sub_state);
 void transport_recovery_observe_at(transport_object_gap_state_t *gap,
                                    int64_t now_ms, uint64_t group_id,
                                    uint64_t object_id);
@@ -47,9 +52,18 @@ uint16_t transport_dedup_partial_span(const transport_dedup_horizon_t *horizon,
 bool transport_dedup_remember_frontier(transport_dedup_horizon_t *horizon,
                                        uint64_t group_id, uint64_t object_id,
                                        uint16_t final_k, bool group_end);
+bool transport_dedup_remember_frontier_ex(transport_dedup_horizon_t *horizon,
+                                          uint64_t group_id, uint64_t object_id,
+                                          uint16_t final_k, bool group_end,
+                                          bool has_deadline_info,
+                                          bool deadline_unlimited,
+                                          uint64_t expires_at_ns);
 uint16_t
 transport_dedup_lookup_frontier(const transport_dedup_horizon_t *horizon,
                                 uint64_t group_id, uint64_t object_id);
+bool transport_dedup_lookup_frontier_deadline(
+    const transport_dedup_horizon_t *horizon, uint64_t group_id,
+    uint64_t object_id, bool *out_unlimited, uint64_t *out_expires_ns);
 void transport_dedup_note_control_group(transport_dedup_horizon_t *horizon,
                                         uint64_t group_id,
                                         uint64_t max_object_id,

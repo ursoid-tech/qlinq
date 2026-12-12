@@ -20,6 +20,7 @@
 
 typedef struct {
   bool symbol_framed;
+  transport_deadline_meta_t deadline;
   const uint16_t *row_lens;
   size_t row_stride;
   uint64_t subblock_cohort_id;
@@ -124,6 +125,7 @@ static void publish_log_no_recipients(transport_t *t,
 static bool publication_valid(transport_t *t, const moq_object_t *obj) {
   if (!transport_owner_ok(t) || !obj ||
       !transport_track_id_valid(&obj->track_id) ||
+      obj->deadline_mode > QLINQ_DEADLINE_NONE ||
       !qlinq_route_policy_valid(&obj->route_policy) ||
       (obj->route_policy.enabled &&
        (t->flexicast_enabled || !t->drive_host.supports_egress_confinement)) ||
@@ -263,11 +265,13 @@ static size_t collect_publication_paths(
        * QUIC until the path ACKs them.  Include that outstanding work in the
        * Pathflow input, as the stream scheduler does, so a fast path is not
        * repeatedly selected simply because its local queue has drained. */
-      size_t in_flight = stats.bytes_in_flight / estimate_symbol_size +
-                         (stats.bytes_in_flight % estimate_symbol_size != 0);
-      candidate->sample.q = in_flight > FP_SAFE_WHOLE - candidate->sample.q
-                                ? FP_SAFE_WHOLE
-                                : candidate->sample.q + in_flight;
+      if (use_probe_cap) {
+        size_t in_flight = stats.bytes_in_flight / estimate_symbol_size +
+                           (stats.bytes_in_flight % estimate_symbol_size != 0);
+        candidate->sample.q = in_flight > FP_SAFE_WHOLE - candidate->sample.q
+                                  ? FP_SAFE_WHOLE
+                                  : candidate->sample.q + in_flight;
+      }
       if (use_probe_cap && !path->state_overridden) {
         fp_t cap =
             transport_path_probe_cap(measured ? &path->measurement : NULL,
@@ -413,30 +417,127 @@ publication_deadline_latency(transport_conn_t *conn,
                              fp_t horizon) {
   const transport_conn_path_t *slot =
       transport_conn_slot_for_native(conn, path->physical, path->quic);
-  if (horizon != FP_MAX && !slot->state_overridden)
-    return path->rate_known ? path->sample.l : 0;
+  if (horizon != FP_MAX && !slot->state_overridden) {
+    if (!path->rate_known)
+      return 0;
+    quicly_path_stats_t stats;
+    if (quicly_get_path_stats(conn->quic, path->quic, &stats) == 0) {
+      uint64_t owd_us = 0;
+      transport_conn_path_latency_us(conn->transport, conn, path->physical,
+                                     path->quic, &stats, &owd_us, NULL, NULL);
+      return transport_policy_horizon_from_us(owd_us) == FP_MAX
+                 ? path->sample.l
+                 : transport_policy_horizon_from_us(owd_us);
+    }
+    return path->sample.l;
+  }
   return path->state.l_ewma;
 }
 
-static fp_t publication_horizon(transport_t *t,
-                                const transport_track_profile_t *profile,
-                                const sent_object_cache_t *retained,
-                                const transport_pending_group_t *group) {
-  if (retained && retained->expires_at_ms > 0)
-    return transport_policy_remaining_horizon(retained->expires_at_ms,
-                                              transport_now_ms(t));
+static uint64_t
+resolve_pending_group_expiry_ns(const transport_pending_group_t *g,
+                                const transport_track_profile_t *profile) {
+  if (!g || g->size == 0)
+    return 0;
+  if (g->deadline_resolved)
+    return g->has_unlimited_record ? 0U : g->max_expires_ns;
   if (!profile->policy.enabled || profile->policy.max_object_age_ms == 0)
-    return FP_MAX;
-  if (group && group->size != 0) {
-    int64_t start_ms = (int64_t)group->started_at_ms;
-    uint32_t age_ms = profile->policy.max_object_age_ms;
-    int64_t expires_at_ms = (uint64_t)age_ms > (uint64_t)(INT64_MAX - start_ms)
-                                ? INT64_MAX
-                                : start_ms + (int64_t)age_ms;
-    return transport_policy_remaining_horizon(expires_at_ms,
-                                              transport_now_ms(t));
+    return 0;
+  uint64_t start_ns = g->started_at_ns != 0
+                          ? g->started_at_ns
+                          : g->started_at_ms * UINT64_C(1000000);
+  uint64_t age_ns =
+      (uint64_t)profile->policy.max_object_age_ms * UINT64_C(1000000);
+  return start_ns > UINT64_MAX - age_ns ? UINT64_MAX : start_ns + age_ns;
+}
+
+static transport_deadline_meta_t
+group_deadline(const transport_pending_group_t *group,
+               const transport_track_profile_t *profile) {
+  uint64_t expiry = resolve_pending_group_expiry_ns(group, profile);
+  return (transport_deadline_meta_t){
+      .origin_time_ns = group->origin_time_ns,
+      .expires_at_ns = expiry,
+      .explicit_unlimited = group->has_explicit_unlimited_record,
+      .has_finite_record = expiry || group->max_expires_ns};
+}
+static uint64_t compute_origin_budget_us(uint64_t origin_time_ns,
+                                         uint64_t inner_expires_ns,
+                                         bool explicit_unlimited) {
+  if (inner_expires_ns == 0)
+    return explicit_unlimited ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
+                              : QLINQ_WIRE_BUDGET_NONE;
+  if (inner_expires_ns <= origin_time_ns)
+    return QLINQ_WIRE_BUDGET_EXPIRED;
+  uint64_t rem_us = (inner_expires_ns - origin_time_ns) / UINT64_C(1000);
+  if (rem_us == 0)
+    return 1U;
+  return rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE ? QLINQ_WIRE_BUDGET_MAX_FINITE
+                                               : rem_us;
+}
+
+static bool track_has_listening_flexicast(const transport_t *t,
+                                          const moq_track_id_t *track_id);
+
+static void build_regime_context(const transport_t *t, transport_conn_t *conn,
+                                 const moq_track_id_t *track,
+                                 const transport_track_profile_t *profile,
+                                 const transport_publication_path_t *paths,
+                                 size_t active_paths, size_t data_symbols,
+                                 bool grouped, uint64_t expires_at_ns,
+                                 uint64_t now_ns,
+                                 transport_regime_context_t *regime) {
+  memset(regime, 0, sizeof(*regime));
+  if (expires_at_ns == 0 || now_ns >= expires_at_ns)
+    return;
+  regime->has_deadline = true;
+  regime->remaining_budget_us = (expires_at_ns - now_ns) / UINT64_C(1000);
+  regime->unicast_feedback_active =
+      conn != NULL && (!track || !track_has_listening_flexicast(t, track));
+  regime->decode_margin_us = QLINQ_DEADLINE_DECODE_MARGIN_US;
+
+  uint64_t best_rtt_us = UINT64_MAX;
+  uint64_t best_var_us = UINT64_MAX;
+  if (conn && conn->quic) {
+    for (size_t i = 0; i < active_paths; i++) {
+      const transport_conn_path_t *slot = transport_conn_slot_for_native(
+          conn, paths[i].physical, paths[i].quic);
+      quicly_path_stats_t qstats;
+      const quicly_path_stats_t *qst =
+          (!(slot && slot->state_overridden) &&
+           quicly_get_path_stats(conn->quic, paths[i].quic, &qstats) == 0)
+              ? &qstats
+              : NULL;
+      if ((slot && slot->state_overridden) || qst) {
+        uint64_t srtt = 0, rvar = 0;
+        transport_conn_path_latency_us(t, conn, paths[i].physical,
+                                       paths[i].quic, qst, NULL, &srtt, &rvar);
+        if ((slot && slot->state_overridden) || srtt > 0) {
+          if (srtt < best_rtt_us)
+            best_rtt_us = srtt;
+          if (rvar < best_var_us)
+            best_var_us = rvar;
+        }
+      }
+    }
   }
-  return transport_policy_horizon_seconds(profile->policy.max_object_age_ms);
+  if (best_rtt_us == UINT64_MAX)
+    best_rtt_us = UINT64_C(100000);
+  if (best_var_us == UINT64_MAX)
+    best_var_us = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
+
+  regime->rtt_smooth_us = best_rtt_us;
+  if (data_symbols > 1U || grouped || profile->checkpoint_recovery) {
+    uint64_t fast = best_var_us;
+    if (fast < QLINQ_FEC_FAST_NACK_MIN_DELAY_US)
+      fast = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
+    if (fast > QLINQ_FEC_FAST_NACK_MAX_DELAY_US)
+      fast = QLINQ_FEC_FAST_NACK_MAX_DELAY_US;
+    regime->loss_detect_delay_us = fast;
+  } else {
+    regime->loss_detect_delay_us =
+        (uint64_t)QLINQ_FEC_NACK_DELAY_MS * UINT64_C(1000);
+  }
 }
 
 static void note_queue_block(transport_t *t, bool cwnd_full) {
@@ -618,8 +719,19 @@ static size_t single_path_feasible_parity_cap(
   quicly_path_stats_t qst;
   bool have_qst = conn && conn->quic && estimate_symbol_size > 0 &&
                   quicly_get_path_stats(conn->quic, path->quic, &qst) == 0;
+  const transport_conn_path_t *slot =
+      conn ? transport_conn_slot_for_native(conn, path->physical, path->quic)
+           : NULL;
+  uint64_t srtt_us = have_qst ? transport_path_smoothed_rtt_us(&qst) : 0U;
+  if (have_qst && slot && slot->owd_initialized &&
+      slot->telemetry_path == path->quic && conn->transport) {
+    srtt_us = transport_effective_tx_true_rtt_us(
+        slot->true_rtt_us, slot->true_rtt_at_ns,
+        transport_now_ns(conn->transport), &qst);
+  }
   fp_t srtt_fp =
-      (have_qst && isfinite(qst.rtt.smoothed) && qst.rtt.smoothed > 0.0f)
+      srtt_us > 0 ? (fp_t)(((fp_wide_t)srtt_us * FP_ONE) / UINT64_C(1000000))
+      : (have_qst && isfinite(qst.rtt.smoothed) && qst.rtt.smoothed > 0.0f)
           ? FP_FROM_FLOAT(qst.rtt.smoothed / 1000.0f)
           : (st->l_ewma > 0 ? st->l_ewma * 2 : FP_ONE / 10);
   size_t sym_wire = estimate_symbol_size + QLINQ_WIRE_FEC_HEADER_SIZE +
@@ -687,6 +799,9 @@ static bool adjust_publication_parity(const transport_track_profile_t *profile,
                                       uint16_t retained_total,
                                       const publication_credit_t *credit,
                                       transport_schedule_t *schedule) {
+  /* An uncoded path's x is its source allocation. It has no parity rows. */
+  if (!profile->fec_enabled && !profile->fec_rateless)
+    return true;
   if (retained_total)
     return retained_total >= data_symbols &&
            resize_schedule_parity(schedule, active_paths,
@@ -1038,9 +1153,24 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       if (paths[i].payload_limit < QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size)
         max_total =
             255U; /* a longer codeword would require full RaptorQ rows */
-  fp_t horizon = publication_horizon(t, profile, retained, group);
-  if (horizon < 0)
+  fp_t horizon = transport_policy_remaining_horizon_ns(
+      meta->deadline.expires_at_ns, transport_now_ns(t),
+      QLINQ_DEADLINE_DECODE_MARGIN_US);
+  if (horizon <= 0) {
+    t->stats.ep.publish_expired_before_wire++;
     return QLINQ_SEND_WOULD_BLOCK;
+  }
+  if (horizon != FP_MAX) {
+    size_t viable = 0;
+    for (size_t i = 0; i < active_paths; ++i)
+      if (publication_deadline_latency(conn, &paths[i], horizon) < horizon)
+        paths[viable++] = paths[i];
+    active_paths = viable;
+    if (!active_paths) {
+      t->stats.ep.publish_expired_before_wire++;
+      return QLINQ_SEND_WOULD_BLOCK;
+    }
+  }
   if (t->has_scheduler_ops &&
       transport_scheduler_supports_track(
           &t->scheduler_ops, transport_track_delivery(obj->track_id.flags))) {
@@ -1084,6 +1214,17 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       max_caps[i] =
           quicly_get_max_datagram_frames_path(conn->quic, paths[i].quic);
     }
+    transport_regime_context_t regime;
+    build_regime_context(t, conn, &obj->track_id, profile, paths, active_paths,
+                         data_symbols, group != NULL,
+                         meta->deadline.expires_at_ns, admission_now, &regime);
+    if (!retained_total && transport_policy_proactive_suppressed(
+                               profile, states, capacities, active_paths,
+                               data_symbols, max_total, &regime)) {
+      plan->credit = (publication_credit_t){0};
+    }
+    if (profile == &source_profile && !source_profile.proactive_fec)
+      max_total = data_symbols;
     size_t parity_cap = SIZE_MAX;
     if (use_fec && active_paths == 1 && horizon != FP_MAX &&
         !transport_conn_slot_for_native(conn, paths[0].physical, paths[0].quic)
@@ -1094,9 +1235,9 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
           data_symbols > skip_prefix ? data_symbols - skip_prefix : 0, horizon);
     fp_t parity_horizon = parity_cap < SIZE_MAX ? FP_MAX : horizon;
     size_t next_rr = conn->round_robin_path;
-    if (!transport_policy_build_schedule(profile, states, NULL, active_paths,
-                                         data_symbols, max_total, obj->priority,
-                                         FP_MAX, &next_rr, &plan->schedule) ||
+    if (!transport_policy_build_schedule_ex(
+            profile, states, NULL, active_paths, data_symbols, max_total,
+            obj->priority, FP_MAX, &regime, &next_rr, &plan->schedule) ||
         !adjust_publication_parity(profile, data_symbols, max_total,
                                    active_paths, NULL, parity_horizon,
                                    parity_cap, retained_total, &plan->credit,
@@ -1120,9 +1261,9 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       if (over_hw_queue) {
         transport_schedule_t hw_sched;
         size_t hw_rr = conn->round_robin_path;
-        if (transport_policy_build_schedule(
+        if (transport_policy_build_schedule_ex(
                 profile, states, max_caps, active_paths, data_symbols,
-                max_total, obj->priority, FP_MAX, &hw_rr, &hw_sched) &&
+                max_total, obj->priority, FP_MAX, &regime, &hw_rr, &hw_sched) &&
             adjust_publication_parity(
                 profile, data_symbols, max_total, active_paths, max_caps,
                 parity_horizon, parity_cap, 0, &plan->credit, &hw_sched)) {
@@ -1188,10 +1329,10 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       uint32_t fatal_reasons = TRANSPORT_PROTECTION_QUEUE_LIMIT;
       if (horizon == FP_MAX)
         fatal_reasons |= TRANSPORT_PROTECTION_MINIMUM_UNMET;
-      if (transport_policy_build_schedule(profile, states, capacities,
-                                          active_paths, data_symbols, max_total,
-                                          obj->priority, horizon,
-                                          &constrained_rr, &constrained) &&
+      if (transport_policy_build_schedule_ex(
+              profile, states, capacities, active_paths, data_symbols,
+              max_total, obj->priority, horizon, &regime, &constrained_rr,
+              &constrained) &&
           (constrained.reasons & fatal_reasons) == 0 &&
           adjust_publication_parity(profile, data_symbols, max_total,
                                     active_paths, capacities, parity_horizon,
@@ -1203,8 +1344,12 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
         break;
       }
     }
-    if (--active_paths == 0)
+    if (--active_paths == 0) {
+      if (horizon != FP_MAX &&
+          capacities[blocked] >= plan->schedule.paths[blocked].x)
+        t->stats.ep.publish_expired_before_wire++;
       return QLINQ_SEND_WOULD_BLOCK;
+    }
     for (size_t i = blocked; i < active_paths; i++)
       paths[i] = paths[i + 1];
   }
@@ -1351,6 +1496,10 @@ static size_t write_publication_symbol(transport_t *t, uint8_t *packet,
   header.priority = obj->priority;
   header.original_size = (uint32_t)obj->size;
   header.send_time_ns = transport_now_ns(t);
+  header.origin_time_ns = meta->deadline.origin_time_ns;
+  header.remaining_budget_us = transport_fec_wire_budget_us(
+      meta->deadline.expires_at_ns, meta->deadline.explicit_unlimited,
+      header.send_time_ns);
   header.prev_block_k = meta ? meta->prev_block_k : 0;
   bool source = header.symbol_index < header.data_symbols;
   if (meta && meta->symbol_framed) {
@@ -1417,10 +1566,10 @@ static qlinq_send_result_t enqueue_symbols(
       break;
     }
     ptls_iovec_t datagram = ptls_iovec_init(pkt_buf, pkt_len);
-    if (!transport_queue_datagram_on_quic_path_meta(
+    if (!transport_queue_datagram_on_quic_path_deadline(
             conn, mapped, paths[scheduled].payload_limit, datagram,
-            plan->work_id, QLINQ_SCHEDULER_REASON_INITIAL,
-            &obj->route_policy)) {
+            plan->work_id, QLINQ_SCHEDULER_REASON_INITIAL, &obj->route_policy,
+            meta->deadline)) {
       note_queue_block(t, path_cwnd_full(conn, mapped));
       if (group && queued > 0)
         conn->fec_blocks_total_planned[group - t->pending_groups] =
@@ -1540,8 +1689,10 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
   publication_credit_t credit =
       prepare_parity_credit(&flow->parity_credit, obj, profile, data_symbols,
                             symbol_size, credit_trim, meta, retained_total);
-  fp_t horizon = publication_horizon(t, profile, retained, group);
-  if (horizon < 0)
+  fp_t horizon = transport_policy_remaining_horizon_ns(
+      meta->deadline.expires_at_ns, transport_now_ns(t),
+      QLINQ_DEADLINE_DECODE_MARGIN_US);
+  if (horizon <= 0)
     return QLINQ_SEND_WOULD_BLOCK;
 
   path_state_t worst_state = {0};
@@ -1551,7 +1702,7 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
     if (!member || !flow->members[i].listening || !member->quic ||
         !transport_publish_recipient_eligible(t, member, &obj->track_id))
       continue;
-    if (!profile->proactive_fec) {
+    if (!profile->proactive_fec && horizon == FP_MAX) {
       for (size_t physical = 0; physical < t->socket_count; physical++) {
         quicly_path_stats_t stats;
         size_t mapped = transport_path_get_eligible_by_local(
@@ -1600,6 +1751,8 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
                     ? sample.l
                     : 0;
         }
+        if (horizon != FP_MAX && state.l_ewma >= horizon)
+          continue;
         if (shared_loss > state.p_ewma)
           state.p_ewma = shared_loss;
         if (!member_has_path || state.p_ewma < best_member_state.p_ewma ||
@@ -1627,18 +1780,32 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
         worst_state.q_ewma = best_member_state.q_ewma;
     }
   }
-  if (!scheduled)
+  if (!scheduled) {
+    if (horizon != FP_MAX) {
+      t->stats.ep.publish_expired_before_wire++;
+      return QLINQ_SEND_WOULD_BLOCK;
+    }
     return QLINQ_SEND_NO_SUBSCRIBERS;
-  if (profile->proactive_fec && worst_initialized) {
+  }
+  uint64_t now_ns = transport_now_ns(t);
+  transport_regime_context_t regime = {
+      .has_deadline = meta->deadline.expires_at_ns != 0,
+      .remaining_budget_us =
+          meta->deadline.expires_at_ns > now_ns
+              ? (meta->deadline.expires_at_ns - now_ns) / 1000U
+              : 0,
+      .decode_margin_us = QLINQ_DEADLINE_DECODE_MARGIN_US};
+  if ((profile->proactive_fec || regime.has_deadline) && worst_initialized) {
     transport_schedule_t cohort_schedule;
     size_t scratch_round_robin = 0;
     size_t fc_max_total =
         !retained_total && data_symbols <= QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY
             ? QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY
             : QLINQ_FEC_MAX_TOTAL_SYMBOLS;
-    if (!transport_policy_build_schedule(
+    if (!transport_policy_build_schedule_ex(
             profile, &worst_state, NULL, 1, data_symbols, fc_max_total,
-            obj->priority, FP_MAX, &scratch_round_robin, &cohort_schedule) ||
+            obj->priority, FP_MAX, &regime, &scratch_round_robin,
+            &cohort_schedule) ||
         !adjust_publication_parity(profile, data_symbols, fc_max_total, 1, NULL,
                                    horizon, SIZE_MAX, retained_total, &credit,
                                    &cohort_schedule))
@@ -1694,7 +1861,9 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
     size_t encoded_size = write_publication_symbol(t, packet, packet_size,
                                                    header, obj, cached, meta);
     if (!encoded_size ||
-        !fc->enqueue_payload(t, flow, ptls_iovec_init(packet, encoded_size)))
+        !fc->enqueue_payload_deadline(
+            t, flow, ptls_iovec_init(packet, encoded_size), meta->deadline,
+            fp_to_us(worst_state.l_ewma) + QLINQ_DEADLINE_DECODE_MARGIN_US))
       break;
     count_publication_symbol(t, s < data_symbols,
                              encoded_size - QLINQ_WIRE_FEC_HEADER_SIZE);
@@ -1772,7 +1941,7 @@ static bool fec_track_has_cached_objects(const transport_sent_cache_t *cache,
 
 static bool fec_track_is_reclaimable(transport_t *t,
                                      const transport_fec_track_state_t *state) {
-  if (!state->active)
+  if (!state->active || state->deferred_retire_count)
     return false;
   for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b)
     if (t->pending_groups[b].size &&
@@ -2140,6 +2309,33 @@ bool transport_publish_checkpoint_acked(
   return true;
 }
 
+static void reap_expired_sent_cache(transport_t *t, uint64_t now_ns) {
+  transport_sent_cache_t *cache = &t->sent_cache;
+  if (!cache->entries || cache->count == 0)
+    return;
+  size_t capacity =
+      cache->capacity ? cache->capacity : TRANSPORT_SENT_CACHE_SIZE;
+  for (size_t i = 0; i < capacity; i++) {
+    sent_object_cache_t *entry = &cache->entries[i];
+    if (!entry->data)
+      continue;
+    uint64_t exp_ns = transport_sent_cache_expires_ns(entry);
+    if (exp_ns != 0 && now_ns >= exp_ns) {
+      moq_track_id_t trk = entry->track_id;
+      uint64_t gid = entry->group_id;
+      uint64_t oid = entry->object_id;
+      if (transport_sent_cache_release_object(cache, &trk, gid, oid))
+        t->stats.ep.recovery_cache_releases++;
+    }
+  }
+}
+
+static bool track_has_finite_default_deadline(const transport_t *t,
+                                              const moq_track_id_t *track_id) {
+  transport_track_profile_t prof = transport_get_track_profile(t, track_id);
+  return prof.policy.enabled && prof.policy.max_object_age_ms != 0;
+}
+
 static bool checkpoint_cache_is_protected(transport_t *t,
                                           const moq_track_id_t *track_id) {
   bool found = false;
@@ -2158,6 +2354,292 @@ static bool checkpoint_cache_is_protected(transport_t *t,
       found = true;
   }
   return found;
+}
+
+static void append_pending_window(transport_checkpoint_ack_state_t *ack,
+                                  uint64_t group_id, uint64_t start_object_id,
+                                  uint64_t end_object_id,
+                                  uint64_t expires_at_ns) {
+  size_t slot = (ack->pending_window_head + ack->pending_window_count) %
+                QLINQ_RECOVERY_MAX_WINDOWS;
+  ack->pending_windows[slot] =
+      (transport_pending_window_t){.group_id = group_id,
+                                   .start_object_id = start_object_id,
+                                   .end_object_id = end_object_id,
+                                   .expires_at_ns = expires_at_ns,
+                                   .retire_next_object_id = start_object_id,
+                                   .retired = false};
+  ack->pending_window_count++;
+}
+
+static void
+pop_retired_head_pending_windows(transport_t *t, const moq_track_id_t *track_id,
+                                 transport_checkpoint_ack_state_t *ack) {
+  if (!ack)
+    return;
+  while (ack->pending_window_count > 0 &&
+         ack->pending_windows[ack->pending_window_head].retired) {
+    const transport_pending_window_t *hw =
+        &ack->pending_windows[ack->pending_window_head];
+    if (!ack->retired_initialized || hw->group_id > ack->retired_group_id ||
+        (hw->group_id == ack->retired_group_id &&
+         hw->end_object_id > ack->retired_object_id)) {
+      ack->retired_initialized = true;
+      ack->retired_group_id = hw->group_id;
+      ack->retired_object_id = hw->end_object_id;
+    }
+    if (t && track_id && transport_connection_count(t) == 1U) {
+      t->stats.ep.recovery_cache_releases +=
+          transport_sent_cache_release_through(&t->sent_cache, track_id,
+                                               hw->group_id, hw->end_object_id);
+    }
+    ack->pending_window_head =
+        (ack->pending_window_head + 1U) % QLINQ_RECOVERY_MAX_WINDOWS;
+    ack->pending_window_count--;
+  }
+}
+
+static bool
+can_merge_pending_window_tail(const transport_checkpoint_ack_state_t *ack,
+                              uint64_t group_id, uint64_t first_object_id,
+                              uint64_t final_object_id,
+                              uint64_t window_exp_ns) {
+  if (!ack || ack->pending_window_count == 0 || window_exp_ns == 0 ||
+      first_object_id > final_object_id)
+    return false;
+  const transport_pending_window_t *tw =
+      &ack->pending_windows[(ack->pending_window_head +
+                             ack->pending_window_count - 1U) %
+                            QLINQ_RECOVERY_MAX_WINDOWS];
+  return !tw->retired && tw->expires_at_ns != 0 && tw->group_id == group_id &&
+         tw->end_object_id + 1U == first_object_id &&
+         tw->start_object_id / QLINQ_RECOVERY_WINDOW_OBJECTS ==
+             final_object_id / QLINQ_RECOVERY_WINDOW_OBJECTS &&
+         final_object_id - tw->start_object_id < QLINQ_RECOVERY_WINDOW_OBJECTS;
+}
+
+static uint64_t
+group_slot_uncheckpointed_objects(const transport_track_group_slot_t *gs) {
+  if (!gs || !gs->active || !gs->has_objects || gs->next_object_id == 0)
+    return 0;
+  if (!gs->checkpoint_initialized)
+    return gs->next_object_id;
+  return gs->next_object_id > gs->last_checkpoint_object_id + 1U
+             ? gs->next_object_id - (gs->last_checkpoint_object_id + 1U)
+             : 0U;
+}
+
+static uint64_t
+track_uncheckpointed_objects(const transport_fec_track_state_t *ts) {
+  return ts ? group_slot_uncheckpointed_objects(
+                  transport_fec_track_active_group_const(ts))
+            : 0U;
+}
+
+static bool track_checkpoint_boundary_due(const transport_fec_track_state_t *ts,
+                                          bool finite_publication) {
+  uint64_t unckpt = track_uncheckpointed_objects(ts);
+  if (unckpt == 0)
+    return false;
+  const transport_track_group_slot_t *gs =
+      transport_fec_track_active_group_const(ts);
+  if (gs->next_object_id % QLINQ_RECOVERY_WINDOW_OBJECTS == 0)
+    return true;
+  return !finite_publication && unckpt >= QLINQ_RECOVERY_WINDOW_OBJECTS;
+}
+
+static bool can_retire_head_finite_pending_window(
+    const transport_t *t, const transport_conn_t *conn,
+    const moq_track_id_t *track_id, const transport_checkpoint_ack_state_t *ack,
+    uint64_t now_ns) {
+  if (!t || !conn || !conn->stream || !track_id || !ack ||
+      ack->pending_window_count == 0 ||
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0)
+    return false;
+  const transport_pending_window_t *hw =
+      &ack->pending_windows[ack->pending_window_head];
+  if (hw->retired)
+    return true;
+  if (hw->expires_at_ns == 0)
+    return false;
+  uint64_t cur = hw->retire_next_object_id;
+  if (ack->acked_initialized) {
+    if (hw->group_id < ack->acked_group_id ||
+        (hw->group_id == ack->acked_group_id &&
+         ack->acked_object_id >= hw->end_object_id))
+      return true;
+    if (hw->group_id == ack->acked_group_id && ack->acked_object_id >= cur)
+      cur = ack->acked_object_id + 1U;
+  }
+  /* keep unexpired finite windows while unacked source remains in sent_cache */
+  if (now_ns < hw->expires_at_ns) {
+    for (uint64_t oid = cur; oid <= hw->end_object_id; oid++) {
+      if (transport_sent_cache_find((transport_sent_cache_t *)&t->sent_cache,
+                                    track_id, hw->group_id, oid) != NULL)
+        return false;
+      if (oid == UINT64_MAX)
+        break;
+    }
+  }
+  uint64_t count =
+      hw->end_object_id >= cur ? (hw->end_object_id - cur + 1U) : 0U;
+  size_t retire_bytes = (size_t)count * (QLINQ_WIRE_FRAME_HEADER_SIZE +
+                                         QLINQ_WIRE_OBJECT_RETIRE_SIZE);
+  size_t ckpt_bytes =
+      QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_CHECKPOINT_SIZE;
+  return transport_stream_can_accept(conn->stream, retire_bytes + ckpt_bytes,
+                                     false);
+}
+
+static bool retire_head_finite_pending_window(
+    transport_t *t, transport_conn_t *conn, const moq_track_id_t *track_id,
+    uint8_t alias, transport_checkpoint_ack_state_t *ack, uint64_t now_ns) {
+  if (!can_retire_head_finite_pending_window(t, conn, track_id, ack, now_ns))
+    return false;
+  transport_pending_window_t *hw =
+      &ack->pending_windows[ack->pending_window_head];
+  if (!hw->retired) {
+    uint64_t cur = hw->retire_next_object_id;
+    if (ack->acked_initialized) {
+      if (hw->group_id < ack->acked_group_id ||
+          (hw->group_id == ack->acked_group_id &&
+           ack->acked_object_id >= hw->end_object_id)) {
+        hw->retired = true;
+      } else if (hw->group_id == ack->acked_group_id &&
+                 ack->acked_object_id >= cur) {
+        cur = ack->acked_object_id + 1U;
+      }
+    }
+    while (!hw->retired && cur <= hw->end_object_id) {
+      if (!transport_recovery_send_retire(conn, alias, hw->group_id, cur)) {
+        hw->retire_next_object_id = cur;
+        return false;
+      }
+      if (cur == hw->end_object_id) {
+        hw->retire_next_object_id = cur;
+        hw->retired = true;
+        break;
+      }
+      cur++;
+    }
+  }
+  pop_retired_head_pending_windows(t, track_id, ack);
+  return ack->pending_window_count < QLINQ_RECOVERY_MAX_WINDOWS;
+}
+
+static void service_expired_pending_windows(
+    transport_t *t, transport_conn_t *conn, const moq_track_id_t *track_id,
+    uint8_t alias, transport_checkpoint_ack_state_t *ack, uint64_t now_ns) {
+  if (!conn || !ack ||
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0)
+    return;
+  pop_retired_head_pending_windows(t, track_id, ack);
+  size_t budget = 32U;
+  for (size_t w = 0; w < ack->pending_window_count && budget > 0; w++) {
+    transport_pending_window_t *pw =
+        &ack->pending_windows[(ack->pending_window_head + w) %
+                              QLINQ_RECOVERY_MAX_WINDOWS];
+    if (pw->expires_at_ns == 0 || now_ns < pw->expires_at_ns)
+      break;
+    if (pw->retired)
+      continue;
+    uint64_t cur = pw->retire_next_object_id;
+    if (ack->acked_initialized) {
+      if (pw->group_id < ack->acked_group_id) {
+        pw->retired = true;
+        continue;
+      }
+      if (pw->group_id == ack->acked_group_id && ack->acked_object_id >= cur) {
+        if (ack->acked_object_id >= pw->end_object_id) {
+          pw->retired = true;
+          continue;
+        }
+        cur = ack->acked_object_id + 1U;
+      }
+    }
+    while (cur <= pw->end_object_id && budget > 0) {
+      if (!transport_recovery_send_retire(conn, alias, pw->group_id, cur)) {
+        pw->retire_next_object_id = cur;
+        pop_retired_head_pending_windows(t, track_id, ack);
+        return;
+      }
+      budget--;
+      if (cur == pw->end_object_id) {
+        pw->retire_next_object_id = cur;
+        pw->retired = true;
+        break;
+      }
+      cur++;
+    }
+    if (!pw->retired)
+      pw->retire_next_object_id = cur;
+  }
+  pop_retired_head_pending_windows(t, track_id, ack);
+}
+
+static bool conn_control_stream_ready(const transport_conn_t *conn) {
+  return conn && conn->quic && conn->protocol_ready && conn->authenticated &&
+         conn->stream && quicly_sendstate_is_open(&conn->stream->sendstate) &&
+         quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING;
+}
+
+static const track_subscription_t *
+conn_is_checkpoint_subscriber(const transport_conn_t *conn,
+                              const moq_track_id_t *track_id,
+                              bool require_capability) {
+  if (!conn_control_stream_ready(conn))
+    return NULL;
+  if (require_capability &&
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0)
+    return NULL;
+  return matching_send_subscription(conn, track_id);
+}
+
+static bool checkpoint_windows_saturated(transport_t *t,
+                                         const moq_track_id_t *track_id) {
+  const transport_fec_track_state_t *ts =
+      find_fec_track_state(t, track_id, false);
+  if (!ts || !track_checkpoint_boundary_due(ts, false))
+    return false;
+  const transport_track_group_slot_t *gs =
+      transport_fec_track_active_group_const(ts);
+  uint64_t final_oid = gs->next_object_id - 1U;
+  if (gs->checkpoint_initialized && gs->last_checkpoint_object_id >= final_oid)
+    return false;
+  uint64_t first_oid =
+      gs->checkpoint_initialized ? gs->last_checkpoint_object_id + 1U : 0U;
+  uint64_t chunk_end = final_oid - first_oid >= QLINQ_RECOVERY_WINDOW_OBJECTS
+                           ? first_oid + QLINQ_RECOVERY_WINDOW_OBJECTS - 1U
+                           : final_oid;
+  uint64_t window_exp_ns =
+      (gs->window_deadline_tracked && !gs->window_has_unlimited)
+          ? gs->window_max_expires_ns
+          : 0U;
+  uint64_t now_ns = transport_now_ns(t);
+  size_t active_count = transport_connection_count(t);
+  for (size_t i = 0; i < active_count; i++) {
+    transport_conn_t *conn = transport_connection_at(t, i);
+    const track_subscription_t *sub =
+        conn_is_checkpoint_subscriber(conn, track_id, true);
+    if (!sub)
+      continue;
+    transport_checkpoint_ack_state_t *ack =
+        transport_checkpoint_ack(conn, sub->alias);
+    if (!ack)
+      continue;
+    service_expired_pending_windows(t, conn, track_id, sub->alias, ack, now_ns);
+    uint64_t rec_first = first_oid;
+    if (!checkpoint_clip_window_for_member(ack, gs->group_id, first_oid,
+                                           chunk_end, &rec_first))
+      continue;
+    if (can_merge_pending_window_tail(ack, gs->group_id, rec_first, chunk_end,
+                                      window_exp_ns))
+      continue;
+    if (ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS &&
+        !can_retire_head_finite_pending_window(t, conn, track_id, ack, now_ns))
+      return true;
+  }
+  return false;
 }
 
 bool transport_publish_recovery_ready(transport_t *t,
@@ -2181,6 +2663,17 @@ bool transport_publish_recovery_ready(transport_t *t,
       t->pending_groups[0].size && !t->pending_groups[0].route_policy.enabled &&
       !t->pending_groups[0].route_policy.tag)
     group = &t->pending_groups[0];
+  const moq_track_id_t *pending_track = group ? &group->track_id : track_id;
+  const transport_fec_track_state_t *ts =
+      find_fec_track_state(t, pending_track, false);
+  const transport_track_group_slot_t *gs =
+      ts ? transport_fec_track_active_group_const(ts) : NULL;
+  bool finite =
+      group ? resolve_pending_group_expiry_ns(group, &profile) != 0
+            : track_has_finite_default_deadline(t, pending_track) ||
+                  (gs && gs->has_closed_block && gs->last_closed_expires_ns);
+  if (!finite && checkpoint_windows_saturated(t, track_id))
+    return false;
   size_t needed = group ? (size_t)group->symbol_count * group->row_stride : 1;
   if (needed == 0)
     needed = 1;
@@ -2195,8 +2688,12 @@ bool transport_publish_recovery_ready(transport_t *t,
    * needed only when the count or byte budget actually prevents admission. */
   if (slot && needed <= available)
     return true;
-  const moq_track_id_t *pending_track = group ? &group->track_id : track_id;
-  if (checkpoint_cache_is_protected(t, pending_track))
+  reap_expired_sent_cache(t, transport_now_ns(t));
+  available = transport_sent_cache_byte_limit(cache) - cache->payload_bytes;
+  slot = cache->count < capacity;
+  if (slot && needed <= available)
+    return true;
+  if (!finite && checkpoint_cache_is_protected(t, pending_track))
     return false;
   /* Preserve legacy eviction, without advertising protected entries as free
    * space to a different track. Actual send still performs exact admission. */
@@ -2210,20 +2707,60 @@ bool transport_publish_recovery_ready(transport_t *t,
   return slot && needed <= available;
 }
 
-static bool emit_rolling_checkpoint(transport_t *t,
-                                    transport_fec_track_state_t *track,
-                                    uint64_t group_id, uint64_t first_object_id,
-                                    uint64_t final_object_id) {
+static void note_group_window_expiry(transport_track_group_slot_t *slot,
+                                     uint64_t expires_at_ns) {
+  if (!slot)
+    return;
+  slot->window_deadline_tracked = true;
+  if (expires_at_ns == 0) {
+    slot->window_has_unlimited = true;
+  } else if (expires_at_ns > slot->window_max_expires_ns) {
+    slot->window_max_expires_ns = expires_at_ns;
+  }
+}
+
+static uint64_t resolve_catchup_chunk_expiry_ns(
+    const transport_t *t, const transport_fec_track_state_t *track,
+    uint64_t group_id, bool window_has_unlimited, uint64_t first_object_id,
+    uint64_t final_object_id) {
+  uint64_t max_exp = 0;
+  bool any_cached = false;
+  for (uint64_t oid = first_object_id; oid <= final_object_id; oid++) {
+    const sent_object_cache_t *ce =
+        transport_sent_cache_find((transport_sent_cache_t *)&t->sent_cache,
+                                  &track->track_id, group_id, oid);
+    if (ce) {
+      any_cached = true;
+      uint64_t cexp = transport_sent_cache_expires_ns(ce);
+      if (cexp == 0)
+        return 0U;
+      if (cexp > max_exp)
+        max_exp = cexp;
+    }
+    if (oid == UINT64_MAX)
+      break;
+  }
+  if (any_cached)
+    return max_exp;
+  return window_has_unlimited ? 0U : 1U;
+}
+
+static bool emit_rolling_checkpoint_chunk(transport_t *t,
+                                          transport_fec_track_state_t *track,
+                                          transport_track_group_slot_t *slot,
+                                          uint64_t first_object_id,
+                                          uint64_t final_object_id,
+                                          uint64_t window_exp_ns,
+                                          bool reset_window_deadline) {
+  uint64_t group_id = slot->group_id;
   bool succeeded = true;
+  uint64_t now_ns = transport_now_ns(t);
   size_t active_count = transport_connection_count(t);
   for (size_t i = 0; i < active_count; i++) {
     transport_conn_t *conn = transport_connection_at(t, i);
     const track_subscription_t *sub =
-        matching_send_subscription(conn, &track->track_id);
-    if (!sub || !conn->quic || !conn->protocol_ready || !conn->authenticated ||
-        !conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate) ||
-        quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING ||
-        (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0)
+        conn_is_checkpoint_subscriber(conn, &track->track_id, true);
+    if (!sub)
       continue;
     uint8_t alias = sub->alias;
     transport_checkpoint_ack_state_t *ack =
@@ -2240,7 +2777,15 @@ static bool emit_rolling_checkpoint(transport_t *t,
       succeeded = false;
       continue;
     }
-    if (ack->pending_window_count == QLINQ_RECOVERY_MAX_WINDOWS) {
+    service_expired_pending_windows(t, conn, &track->track_id, alias, ack,
+                                    now_ns);
+    bool merge_tail =
+        can_merge_pending_window_tail(ack, group_id, recipient_first_object_id,
+                                      final_object_id, window_exp_ns);
+    if (!merge_tail &&
+        ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS &&
+        !retire_head_finite_pending_window(t, conn, &track->track_id, alias,
+                                           ack, now_ns)) {
       succeeded = false;
       continue;
     }
@@ -2255,22 +2800,57 @@ static bool emit_rolling_checkpoint(transport_t *t,
       continue;
     }
     checkpoint_mark_sent(t, ack, group_id, final_object_id);
-    size_t win_slot = (ack->pending_window_head + ack->pending_window_count) %
-                      QLINQ_RECOVERY_MAX_WINDOWS;
-    ack->pending_windows[win_slot] = (transport_pending_window_t){
-        .group_id = group_id,
-        .start_object_id = recipient_first_object_id,
-        .end_object_id = final_object_id};
-    ack->pending_window_count++;
+    if (merge_tail) {
+      transport_pending_window_t *tw =
+          &ack->pending_windows[(ack->pending_window_head +
+                                 ack->pending_window_count - 1U) %
+                                QLINQ_RECOVERY_MAX_WINDOWS];
+      tw->end_object_id = final_object_id;
+      if (tw->expires_at_ns == 0 || window_exp_ns == 0)
+        tw->expires_at_ns = 0;
+      else if (window_exp_ns > tw->expires_at_ns)
+        tw->expires_at_ns = window_exp_ns;
+    } else {
+      append_pending_window(ack, group_id, recipient_first_object_id,
+                            final_object_id, window_exp_ns);
+    }
     t->stats.ep.recovery_checkpoints_sent++;
   }
   if (succeeded) {
-    transport_track_group_slot_t *slot =
-        transport_fec_track_active_group(track);
     slot->checkpoint_initialized = true;
     slot->last_checkpoint_object_id = final_object_id;
+    if (reset_window_deadline) {
+      slot->window_deadline_tracked = false;
+      slot->window_has_unlimited = false;
+      slot->window_max_expires_ns = 0;
+    }
   }
   return succeeded;
+}
+
+static bool emit_rolling_checkpoint_slot(transport_t *t,
+                                         transport_fec_track_state_t *track,
+                                         transport_track_group_slot_t *slot,
+                                         uint64_t first_object_id,
+                                         uint64_t final_object_id) {
+  uint64_t window_exp_ns =
+      (slot->window_deadline_tracked && !slot->window_has_unlimited)
+          ? slot->window_max_expires_ns
+          : 0U;
+  return emit_rolling_checkpoint_chunk(t, track, slot, first_object_id,
+                                       final_object_id, window_exp_ns, true);
+}
+
+static bool emit_rolling_checkpoint(transport_t *t,
+                                    transport_fec_track_state_t *track,
+                                    uint64_t group_id, uint64_t first_object_id,
+                                    uint64_t final_object_id) {
+  transport_track_group_slot_t *slot =
+      transport_fec_track_find_group(track, group_id);
+  if (!slot)
+    slot = transport_fec_track_active_group(track);
+  return emit_rolling_checkpoint_slot(t, track, slot, first_object_id,
+                                      final_object_id);
 }
 
 /* A timeout probe follows the same recipient order as the writer. Once the
@@ -2303,9 +2883,18 @@ static bool service_frontier_head(transport_t *t,
       return false;
     if (!write)
       return true;
+    uint64_t f_now_ns = transport_now_ns(t);
+    uint64_t f_rem_us =
+        f->expires_at_ns == 0
+            ? (f->explicit_unlimited ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
+                                     : QLINQ_WIRE_BUDGET_NONE)
+            : (f_now_ns >= f->expires_at_ns
+                   ? QLINQ_WIRE_BUDGET_EXPIRED
+                   : transport_fec_wire_budget_us(f->expires_at_ns, false,
+                                                  f_now_ns));
     if (!transport_stream_write_block_frontier_frame(
             conn->stream, sub->alias, f->group_id, f->object_id, f->final_k,
-            f->group_end)) {
+            f->group_end, f_now_ns, f_rem_us)) {
       return false;
     }
     if (ack) {
@@ -2343,13 +2932,14 @@ static bool enqueue_block_frontier(transport_t *t,
                                    transport_fec_track_state_t *track,
                                    uint64_t group_id, uint64_t object_id,
                                    uint16_t final_k, bool group_end,
-                                   bool open_block) {
+                                   bool open_block, uint64_t expires_at_ns,
+                                   bool explicit_unlimited) {
   if (!t || !track || !track->active || final_k == 0)
     return true;
-  const transport_track_group_slot_t *slot =
+  const transport_track_group_slot_t *cur =
       transport_fec_track_active_group_const(track);
-  if (track->idle_frontier_pending && slot->group_id == group_id &&
-      slot->last_closed_object_id <= object_id)
+  if (track->idle_frontier_pending && cur->active &&
+      cur->group_id == group_id && cur->last_closed_object_id <= object_id)
     track->idle_frontier_pending = false;
   if (track->pending_frontier_count > 0) {
     size_t tail =
@@ -2361,16 +2951,23 @@ static bool enqueue_block_frontier(transport_t *t,
         tf->group_end = true;
       if (open_block)
         tf->open_block = true;
+      tf->expires_at_ns = expires_at_ns;
+      tf->explicit_unlimited = explicit_unlimited;
       return true;
     }
     /* coalesce consecutive closed-block watermarks in the same group so tight
      * same-turn flush loops advance one idle frontier without mid-turn stream
-     * writes */
+     * writes, while preserving per-block finite or explicit-unlimited cutoffs
+     */
     if (tf->group_id == group_id && !tf->group_end && !tf->open_block &&
-        !open_block && object_id > tf->object_id) {
+        !open_block && !tf->explicit_unlimited && !explicit_unlimited &&
+        tf->expires_at_ns == 0 && expires_at_ns == 0 &&
+        object_id > tf->object_id) {
       tf->object_id = object_id;
       tf->final_k = final_k;
       tf->group_end = group_end;
+      tf->expires_at_ns = expires_at_ns;
+      tf->explicit_unlimited = explicit_unlimited;
       return true;
     }
   }
@@ -2379,15 +2976,16 @@ static bool enqueue_block_frontier(transport_t *t,
     if (track->pending_frontier_count >= QLINQ_PENDING_FRONTIER_SLOTS)
       return false;
   }
-  size_t tail_slot =
-      (track->pending_frontier_head + track->pending_frontier_count) %
-      QLINQ_PENDING_FRONTIER_SLOTS;
-  track->pending_frontiers[tail_slot] =
+  size_t slot = (track->pending_frontier_head + track->pending_frontier_count) %
+                QLINQ_PENDING_FRONTIER_SLOTS;
+  track->pending_frontiers[slot] =
       (transport_pending_frontier_t){.group_id = group_id,
                                      .object_id = object_id,
                                      .final_k = final_k,
                                      .group_end = group_end,
-                                     .open_block = open_block};
+                                     .open_block = open_block,
+                                     .explicit_unlimited = explicit_unlimited,
+                                     .expires_at_ns = expires_at_ns};
   track->pending_frontier_count++;
   return true;
 }
@@ -2425,28 +3023,158 @@ static uint64_t first_pending_object_id(const transport_t *t,
   return first;
 }
 
-static bool flush_recovery_checkpoint(transport_t *t,
-                                      transport_fec_track_state_t *track) {
-  transport_track_group_slot_t *cur = transport_fec_track_active_group(track);
-  if (!track->active || !cur->has_objects || cur->next_object_id == 0 ||
+static bool
+track_has_uncheckpointed_closed_group(const transport_fec_track_state_t *ts) {
+  if (!ts || !ts->active)
+    return false;
+  const transport_track_group_slot_t *cur =
+      transport_fec_track_active_group_const(ts);
+  for (size_t i = 0; i < QLINQ_TRACK_GROUP_HISTORY; i++) {
+    const transport_track_group_slot_t *c = &ts->groups[i];
+    if (c->active && c->group_closed &&
+        (!cur->active || c->group_id < cur->group_id) &&
+        c->next_object_id > 0 &&
+        (!c->checkpoint_initialized ||
+         c->last_checkpoint_object_id + 1U < c->next_object_id))
+      return true;
+  }
+  return false;
+}
+
+static bool
+flush_group_recovery_checkpoint(transport_t *t,
+                                transport_fec_track_state_t *track,
+                                transport_track_group_slot_t *slot) {
+  if (!track->active || !slot || !slot->active ||
+      (!slot->has_objects && slot->next_object_id == 0) ||
+      slot->next_object_id == 0 ||
       !transport_get_track_profile(t, &track->track_id).checkpoint_recovery)
     return true;
-  uint64_t final_object_id = cur->next_object_id - 1U;
+  uint64_t final_object_id = slot->next_object_id - 1U;
   uint64_t first_open =
-      first_pending_object_id(t, &track->track_id, cur->group_id);
+      first_pending_object_id(t, &track->track_id, slot->group_id);
   if (!first_open)
     return true;
   if (final_object_id >= first_open)
     final_object_id = first_open - 1U;
-  if (cur->checkpoint_initialized &&
-      cur->last_checkpoint_object_id >= final_object_id)
+  if (slot->checkpoint_initialized &&
+      slot->last_checkpoint_object_id >= final_object_id)
     return true;
   uint64_t first_object_id =
-      cur->checkpoint_initialized ? cur->last_checkpoint_object_id + 1U : 0;
-  if (final_object_id - first_object_id >= QLINQ_RECOVERY_WINDOW_OBJECTS)
-    return false;
-  return emit_rolling_checkpoint(t, track, cur->group_id, first_object_id,
-                                 final_object_id);
+      slot->checkpoint_initialized ? slot->last_checkpoint_object_id + 1U : 0;
+  if (final_object_id - first_object_id < QLINQ_RECOVERY_WINDOW_OBJECTS)
+    return emit_rolling_checkpoint_slot(t, track, slot, first_object_id,
+                                        final_object_id);
+
+  /* catch up decoupled finite checkpoints in <= 32-object windows, skipping
+   * past 4096 via BASELINE once older windows drain */
+  if (!slot->window_has_unlimited &&
+      final_object_id - first_object_id >= QLINQ_RECOVERY_HISTORY_OBJECTS) {
+    uint64_t skip_oid = final_object_id - QLINQ_RECOVERY_HISTORY_OBJECTS;
+    uint64_t now_ns = transport_now_ns(t);
+    bool can_skip = true;
+    size_t active_count = transport_connection_count(t);
+    for (size_t i = 0; i < active_count; i++) {
+      transport_conn_t *conn = transport_connection_at(t, i);
+      const track_subscription_t *sub =
+          conn_is_checkpoint_subscriber(conn, &track->track_id, true);
+      if (!sub)
+        continue;
+      transport_checkpoint_ack_state_t *ack =
+          transport_checkpoint_ack(conn, sub->alias);
+      if (!ack->participating)
+        transport_publish_checkpoint_member_added(t, conn, &track->track_id,
+                                                  sub->alias);
+      if (checkpoint_member_precedes_join(ack, slot->group_id, skip_oid))
+        continue;
+      service_expired_pending_windows(t, conn, &track->track_id, sub->alias,
+                                      ack, now_ns);
+      if (!flush_checkpoint_baseline(t, conn, sub->alias, ack) ||
+          ack->pending_window_count != 0 ||
+          !transport_stream_can_accept(conn->stream,
+                                       QLINQ_WIRE_FRAME_HEADER_SIZE +
+                                           QLINQ_WIRE_TRACK_CHECKPOINT_SIZE,
+                                       false)) {
+        can_skip = false;
+        break;
+      }
+    }
+    if (can_skip) {
+      bool skipped_all = true;
+      for (size_t i = 0; i < active_count; i++) {
+        transport_conn_t *conn = transport_connection_at(t, i);
+        const track_subscription_t *sub =
+            conn_is_checkpoint_subscriber(conn, &track->track_id, true);
+        if (!sub)
+          continue;
+        transport_checkpoint_ack_state_t *ack =
+            transport_checkpoint_ack(conn, sub->alias);
+        if (checkpoint_member_precedes_join(ack, slot->group_id, skip_oid) ||
+            (ack->sent_initialized && (slot->group_id < ack->sent_group_id ||
+                                       (slot->group_id == ack->sent_group_id &&
+                                        skip_oid <= ack->sent_object_id))))
+          continue;
+        if (!transport_stream_write_track_checkpoint_frame(
+                conn->stream, sub->alias, slot->group_id, skip_oid, skip_oid,
+                true)) {
+          skipped_all = false;
+          continue;
+        }
+        checkpoint_mark_sent(t, ack, slot->group_id, skip_oid);
+        t->stats.ep.recovery_checkpoints_sent++;
+      }
+      if (skipped_all) {
+        slot->checkpoint_initialized = true;
+        slot->last_checkpoint_object_id = skip_oid;
+        first_object_id = skip_oid + 1U;
+      }
+    }
+  }
+
+  while (first_object_id <= final_object_id) {
+    uint64_t chunk_end =
+        final_object_id - first_object_id >= QLINQ_RECOVERY_WINDOW_OBJECTS
+            ? first_object_id + QLINQ_RECOVERY_WINDOW_OBJECTS - 1U
+            : final_object_id;
+    bool is_last = (chunk_end == final_object_id);
+    uint64_t chunk_exp_ns = resolve_catchup_chunk_expiry_ns(
+        t, track, slot->group_id, slot->window_has_unlimited, first_object_id,
+        chunk_end);
+    if (!emit_rolling_checkpoint_chunk(t, track, slot, first_object_id,
+                                       chunk_end, chunk_exp_ns, is_last))
+      return false;
+    if (chunk_end == UINT64_MAX)
+      break;
+    first_object_id = chunk_end + 1U;
+  }
+  return true;
+}
+
+static bool flush_recovery_checkpoint(transport_t *t,
+                                      transport_fec_track_state_t *track) {
+  if (!track || !track->active ||
+      !transport_get_track_profile(t, &track->track_id).checkpoint_recovery)
+    return true;
+  transport_track_group_slot_t *cur = transport_fec_track_active_group(track);
+  while (track_has_uncheckpointed_closed_group(track)) {
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < QLINQ_TRACK_GROUP_HISTORY; i++) {
+      const transport_track_group_slot_t *c = &track->groups[i];
+      if (!c->active || !c->group_closed ||
+          (cur->active && c->group_id >= cur->group_id) ||
+          c->next_object_id == 0 ||
+          (c->checkpoint_initialized &&
+           c->last_checkpoint_object_id + 1U >= c->next_object_id))
+        continue;
+      if (best == SIZE_MAX || c->group_id < track->groups[best].group_id)
+        best = i;
+    }
+    if (best == SIZE_MAX)
+      break;
+    if (!flush_group_recovery_checkpoint(t, track, &track->groups[best]))
+      return false;
+  }
+  return flush_group_recovery_checkpoint(t, track, cur);
 }
 
 /* One pending route can hold the contiguous checkpoint behind later buckets.
@@ -2569,7 +3297,8 @@ static bool track_group_within_lifetime(transport_t *t,
 
 static bool sync_fec_track_group(transport_t *t,
                                  transport_fec_track_state_t *track,
-                                 uint64_t group_id) {
+                                 const transport_pending_group_t *group) {
+  uint64_t group_id = group->group_id;
   transport_track_group_slot_t *cur = transport_fec_track_active_group(track);
   if (!cur->active && !track->max_group_initialized)
     return select_fec_track_group_slot(track, group_id) != NULL;
@@ -2588,7 +3317,8 @@ static bool sync_fec_track_group(transport_t *t,
   if (cur->active && cur->has_closed_block && cur->last_closed_k > 0) {
     if (!enqueue_block_frontier(t, track, cur->group_id,
                                 cur->last_closed_object_id, cur->last_closed_k,
-                                end_prev, false))
+                                end_prev, false, cur->last_closed_expires_ns,
+                                cur->last_closed_explicit_unlimited))
       return false;
   } else {
     (void)drain_pending_frontiers(t, track);
@@ -2599,11 +3329,16 @@ static bool sync_fec_track_group(transport_t *t,
       continue;
     if (c->has_closed_block && c->last_closed_k > 0 &&
         !enqueue_block_frontier(t, track, c->group_id, c->last_closed_object_id,
-                                c->last_closed_k, true, false))
+                                c->last_closed_k, true, false,
+                                c->last_closed_expires_ns,
+                                c->last_closed_explicit_unlimited))
       return false;
     c->group_closed = true;
   }
-  if (!flush_recovery_checkpoint(t, track))
+  transport_track_profile_t profile =
+      transport_get_track_profile(t, &group->track_id);
+  if (!flush_recovery_checkpoint(t, track) &&
+      !resolve_pending_group_expiry_ns(group, &profile))
     return false;
   if (end_prev && (cur->has_objects || cur->next_object_id > 0))
     cur->group_closed = true;
@@ -2627,13 +3362,146 @@ static bool pending_group_expired(transport_t *t, size_t bucket_index) {
       track ? transport_sent_cache_find(&t->sent_cache, &group->track_id,
                                         group->group_id, obj_id)
             : NULL;
-  return publication_horizon(t, &profile, retained, group) < 0;
+  uint64_t cutoff = retained && retained->policy_initialized
+                        ? retained->expires_at_ns
+                        : resolve_pending_group_expiry_ns(group, &profile);
+  return cutoff && transport_now_ns(t) >= cutoff;
 }
 
 /* An expired group still consumes its object ID. Announce its checkpoint
  * before retirement can emit a loss callback that unsubscribes the receiver.
  * Missing recipients cannot ACK that checkpoint until their terminal outcome;
  * retain the group on control pressure so every recipient gets that outcome. */
+static void enqueue_deferred_retire(transport_fec_track_state_t *track,
+                                    uint64_t group_id, uint64_t object_id) {
+  if (!track)
+    return;
+  if (track->deferred_retire_count > 0) {
+    size_t tail =
+        (track->deferred_retire_head + track->deferred_retire_count - 1U) %
+        QLINQ_DEFERRED_RETIRE_SLOTS;
+    if (track->deferred_retires[tail].group_id == group_id &&
+        track->deferred_retires[tail].final_object_id < UINT64_MAX &&
+        track->deferred_retires[tail].final_object_id + 1U == object_id) {
+      track->deferred_retires[tail].final_object_id = object_id;
+      return;
+    }
+  }
+  if (track->deferred_retire_count >= QLINQ_DEFERRED_RETIRE_SLOTS) {
+    track->deferred_retire_head = (uint8_t)((track->deferred_retire_head + 1U) %
+                                            QLINQ_DEFERRED_RETIRE_SLOTS);
+    track->deferred_retire_count--;
+  }
+  size_t slot = (track->deferred_retire_head + track->deferred_retire_count) %
+                QLINQ_DEFERRED_RETIRE_SLOTS;
+  track->deferred_retires[slot] =
+      (transport_deferred_retire_range_t){.group_id = group_id,
+                                          .first_object_id = object_id,
+                                          .final_object_id = object_id};
+  track->deferred_retire_count++;
+}
+
+static bool drain_deferred_retires(transport_t *t,
+                                   transport_fec_track_state_t *track) {
+  if (!t || !track || !track->active || !track->deferred_retire_count)
+    return true;
+  size_t budget = 64U;
+  while (track->deferred_retire_count > 0 && budget > 0) {
+    transport_deferred_retire_range_t *r =
+        &track->deferred_retires[track->deferred_retire_head];
+    uint64_t gid = r->group_id;
+    uint64_t oid = r->first_object_id;
+    size_t count = transport_connection_count(t);
+    for (size_t i = 0; i < count; i++) {
+      transport_conn_t *conn = transport_connection_at(t, i);
+      if (!transport_publish_recipient_eligible(t, conn, &track->track_id))
+        continue;
+      const track_subscription_t *sub =
+          matching_send_subscription(conn, &track->track_id);
+      if (!sub)
+        continue;
+      if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) !=
+          0) {
+        const transport_checkpoint_ack_state_t *ack =
+            transport_checkpoint_ack(conn, sub->alias);
+        if (checkpoint_member_precedes_join(ack, gid, oid))
+          continue;
+        if (ack && ack->acked_initialized &&
+            (ack->acked_group_id > gid ||
+             (ack->acked_group_id == gid && ack->acked_object_id >= oid)))
+          continue;
+        if (ack && ack->retired_initialized &&
+            (ack->retired_group_id > gid ||
+             (ack->retired_group_id == gid && ack->retired_object_id >= oid)))
+          continue;
+        const transport_group_sent_watermark_t *gs =
+            ack ? &ack->sent_groups[gid & 1U] : NULL;
+        bool covered =
+            ack &&
+            ((gs->initialized && gs->group_id == gid && gs->object_id >= oid) ||
+             (!gs->initialized && ack->sent_initialized &&
+              ack->sent_group_id == gid && ack->sent_object_id >= oid));
+        for (size_t w = 0; !covered && ack && w < ack->pending_window_count;
+             w++) {
+          const transport_pending_window_t *pw =
+              &ack->pending_windows[(ack->pending_window_head + w) %
+                                    QLINQ_RECOVERY_MAX_WINDOWS];
+          if (pw->group_id == gid && oid <= pw->end_object_id)
+            covered = true;
+        }
+        if (!covered) {
+          if (!transport_fec_track_find_group_const(track, gid))
+            continue;
+          return false;
+        }
+      }
+      if (!transport_recovery_send_retire(conn, sub->alias, gid, oid))
+        return false;
+    }
+    budget--;
+    if (r->first_object_id >= r->final_object_id) {
+      track->deferred_retire_head =
+          (uint8_t)((track->deferred_retire_head + 1U) %
+                    QLINQ_DEFERRED_RETIRE_SLOTS);
+      track->deferred_retire_count--;
+    } else {
+      r->first_object_id++;
+    }
+  }
+  if (track->deferred_retire_count == 0)
+    release_acked_checkpoints(t, &track->track_id);
+  return track->deferred_retire_count == 0;
+}
+
+static bool
+checkpoint_blocks_retirement(transport_t *t,
+                             const transport_fec_track_state_t *track) {
+  if (!t || !track)
+    return false;
+  if (track_uncheckpointed_objects(track) >= QLINQ_RECOVERY_WINDOW_OBJECTS)
+    return true;
+  uint64_t now_ns = transport_now_ns(t);
+  size_t active_count = transport_connection_count(t);
+  for (size_t i = 0; i < active_count; i++) {
+    transport_conn_t *conn = transport_connection_at(t, i);
+    const track_subscription_t *sub =
+        conn_is_checkpoint_subscriber(conn, &track->track_id, true);
+    if (!sub)
+      continue;
+    transport_checkpoint_ack_state_t *ack =
+        transport_checkpoint_ack(conn, sub->alias);
+    if (!ack)
+      continue;
+    service_expired_pending_windows(t, conn, &track->track_id, sub->alias, ack,
+                                    now_ns);
+    if (ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS &&
+        !can_retire_head_finite_pending_window(t, conn, &track->track_id, ack,
+                                               now_ns))
+      return true;
+  }
+  return false;
+}
+
 static bool retire_pending_group(transport_t *t,
                                  transport_fec_track_state_t *track,
                                  uint64_t object_id) {
@@ -2682,22 +3550,13 @@ static bool retire_pending_group(transport_t *t,
 }
 
 static void reset_pending_group(transport_pending_group_t *group) {
-  group->size = 0;
-  group->object_id_assigned = false;
-  group->route_policy = (qlinq_route_policy_t){0};
-  group->raw_size = 0;
-  group->symbol_count = 0;
-  group->sealed_symbols = 0;
-  group->row_stride = 0;
-  group->started_at_ms = 0;
-  group->flush_retry_at_ms = 0;
-  group->flush_retry_cache_releases = 0;
-  group->record_count = 0;
-  group->symbol_size = 0;
-  group->is_keyframe = false;
-  group->open_emitted = false;
-  group->pending = false;
-  group->retiring = false;
+  uint8_t *data = group->data, *raw_data = group->raw_data;
+  size_t cap = group->capacity, raw_cap = group->raw_capacity;
+  memset(group, 0, sizeof(*group));
+  group->data = data;
+  group->capacity = cap;
+  group->raw_data = raw_data;
+  group->raw_capacity = raw_cap;
 }
 
 static bool ensure_group_data_capacity(transport_pending_group_t *group,
@@ -2809,53 +3668,76 @@ static size_t resolve_group_symbol_capacity(transport_t *t,
 /* Converting a WHOLE row adds a subrecord header to its existing record
  * as well as the incoming record. */
 static size_t coalesced_record_growth(const transport_pending_group_t *group,
-                                      size_t record_size) {
-  if (group->sealed_symbols >= group->symbol_count)
+                                      size_t rec_size) {
+  if (group->row_stride <= QLINQ_WIRE_SYMBOL_FRAME_SIZE ||
+      rec_size > group->row_stride - QLINQ_WIRE_SYMBOL_FRAME_SIZE ||
+      group->sealed_symbols >= group->symbol_count)
     return 0;
-  uint16_t index = group->symbol_count - 1U;
-  uint8_t count = group->row_subrecords[index];
-  if (count == 0 || count >= 16U)
+  const transport_pending_group_row_t *row =
+      &group->rows[group->symbol_count - 1U];
+  if (row->subrecords < 1U || row->subrecords >= QLINQ_MAX_COALESCED_SUBRECORDS)
     return 0;
-  size_t growth =
-      record_size + (count == 1U ? 2U : 1U) * QLINQ_WIRE_SUBRECORD_HEADER_SIZE;
+  size_t extra =
+      (row->subrecords == 1U ? 2U : 1U) * QLINQ_WIRE_SUBRECORD_HEADER_SIZE +
+      rec_size;
   size_t limit = group->row_stride < 1100U ? group->row_stride : 1100U;
-  return group->row_lens[index] + growth <= limit ? growth : 0;
+  return row->len + extra <= limit ? extra : 0;
 }
 
-static bool pack_record_into_group_rows(transport_pending_group_t *group,
-                                        const uint8_t *rec_data,
-                                        size_t rec_size, bool allow_coalesce) {
+static bool pack_record_into_group_rows(
+    transport_pending_group_t *group, const uint8_t *rec_data, size_t rec_size,
+    uint64_t rec_expires_ns, bool rec_explicit_unlimited, bool allow_coalesce) {
   if (group->row_stride <= QLINQ_WIRE_SYMBOL_FRAME_SIZE || rec_size == 0)
     return false;
   size_t max_payload = group->row_stride - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
 
+  /* coalesce whole records within the same turn so QUIC never packs two
+   * distinct FEC symbols of one block into the same outer UDP datagram */
   size_t extra = allow_coalesce ? coalesced_record_growth(group, rec_size) : 0;
-  if (extra != 0) {
-    uint16_t s = group->symbol_count - 1U;
-    uint8_t subs = group->row_subrecords[s];
-    size_t cur_len = group->row_lens[s];
+  if (extra > 0) {
+    uint16_t s = (uint16_t)(group->symbol_count - 1U);
+    transport_pending_group_row_t *r = &group->rows[s];
+    uint8_t subs = r->subrecords;
+    size_t cur_len = r->len;
     uint8_t *row = group->data + (size_t)s * group->row_stride;
-    size_t off = cur_len;
+    uint16_t total_content;
     if (subs == 1U) {
       size_t first_len = cur_len - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
       memmove(row + QLINQ_WIRE_SYMBOL_FRAME_SIZE +
                   QLINQ_WIRE_SUBRECORD_HEADER_SIZE,
               row + QLINQ_WIRE_SYMBOL_FRAME_SIZE, first_len);
       qlinq_wire_write_subrecord_header(row + QLINQ_WIRE_SYMBOL_FRAME_SIZE,
-                                        (uint16_t)first_len);
-      off += QLINQ_WIRE_SUBRECORD_HEADER_SIZE;
+                                        (uint16_t)first_len, 0U);
+      size_t off = QLINQ_WIRE_SYMBOL_FRAME_SIZE +
+                   QLINQ_WIRE_SUBRECORD_HEADER_SIZE + first_len;
+      qlinq_wire_write_subrecord_header(row + off, (uint16_t)rec_size, 0U);
+      memcpy(row + off + QLINQ_WIRE_SUBRECORD_HEADER_SIZE, rec_data, rec_size);
+      total_content = (uint16_t)(2U * QLINQ_WIRE_SUBRECORD_HEADER_SIZE +
+                                 first_len + rec_size);
+    } else {
+      qlinq_wire_write_subrecord_header(row + cur_len, (uint16_t)rec_size, 0U);
+      memcpy(row + cur_len + QLINQ_WIRE_SUBRECORD_HEADER_SIZE, rec_data,
+             rec_size);
+      total_content = (uint16_t)(cur_len - QLINQ_WIRE_SYMBOL_FRAME_SIZE +
+                                 QLINQ_WIRE_SUBRECORD_HEADER_SIZE + rec_size);
     }
-    qlinq_wire_write_subrecord_header(row + off, (uint16_t)rec_size);
-    memcpy(row + off + QLINQ_WIRE_SUBRECORD_HEADER_SIZE, rec_data, rec_size);
-    qlinq_wire_symbol_frame_t sf = {
-        .kind = QLINQ_WIRE_SYM_MULTI_RECORD,
-        .content_len =
-            (uint16_t)(cur_len + extra - QLINQ_WIRE_SYMBOL_FRAME_SIZE)};
+    qlinq_wire_symbol_frame_t sf = {.kind = QLINQ_WIRE_SYM_MULTI_RECORD,
+                                    .content_len = total_content};
     size_t hdr_written = 0;
     (void)qlinq_wire_encode_symbol_frame(row, group->row_stride, &sf,
                                          &hdr_written);
-    group->row_lens[s] = (uint16_t)(cur_len + extra);
-    group->row_subrecords[s]++;
+    r->len = (uint16_t)(QLINQ_WIRE_SYMBOL_FRAME_SIZE + total_content);
+    r->subrecord_expires_ns[subs] = rec_expires_ns;
+    r->subrecord_explicit_unlimited[subs] = rec_explicit_unlimited;
+    if (rec_expires_ns == 0) {
+      r->has_unlimited = true;
+      if (rec_explicit_unlimited)
+        r->explicit_unlimited = true;
+    } else if (rec_expires_ns > r->expires_ns) {
+      r->expires_ns = rec_expires_ns;
+    }
+    r->stamped = false;
+    r->subrecords++;
     group->size += extra;
     return true;
   }
@@ -2896,17 +3778,76 @@ static bool pack_record_into_group_rows(transport_pending_group_t *group,
                                        &hdr_written) != QLINQ_WIRE_OK)
       return false;
     memcpy(row + hdr_written, rec_data + offset, chunk);
-    group->row_lens[s] = (uint16_t)(hdr_written + chunk);
-    group->row_subrecords[s] = frags == 1U ? 1U : 0U;
+    transport_pending_group_row_t *r = &group->rows[s];
+    memset(r, 0, sizeof(*r));
+    r->len = (uint16_t)(hdr_written + chunk);
+    r->subrecords = frags == 1U ? 1U : 0U;
+    r->expires_ns = rec_expires_ns;
+    r->has_unlimited = (rec_expires_ns == 0);
+    r->explicit_unlimited = rec_explicit_unlimited;
+    if (frags == 1U) {
+      r->subrecord_expires_ns[0] = rec_expires_ns;
+      r->subrecord_explicit_unlimited[0] = rec_explicit_unlimited;
+    }
     group->size += hdr_written + chunk;
     offset += chunk;
   }
   if (!allow_coalesce || frags > 1U ||
-      group->row_lens[group->symbol_count - 1U] +
+      group->rows[group->symbol_count - 1U].len +
               2U * QLINQ_WIRE_SUBRECORD_HEADER_SIZE >
           group->row_stride)
     group->sealed_symbols = group->symbol_count;
   return true;
+}
+
+static void stamp_pending_group_row(transport_pending_group_t *group,
+                                    uint16_t s, uint64_t now_ns,
+                                    bool mark_frozen) {
+  if (!group || !group->deadline_resolved || group->row_stride == 0 ||
+      s >= group->symbol_count)
+    return;
+  if (group->origin_time_ns == 0)
+    group->origin_time_ns =
+        group->started_at_ns != 0 ? group->started_at_ns : now_ns;
+  transport_pending_group_row_t *r = &group->rows[s];
+  if (r->stamped)
+    return;
+  uint8_t *row = group->data + (size_t)s * group->row_stride;
+  qlinq_wire_symbol_frame_t sf;
+  size_t hdr_len = 0;
+  if (qlinq_wire_decode_symbol_frame(row, r->len, &sf, NULL, &hdr_len) !=
+      QLINQ_WIRE_OK)
+    return;
+  bool row_unlim = r->has_unlimited;
+  uint64_t row_exp = row_unlim ? 0U : r->expires_ns;
+  sf.budget_delta_us = compute_origin_budget_us(
+      group->origin_time_ns, row_exp, row_unlim && r->explicit_unlimited);
+  size_t written = 0;
+  (void)qlinq_wire_encode_symbol_frame(row, group->row_stride, &sf, &written);
+  if (sf.kind == QLINQ_WIRE_SYM_MULTI_RECORD) {
+    size_t off = hdr_len;
+    for (uint8_t idx = 0; idx < r->subrecords; idx++) {
+      if (off + QLINQ_WIRE_SUBRECORD_HEADER_SIZE > r->len)
+        break;
+      uint16_t rlen = (uint16_t)(((uint16_t)row[off] << 8) | row[off + 1U]);
+      uint64_t sub_budget = compute_origin_budget_us(
+          group->origin_time_ns, r->subrecord_expires_ns[idx],
+          r->subrecord_explicit_unlimited[idx]);
+      qlinq_wire_write_subrecord_header(row + off, rlen, sub_budget);
+      off += QLINQ_WIRE_SUBRECORD_HEADER_SIZE + rlen;
+    }
+  }
+  if (mark_frozen)
+    r->stamped = true;
+}
+
+static void freeze_pending_group_row_deltas(transport_pending_group_t *group,
+                                            uint16_t up_to_symbols,
+                                            uint64_t now_ns) {
+  if (!group || !group->deadline_resolved || group->row_stride == 0)
+    return;
+  for (uint16_t s = 0; s < up_to_symbols && s < group->symbol_count; s++)
+    stamp_pending_group_row(group, s, now_ns, true);
 }
 
 static bool repack_pending_group_rows(transport_pending_group_t *group,
@@ -2918,7 +3859,7 @@ static bool repack_pending_group_rows(transport_pending_group_t *group,
   if (new_stride < group->row_stride) {
     bool needs_split = false;
     for (uint16_t s = 0; s < group->symbol_count; s++) {
-      if (group->row_lens[s] > new_stride) {
+      if (group->rows[s].len > new_stride) {
         needs_split = true;
         break;
       }
@@ -2937,10 +3878,12 @@ static bool repack_pending_group_rows(transport_pending_group_t *group,
   group->sealed_symbols = 0;
   group->size = 0;
   group->row_stride = new_stride;
+  memset(group->rows, 0, sizeof(group->rows));
   for (uint32_t r = 0; r < saved_records; r++) {
-    if (!pack_record_into_group_rows(group,
-                                     group->raw_data + group->raw_offsets[r],
-                                     group->raw_lengths[r], true))
+    const transport_pending_raw_record_t *rec = &group->raw_records[r];
+    if (!pack_record_into_group_rows(group, group->raw_data + rec->offset,
+                                     rec->length, rec->expires_ns,
+                                     rec->explicit_unlimited, true))
       return false;
   }
   group->sealed_symbols = group->symbol_count;
@@ -2985,7 +3928,7 @@ static void emit_open_systematic_symbols(transport_t *t,
 
   transport_fec_track_state_t *track_state =
       find_fec_track_state(t, &group->track_id, true);
-  if (!track_state || !sync_fec_track_group(t, track_state, group->group_id))
+  if (!track_state || !sync_fec_track_group(t, track_state, group))
     return;
   transport_track_group_slot_t *cur =
       transport_fec_track_active_group(track_state);
@@ -3014,7 +3957,9 @@ static void emit_open_systematic_symbols(transport_t *t,
     return;
   size_t sym_size = group->symbol_size ? group->symbol_size : group->row_stride;
   if (profile.checkpoint_recovery) {
-    bool protect = checkpoint_cache_is_protected(t, &group->track_id);
+    reap_expired_sent_cache(t, transport_now_ns(t));
+    bool protect = !resolve_pending_group_expiry_ns(group, &profile) &&
+                   checkpoint_cache_is_protected(t, &group->track_id);
     moq_object_t probe = {.track_id = group->track_id,
                           .group_id = group->group_id,
                           .object_id = object_id,
@@ -3023,8 +3968,11 @@ static void emit_open_systematic_symbols(transport_t *t,
     if (!transport_sent_cache_can_store(&t->sent_cache, &probe, !protect))
       return;
   }
-  fp_t horizon = publication_horizon(t, &profile, NULL, group);
-  if (horizon < 0)
+  transport_deadline_meta_t deadline = group_deadline(group, &profile);
+  fp_t horizon = transport_policy_remaining_horizon_ns(
+      deadline.expires_at_ns, transport_now_ns(t),
+      QLINQ_DEADLINE_DECODE_MARGIN_US);
+  if (horizon <= 0)
     return;
 
   uint16_t prev_k =
@@ -3052,8 +4000,8 @@ static void emit_open_systematic_symbols(transport_t *t,
     uint16_t max_open_row = 0;
     for (uint16_t s = conn->fec_blocks_symbols_sent[group - t->pending_groups];
          s < group->sealed_symbols; s++) {
-      if (group->row_lens[s] > max_open_row)
-        max_open_row = group->row_lens[s];
+      if (group->rows[s].len > max_open_row)
+        max_open_row = group->rows[s].len;
     }
     size_t open_wire =
         QLINQ_WIRE_FEC_HEADER_SIZE + (max_open_row ? max_open_row : sym_size);
@@ -3115,7 +4063,7 @@ static void emit_open_systematic_symbols(transport_t *t,
         break;
       }
       size_t mapped = paths[scheduled].quic;
-      uint16_t wire_len = group->row_lens[s];
+      uint16_t wire_len = group->rows[s].len;
       qlinq_wire_fec_header_t hdr = {.alias = alias,
                                      .is_keyframe = group->is_keyframe,
                                      .flags =
@@ -3133,6 +4081,11 @@ static void emit_open_systematic_symbols(transport_t *t,
                                      .send_time_ns = transport_now_ns(t),
                                      .wire_payload_size = wire_len,
                                      .prev_block_k = prev_k};
+      stamp_pending_group_row(group, (uint16_t)s, hdr.send_time_ns, false);
+      hdr.origin_time_ns = deadline.origin_time_ns;
+      hdr.remaining_budget_us = transport_fec_wire_budget_us(
+          deadline.expires_at_ns, deadline.explicit_unlimited,
+          hdr.send_time_ns);
       size_t pkt_len = qlinq_wire_write_fec_symbol(
           pkt_buf, sizeof(pkt_buf), hdr, group->data + s * group->row_stride);
       if (!pkt_len) {
@@ -3140,12 +4093,13 @@ static void emit_open_systematic_symbols(transport_t *t,
         break;
       }
       ptls_iovec_t dgram = ptls_iovec_init(pkt_buf, pkt_len);
-      if (!transport_queue_datagram_on_quic_path_meta(
+      if (!transport_queue_datagram_on_quic_path_deadline(
               conn, mapped, paths[scheduled].payload_limit, dgram, 0,
-              QLINQ_SCHEDULER_REASON_INITIAL, &group->route_policy)) {
+              QLINQ_SCHEDULER_REASON_INITIAL, &group->route_policy, deadline)) {
         ok_all = false;
         break;
       }
+      group->rows[s].stamped = true;
       conn->fec_blocks_symbols_sent[group - t->pending_groups] =
           (uint16_t)(s + 1U);
       group->object_id = object_id;
@@ -3195,7 +4149,8 @@ void transport_publish_flush_idle_frontiers(transport_t *t, int64_t now_ms) {
       continue;
     if (enqueue_block_frontier(t, ts, slot->group_id,
                                slot->last_closed_object_id, slot->last_closed_k,
-                               false, false))
+                               false, false, slot->last_closed_expires_ns,
+                               slot->last_closed_explicit_unlimited))
       ts->idle_frontier_pending = false;
   }
 }
@@ -3206,13 +4161,57 @@ void transport_publish_service_open_blocks(transport_t *t) {
   for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b) {
     transport_pending_group_t *group = &t->pending_groups[b];
     if (group->size && !group->pending && !group->retiring) {
+      uint16_t prev_sealed = group->sealed_symbols;
       group->sealed_symbols = group->symbol_count;
       emit_open_systematic_symbols(t, group);
+      if (group->sealed_symbols > prev_sealed) {
+        bool emitted = false;
+        for (size_t c = 0; c < transport_connection_count(t); c++) {
+          if (transport_connection_at(t, c)->fec_blocks_symbols_sent[b] >
+              prev_sealed) {
+            emitted = true;
+            break;
+          }
+        }
+        if (!emitted)
+          group->sealed_symbols = prev_sealed;
+      }
     }
   }
   for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
     if (t->fec_tracks[i].active && t->fec_tracks[i].pending_frontier_count != 0)
       (void)drain_pending_frontiers(t, &t->fec_tracks[i]);
+  }
+  uint64_t now_ns = transport_now_ns(t);
+  size_t active_count = transport_connection_count(t);
+  for (size_t i = 0; i < active_count; i++) {
+    transport_conn_t *conn = transport_connection_at(t, i);
+    if (!conn_control_stream_ready(conn) ||
+        (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0)
+      continue;
+    for (size_t s = 0; s < conn->send_subscriptions.capacity; s++) {
+      const track_subscription_t *sub = &conn->send_subscriptions.entries[s];
+      if (!sub->active)
+        continue;
+      transport_checkpoint_ack_state_t *ack =
+          transport_checkpoint_ack(conn, sub->alias);
+      if (ack && ack->pending_window_count > 0)
+        service_expired_pending_windows(t, conn, &sub->track_id, sub->alias,
+                                        ack, now_ns);
+    }
+  }
+  for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+    transport_fec_track_state_t *ts = &t->fec_tracks[i];
+    if (!ts->active)
+      continue;
+    if (ts->pending_frontier_count == 0 &&
+        (track_has_uncheckpointed_closed_group(ts) ||
+         track_uncheckpointed_objects(ts) > QLINQ_RECOVERY_WINDOW_OBJECTS ||
+         (ts->deferred_retire_count != 0 &&
+          track_uncheckpointed_objects(ts) > 0)))
+      (void)flush_recovery_checkpoint(t, ts);
+    if (ts->deferred_retire_count != 0)
+      (void)drain_deferred_retires(t, ts);
   }
 }
 
@@ -3233,7 +4232,8 @@ pending_group_has_wire_progress(const transport_t *t,
 
 static qlinq_send_result_t flush_group(transport_t *t,
                                        transport_pending_group_t *group,
-                                       bool *expired, bool emit_frontier) {
+                                       bool *expired, bool emit_frontier,
+                                       bool admitting_record) {
   if (expired)
     *expired = false;
   if (group->size == 0)
@@ -3250,7 +4250,7 @@ static qlinq_send_result_t flush_group(transport_t *t,
     reset_pending_group(group);
     return QLINQ_SEND_INVALID;
   }
-  if (!sync_fec_track_group(t, track_state, group->group_id)) {
+  if (!sync_fec_track_group(t, track_state, group)) {
     t->stats.ep.publish_blocked_sent_cache++;
     return QLINQ_SEND_WOULD_BLOCK;
   }
@@ -3266,7 +4266,12 @@ static qlinq_send_result_t flush_group(transport_t *t,
       transport_fec_track_active_group(track_state);
   uint64_t object_id =
       pending_group_bucket_object_id(t, group - t->pending_groups, cur);
-  if (!group_checkpoint_ready(t, track_state, object_id)) {
+  transport_track_profile_t group_profile =
+      transport_get_track_profile(t, &group->track_id);
+  bool finite = resolve_pending_group_expiry_ns(group, &group_profile) != 0;
+  if (!group_checkpoint_ready(t, track_state, object_id) &&
+      (!finite || first_pending_object_id(t, &group->track_id, cur->group_id) <
+                      object_id)) {
     t->stats.ep.publish_blocked_sent_cache++;
     return QLINQ_SEND_WOULD_BLOCK;
   }
@@ -3288,8 +4293,8 @@ static qlinq_send_result_t flush_group(transport_t *t,
     }
     uint16_t max_row = 0;
     for (uint16_t s = 0; s < group->symbol_count; s++) {
-      if (group->row_lens[s] > max_row)
-        max_row = group->row_lens[s];
+      if (group->rows[s].len > max_row)
+        max_row = group->rows[s].len;
     }
     if (max_row > QLINQ_WIRE_SYMBOL_FRAME_SIZE && max_row < group->row_stride)
       (void)repack_pending_group_rows(group, max_row);
@@ -3312,8 +4317,15 @@ static qlinq_send_result_t flush_group(transport_t *t,
                       .size = (size_t)group->symbol_count * group->row_stride,
                       .is_keyframe = group->is_keyframe,
                       .priority = group->priority};
+  freeze_pending_group_row_deltas(group, group->symbol_count,
+                                  transport_now_ns(t));
+  uint16_t row_lens[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
+  for (size_t i = 0; i < group->symbol_count; i++)
+    row_lens[i] = group->rows[i].len;
   publication_frame_meta_t meta = {.symbol_framed = true,
-                                   .row_lens = group->row_lens,
+                                   .deadline =
+                                       group_deadline(group, &group_profile),
+                                   .row_lens = row_lens,
                                    .prev_block_k = prev_k};
   bool was_pending = group->pending;
   bool had_open_emitted = group->open_emitted;
@@ -3352,6 +4364,11 @@ static qlinq_send_result_t flush_group(transport_t *t,
               &t->sent_cache, &obj.track_id, obj.group_id, obj.object_id);
           if (ce) {
             ce->symbol_framed = true;
+            ce->policy_initialized = true;
+            ce->origin_time_ns = meta.deadline.origin_time_ns;
+            ce->expires_at_ns = meta.deadline.expires_at_ns;
+            ce->has_finite_record = meta.deadline.has_finite_record;
+            ce->explicit_unlimited = meta.deadline.explicit_unlimited;
             ce->max_framed_row_len = longest_row(&meta, 0, group->symbol_count);
             ce->prev_block_k = prev_k;
           }
@@ -3372,13 +4389,28 @@ static qlinq_send_result_t flush_group(transport_t *t,
               &t->sent_cache, &obj.track_id, obj.group_id, obj.object_id);
           if (ce) {
             ce->symbol_framed = true;
+            ce->policy_initialized = true;
+            ce->origin_time_ns = meta.deadline.origin_time_ns;
+            ce->expires_at_ns = meta.deadline.expires_at_ns;
+            ce->has_finite_record = meta.deadline.has_finite_record;
+            ce->explicit_unlimited = meta.deadline.explicit_unlimited;
             ce->max_framed_row_len = longest_row(&meta, 0, group->symbol_count);
             ce->prev_block_k = prev_k;
           }
         }
       }
-      if (!retire_pending_group(t, track_state, object_id))
-        return QLINQ_SEND_WOULD_BLOCK;
+      note_group_window_expiry(cur, meta.deadline.expires_at_ns);
+      if (!retire_pending_group(t, track_state, object_id)) {
+        if (!checkpoint_blocks_retirement(t, track_state) && !admitting_record)
+          return QLINQ_SEND_WOULD_BLOCK;
+        if (group_profile.checkpoint_recovery)
+          enqueue_deferred_retire(track_state, cur->group_id, object_id);
+        (void)enqueue_block_frontier(t, track_state, cur->group_id, object_id,
+                                     group->symbol_count, false, true,
+                                     meta.deadline.expires_at_ns, false);
+      }
+      if (!had_open_emitted)
+        t->stats.ep.publish_expired_before_wire += group->record_count;
       if (expired)
         *expired = true;
     }
@@ -3408,6 +4440,8 @@ static qlinq_send_result_t flush_group(transport_t *t,
   }
   uint16_t closed_k = group->symbol_count;
   bool retired_block = group->retiring;
+  if (!retired_block)
+    note_group_window_expiry(cur, meta.deadline.expires_at_ns);
   if (cur->next_object_id <= object_id)
     cur->next_object_id = object_id + 1U;
   cur->has_objects = true;
@@ -3415,15 +4449,41 @@ static qlinq_send_result_t flush_group(transport_t *t,
   if (!retired_block && closed_k > 0 && cur->has_closed_block &&
       cur->last_closed_object_id > object_id) {
     (void)enqueue_block_frontier(t, track_state, cur->group_id, object_id,
-                                 closed_k, false, had_open_emitted);
+                                 closed_k, false, had_open_emitted,
+                                 meta.deadline.expires_at_ns,
+                                 meta.deadline.explicit_unlimited);
   } else if (!retired_block && closed_k > 0) {
+    if (cur->has_closed_block && track_state->idle_frontier_pending &&
+        (group->has_deadline_override || cur->last_closed_explicit_unlimited ||
+         (cur->last_closed_expires_ns == 0) !=
+             (meta.deadline.expires_at_ns == 0)))
+      (void)enqueue_block_frontier(
+          t, track_state, cur->group_id, cur->last_closed_object_id,
+          cur->last_closed_k, false, true, cur->last_closed_expires_ns,
+          cur->last_closed_explicit_unlimited);
+    cur->last_closed_expires_ns = meta.deadline.expires_at_ns;
+    cur->last_closed_explicit_unlimited = meta.deadline.explicit_unlimited;
     cur->has_closed_block = true;
     cur->last_closed_object_id = object_id;
     cur->last_closed_k = closed_k;
-    if (had_open_emitted || emit_frontier) {
+    uint64_t default_age =
+        group_profile.policy.enabled
+            ? (uint64_t)group_profile.policy.max_object_age_ms *
+                  UINT64_C(1000000)
+            : 0;
+    bool overrides_default =
+        group->has_deadline_override || meta.deadline.explicit_unlimited ||
+        (default_age &&
+         (!meta.deadline.expires_at_ns ||
+          (meta.deadline.expires_at_ns >= meta.deadline.origin_time_ns &&
+           meta.deadline.expires_at_ns - meta.deadline.origin_time_ns >
+               default_age)));
+    if (had_open_emitted || emit_frontier || overrides_default) {
       track_state->idle_frontier_pending = false;
-      (void)enqueue_block_frontier(t, track_state, cur->group_id, object_id,
-                                   closed_k, false, had_open_emitted);
+      (void)enqueue_block_frontier(
+          t, track_state, cur->group_id, object_id, closed_k, false,
+          had_open_emitted || overrides_default, meta.deadline.expires_at_ns,
+          meta.deadline.explicit_unlimited);
     } else {
       int64_t now_ms = transport_now_ms(t);
       track_state->idle_frontier_pending = true;
@@ -3446,7 +4506,7 @@ bool transport_publish_flush_group_bucket(transport_t *t, size_t bucket_index) {
   if (!t || bucket_index >= TRANSPORT_MAX_GROUP_BUCKETS)
     return false;
   qlinq_send_result_t result =
-      flush_group(t, &t->pending_groups[bucket_index], NULL, true);
+      flush_group(t, &t->pending_groups[bucket_index], NULL, true, false);
   return result == QLINQ_SEND_SENT || result == QLINQ_SEND_NO_SUBSCRIBERS;
 }
 
@@ -3473,14 +4533,15 @@ bool transport_publish_flush(transport_t *t) {
         transport_fec_track_active_group_const(ts);
     if (ts->active && ts->idle_frontier_pending && slot->has_closed_block &&
         slot->last_closed_k > 0) {
-      if (!enqueue_block_frontier(t, ts, slot->group_id,
-                                  slot->last_closed_object_id,
-                                  slot->last_closed_k, false, false))
+      if (!enqueue_block_frontier(
+              t, ts, slot->group_id, slot->last_closed_object_id,
+              slot->last_closed_k, false, false, slot->last_closed_expires_ns,
+              slot->last_closed_explicit_unlimited))
         succeeded = false;
     }
     if (ts->active && !drain_pending_frontiers(t, ts))
       succeeded = false;
-    if (!flush_recovery_checkpoint(t, ts))
+    if (!flush_recovery_checkpoint(t, ts) || !drain_deferred_retires(t, ts))
       succeeded = false;
   }
   return succeeded;
@@ -3505,7 +4566,8 @@ bool transport_publish_finish_grouped(transport_t *t,
       slot->last_closed_k > 0 &&
       !enqueue_block_frontier(t, state, slot->group_id,
                               slot->last_closed_object_id, slot->last_closed_k,
-                              false, false))
+                              false, false, slot->last_closed_expires_ns,
+                              slot->last_closed_explicit_unlimited))
     return false;
   if (state && !drain_pending_frontiers(t, state))
     return false;
@@ -3579,7 +4641,8 @@ static qlinq_send_result_t select_group_bucket(transport_t *t,
   }
   for (size_t i = 0; i < TRANSPORT_MAX_GROUP_BUCKETS; i++) {
     size_t b = (i + 1U) % TRANSPORT_MAX_GROUP_BUCKETS;
-    qlinq_send_result_t res = flush_group(t, &t->pending_groups[b], NULL, true);
+    qlinq_send_result_t res =
+        flush_group(t, &t->pending_groups[b], NULL, true, false);
     if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_NO_SUBSCRIBERS) {
       *out_bucket = b;
       return QLINQ_SEND_SENT;
@@ -3611,6 +4674,15 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
         !transport_publish_flush_group_bucket(t, b))
       return QLINQ_SEND_WOULD_BLOCK;
   }
+  transport_track_profile_t rec_profile =
+      transport_get_track_profile(t, &obj->track_id);
+  uint64_t rec_now_ns = transport_now_ns(t);
+  uint64_t rec_expires_ns = 0;
+  if (!transport_repair_policy_record_expiry_ns(
+          &rec_profile.policy, obj->deadline_mode, obj->deadline_budget_us,
+          rec_now_ns, &rec_expires_ns))
+    return QLINQ_SEND_INVALID;
+
   bool must_flush = false;
   if (group->size > 0) {
     size_t max_payload = group->row_stride > QLINQ_WIRE_SYMBOL_FRAME_SIZE
@@ -3630,8 +4702,21 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
                 !(obj->track_id.flags & MOQ_TRACK_FLAG_FEC_RATELESS)
             ? QLINQ_RS_SUBBLOCK_MAX_SYMBOLS
             : QLINQ_MAX_PENDING_GROUP_SYMBOLS;
+    bool rec_is_explicit_unlim =
+        rec_expires_ns == 0 && obj->deadline_mode == QLINQ_DEADLINE_NONE;
+    bool min_member_expired =
+        group->min_expires_ns != 0 && transport_policy_remaining_horizon_ns(
+                                          group->min_expires_ns, rec_now_ns,
+                                          QLINQ_DEADLINE_DECODE_MARGIN_US) <= 0;
+    bool extends_open_deadline =
+        group->open_emitted && group->deadline_resolved &&
+        ((!group->has_unlimited_record &&
+          (rec_expires_ns == 0 || rec_expires_ns > group->max_expires_ns)) ||
+         (group->has_unlimited_record &&
+          !group->has_explicit_unlimited_record && rec_is_explicit_unlim));
     must_flush =
-        group->pending || pending_group_expired(t, group - t->pending_groups) ||
+        min_member_expired || extends_open_deadline || group->pending ||
+        pending_group_expired(t, group - t->pending_groups) ||
         !transport_track_id_equal(&group->track_id, &obj->track_id) ||
         group->group_id != obj->group_id || group->priority != obj->priority ||
         !qlinq_route_policy_equal(&group->route_policy, &obj->route_policy) ||
@@ -3643,7 +4728,8 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
   if (must_flush) {
     bool switching_track =
         !transport_track_id_equal(&group->track_id, &obj->track_id);
-    qlinq_send_result_t result = flush_group(t, group, NULL, switching_track);
+    qlinq_send_result_t result =
+        flush_group(t, group, NULL, switching_track, true);
     /* This record has not been admitted while an earlier group is pending,
      * even when that group has already reached some recipients. */
     if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL)
@@ -3664,6 +4750,7 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
       peer->fec_blocks_total_planned[group - t->pending_groups] = 0;
     }
     group->started_at_ms = now;
+    group->origin_time_ns = group->started_at_ns = rec_now_ns;
     group->flush_retry_at_ms = 0;
     group->flush_retry_cache_releases = 0;
     group->track_id = obj->track_id;
@@ -3691,12 +4778,31 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
   if (obj->size > SIZE_MAX - group->raw_size ||
       !ensure_group_raw_capacity(group, group->raw_size + obj->size))
     return QLINQ_SEND_FAILED;
-  group->raw_offsets[group->record_count] = group->raw_size;
-  group->raw_lengths[group->record_count] = obj->size;
+  bool rec_exp_unlim =
+      rec_expires_ns == 0 && obj->deadline_mode == QLINQ_DEADLINE_NONE;
+  group->raw_records[group->record_count] =
+      (transport_pending_raw_record_t){.offset = group->raw_size,
+                                       .length = obj->size,
+                                       .expires_ns = rec_expires_ns,
+                                       .explicit_unlimited = rec_exp_unlim};
   memcpy(group->raw_data + group->raw_size, obj->data, obj->size);
   group->raw_size += obj->size;
+  group->deadline_resolved = true;
+  if (obj->deadline_mode != QLINQ_DEADLINE_INHERIT)
+    group->has_deadline_override = true;
+  if (rec_expires_ns == 0) {
+    group->has_unlimited_record = true;
+    if (rec_exp_unlim)
+      group->has_explicit_unlimited_record = true;
+  } else {
+    if (group->min_expires_ns == 0 || rec_expires_ns < group->min_expires_ns)
+      group->min_expires_ns = rec_expires_ns;
+    if (rec_expires_ns > group->max_expires_ns)
+      group->max_expires_ns = rec_expires_ns;
+  }
 
-  if (!pack_record_into_group_rows(group, obj->data, obj->size, true)) {
+  if (!pack_record_into_group_rows(group, obj->data, obj->size, rec_expires_ns,
+                                   rec_exp_unlim, true)) {
     if (group->record_count == 0)
       reset_pending_group(group);
     return QLINQ_SEND_FAILED;
@@ -3706,7 +4812,7 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
   if (group->record_count >= QLINQ_MAX_PENDING_GROUP_RECORDS ||
       group->size >= group_limit || group->symbol_count >= 32U) {
     bool expired;
-    qlinq_send_result_t result = flush_group(t, group, &expired, false);
+    qlinq_send_result_t result = flush_group(t, group, &expired, false, false);
     if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL)
       return QLINQ_SEND_BUFFERED;
     return result == QLINQ_SEND_SENT && !expired ? QLINQ_SEND_SENT
@@ -4140,11 +5246,60 @@ static size_t resolve_resumed_subblock_symbol_size(
   return plan_symbol_size;
 }
 
-static qlinq_send_result_t publish_subblocked_object(transport_t *t,
-                                                     const moq_object_t *obj,
-                                                     size_t fec_limit,
-                                                     size_t symbol_size,
-                                                     size_t subblock_max) {
+static bool subblock_deadline_terminally_unsendable(
+    transport_t *t, const moq_object_t *track_obj, uint64_t cohort_id,
+    uint64_t expires_at_ns) {
+  if (expires_at_ns == 0)
+    return false;
+  uint64_t now_ns = transport_now_ns(t);
+  if (now_ns >= expires_at_ns)
+    return true;
+  if (transport_policy_remaining_horizon_ns(
+          expires_at_ns, now_ns, QLINQ_DEADLINE_DECODE_MARGIN_US) <= 0)
+    return true;
+  transport_track_profile_t prof =
+      transport_get_track_profile(t, &track_obj->track_id);
+  if (prof.checkpoint_recovery &&
+      !transport_sent_cache_can_store(&t->sent_cache, track_obj, true))
+    return false;
+  publication_frame_meta_t cmeta = {.subblock_cohort_id = cohort_id};
+#if QUICLY_HAVE_FLEXICAST
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (t->flexicast_enabled && t->is_server && fc) {
+    for (size_t f = 0; f < t->flexicast.capacity; f++) {
+      const transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
+      if (flow->active && flow->source &&
+          transport_track_id_equal(&flow->track_id, &track_obj->track_id) &&
+          fc->listening_members(flow) != 0 &&
+          flexicast_flow_matches_meta(t, flow, &track_obj->track_id, &cmeta) &&
+          flow->data_queue.count != 0)
+        return false;
+    }
+  }
+#endif
+  size_t conn_count = transport_connection_count(t);
+  for (size_t c = 0; c < conn_count; c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    if (!recipient_eligible_for_meta(t, conn, &track_obj->track_id, &cmeta))
+      continue;
+    if (transport_stream_control_pending(conn->stream) ||
+        conn->dgram_stage_count != 0)
+      return false;
+    if (conn->admission_retry_at_ns > now_ns &&
+        conn->admission_retry_at_ns < expires_at_ns)
+      return false;
+    for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+      if (quicly_is_path_available(conn->quic, p) &&
+          quicly_get_num_datagram_frames_path(conn->quic, p) > 0)
+        return false;
+    }
+  }
+  return true;
+}
+
+static qlinq_send_result_t publish_subblocked_object(
+    transport_t *t, const moq_object_t *obj, size_t fec_limit,
+    size_t symbol_size, size_t subblock_max, transport_deadline_meta_t frame) {
   if (subblock_max == 0)
     return QLINQ_SEND_INVALID;
 
@@ -4164,6 +5319,19 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
 
   transport_track_profile_t profile =
       transport_get_track_profile(t, &obj->track_id);
+  if (resuming) {
+    frame.origin_time_ns = track_state->subblock_resume.origin_time_ns;
+    frame.expires_at_ns = track_state->subblock_resume.expires_at_ns;
+    frame.explicit_unlimited = track_state->subblock_resume.explicit_unlimited;
+    if (transport_policy_remaining_horizon_ns(
+            frame.expires_at_ns, transport_now_ns(t),
+            QLINQ_DEADLINE_DECODE_MARGIN_US) <= 0) {
+      track_state->subblock_resume.active = false;
+      t->stats.ep.publish_expired_before_wire++;
+      return QLINQ_SEND_PARTIAL;
+    }
+    frame.has_finite_record = frame.expires_at_ns != 0;
+  }
   size_t plan_symbol_size = symbol_size;
   size_t subblock_count = 0;
   transport_track_group_slot_t saved_groups[QLINQ_TRACK_GROUP_HISTORY];
@@ -4298,13 +5466,16 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
                      : j == 0U       ? QLINQ_WIRE_SYM_FRAG_START
                      : j + 1U == k_b ? QLINQ_WIRE_SYM_FRAG_END
                                      : QLINQ_WIRE_SYM_FRAG_CONT;
-      qlinq_wire_symbol_frame_t sf = {.kind = kind,
-                                      .subblock = true,
-                                      .content_len = (uint16_t)chunk,
-                                      .frame_id = obj->object_id,
-                                      .subblock_index = (uint8_t)b,
-                                      .subblock_count =
-                                          (uint8_t)subblock_count};
+      qlinq_wire_symbol_frame_t sf = {
+          .kind = kind,
+          .subblock = true,
+          .budget_delta_us = compute_origin_budget_us(frame.origin_time_ns,
+                                                      frame.expires_at_ns,
+                                                      frame.explicit_unlimited),
+          .content_len = (uint16_t)chunk,
+          .frame_id = obj->object_id,
+          .subblock_index = (uint8_t)b,
+          .subblock_count = (uint8_t)subblock_count};
       size_t hdr_len = 0;
       uint8_t *row = row_buf + j * use_symbol_size;
       if (qlinq_wire_encode_symbol_frame(row, use_symbol_size, &sf, &hdr_len) !=
@@ -4329,6 +5500,7 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
                             .is_keyframe = obj->is_keyframe,
                             .priority = obj->priority};
     publication_frame_meta_t sub_meta = {.symbol_framed = true,
+                                         .deadline = frame,
                                          .row_lens = row_lens,
                                          .row_stride = use_symbol_size,
                                          .subblock_cohort_id = cohort_id,
@@ -4336,6 +5508,7 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
     qlinq_send_result_t last_res =
         publish_object_ex(t, &sub_obj, fec_limit, &sub_meta, NULL);
     if (last_res == QLINQ_SEND_SENT || last_res == QLINQ_SEND_PARTIAL) {
+      note_group_window_expiry(slot, frame.expires_at_ns);
       slot->next_object_id = wire_oid + 1U;
       slot->has_objects = true;
       if (last_res == QLINQ_SEND_PARTIAL)
@@ -4353,6 +5526,16 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
         track_state->idle_frontier_pending = saved_idle_pending;
         return QLINQ_SEND_WOULD_BLOCK;
       }
+      if (subblock_deadline_terminally_unsendable(t, &sub_obj, cohort_id,
+                                                  frame.expires_at_ns)) {
+        memset(&track_state->subblock_resume, 0,
+               sizeof(track_state->subblock_resume));
+        return QLINQ_SEND_PARTIAL;
+      }
+      track_state->subblock_resume.origin_time_ns = frame.origin_time_ns;
+      track_state->subblock_resume.expires_at_ns = frame.expires_at_ns;
+      track_state->subblock_resume.explicit_unlimited =
+          frame.explicit_unlimited;
       track_state->subblock_resume.route_policy = obj->route_policy;
       track_state->subblock_resume.active = true;
       track_state->subblock_resume.group_id = obj->group_id;
@@ -4411,7 +5594,29 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
        retained->size != obj->size ||
        memcmp(retained->data, obj->data, obj->size) != 0))
     return QLINQ_SEND_INVALID;
+  publication_frame_meta_t resolved =
+      meta ? *meta : (publication_frame_meta_t){0};
+  if (retained && retained->policy_initialized) {
+    resolved.deadline = (transport_deadline_meta_t){
+        .origin_time_ns = retained->origin_time_ns,
+        .expires_at_ns = retained->expires_at_ns,
+        .has_finite_record = retained->has_finite_record,
+        .explicit_unlimited = retained->explicit_unlimited};
+  } else if (!meta) {
+    resolved.deadline.origin_time_ns = transport_now_ns(t);
+    if (!transport_repair_policy_record_expiry_ns(
+            &profile.policy, obj->deadline_mode, obj->deadline_budget_us,
+            resolved.deadline.origin_time_ns, &resolved.deadline.expires_at_ns))
+      return QLINQ_SEND_INVALID;
+    resolved.deadline.explicit_unlimited =
+        obj->deadline_mode == QLINQ_DEADLINE_NONE;
+    resolved.deadline.has_finite_record = resolved.deadline.expires_at_ns != 0;
+  }
+  meta = &resolved;
+  if (profile.checkpoint_recovery && !retained)
+    reap_expired_sent_cache(t, transport_now_ns(t));
   bool protect_repair_cache = profile.checkpoint_recovery &&
+                              !meta->deadline.expires_at_ns &&
                               checkpoint_cache_is_protected(t, &obj->track_id);
   if (profile.checkpoint_recovery &&
       !transport_sent_cache_can_store(&t->sent_cache, obj,
@@ -4494,9 +5699,9 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
       if (ts && ts->subblock_resume.active &&
           ts->subblock_resume.group_id == obj->group_id &&
           ts->subblock_resume.frame_id == obj->object_id) {
-        return publish_subblocked_object(t, obj, fec_limit,
-                                         estimate_symbol_size,
-                                         subblock_max ? subblock_max : 1U);
+        return publish_subblocked_object(
+            t, obj, fec_limit, estimate_symbol_size,
+            subblock_max ? subblock_max : 1U, meta->deadline);
       }
       const transport_track_group_slot_t *gs =
           transport_fec_track_find_group_const(ts, obj->group_id);
@@ -4520,7 +5725,8 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
           if ((group_already_subblocked ? sub_cnt >= 1U : sub_cnt >= 2U) &&
               sub_cnt <= QLINQ_MAX_SUBBLOCKS_PER_FRAME)
             return publish_subblocked_object(t, obj, fec_limit,
-                                             estimate_symbol_size, eff_max);
+                                             estimate_symbol_size, eff_max,
+                                             meta->deadline);
         }
       }
     }
@@ -4676,6 +5882,7 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
       transport_track_group_slot_t *gs =
           select_fec_track_group_slot(ts, obj->group_id);
       if (gs) {
+        note_group_window_expiry(gs, meta->deadline.expires_at_ns);
         if (obj->object_id >= gs->next_object_id)
           gs->next_object_id = obj->object_id + 1U;
         gs->has_objects = true;
@@ -4724,16 +5931,10 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
                   ? (uint32_t)(max_extra - initial_parity)
                   : 0U;
         }
-        if (profile.policy.enabled && profile.policy.max_object_age_ms != 0) {
-          int64_t start_ms = group && group->size != 0
-                                 ? (int64_t)group->started_at_ms
-                                 : transport_now_ms(t);
-          uint32_t age_ms = profile.policy.max_object_age_ms;
-          cached_entry->expires_at_ms =
-              (uint64_t)age_ms > (uint64_t)(INT64_MAX - start_ms)
-                  ? INT64_MAX
-                  : start_ms + (int64_t)age_ms;
-        }
+        cached_entry->origin_time_ns = meta->deadline.origin_time_ns;
+        cached_entry->expires_at_ns = meta->deadline.expires_at_ns;
+        cached_entry->has_finite_record = meta->deadline.has_finite_record;
+        cached_entry->explicit_unlimited = meta->deadline.explicit_unlimited;
       }
     }
   }
@@ -4752,11 +5953,14 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
 
 static qlinq_send_result_t publish_record(transport_t *t,
                                           const moq_object_t *obj) {
-  if (!obj || !transport_track_id_valid(&obj->track_id) ||
+  if (!obj || obj->deadline_mode > QLINQ_DEADLINE_NONE ||
+      !transport_track_id_valid(&obj->track_id) ||
       !qlinq_route_policy_valid(&obj->route_policy))
     return QLINQ_SEND_INVALID;
   transport_track_profile_t profile =
       transport_get_track_profile(t, &obj->track_id);
+  if (profile.reliable && obj->deadline_mode == QLINQ_DEADLINE_FINITE)
+    return QLINQ_SEND_INVALID;
   if (profile.reliable &&
       (obj->route_policy.enabled || obj->route_policy.tag != 0) &&
       (profile.route_policy.enabled || profile.route_policy.tag != 0) &&
@@ -4776,6 +5980,14 @@ static qlinq_send_result_t publish_record(transport_t *t,
           !qlinq_route_policy_equal(&effective_obj.route_policy,
                                     &state->subblock_resume.route_policy))
         return QLINQ_SEND_INVALID;
+      if (transport_policy_remaining_horizon_ns(
+              state->subblock_resume.expires_at_ns, transport_now_ns(t),
+              QLINQ_DEADLINE_DECODE_MARGIN_US) <= 0) {
+        find_fec_track_state(t, &obj->track_id, false)->subblock_resume.active =
+            false;
+        t->stats.ep.publish_expired_before_wire++;
+        return QLINQ_SEND_PARTIAL;
+      }
       effective_obj.route_policy = state->subblock_resume.route_policy;
     }
   }
@@ -4838,20 +6050,24 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
   if (!transport_publish_finish_grouped(t, &track_id, &final_object_id,
                                         &has_objects))
     return false;
+  transport_fec_track_state_t *fin_state =
+      find_fec_track_state(t, &track_id, false);
+  if (has_objects && fin_state &&
+      (track_has_uncheckpointed_closed_group(fin_state) ||
+       track_uncheckpointed_objects(fin_state) >
+           QLINQ_RECOVERY_WINDOW_OBJECTS) &&
+      !flush_recovery_checkpoint(t, fin_state))
+    return false;
 
   size_t active_count = transport_connection_count(t);
   for (size_t i = 0; i < active_count; i++) {
     transport_conn_t *conn = transport_connection_at(t, i);
     const track_subscription_t *sub =
-        matching_send_subscription(conn, &track_id);
-    if (!sub || !conn->quic || !conn->protocol_ready || !conn->authenticated ||
-        !conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate) ||
-        quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+        conn_is_checkpoint_subscriber(conn, &track_id, !has_objects);
+    if (!sub)
       continue;
     bool checkpoints_capable =
         (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) != 0;
-    if (!has_objects && !checkpoints_capable)
-      continue;
     uint8_t alias = sub->alias;
     size_t needed = QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_END_SIZE;
     if (checkpoints_capable) {
@@ -4859,8 +6075,30 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
           transport_checkpoint_ack(conn, alias);
       if (!ack->participating)
         transport_publish_checkpoint_member_added(t, conn, &track_id, alias);
+      service_expired_pending_windows(t, conn, &track_id, alias, ack,
+                                      transport_now_ns(t));
+      const transport_fec_track_state_t *fstate =
+          find_fec_track_state(t, &track_id, false);
+      const transport_track_group_slot_t *fgs =
+          fstate ? transport_fec_track_active_group_const(fstate) : NULL;
+      uint64_t final_gid = (fgs && fgs->active) ? fgs->group_id : 0;
+      uint64_t pre_tail_first = 0;
+      bool opens_tail_window =
+          has_objects &&
+          (!fgs || !fgs->active || !fgs->checkpoint_initialized ||
+           final_object_id > fgs->last_checkpoint_object_id) &&
+          checkpoint_clip_window_for_member(ack, final_gid, 0, final_object_id,
+                                            &pre_tail_first);
+      if (opens_tail_window &&
+          ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS &&
+          !retire_head_finite_pending_window(t, conn, &track_id, alias, ack,
+                                             transport_now_ns(t)))
+        return false;
       if (!has_objects && !ack->sent_initialized && !ack->baseline_pending) {
         ack->baseline_pending = true;
+        ack->join_initialized = true;
+        ack->join_group_id = 0;
+        ack->join_object_id = 0;
         ack->acked_initialized = true;
         ack->acked_group_id = 0;
         ack->acked_object_id = 0;
@@ -4878,15 +6116,11 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
   for (size_t i = 0; i < active_count; i++) {
     transport_conn_t *conn = transport_connection_at(t, i);
     const track_subscription_t *sub =
-        matching_send_subscription(conn, &track_id);
-    if (!sub || !conn->quic || !conn->protocol_ready || !conn->authenticated ||
-        !conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate) ||
-        quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+        conn_is_checkpoint_subscriber(conn, &track_id, !has_objects);
+    if (!sub)
       continue;
     bool checkpoints_capable =
         (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) != 0;
-    if (!has_objects && !checkpoints_capable)
-      continue;
     uint8_t alias = sub->alias;
     found = true;
     transport_checkpoint_ack_state_t *ack = NULL;
@@ -4899,8 +6133,9 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
     }
     transport_fec_track_state_t *fstate =
         find_fec_track_state(t, &track_id, false);
-    uint64_t final_group_id =
-        fstate ? transport_fec_track_active_group(fstate)->group_id : 0;
+    const transport_track_group_slot_t *fgs =
+        fstate ? transport_fec_track_active_group_const(fstate) : NULL;
+    uint64_t final_group_id = (fgs && fgs->active) ? fgs->group_id : 0;
     if (!transport_stream_can_accept(
             conn->stream,
             QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_END_SIZE, false) ||
@@ -4910,16 +6145,31 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
       continue;
     }
     t->stats.ep.track_ends_sent++;
-    if (ack && has_objects)
+    if (ack && has_objects) {
+      uint64_t tail_first = 0;
+      bool has_unannounced = checkpoint_clip_window_for_member(
+          ack, final_group_id, 0, final_object_id, &tail_first);
       checkpoint_mark_sent(t, ack, final_group_id, final_object_id);
+      if (has_unannounced &&
+          ack->pending_window_count < QLINQ_RECOVERY_MAX_WINDOWS) {
+        uint64_t tail_exp =
+            (fgs && fgs->active && fgs->window_deadline_tracked &&
+             !fgs->window_has_unlimited)
+                ? fgs->window_max_expires_ns
+                : 0U;
+        append_pending_window(ack, final_group_id, tail_first, final_object_id,
+                              tail_exp);
+      }
+    }
   }
   transport_fec_track_state_t *state =
       find_fec_track_state(t, &track_id, false);
   if (state && has_objects && (!found || succeeded)) {
-    transport_track_group_slot_t *slot =
-        transport_fec_track_active_group(state);
-    slot->checkpoint_initialized = true;
-    slot->last_checkpoint_object_id = final_object_id;
+    transport_track_group_slot_t *sgs = transport_fec_track_active_group(state);
+    sgs->checkpoint_initialized = true;
+    sgs->last_checkpoint_object_id = final_object_id;
+    if (state->deferred_retire_count != 0 && !drain_deferred_retires(t, state))
+      return false;
     state->finished = true;
     if (!found && fec_track_is_reclaimable(t, state))
       memset(state, 0, sizeof(*state));

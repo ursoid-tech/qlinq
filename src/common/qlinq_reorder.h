@@ -13,6 +13,9 @@ typedef struct qlinq_reorder_record {
   uint16_t symbol_index;
   uint16_t symbol_span;
   bool keyframe;
+  bool has_playout_deadline;
+  bool expired_placeholder;
+  uint64_t playout_expires_ns;
   uint8_t priority;
   uint8_t data[];
 } qlinq_reorder_record_t;
@@ -80,6 +83,9 @@ typedef struct qlinq_reorder {
   bool allow_fixedrate_heuristics;
   bool flush_on_group_change;
   qlinq_reorder_emit_fn emit;
+  void (*expired)(void *ctx, uint64_t group_id, uint64_t object_id);
+  const transport_t *last_transport;
+  uint64_t emitting_expires_ns;
   void *emit_ctx;
   uint64_t *objects_lost;
 } qlinq_reorder_t;

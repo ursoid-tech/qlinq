@@ -173,6 +173,14 @@ static inline uint64_t sim_wall(void *context) {
   sim_node_t *node = context;
   return 1793412966000ULL + node->network->now_ns / 1000000U;
 }
+static inline bool sim_writable(void *context,
+                                const transport_drive_path_t *path) {
+  (void)path;
+  const sim_node_t *node = context;
+  return node->hard_error ||
+         (!node->blocked && node->network->count < SIM_PACKETS);
+}
+
 static inline transport_drive_host_t sim_host(sim_node_t *node,
                                               sim_network_t *net) {
   node->network = net;
@@ -183,6 +191,7 @@ static inline transport_drive_host_t sim_host(sim_node_t *node,
                                   .open = sim_open,
                                   .close = sim_close,
                                   .send = sim_send,
+                                  .writable = sim_writable,
                                   .wall_time_ms = sim_wall};
 }
 static inline void sim_advance(sim_network_t *net, uint64_t delta) {

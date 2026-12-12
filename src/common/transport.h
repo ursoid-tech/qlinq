@@ -52,6 +52,8 @@ typedef struct {
   bool is_keyframe; /* true if object starts a new group */
   uint8_t priority; /* 0 = low, 1 = medium, 2 = high */
   qlinq_route_policy_t route_policy;
+  uint8_t deadline_mode;       /* qlinq_deadline_mode_t, defaults to INHERIT */
+  uint64_t deadline_budget_us; /* relative lifetime for FINITE */
 } moq_object_t;
 
 typedef enum {
@@ -65,7 +67,8 @@ typedef enum {
   TRANSPORT_EVENT_KEYFRAME_REQUEST, /* client requested a video keyframe */
   TRANSPORT_EVENT_OBJECT_LOST,      /* packet group failed FEC recovery and was
                                        evicted */
-  TRANSPORT_EVENT_TRACK_END         /* publisher announced final track object */
+  TRANSPORT_EVENT_TRACK_END,        /* publisher announced final track object */
+  TRANSPORT_EVENT_OBJECT_EXPIRED
 } transport_event_type_t;
 
 typedef struct {
@@ -82,6 +85,8 @@ typedef struct {
   uint16_t block_symbol_span;
   uint16_t block_data_symbols;
   bool block_symbol_framed;
+  bool has_playout_deadline;
+  uint64_t playout_expires_ns;
   bool loss_terminal; /* valid for TRANSPORT_EVENT_OBJECT_LOST */
   struct {
     const uint8_t *token;

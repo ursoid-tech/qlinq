@@ -462,6 +462,18 @@ static void assert_socket_alignment(const transport_t *t,
   (void)host;
 #endif
 }
+static bool host_writable(void *context, const transport_drive_path_t *path) {
+  const transport_poll_host_t *host = context;
+  for (size_t i = 0; i < host->socket_count; i++) {
+    if (host->sockets[i].path.id == path->id) {
+      struct pollfd fd = {.fd = host->sockets[i].fd, .events = POLLOUT};
+      int result = poll(&fd, 1, 0);
+      return result != 0;
+    }
+  }
+  return true; /* submit reports the missing socket */
+}
+
 static ssize_t host_send(void *context, const transport_drive_path_t *path,
                          const struct sockaddr *source,
                          const struct sockaddr *destination, socklen_t len,
@@ -547,6 +559,7 @@ transport_poll_host_adapter(transport_poll_host_t *host) {
                                   .open = host_open,
                                   .close = host_close,
                                   .send = host_send,
+                                  .writable = host_writable,
                                   .monotonic_ns = host_now,
                                   .input_pending = host_input_pending};
 }

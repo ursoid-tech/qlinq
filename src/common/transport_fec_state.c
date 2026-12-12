@@ -397,7 +397,10 @@ bool transport_sent_cache_store(transport_sent_cache_t *cache,
   entry->next_repair_symbol = total_symbols;
   entry->next_systematic_repair_symbol = 0;
   entry->remaining_repair_symbols = UINT32_MAX;
-  entry->expires_at_ms = 0;
+  entry->expires_at_ns = 0;
+  entry->origin_time_ns = 0;
+  entry->has_finite_record = false;
+  entry->explicit_unlimited = false;
   entry->policy_initialized = false;
   entry->recovery_protected = !allow_evict;
   entry->data = copy;
@@ -561,4 +564,19 @@ void transport_fec_cache_destroy(transport_fec_cache_t *cache) {
   for (size_t i = 0; i < TRANSPORT_FEC_CACHE_SIZE; i++)
     fec_destroy(cache->entries[i].fec);
   memset(cache, 0, sizeof(*cache));
+}
+
+uint64_t transport_fec_wire_budget_us(uint64_t expires_at_ns,
+                                      bool explicit_unlimited,
+                                      uint64_t now_ns) {
+  if (expires_at_ns == 0)
+    return explicit_unlimited ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
+                              : QLINQ_WIRE_BUDGET_NONE;
+  if (now_ns >= expires_at_ns)
+    return 1U;
+  uint64_t rem_us = (expires_at_ns - now_ns) / UINT64_C(1000);
+  if (rem_us == 0)
+    return 1U;
+  return rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE ? QLINQ_WIRE_BUDGET_MAX_FINITE
+                                               : rem_us;
 }

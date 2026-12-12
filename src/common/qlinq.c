@@ -31,6 +31,7 @@ typedef enum {
 typedef struct qlinq_event_node {
   struct qlinq_event_node *next;
   size_t allocation_size;
+  uint64_t playout_expires_ns;
   qlinq_event_t event;
   uint8_t storage[];
 } qlinq_event_node_t;
@@ -285,6 +286,7 @@ static bool queue_event(qlinq_context_t *context, const qlinq_event_t *source,
   }
   node->next = NULL;
   node->allocation_size = allocation_size;
+  node->playout_expires_ns = 0;
   node->event = *source;
   node->event._private = node;
   node->event.record.data = NULL;
@@ -419,10 +421,27 @@ static void fill_event_stream(qlinq_event_t *event, const moq_track_id_t *track,
   event->stream_name[sizeof(event->stream_name) - 1U] = '\0';
 }
 
+static void queue_expired_record(qlinq_endpoint_t *endpoint,
+                                 transport_conn_t *conn,
+                                 const moq_track_id_t *track, uint64_t group_id,
+                                 uint64_t object_id) {
+  qlinq_stream_t *stream = find_stream(endpoint, track, QLINQ_STREAM_SUBSCRIBE);
+  if (!stream)
+    return;
+  qlinq_event_t event = {
+      .type = QLINQ_EVENT_RECORD_EXPIRED,
+      .endpoint = endpoint,
+      .peer_id = peer_id(endpoint, conn),
+      .record = {.group_id = group_id, .sequence = object_id},
+      .status = QLINQ_STATUS_OK};
+  fill_event_stream(&event, track, stream);
+  (void)queue_event(endpoint->context, &event, NULL, 0, NULL);
+}
+
 static bool deliver_record(qlinq_endpoint_t *endpoint, transport_conn_t *conn,
                            const moq_track_id_t *track,
                            const moq_object_t *object, const uint8_t *data,
-                           size_t size) {
+                           size_t size, uint64_t expires_ns) {
   qlinq_stream_t *stream = find_stream(endpoint, track, QLINQ_STREAM_SUBSCRIBE);
   if (!stream)
     return true;
@@ -452,6 +471,7 @@ static bool deliver_record(qlinq_endpoint_t *endpoint, transport_conn_t *conn,
     if (!queue_event(context, &event, event.record.data, event.record.size,
                      NULL))
       return false;
+    context->event_tail->playout_expires_ns = expires_ns;
     increment_counter(&endpoint->record_events_queued);
     add_counter(&endpoint->record_payload_bytes_copied, event.record.size);
   }
@@ -487,18 +507,17 @@ static void reject_received_record(qlinq_endpoint_t *endpoint,
   reject_stream_record(endpoint, source->conn, &source->track_id, reason);
 }
 
-static bool deliver_grouped_payload(qlinq_endpoint_t *endpoint,
-                                    transport_conn_t *conn,
-                                    const moq_track_id_t *track,
-                                    const moq_object_t *object,
-                                    const uint8_t *data, size_t size,
-                                    const transport_event_t *source) {
+static bool
+deliver_grouped_payload(qlinq_endpoint_t *endpoint, transport_conn_t *conn,
+                        const moq_track_id_t *track, const moq_object_t *object,
+                        const uint8_t *data, size_t size,
+                        const transport_event_t *source, uint64_t expires_ns) {
   if (size == 0) {
     queue_error(endpoint, QLINQ_STATUS_INVALID,
                 "malformed grouped record length");
     return false;
   }
-  if (!deliver_record(endpoint, conn, track, object, data, size)) {
+  if (!deliver_record(endpoint, conn, track, object, data, size, expires_ns)) {
     if (source)
       reject_received_record(endpoint, source,
                              endpoint->context->record_callback
@@ -522,7 +541,15 @@ static bool on_stream_reordered(void *ctx, uint64_t group_id,
                          .is_keyframe = keyframe,
                          .priority = priority};
   return deliver_grouped_payload(stream->endpoint, entry->conn, &stream->track,
-                                 &object, data, size, NULL);
+                                 &object, data, size, NULL,
+                                 entry->reorder.emitting_expires_ns);
+}
+
+static void on_stream_expired(void *ctx, uint64_t group_id,
+                              uint64_t object_id) {
+  qlinq_stream_reorder_t *entry = ctx;
+  queue_expired_record(entry->stream->endpoint, entry->conn,
+                       &entry->stream->track, group_id, object_id);
 }
 
 static qlinq_stream_reorder_t *find_stream_reorder(qlinq_stream_t *stream,
@@ -552,6 +579,7 @@ get_or_create_stream_reorder(qlinq_stream_t *stream, transport_conn_t *conn) {
     free(entry);
     return NULL;
   }
+  entry->reorder.expired = on_stream_expired;
   entry->next = stream->reorders;
   stream->reorders = entry;
   return entry;
@@ -588,10 +616,18 @@ static void queue_received_object(qlinq_endpoint_t *endpoint,
   bool grouped_data = transport_get_receive_track_profile(endpoint->transport,
                                                           &source->track_id)
                           .grouped_records;
+  bool expired = source->type == TRANSPORT_EVENT_OBJECT_EXPIRED;
+  uint64_t expires_ns =
+      source->has_playout_deadline ? source->playout_expires_ns : 0;
+  if (expired)
+    queue_expired_record(endpoint, source->conn, &source->track_id,
+                         source->object.group_id, source->object.object_id);
   if (!grouped_data) {
+    if (expired)
+      return;
     if (!deliver_record(endpoint, source->conn, &source->track_id,
                         &source->object, source->object.data,
-                        source->object.size))
+                        source->object.size, expires_ns))
       reject_received_record(endpoint, source,
                              endpoint->context->record_callback
                                  ? "record callback rejected received record"
@@ -620,9 +656,11 @@ static void queue_received_object(qlinq_endpoint_t *endpoint,
     return;
   }
 
+  if (expired)
+    return;
   (void)deliver_grouped_payload(endpoint, source->conn, &source->track_id,
                                 &source->object, source->object.data,
-                                source->object.size, source);
+                                source->object.size, source, expires_ns);
 }
 
 static bool conn_is_open(const transport_conn_t *conn) {
@@ -805,6 +843,7 @@ static void on_transport_event(void *user_data,
     break;
   }
   case TRANSPORT_EVENT_OBJECT:
+  case TRANSPORT_EVENT_OBJECT_EXPIRED:
     queue_received_object(endpoint, source);
     break;
   case TRANSPORT_EVENT_OBJECT_LOST: {
@@ -1346,6 +1385,7 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
   if (!record || stream->state != QLINQ_STREAM_OPEN ||
       stream->direction != QLINQ_STREAM_PUBLISH ||
       !stream->endpoint->transport || (record->size != 0 && !record->data) ||
+      record->deadline_mode > QLINQ_DEADLINE_NONE ||
       !qlinq_route_policy_valid(&record->route_policy) ||
       (stream->endpoint->transport->flexicast_enabled &&
        record->route_policy.enabled))
@@ -1372,7 +1412,9 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                          .size = record->size,
                          .is_keyframe = record->keyframe,
                          .priority = record->priority,
-                         .route_policy = record->route_policy};
+                         .route_policy = record->route_policy,
+                         .deadline_mode = record->deadline_mode,
+                         .deadline_budget_us = record->deadline_budget_us};
   stream->endpoint->service_pending = true;
   qlinq_send_result_t result =
       transport_publish_ex(stream->endpoint->transport, &object);
@@ -1649,6 +1691,18 @@ bool qlinq_next_event(qlinq_context_t *context, qlinq_event_t *event) {
   context->service_status = QLINQ_STATUS_OK;
   node->next = NULL;
   *event = node->event;
+  if (event->type == QLINQ_EVENT_RECORD && node->playout_expires_ns) {
+    transport_t *transport = event->endpoint->transport;
+    uint64_t now_ns =
+        transport ? transport_now_ns(transport) : transport_get_monotonic_ns();
+    if (now_ns >= node->playout_expires_ns) {
+      event->type = QLINQ_EVENT_RECORD_EXPIRED;
+      event->record.data = NULL;
+      event->record.size = 0;
+      if (transport)
+        increment_counter(&transport->stats.ep.records_expired_at_playout);
+    }
+  }
   return true;
 }
 
