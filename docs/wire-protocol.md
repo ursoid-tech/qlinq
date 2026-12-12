@@ -5,9 +5,9 @@ are unsigned and encoded in network byte order. The current protocol version is
 2. A peer must reject an unsupported stream-frame version. Invalid datagrams
 are discarded.
 
-Version 2 omits implicit zero tails from systematic datagram symbols. It
-retains the existing 44-byte symbol header and FEC geometry. Versions 1 and
-the legacy unversioned format are not supported.
+The systematic-delivery revision of version 2 uses a 58-byte FEC header.
+Deploy both endpoints together. The required block-frontier capability in
+HELLO distinguishes this layout from the earlier 44-byte version 2 layout.
 
 ## Stream frame envelope
 
@@ -43,7 +43,8 @@ a 20-byte metadata header followed by application data.
 | 13 | Recovery checkpoint ACK | Alias, group ID, and final FEC object ID |
 | 14 | Object retire | Alias, group ID, and retired FEC object ID (17 bytes) |
 | 15 | Object retire ACK | Alias, group ID, and retired FEC object ID (17 bytes) |
-| 16–255 | Reserved | Rejected by this version |
+| 16 | Block frontier | Alias, group ID, object ID, final source-symbol count and group-end flag, and 14 reserved zero bytes (33 bytes) |
+| 17–255 | Reserved | Rejected by this version |
 
 `HELLO` is the first frame on the bidirectional control stream in each
 direction. Application control frames and the public connected event are gated
@@ -67,9 +68,10 @@ Defined capabilities are reliable objects (`0x01`), datagrams (`0x02`),
 Reed-Solomon FEC (`0x04`), rateless FEC (`0x08`), multipath (`0x10`),
 application authentication (`0x20`), Flexicast datagrams (`0x40`), rolling
 recovery checkpoints (`0x80`), degree-of-freedom rateless repair (`0x100`),
-and individual object retirement (`0x200`). Unknown capability bits,
-duplicate HELLO frames, a peer with the
-wrong role, or an application frame before HELLO are protocol errors. Each
+individual object retirement (`0x200`), and block frontiers (`0x400`).
+Every peer must advertise reliable objects, datagrams, and block frontiers.
+Unknown capability bits, duplicate HELLO frames, a peer with the wrong role,
+or an application frame before HELLO are protocol errors. Each
 connection uses the lower local/peer object, subscription, and UDP-payload
 limits.
 
@@ -93,11 +95,16 @@ exhausted, it cycles retained systematic symbols so recovery remains possible
 without unbounded sender state. Per-peer and source-wide token buckets bound
 repair request load.
 
-Checkpoint-capable rateless publishers send a reliable 28-byte recovery
-checkpoint after every 32 internal FEC objects. The receiver retains at most
-eight outstanding windows and requests absent objects one at a time every 500
-milliseconds. Once every object in a window is delivered, it returns a
-reliable 17-byte cumulative checkpoint ACK.
+Rateless publishers use 28-byte recovery checkpoints to describe windows of
+up to 32 internal FEC objects. Receivers track missing objects by group and
+return a 17-byte cumulative checkpoint ACK when a window is resolved.
+
+The block frontier identifies a block by alias (one byte), group ID (eight
+bytes), and object ID (eight bytes). The low 15 bits of the following
+two-byte field carry the final source-symbol count, from 1 through 1,024.
+The high bit marks the end of the group. A frontier can close a block even
+when the last source symbol is lost or arrived before the sender knew the
+final count.
 
 `transport_finish_track` flushes grouped data and sends a 17-byte track
 completion marker. For checkpoint-capable peers it is the final checkpoint and
@@ -115,7 +122,7 @@ object frame. A later frame with a different alias is a protocol error.
 Datagrams start with the same magic and version followed by a datagram type.
 Type 1 is an FEC symbol and type 2 is telemetry.
 
-The FEC header is 44 bytes:
+The FEC header occupies 58 bytes.
 
 | Offset | Size | Field |
 | ---: | ---: | --- |
@@ -123,7 +130,7 @@ The FEC header is 44 bytes:
 | 2 | 1 | Protocol version |
 | 3 | 1 | Datagram type (`1`) |
 | 4 | 1 | Track alias |
-| 5 | 1 | Keyframe flag (`0` or `1`) |
+| 5 | 1 | Flags: keyframe `0x01`, end of block `0x02`, open block `0x04`, symbol-framed `0x08`, parity `0x10` |
 | 6 | 1 | Priority |
 | 7 | 1 | Path ID |
 | 8 | 8 | Group ID |
@@ -134,16 +141,40 @@ The FEC header is 44 bytes:
 | 30 | 2 | Symbol size |
 | 32 | 4 | Original object size |
 | 36 | 8 | Send timestamp in nanoseconds |
-| 44 | variable | One symbol, excluding an implicit source zero tail |
+| 44 | 2 | Wire payload size |
+| 46 | 2 | Source-symbol count of the previous block (zero if absent) |
+| 48 | 6 | Reserved for remaining budget, sent as zero |
+| 54 | 4 | Reserved for elapsed time since origin, sent as zero |
+| 58 | variable | One symbol payload |
 
 Let `K` be data symbols, `S` symbol size, `N` original object size, and `i`
-symbol index. Valid geometry requires `(K - 1) * S < N <= K * S`. A source
+symbol index. Unframed symbols use a zero wire payload size field and require
+`(K - 1) * S < N <= K * S`. A source
 symbol (`i < K`) carries exactly `min(S, N - i * S)` bytes; a repair symbol
 carries exactly `S` bytes. Receivers restore omitted source tails as zeros
 before FEC decoding, including when reusing assembly buffers. Padded source
 tails, truncated payloads, extra bytes and empty source symbols are invalid.
 The same rule applies to retained systematic retransmissions. Encoder geometry,
-repair equations and source-cache strides remain unchanged.
+repair equations and source-cache strides use the full symbol size.
+
+A symbol-framed source row carries exactly the number of bytes in its wire
+payload size field, from 9 through `S`. While the block is open, both symbol
+counts are zero and the sender sets the open-block flag. A closing source row
+may set end-of-block at index `K - 1`. Parity rows occupy the full `S` bytes.
+Receivers restore omitted padding before decoding. Each source row protects
+its own content length so recovered rows can be unpacked after a loss.
+
+| Row offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 1 | Kind (1 whole record, 2 fragment start, 3 continuation, 4 end, 5 packed records) and optional sub-block bit `0x10` |
+| 1 | 2 | Content length |
+| 3 | 6 | Reserved, sent as zero |
+| 9 | 8 | Frame ID, only for sub-blocks |
+| 17 | 1 | Sub-block index, only for sub-blocks |
+| 18 | 1 | Sub-block count, only for sub-blocks |
+
+Content starts at byte 9, or byte 19 for sub-blocks. Each record in a
+packed row has a two-byte length and six reserved zero bytes before its data.
 
 Ordinary QUIC packets retain their actual lengths in mixed-size UDP batches;
 required Initial, validation and PMTU probe padding is preserved. Hosts group
@@ -159,7 +190,8 @@ for peer-triggered resource-limit violations.
 
 ## Evolution rules
 
-- Change the version for incompatible layouts or semantics.
+- A coordinated layout change under the same version requires an unambiguous
+  HELLO capability check before application data flows.
 - Add a new type for compatible new messages; older peers will reject
   unknown stream types and discard unknown datagram types.
 - Reserved fields must be sent as zero and validated on receipt.

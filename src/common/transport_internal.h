@@ -41,20 +41,97 @@ typedef struct {
 #define QLINQ_COMPLETED_OBJECTS (2U * TRANSPORT_HARD_MAX_ASSEMBLERS)
 #define QLINQ_ASSEMBLER_BUCKETS 2048U
 #define QLINQ_MIN_ASSEMBLER_WINDOW 8U
+#define QLINQ_MAX_PENDING_GROUP_SYMBOLS 64U
+#define QLINQ_MAX_PENDING_GROUP_RECORDS 4U
+#define QLINQ_COALESCE_TINY_MAX_BYTES 160U
+#define QLINQ_MAX_SUBBLOCKS_PER_FRAME 64U
+#define QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES 8U
+#define QLINQ_DEFAULT_SUBBLOCK_MAX_SYMBOLS 64U
+#define QLINQ_PENDING_FRONTIER_SLOTS 64U
+#define QLINQ_TRACK_GROUP_HISTORY 2U
+#define QLINQ_GROUP_FLUSH_MS 3U
+
+typedef struct {
+  uint64_t group_id;
+  uint64_t object_id;
+  uint16_t final_k;
+  bool group_end;
+  bool open_block;
+} transport_pending_frontier_t;
+
+typedef struct {
+  bool active;
+  bool has_objects;
+  uint64_t group_id;
+  uint64_t next_object_id;
+  bool checkpoint_initialized;
+  uint64_t last_checkpoint_object_id;
+  bool has_closed_block;
+  uint64_t last_closed_object_id;
+  uint16_t last_closed_k;
+  bool group_closed;
+  bool subblocked_group;
+} transport_track_group_slot_t;
 
 typedef struct {
   moq_track_id_t track_id;
-  uint64_t next_object_id;
   bool active;
-  bool has_objects;
   bool finished;
-  bool checkpoint_initialized;
-  uint64_t last_checkpoint_object_id;
+  transport_track_group_slot_t groups[QLINQ_TRACK_GROUP_HISTORY];
+  uint8_t active_group_slot;
+  uint64_t max_seen_group_id;
+  bool max_group_initialized;
+  bool idle_frontier_pending;
+  int64_t idle_frontier_due_ms;
+  transport_pending_frontier_t pending_frontiers[QLINQ_PENDING_FRONTIER_SLOTS];
+  uint8_t pending_frontier_head;
+  uint8_t pending_frontier_count;
+  struct {
+    bool active;
+    uint64_t group_id;
+    uint64_t frame_id;
+    uint64_t cohort_id;
+    size_t frame_size;
+    size_t symbol_size;
+    uint8_t subblock_count;
+    uint8_t next_subblock;
+    bool had_partial;
+  } subblock_resume;
 } transport_fec_track_state_t;
+
+static inline transport_track_group_slot_t *
+transport_fec_track_active_group(transport_fec_track_state_t *ts) {
+  return &ts->groups[ts->active_group_slot % QLINQ_TRACK_GROUP_HISTORY];
+}
+
+static inline const transport_track_group_slot_t *
+transport_fec_track_active_group_const(const transport_fec_track_state_t *ts) {
+  return &ts->groups[ts->active_group_slot % QLINQ_TRACK_GROUP_HISTORY];
+}
+
+static inline const transport_track_group_slot_t *
+transport_fec_track_find_group_const(const transport_fec_track_state_t *ts,
+                                     uint64_t group_id) {
+  if (!ts)
+    return NULL;
+  const transport_track_group_slot_t *s =
+      &ts->groups[group_id % QLINQ_TRACK_GROUP_HISTORY];
+  return (s->active && s->group_id == group_id) ? s : NULL;
+}
 
 typedef struct {
   uint8_t *data;
   size_t size, capacity;
+  uint8_t *raw_data;
+  size_t raw_size, raw_capacity;
+  size_t raw_offsets[QLINQ_MAX_PENDING_GROUP_RECORDS];
+  size_t raw_lengths[QLINQ_MAX_PENDING_GROUP_RECORDS];
+  uint16_t row_lens[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
+  uint8_t row_subrecords[QLINQ_MAX_PENDING_GROUP_SYMBOLS];
+  uint16_t symbol_count;
+  uint16_t sealed_symbols;
+  size_t row_stride;
+  uint64_t group_id;
   uint64_t started_at_ms;
   /* only timer-driven retries back off; explicit publication remains eager */
   int64_t flush_retry_at_ms;
@@ -63,6 +140,8 @@ typedef struct {
   uint32_t record_count;
   size_t symbol_size; /* frozen once any recipient accepts this group */
   uint8_t priority;
+  bool is_keyframe;
+  bool open_emitted;
   bool pending;  /* Attempted bytes and identity stay fixed until completion. */
   bool retiring; /* Deadline expiry remains terminal across control retries. */
 } transport_pending_group_t;
@@ -139,6 +218,29 @@ typedef struct {
   } completed_objects[QLINQ_COMPLETED_OBJECTS];
   size_t completed_cursor;
   uint16_t completed_buckets[QLINQ_ASSEMBLER_BUCKETS];
+  struct {
+    bool active;
+    uint8_t alias;
+    uint64_t generation;
+    uint64_t group_id;
+    uint64_t frame_id;
+    uint8_t subblock_count;
+    uint8_t received_subblocks;
+    uint8_t priority;
+    bool is_keyframe;
+    int64_t last_activity_ms;
+    size_t total_bytes;
+    uint8_t *slices[QLINQ_MAX_SUBBLOCKS_PER_FRAME];
+    size_t slice_lens[QLINQ_MAX_SUBBLOCKS_PER_FRAME];
+  } subblock_frames[QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES];
+  struct {
+    bool active;
+    uint8_t alias;
+    uint64_t generation;
+    uint64_t group_id;
+    uint64_t frame_id;
+  } completed_frames[64];
+  size_t completed_frame_cursor;
 } transport_receive_state_t;
 
 struct transport_t {
@@ -225,6 +327,8 @@ struct transport_t {
   int64_t aggregate_nack_retry_at_ms;
   size_t recovery_conn_cursor;
   uint32_t fec_assembler_timeout_ms;
+  uint16_t subblock_max_source_symbols;
+  uint64_t next_subblock_cohort_id;
   uint8_t simulated_loss_rate;
   uint8_t simulated_flexicast_feedback_loss_rate;
   arena_t arena;
@@ -292,6 +396,8 @@ struct transport_conn_t {
   quicly_stream_t *tls_deferred_head;
   size_t tls_deferred_bytes;
   bool fec_group_delivered; /* This peer accepted the current grouped object. */
+  uint16_t fec_block_symbols_sent;
+  uint16_t fec_block_total_planned;
   uint32_t peer_capabilities;
   qlinq_limits_t negotiated_limits;
   uint64_t stream_frames_received;

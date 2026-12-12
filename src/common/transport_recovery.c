@@ -10,57 +10,87 @@
 
 #define RECOVERY_CONTROL_RETRY_MS 25
 
-bool transport_recovery_was_delivered(const transport_object_gap_state_t *state,
-                                      uint64_t object_id) {
-  if (!state->delivered_initialized || object_id > state->largest_delivered)
+static bool gap_slot_was_delivered(const transport_group_gap_slot_t *slot,
+                                   uint64_t object_id) {
+  if (!slot || !slot->delivered_initialized ||
+      object_id > slot->largest_delivered)
     return false;
-  uint64_t distance = state->largest_delivered - object_id;
+  uint64_t distance = slot->largest_delivered - object_id;
   if (distance >= QLINQ_RECOVERY_HISTORY_OBJECTS)
     return false;
-  return (state->delivered_mask[distance / 64U] &
+  return (slot->delivered_mask[distance / 64U] &
           (UINT64_C(1) << (distance % 64U))) != 0;
+}
+
+static bool gap_slot_was_retired(const transport_group_gap_slot_t *slot,
+                                 uint64_t object_id) {
+  if (!slot || !slot->retired_initialized || object_id > slot->largest_retired)
+    return false;
+  uint64_t distance = slot->largest_retired - object_id;
+  if (distance >= QLINQ_RECOVERY_HISTORY_OBJECTS)
+    return false;
+  return (slot->retired_mask[distance / 64U] &
+          (UINT64_C(1) << (distance % 64U))) != 0;
+}
+
+static bool gap_slot_is_terminal(const transport_group_gap_slot_t *slot,
+                                 uint64_t object_id) {
+  return gap_slot_was_delivered(slot, object_id) ||
+         gap_slot_was_retired(slot, object_id);
+}
+
+bool transport_recovery_was_delivered(const transport_object_gap_state_t *state,
+                                      uint64_t object_id) {
+  return gap_slot_was_delivered(transport_gap_active_slot_const(state),
+                                object_id);
 }
 
 bool transport_recovery_was_retired(const transport_object_gap_state_t *state,
                                     uint64_t object_id) {
-  if (!state->retired_initialized || object_id > state->largest_retired)
-    return false;
-  uint64_t distance = state->largest_retired - object_id;
-  if (distance >= QLINQ_RECOVERY_HISTORY_OBJECTS)
-    return false;
-  return (state->retired_mask[distance / 64U] &
-          (UINT64_C(1) << (distance % 64U))) != 0;
+  return gap_slot_was_retired(transport_gap_active_slot_const(state),
+                              object_id);
 }
 
-static void sync_gap_group(transport_object_gap_state_t *state,
-                           uint64_t group_id) {
+static transport_group_gap_slot_t *
+sync_gap_group(transport_object_gap_state_t *state, uint64_t group_id) {
   if (!state)
-    return;
-  if (!state->seen_initialized && !state->delivered_initialized &&
-      !state->retired_initialized && state->pending_mask == 0) {
-    state->group_id = group_id;
-    return;
+    return NULL;
+  transport_group_gap_slot_t *cur = transport_gap_active_slot(state);
+  if (!transport_gap_slot_in_use(cur)) {
+    cur->active = true;
+    cur->group_id = group_id;
+    return cur;
   }
-  if (group_id <= state->group_id)
-    return;
-  state->last_seen = 0;
-  state->seen_initialized = false;
-  state->pending_base = 0;
-  state->pending_mask = 0;
-  state->pending_cursor = 0;
-  state->largest_delivered = 0;
-  memset(state->delivered_mask, 0, sizeof(state->delivered_mask));
-  state->delivered_initialized = false;
-  state->largest_retired = 0;
-  memset(state->retired_mask, 0, sizeof(state->retired_mask));
-  state->retired_initialized = false;
-  state->group_id = group_id;
+  if (group_id == cur->group_id)
+    return cur;
+
+  uint8_t next_idx = (state->active_slot ^ 1U) & 1U;
+  if (group_id < cur->group_id) {
+    transport_group_gap_slot_t *prev = &state->groups[next_idx];
+    if (transport_gap_slot_in_use(prev)) {
+      if (group_id < prev->group_id)
+        return NULL;
+      if (group_id == prev->group_id)
+        return prev;
+    }
+    memset(prev, 0, sizeof(*prev));
+    prev->active = true;
+    prev->group_id = group_id;
+    return prev;
+  }
+  transport_group_gap_slot_t *next = &state->groups[next_idx];
+  memset(next, 0, sizeof(*next));
+  next->active = true;
+  next->group_id = group_id;
+  state->active_slot = next_idx;
+  return next;
 }
 
 bool transport_recovery_is_terminal(const transport_object_gap_state_t *state,
                                     uint64_t group_id, uint64_t object_id) {
   if (!state)
     return false;
+  bool in_missing_window = false;
   for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
     const transport_recovery_window_t *window = &state->recovery_windows[i];
     if (window->active && window->group_id == group_id &&
@@ -69,87 +99,436 @@ bool transport_recovery_is_terminal(const transport_object_gap_state_t *state,
       uint32_t bit = (uint32_t)(object_id - window->first_object_id);
       if ((window->missing_mask & (UINT32_C(1) << bit)) == 0)
         return true;
+      in_missing_window = true;
     }
   }
-  if (state->acked_initialized && state->acked_group_id == group_id &&
-      object_id <= state->acked_object_id)
+  if (!in_missing_window && state->baseline_initialized &&
+      (group_id < state->baseline_group_id ||
+       (state->baseline_group_id == group_id &&
+        object_id <= state->baseline_object_id)))
     return true;
-  if ((state->seen_initialized || state->delivered_initialized ||
-       state->retired_initialized || state->pending_mask != 0) &&
-      state->group_id == group_id) {
-    return transport_recovery_was_delivered(state, object_id) ||
-           transport_recovery_was_retired(state, object_id);
+  if (!in_missing_window) {
+    bool found_gc = false;
+    for (size_t i = 0; i < QLINQ_CHECKPOINT_GROUP_HISTORY; i++) {
+      const transport_group_checkpoint_t *gc = &state->group_checkpoints[i];
+      if (gc->active && gc->group_id == group_id) {
+        found_gc = true;
+        if (gc->acked_initialized && object_id <= gc->acked_object_id)
+          return true;
+        break;
+      }
+    }
+    if (!found_gc && state->acked_initialized) {
+      if (state->acked_group_id == group_id &&
+          object_id <= state->acked_object_id)
+        return true;
+      if (group_id < state->acked_group_id &&
+          (state->group_checkpoint_evicted || !state->checkpoint_initialized))
+        return true;
+    }
+  }
+  const transport_group_gap_slot_t *gslot =
+      transport_gap_find_slot_const(state, group_id);
+  return gslot && gap_slot_is_terminal(gslot, object_id);
+}
+
+static void
+shift_terminal_bitmap(uint64_t mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U],
+                      uint64_t distance) {
+  uint64_t shifted[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U] = {0};
+  if (distance < QLINQ_RECOVERY_HISTORY_OBJECTS) {
+    size_t word_shift = (size_t)(distance / 64U);
+    unsigned bit_shift = (unsigned)(distance % 64U);
+    for (size_t dst = QLINQ_RECOVERY_HISTORY_OBJECTS / 64U; dst-- > 0;) {
+      if (dst < word_shift)
+        continue;
+      size_t src = dst - word_shift;
+      shifted[dst] = mask[src] << bit_shift;
+      if (bit_shift != 0 && src > 0)
+        shifted[dst] |= mask[src - 1U] >> (64U - bit_shift);
+    }
+  }
+  memcpy(mask, shifted, sizeof(shifted));
+}
+
+static void
+mark_history_bitmap(bool *initialized, uint64_t *largest,
+                    uint64_t mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U],
+                    uint64_t object_id) {
+  if (!*initialized) {
+    *initialized = true;
+    *largest = object_id;
+    mask[0] = 1U;
+    return;
+  }
+  if (object_id > *largest) {
+    shift_terminal_bitmap(mask, object_id - *largest);
+    mask[0] |= 1U;
+    *largest = object_id;
+  } else {
+    uint64_t distance = *largest - object_id;
+    if (distance < QLINQ_RECOVERY_HISTORY_OBJECTS)
+      mask[distance / 64U] |= UINT64_C(1) << (distance % 64U);
+  }
+}
+
+static void mark_slot_delivered(transport_group_gap_slot_t *slot,
+                                uint64_t object_id) {
+  mark_history_bitmap(&slot->delivered_initialized, &slot->largest_delivered,
+                      slot->delivered_mask, object_id);
+}
+
+static void mark_slot_retired(transport_group_gap_slot_t *slot,
+                              uint64_t object_id) {
+  /* Use the same bounded history transition while keeping successful delivery
+   * and abandonment distinct. Late symbols consult both histories. */
+  mark_history_bitmap(&slot->retired_initialized, &slot->largest_retired,
+                      slot->retired_mask, object_id);
+}
+
+static const transport_group_horizon_t *
+find_group_horizon_const(const transport_dedup_horizon_t *horizon,
+                         uint64_t group_id) {
+  for (size_t i = 0; i < QLINQ_DEDUP_GROUP_SLOTS; i++) {
+    if (horizon->groups[i].active && horizon->groups[i].group_id == group_id)
+      return &horizon->groups[i];
+  }
+  return NULL;
+}
+
+static transport_group_horizon_t *
+get_or_open_group_horizon(transport_dedup_horizon_t *horizon,
+                          uint64_t group_id) {
+  if (!horizon)
+    return NULL;
+  if (group_id < horizon->min_active_group_id)
+    return NULL;
+  /* Group IDs can skip. Retain the two newest observed groups even when
+   * a reliable frontier overtakes an earlier group's source datagrams. */
+  size_t replace = 0;
+  for (size_t i = 0; i < QLINQ_DEDUP_GROUP_SLOTS; i++) {
+    if (horizon->groups[i].active && horizon->groups[i].group_id == group_id)
+      return &horizon->groups[i];
+    if (!horizon->groups[i].active ||
+        (horizon->groups[replace].active &&
+         horizon->groups[i].group_id < horizon->groups[replace].group_id))
+      replace = i;
+  }
+  const transport_group_horizon_t *other = &horizon->groups[replace ^ 1U];
+  if (other->active)
+    horizon->min_active_group_id =
+        group_id < other->group_id ? group_id : other->group_id;
+  horizon->initialized = true;
+  memset(&horizon->groups[replace], 0, sizeof(horizon->groups[replace]));
+  horizon->groups[replace].active = true;
+  horizon->groups[replace].group_id = group_id;
+  return &horizon->groups[replace];
+}
+
+bool transport_dedup_should_drop(const transport_dedup_horizon_t *horizon,
+                                 uint64_t group_id, uint64_t object_id) {
+  if (!horizon || !horizon->initialized)
+    return false;
+  if (group_id < horizon->min_active_group_id)
+    return true;
+  const transport_group_horizon_t *gh =
+      find_group_horizon_const(horizon, group_id);
+  if (!gh)
+    return false;
+  if (!gh->object_initialized || object_id > gh->max_object_id)
+    return false;
+  uint64_t distance = gh->max_object_id - object_id;
+  if (distance >= QLINQ_RECOVERY_HISTORY_OBJECTS)
+    return true;
+  return (gh->terminal_mask[distance / 64U] &
+          (UINT64_C(1) << (distance % 64U))) != 0;
+}
+
+void transport_dedup_observe(transport_dedup_horizon_t *horizon,
+                             uint64_t group_id, uint64_t object_id) {
+  transport_group_horizon_t *gh = get_or_open_group_horizon(horizon, group_id);
+  if (!gh)
+    return;
+  if (!gh->object_initialized) {
+    gh->object_initialized = true;
+    gh->max_object_id = object_id;
+    return;
+  }
+  if (object_id > gh->max_object_id) {
+    uint64_t advance = object_id - gh->max_object_id;
+    shift_terminal_bitmap(gh->terminal_mask, advance);
+    /* Object IDs in the live horizon occupy distinct slots. Clear only
+     * slots recycled by this advance before updating the high watermark. */
+    if (advance >= QLINQ_RECOVERY_HISTORY_OBJECTS) {
+      memset(gh->final_k, 0, sizeof(gh->final_k));
+    } else {
+      size_t start = (gh->max_object_id + 1U) % QLINQ_RECOVERY_HISTORY_OBJECTS;
+      size_t first = QLINQ_RECOVERY_HISTORY_OBJECTS - start;
+      if (first > advance)
+        first = (size_t)advance;
+      memset(gh->final_k + start, 0, first * sizeof(*gh->final_k));
+      memset(gh->final_k, 0, (advance - first) * sizeof(*gh->final_k));
+    }
+    gh->max_object_id = object_id;
+  }
+}
+
+void transport_dedup_mark_terminal(transport_dedup_horizon_t *horizon,
+                                   uint64_t group_id, uint64_t object_id) {
+  if (!horizon)
+    return;
+  transport_dedup_observe(horizon, group_id, object_id);
+  transport_group_horizon_t *gh = get_or_open_group_horizon(horizon, group_id);
+  if (gh && gh->object_initialized && object_id <= gh->max_object_id) {
+    uint64_t distance = gh->max_object_id - object_id;
+    if (distance < QLINQ_RECOVERY_HISTORY_OBJECTS) {
+      gh->terminal_mask[distance / 64U] |= UINT64_C(1) << (distance % 64U);
+      gh->final_k[object_id % QLINQ_RECOVERY_HISTORY_OBJECTS] = 0;
+    }
+  }
+  for (size_t i = 0; i < QLINQ_DEDUP_PARTIAL_SLOTS; i++) {
+    if (horizon->partial[i].active &&
+        horizon->partial[i].group_id == group_id &&
+        horizon->partial[i].object_id == object_id)
+      memset(&horizon->partial[i], 0, sizeof(horizon->partial[i]));
+  }
+}
+
+bool transport_dedup_save_partial(transport_dedup_horizon_t *horizon,
+                                  uint64_t group_id, uint64_t object_id,
+                                  const bool *delivered_mask, uint16_t count,
+                                  uint64_t *displaced_group_id,
+                                  uint64_t *displaced_object_id) {
+  if (displaced_group_id)
+    *displaced_group_id = 0;
+  if (displaced_object_id)
+    *displaced_object_id = 0;
+  if (!horizon || !delivered_mask || count == 0)
+    return false;
+  uint16_t max_bits = (uint16_t)(QLINQ_DEDUP_PARTIAL_WORDS * 64U);
+  if (count > max_bits) {
+    for (uint16_t i = max_bits; i < count; i++) {
+      if (delivered_mask[i]) {
+        transport_dedup_mark_terminal(horizon, group_id, object_id);
+        if (displaced_group_id)
+          *displaced_group_id = group_id;
+        if (displaced_object_id)
+          *displaced_object_id = object_id;
+        return true;
+      }
+    }
+  }
+  uint64_t words[QLINQ_DEDUP_PARTIAL_WORDS] = {0};
+  bool any = false;
+  uint16_t limit = count < max_bits ? count : max_bits;
+  for (uint16_t i = 0; i < limit; i++) {
+    if (delivered_mask[i]) {
+      words[i / 64U] |= UINT64_C(1) << (i % 64U);
+      any = true;
+    }
+  }
+  if (!any)
+    return false;
+  for (size_t i = 0; i < QLINQ_DEDUP_PARTIAL_SLOTS; i++) {
+    if (horizon->partial[i].active &&
+        horizon->partial[i].group_id == group_id &&
+        horizon->partial[i].object_id == object_id) {
+      for (size_t w = 0; w < QLINQ_DEDUP_PARTIAL_WORDS; w++)
+        horizon->partial[i].delivered_mask[w] |= words[w];
+      return false;
+    }
+  }
+  for (size_t off = 0; off < QLINQ_DEDUP_PARTIAL_SLOTS; off++) {
+    size_t idx = (horizon->partial_cursor + off) % QLINQ_DEDUP_PARTIAL_SLOTS;
+    if (!horizon->partial[idx].active ||
+        (horizon->initialized &&
+         horizon->partial[idx].group_id < horizon->min_active_group_id)) {
+      horizon->partial_cursor = (idx + 1U) % QLINQ_DEDUP_PARTIAL_SLOTS;
+      horizon->partial[idx].active = true;
+      horizon->partial[idx].group_id = group_id;
+      horizon->partial[idx].object_id = object_id;
+      memcpy(horizon->partial[idx].delivered_mask, words, sizeof(words));
+      return false;
+    }
+  }
+  size_t slot = horizon->partial_cursor % QLINQ_DEDUP_PARTIAL_SLOTS;
+  uint64_t old_group = horizon->partial[slot].group_id;
+  uint64_t old_object = horizon->partial[slot].object_id;
+  memset(&horizon->partial[slot], 0, sizeof(horizon->partial[slot]));
+  /* promote displaced partial object to terminal so late repair never
+   * re-emits records that were already delivered early */
+  transport_dedup_mark_terminal(horizon, old_group, old_object);
+  horizon->partial_cursor = (slot + 1U) % QLINQ_DEDUP_PARTIAL_SLOTS;
+  horizon->partial[slot].active = true;
+  horizon->partial[slot].group_id = group_id;
+  horizon->partial[slot].object_id = object_id;
+  memcpy(horizon->partial[slot].delivered_mask, words, sizeof(words));
+  if (displaced_group_id)
+    *displaced_group_id = old_group;
+  if (displaced_object_id)
+    *displaced_object_id = old_object;
+  return true;
+}
+
+bool transport_dedup_load_partial(const transport_dedup_horizon_t *horizon,
+                                  uint64_t group_id, uint64_t object_id,
+                                  bool *delivered_mask, uint16_t capacity) {
+  if (!horizon || !delivered_mask || capacity == 0)
+    return false;
+  for (size_t i = 0; i < QLINQ_DEDUP_PARTIAL_SLOTS; i++) {
+    if (horizon->partial[i].active &&
+        horizon->partial[i].group_id == group_id &&
+        horizon->partial[i].object_id == object_id) {
+      uint16_t max_bits = (uint16_t)(QLINQ_DEDUP_PARTIAL_WORDS * 64U);
+      uint16_t limit = capacity < max_bits ? capacity : max_bits;
+      for (uint16_t b = 0; b < limit; b++) {
+        if ((horizon->partial[i].delivered_mask[b / 64U] &
+             (UINT64_C(1) << (b % 64U))) != 0)
+          delivered_mask[b] = true;
+      }
+      return true;
+    }
   }
   return false;
 }
 
-static bool
-object_is_recently_delivered(const transport_object_gap_state_t *state,
-                             uint64_t object_id) {
-  if (!state->delivered_initialized || object_id > state->largest_delivered)
-    return false;
-  uint64_t distance = state->largest_delivered - object_id;
-  return distance < QLINQ_RECOVERY_HISTORY_OBJECTS &&
-         (state->delivered_mask[distance / 64U] &
-          (UINT64_C(1) << (distance % 64U))) != 0;
-}
-
-static bool
-object_is_recently_terminal(const transport_object_gap_state_t *state,
-                            uint64_t object_id) {
-  return object_is_recently_delivered(state, object_id) ||
-         (state->retired_initialized && object_id <= state->largest_retired &&
-          state->largest_retired - object_id < QLINQ_RECOVERY_HISTORY_OBJECTS &&
-          transport_recovery_was_retired(state, object_id));
-}
-
-static void mark_object_delivered(transport_object_gap_state_t *state,
-                                  uint64_t object_id) {
-  if (!state->delivered_initialized) {
-    state->delivered_initialized = true;
-    state->largest_delivered = object_id;
-    state->delivered_mask[0] = 1;
-    return;
-  }
-  if (object_id > state->largest_delivered) {
-    uint64_t distance = object_id - state->largest_delivered;
-    uint64_t shifted[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U] = {0};
-    if (distance < QLINQ_RECOVERY_HISTORY_OBJECTS) {
-      size_t word_shift = (size_t)(distance / 64U);
-      unsigned bit_shift = (unsigned)(distance % 64U);
-      for (size_t dst = QLINQ_RECOVERY_HISTORY_OBJECTS / 64U; dst-- > 0;) {
-        if (dst < word_shift)
-          continue;
-        size_t src = dst - word_shift;
-        shifted[dst] = state->delivered_mask[src] << bit_shift;
-        if (bit_shift != 0 && src > 0)
-          shifted[dst] |= state->delivered_mask[src - 1U] >> (64U - bit_shift);
+uint16_t transport_dedup_partial_span(const transport_dedup_horizon_t *horizon,
+                                      uint64_t group_id, uint64_t object_id) {
+  if (!horizon)
+    return 0;
+  for (size_t i = 0; i < QLINQ_DEDUP_PARTIAL_SLOTS; i++) {
+    if (!horizon->partial[i].active ||
+        horizon->partial[i].group_id != group_id ||
+        horizon->partial[i].object_id != object_id)
+      continue;
+    for (size_t w = QLINQ_DEDUP_PARTIAL_WORDS; w-- > 0;) {
+      uint64_t word = horizon->partial[i].delivered_mask[w];
+      if (word == 0)
+        continue;
+      for (unsigned b = 64U; b-- > 0;) {
+        if ((word & (UINT64_C(1) << b)) != 0)
+          return (uint16_t)(w * 64U + b + 1U);
       }
     }
-    memcpy(state->delivered_mask, shifted, sizeof(shifted));
-    state->delivered_mask[0] |= 1;
-    state->largest_delivered = object_id;
-  } else {
-    uint64_t distance = state->largest_delivered - object_id;
-    if (distance < QLINQ_RECOVERY_HISTORY_OBJECTS)
-      state->delivered_mask[distance / 64U] |= UINT64_C(1) << (distance % 64U);
+    return 0;
+  }
+  return 0;
+}
+
+void transport_dedup_note_control_group(transport_dedup_horizon_t *horizon,
+                                        uint64_t group_id,
+                                        uint64_t max_object_id,
+                                        bool group_closed) {
+  if (!horizon)
+    return;
+  transport_dedup_observe(horizon, group_id, max_object_id);
+  if (!horizon->control_group_initialized ||
+      group_id > horizon->max_control_group_id) {
+    if (horizon->control_group_initialized) {
+      for (size_t i = 0; i < QLINQ_DEDUP_GROUP_SLOTS; i++) {
+        transport_group_horizon_t *g = &horizon->groups[i];
+        if (g->active && group_id > 1U && g->group_id < group_id - 1U &&
+            !g->group_closed) {
+          g->group_closed = true;
+          g->final_object_id = g->object_initialized ? g->max_object_id : 0;
+        }
+      }
+    }
+    horizon->control_group_initialized = true;
+    horizon->max_control_group_id = group_id;
+  }
+  if (group_closed) {
+    transport_group_horizon_t *gh =
+        get_or_open_group_horizon(horizon, group_id);
+    if (gh) {
+      if (!gh->group_closed || max_object_id > gh->final_object_id)
+        gh->final_object_id = max_object_id;
+      gh->group_closed = true;
+    }
+  } else if (horizon->control_group_initialized &&
+             horizon->max_control_group_id > 1U &&
+             group_id < horizon->max_control_group_id - 1U) {
+    transport_group_horizon_t *gh =
+        get_or_open_group_horizon(horizon, group_id);
+    if (gh) {
+      if (!gh->group_closed || max_object_id > gh->final_object_id)
+        gh->final_object_id = max_object_id;
+      gh->group_closed = true;
+    }
   }
 }
 
-static void mark_object_retired(transport_object_gap_state_t *state,
-                                uint64_t object_id) {
-  /* Use the same bounded history transition while keeping successful delivery
-   * and abandonment distinct. Late symbols consult both histories. */
-  transport_object_gap_state_t history = {
-      .largest_delivered = state->largest_retired,
-      .delivered_initialized = state->retired_initialized};
-  memcpy(history.delivered_mask, state->retired_mask,
-         sizeof(history.delivered_mask));
-  mark_object_delivered(&history, object_id);
-  state->largest_retired = history.largest_delivered;
-  state->retired_initialized = history.delivered_initialized;
-  memcpy(state->retired_mask, history.delivered_mask,
-         sizeof(state->retired_mask));
+bool transport_dedup_remember_frontier(transport_dedup_horizon_t *horizon,
+                                       uint64_t group_id, uint64_t object_id,
+                                       uint16_t final_k, bool group_end) {
+  (void)group_end;
+  if (!horizon || final_k == 0 || final_k > QLINQ_WIRE_MAX_NACK_SYMBOLS)
+    return false;
+  transport_dedup_observe(horizon, group_id, object_id);
+  transport_group_horizon_t *gh = get_or_open_group_horizon(horizon, group_id);
+  if (!gh || transport_dedup_should_drop(horizon, group_id, object_id))
+    return true;
+  uint16_t *stored = &gh->final_k[object_id % QLINQ_RECOVERY_HISTORY_OBJECTS];
+  if (*stored != 0)
+    return *stored == final_k;
+  *stored = final_k;
+  return true;
+}
+
+uint16_t
+transport_dedup_lookup_frontier(const transport_dedup_horizon_t *horizon,
+                                uint64_t group_id, uint64_t object_id) {
+  if (!horizon || group_id < horizon->min_active_group_id)
+    return 0;
+  const transport_group_horizon_t *gh =
+      find_group_horizon_const(horizon, group_id);
+  if (!gh || !gh->object_initialized || object_id > gh->max_object_id ||
+      gh->max_object_id - object_id >= QLINQ_RECOVERY_HISTORY_OBJECTS)
+    return 0;
+  return gh->final_k[object_id % QLINQ_RECOVERY_HISTORY_OBJECTS];
+}
+
+bool transport_dedup_group_status(const transport_dedup_horizon_t *horizon,
+                                  uint64_t group_id, bool *has_max_object,
+                                  uint64_t *max_object_id, bool *group_closed,
+                                  uint64_t *final_object_id) {
+  if (has_max_object)
+    *has_max_object = false;
+  if (max_object_id)
+    *max_object_id = 0;
+  if (group_closed)
+    *group_closed = false;
+  if (final_object_id)
+    *final_object_id = 0;
+  if (!horizon || !horizon->initialized)
+    return false;
+  if (group_id < horizon->min_active_group_id) {
+    if (group_closed)
+      *group_closed = true;
+    return true;
+  }
+  const transport_group_horizon_t *gh =
+      find_group_horizon_const(horizon, group_id);
+  bool closed = (horizon->control_group_initialized &&
+                 horizon->max_control_group_id > group_id) ||
+                (gh && gh->group_closed);
+  if (gh && gh->object_initialized) {
+    if (has_max_object)
+      *has_max_object = true;
+    if (max_object_id)
+      *max_object_id = gh->max_object_id;
+  }
+  if (closed) {
+    if (group_closed)
+      *group_closed = true;
+    if (final_object_id) {
+      *final_object_id =
+          (gh && gh->group_closed)
+              ? gh->final_object_id
+              : ((gh && gh->object_initialized) ? gh->max_object_id : 0);
+    }
+  }
+  return gh != NULL || closed;
 }
 
 static bool send_retirement(transport_conn_t *conn, uint8_t type, uint8_t alias,
@@ -179,11 +558,26 @@ bool transport_recovery_send_retire(transport_conn_t *conn, uint8_t alias,
                          object_id);
 }
 
+static transport_group_checkpoint_t *
+find_group_checkpoint(transport_object_gap_state_t *state, uint64_t group_id);
+static void record_group_checkpoint(transport_object_gap_state_t *state,
+                                    uint64_t group_id,
+                                    uint64_t final_object_id);
+
 static void record_acked_watermark(transport_object_gap_state_t *state,
                                    uint64_t group_id,
                                    uint64_t final_object_id) {
   if (!state)
     return;
+  transport_group_checkpoint_t *gc = find_group_checkpoint(state, group_id);
+  if (!gc) {
+    record_group_checkpoint(state, group_id, final_object_id);
+    gc = find_group_checkpoint(state, group_id);
+  }
+  if (gc && (!gc->acked_initialized || final_object_id > gc->acked_object_id)) {
+    gc->acked_initialized = true;
+    gc->acked_object_id = final_object_id;
+  }
   if (!state->acked_initialized || group_id > state->acked_group_id ||
       (group_id == state->acked_group_id &&
        final_object_id > state->acked_object_id)) {
@@ -253,6 +647,19 @@ find_recovery_window(transport_object_gap_state_t *state, uint64_t group_id,
   return NULL;
 }
 
+static bool
+gap_needs_frontier_refill(const transport_object_gap_state_t *state) {
+  if (!state)
+    return false;
+  const transport_group_gap_slot_t *active =
+      transport_gap_active_slot_const(state);
+  if (active->pending_mask == 0)
+    return true;
+  const transport_group_gap_slot_t *other =
+      &state->groups[(state->active_slot ^ 1U) & 1U];
+  return transport_gap_slot_in_use(other) && other->pending_mask == 0;
+}
+
 static void retire_recovery_through(transport_conn_t *conn, uint8_t alias,
                                     uint64_t group_id,
                                     uint64_t final_object_id) {
@@ -260,13 +667,22 @@ static void retire_recovery_through(transport_conn_t *conn, uint8_t alias,
     return;
   transport_t *t = conn->transport;
   transport_object_gap_state_t *gap = transport_object_gap(conn, alias);
-  if (gap && gap->pending_mask != 0 && gap->group_id == group_id &&
-      gap->pending_base <= final_object_id) {
-    uint64_t distance = final_object_id - gap->pending_base;
-    uint32_t covered = distance >= 31U
-                           ? UINT32_MAX
-                           : (UINT32_C(1) << (uint32_t)(distance + 1U)) - 1U;
-    gap->pending_mask &= ~covered;
+  transport_group_gap_slot_t *gslot = transport_gap_find_slot(gap, group_id);
+  if (!gslot && gap &&
+      !transport_gap_slot_in_use(transport_gap_active_slot(gap)) &&
+      transport_gap_active_slot(gap)->group_id == group_id)
+    gslot = transport_gap_active_slot(gap);
+  if (gslot) {
+    if (gslot->frontier_scan_next <= final_object_id &&
+        final_object_id < UINT64_MAX)
+      gslot->frontier_scan_next = final_object_id + 1U;
+    if (gslot->pending_mask != 0 && gslot->pending_base <= final_object_id) {
+      uint64_t distance = final_object_id - gslot->pending_base;
+      uint32_t covered = distance >= 31U
+                             ? UINT32_MAX
+                             : (UINT32_C(1) << (uint32_t)(distance + 1U)) - 1U;
+      gslot->pending_mask &= ~covered;
+    }
   }
   for (size_t i = transport_next_assembler(conn, 0);
        i < t->limits.max_active_receive_objects_per_peer;
@@ -287,8 +703,11 @@ static bool acknowledge_completed_recovery_windows(transport_conn_t *conn,
     transport_recovery_window_t *first = NULL;
     for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
       transport_recovery_window_t *window = &state->recovery_windows[i];
-      if (!window->active ||
-          (first && window->first_object_id >= first->first_object_id))
+      if (!window->active)
+        continue;
+      if (first && (window->group_id > first->group_id ||
+                    (window->group_id == first->group_id &&
+                     window->first_object_id >= first->first_object_id)))
         continue;
       first = window;
     }
@@ -302,7 +721,8 @@ static bool acknowledge_completed_recovery_windows(transport_conn_t *conn,
       transport_recovery_window_t *next = NULL;
       for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
         transport_recovery_window_t *window = &state->recovery_windows[i];
-        if (!window->active || window->first_object_id <= final_object_id ||
+        if (!window->active || window->group_id != group_id ||
+            window->first_object_id <= final_object_id ||
             (next && window->first_object_id >= next->first_object_id))
           continue;
         next = window;
@@ -339,7 +759,9 @@ bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
   if (!conn || transport_subscriptions_find_by_alias(
                    &conn->receive_subscriptions, alias, &track) != 0)
     return false;
-  transport_object_gap_state_t *state = transport_object_gap(conn, alias);
+  transport_subscription_state_t *sub_state =
+      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+  transport_object_gap_state_t *state = &sub_state->object_gap;
   bool terminal = transport_recovery_is_terminal(state, group_id, object_id);
   if (!terminal) {
     /* admit the explicit failed outcome before the cumulative checkpoint ACK */
@@ -347,12 +769,17 @@ bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
                          object_id))
       return false;
     sync_gap_group(state, group_id);
-    mark_object_retired(state, object_id);
+    transport_group_gap_slot_t *rslot =
+        transport_gap_find_slot(state, group_id);
+    if (rslot)
+      mark_slot_retired(rslot, object_id);
   }
+  transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
   /* reconcile stale missing state even for an already terminal object */
-  if (state->group_id == group_id && object_id >= state->pending_base &&
-      object_id - state->pending_base < 32)
-    state->pending_mask &= ~(UINT32_C(1) << (object_id - state->pending_base));
+  transport_group_gap_slot_t *pslot = transport_gap_find_slot(state, group_id);
+  if (pslot && pslot->pending_mask != 0 && object_id >= pslot->pending_base &&
+      object_id - pslot->pending_base < 32U)
+    pslot->pending_mask &= ~(UINT32_C(1) << (object_id - pslot->pending_base));
   for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
     transport_recovery_window_t *window = &state->recovery_windows[i];
     if (window->active && window->group_id == group_id &&
@@ -365,6 +792,9 @@ bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
       transport_find_assembler(conn, alias, group_id, object_id);
   if (assembler)
     transport_release_assembler(conn->transport, assembler);
+  if (gap_needs_frontier_refill(state))
+    transport_recovery_refill_frontier_gaps(conn, alias,
+                                            transport_now_ms(conn->transport));
   (void)acknowledge_completed_recovery_windows(conn, alias);
   if (terminal)
     return true;
@@ -404,6 +834,48 @@ void transport_recovery_flush_acks(transport_conn_t *conn) {
   }
 }
 
+static transport_group_checkpoint_t *
+find_group_checkpoint(transport_object_gap_state_t *state, uint64_t group_id) {
+  for (size_t i = 0; i < QLINQ_CHECKPOINT_GROUP_HISTORY; i++) {
+    if (state->group_checkpoints[i].active &&
+        state->group_checkpoints[i].group_id == group_id)
+      return &state->group_checkpoints[i];
+  }
+  return NULL;
+}
+
+static void record_group_checkpoint(transport_object_gap_state_t *state,
+                                    uint64_t group_id,
+                                    uint64_t final_object_id) {
+  transport_group_checkpoint_t *existing =
+      find_group_checkpoint(state, group_id);
+  if (existing) {
+    if (final_object_id > existing->last_object_id)
+      existing->last_object_id = final_object_id;
+    existing->seq = ++state->group_checkpoint_seq;
+    return;
+  }
+  size_t slot = SIZE_MAX;
+  size_t lru = 0;
+  for (size_t i = 0; i < QLINQ_CHECKPOINT_GROUP_HISTORY; i++) {
+    if (!state->group_checkpoints[i].active) {
+      slot = i;
+      break;
+    }
+    if (state->group_checkpoints[i].seq < state->group_checkpoints[lru].seq)
+      lru = i;
+  }
+  if (slot == SIZE_MAX) {
+    slot = lru;
+    state->group_checkpoint_evicted = true;
+  }
+  state->group_checkpoints[slot] =
+      (transport_group_checkpoint_t){.active = true,
+                                     .group_id = group_id,
+                                     .last_object_id = final_object_id,
+                                     .seq = ++state->group_checkpoint_seq};
+}
+
 static bool receive_recovery_checkpoint(transport_conn_t *conn, uint8_t alias,
                                         uint64_t group_id,
                                         uint64_t first_object_id,
@@ -416,41 +888,99 @@ static bool receive_recovery_checkpoint(transport_conn_t *conn, uint8_t alias,
   if (find_recovery_window(state, group_id, first_object_id, final_object_id))
     return true;
 
+  transport_subscription_state_t *sub_state =
+      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+  transport_group_checkpoint_t *gc = find_group_checkpoint(state, group_id);
   if (state->checkpoint_initialized) {
-    if (final_object_id <= state->last_checkpoint_object_id)
+    if (gc) {
+      if (final_object_id <= gc->last_object_id)
+        return !acknowledge || send_or_defer_checkpoint_ack(
+                                   conn, alias, group_id, final_object_id);
+      if (gc->last_object_id == UINT64_MAX ||
+          first_object_id != gc->last_object_id + 1U)
+        return false;
+    } else if (group_id == state->checkpoint_group_id) {
+      if (final_object_id <= state->last_checkpoint_object_id)
+        return !acknowledge || send_or_defer_checkpoint_ack(
+                                   conn, alias, group_id, final_object_id);
+      if (state->last_checkpoint_object_id == UINT64_MAX ||
+          first_object_id != state->last_checkpoint_object_id + 1U)
+        return false;
+    } else if (group_id > state->checkpoint_group_id) {
+      if (first_object_id != 0)
+        return false;
+    } else if (!state->group_checkpoint_evicted && first_object_id != 0) {
+      return false;
+    }
+    if (sub_state && sub_state->dedup.initialized &&
+        group_id < sub_state->dedup.min_active_group_id) {
+      record_group_checkpoint(state, group_id, final_object_id);
       return !acknowledge || send_or_defer_checkpoint_ack(conn, alias, group_id,
                                                           final_object_id);
-    if (state->last_checkpoint_object_id == UINT64_MAX ||
-        first_object_id != state->last_checkpoint_object_id + 1U)
-      return false;
+    }
   }
 
+  if (acknowledge)
+    (void)acknowledge_completed_recovery_windows(conn, alias);
   transport_recovery_window_t *window = NULL;
+  bool extending = false;
   for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
-    if (!state->recovery_windows[i].active) {
-      window = &state->recovery_windows[i];
+    transport_recovery_window_t *cand = &state->recovery_windows[i];
+    if (cand->active && cand->group_id == group_id &&
+        cand->final_object_id + 1U == first_object_id &&
+        cand->first_object_id / QLINQ_RECOVERY_WINDOW_OBJECTS ==
+            final_object_id / QLINQ_RECOVERY_WINDOW_OBJECTS &&
+        final_object_id - cand->first_object_id <
+            QLINQ_RECOVERY_WINDOW_OBJECTS) {
+      window = cand;
+      extending = true;
       break;
+    }
+  }
+  if (!window) {
+    for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
+      if (!state->recovery_windows[i].active) {
+        window = &state->recovery_windows[i];
+        break;
+      }
     }
   }
   if (!window)
     return false;
 
-  memset(window, 0, sizeof(*window));
-  window->group_id = group_id;
-  window->first_object_id = first_object_id;
+  uint32_t base_bit = 0;
+  if (!extending) {
+    memset(window, 0, sizeof(*window));
+    window->group_id = group_id;
+    window->first_object_id = first_object_id;
+    window->created_at_ms = transport_now_ms(conn->transport);
+  } else {
+    base_bit = (uint32_t)(first_object_id - window->first_object_id);
+  }
   window->final_object_id = final_object_id;
-  window->created_at_ms = transport_now_ms(conn->transport);
   uint32_t count = (uint32_t)(final_object_id - first_object_id + 1U);
-  bool same_group =
-      (state->delivered_initialized || state->retired_initialized) &&
-      state->group_id == group_id;
-  for (uint32_t bit = 0; bit < count; bit++)
-    if (!same_group ||
-        !object_is_recently_terminal(state, first_object_id + bit))
-      window->missing_mask |= 1U << bit;
+  const transport_group_gap_slot_t *gslot =
+      transport_gap_find_slot_const(state, group_id);
+  for (uint32_t bit = 0; bit < count; bit++) {
+    uint64_t oid = first_object_id + bit;
+    uint32_t wbit = base_bit + bit;
+    bool already_done = (gslot && gap_slot_is_terminal(gslot, oid)) ||
+                        (sub_state && transport_dedup_should_drop(
+                                          &sub_state->dedup, group_id, oid));
+    if (!already_done)
+      window->missing_mask |= UINT32_C(1) << wbit;
+  }
 
-  state->checkpoint_initialized = true;
-  state->last_checkpoint_object_id = final_object_id;
+  record_group_checkpoint(state, group_id, final_object_id);
+  if (!state->checkpoint_initialized ||
+      group_id >= state->checkpoint_group_id) {
+    state->checkpoint_initialized = true;
+    state->checkpoint_group_id = group_id;
+    state->last_checkpoint_object_id = final_object_id;
+  }
+  if (sub_state)
+    transport_dedup_note_control_group(&sub_state->dedup, group_id,
+                                       final_object_id, !acknowledge);
   window->active = true;
   if (!acknowledge) {
     if (window->missing_mask == 0)
@@ -462,9 +992,19 @@ static bool receive_recovery_checkpoint(transport_conn_t *conn, uint8_t alias,
 
 void transport_recovery_delivered(transport_conn_t *conn, uint8_t alias,
                                   uint64_t group_id, uint64_t object_id) {
+  transport_subscription_state_t *sub_state =
+      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+  if (sub_state)
+    transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
   transport_object_gap_state_t *state = transport_object_gap(conn, alias);
-  sync_gap_group(state, group_id);
-  mark_object_delivered(state, object_id);
+  transport_group_gap_slot_t *gslot = sync_gap_group(state, group_id);
+  if (gslot) {
+    mark_slot_delivered(gslot, object_id);
+    if (gslot->pending_mask != 0 && object_id >= gslot->pending_base &&
+        object_id - gslot->pending_base < 32U)
+      gslot->pending_mask &=
+          ~(UINT32_C(1) << (object_id - gslot->pending_base));
+  }
   for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
     transport_recovery_window_t *window = &state->recovery_windows[i];
     if (!window->active || window->group_id != group_id ||
@@ -474,60 +1014,253 @@ void transport_recovery_delivered(transport_conn_t *conn, uint8_t alias,
     window->missing_mask &=
         ~(1U << (uint32_t)(object_id - window->first_object_id));
   }
+  if (gap_needs_frontier_refill(state) && conn && conn->transport)
+    transport_recovery_refill_frontier_gaps(conn, alias,
+                                            transport_now_ms(conn->transport));
   (void)acknowledge_completed_recovery_windows(conn, alias);
 }
 
-static bool queue_missing_objects(transport_object_gap_state_t *state,
+static bool queue_missing_objects(transport_group_gap_slot_t *slot,
                                   int64_t now_ms, uint64_t group_id,
                                   uint64_t first_missing,
                                   uint64_t missing_count) {
-  if (!state || missing_count == 0)
+  if (!slot || missing_count == 0)
     return true;
   if (missing_count > 32)
     return false;
-  if (state->pending_mask == 0) {
-    state->pending_base = first_missing;
-    state->pending_cursor = 0;
-    state->detected_at_ms = now_ms;
-    state->first_missing_at_ms = now_ms;
-    state->group_id = group_id;
+  if (slot->pending_mask == 0) {
+    slot->pending_base = first_missing;
+
+    slot->pending_cursor = 0;
+    slot->detected_at_ms = now_ms;
+    slot->first_missing_at_ms = now_ms;
+    slot->group_id = group_id;
   }
-  if (first_missing < state->pending_base ||
-      first_missing - state->pending_base >= 32)
+  if (first_missing < slot->pending_base ||
+      first_missing - slot->pending_base >= 32)
     return false;
-  uint32_t offset = (uint32_t)(first_missing - state->pending_base);
+  uint32_t offset = (uint32_t)(first_missing - slot->pending_base);
   uint32_t available = 32 - offset;
   uint32_t count =
       missing_count < available ? (uint32_t)missing_count : available;
   for (uint32_t bit = 0; bit < count; bit++) {
     uint64_t object_id = first_missing + bit;
-    if (!transport_recovery_was_delivered(state, object_id) &&
-        !transport_recovery_was_retired(state, object_id))
-      state->pending_mask |= UINT32_C(1) << (offset + bit);
+    if (!gap_slot_is_terminal(slot, object_id))
+      slot->pending_mask |= UINT32_C(1) << (offset + bit);
   }
   return count == missing_count;
+}
+
+static void observe_at_slot(transport_group_gap_slot_t *slot, int64_t now_ms,
+                            uint64_t group_id, uint64_t object_id) {
+  if (!slot->seen_initialized) {
+    slot->seen_initialized = true;
+    slot->last_seen = object_id;
+  } else if (object_id > slot->last_seen) {
+    if (object_id - slot->last_seen > 1) {
+      uint64_t first_missing = slot->last_seen + 1;
+      uint64_t missing_count = object_id - first_missing;
+      (void)queue_missing_objects(slot, now_ms, group_id, first_missing,
+                                  missing_count);
+    }
+    slot->last_seen = object_id;
+  } else if (slot->pending_mask != 0 && object_id >= slot->pending_base &&
+             object_id - slot->pending_base < 32) {
+    slot->pending_mask &= ~(1U << (object_id - slot->pending_base));
+  }
 }
 
 void transport_recovery_observe_at(transport_object_gap_state_t *gap,
                                    int64_t now_ms, uint64_t group_id,
                                    uint64_t object_id) {
-  sync_gap_group(gap, group_id);
-  if (group_id < gap->group_id)
-    return;
-  if (!gap->seen_initialized) {
-    gap->seen_initialized = true;
-    gap->last_seen = object_id;
-  } else if (object_id > gap->last_seen) {
-    if (object_id - gap->last_seen > 1) {
-      uint64_t first_missing = gap->last_seen + 1;
-      uint64_t missing_count = object_id - first_missing;
-      (void)queue_missing_objects(gap, now_ms, group_id, first_missing,
-                                  missing_count);
+  transport_group_gap_slot_t *slot = sync_gap_group(gap, group_id);
+  if (slot)
+    observe_at_slot(slot, now_ms, group_id, object_id);
+}
+
+static void observe_frontier_slot(const transport_object_gap_state_t *gap,
+                                  transport_group_gap_slot_t *slot,
+                                  int64_t now_ms, uint64_t group_id,
+                                  uint64_t object_id,
+                                  bool has_active_assembler) {
+  for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
+    const transport_recovery_window_t *w = &gap->recovery_windows[i];
+    if (w->active && w->group_id == group_id &&
+        object_id >= w->first_object_id && object_id <= w->final_object_id)
+      return;
+  }
+  if (!has_active_assembler) {
+    if (!slot->frontier_seen_initialized ||
+        object_id > slot->max_frontier_object_id) {
+      slot->frontier_seen_initialized = true;
+      slot->max_frontier_object_id = object_id;
     }
-    gap->last_seen = object_id;
-  } else if (gap->pending_mask != 0 && object_id >= gap->pending_base &&
-             object_id - gap->pending_base < 32) {
-    gap->pending_mask &= ~(1U << (object_id - gap->pending_base));
+  } else if (object_id > 0) {
+    uint64_t prev_oid = object_id - 1U;
+    if (!slot->frontier_seen_initialized ||
+        prev_oid > slot->max_frontier_object_id) {
+      slot->frontier_seen_initialized = true;
+      slot->max_frontier_object_id = prev_oid;
+    }
+  }
+  uint64_t first_missing = slot->seen_initialized ? slot->last_seen + 1U : 0U;
+  uint64_t end_excl = has_active_assembler ? object_id : (object_id + 1U);
+  if (end_excl <= first_missing) {
+    if (!has_active_assembler && !gap_slot_is_terminal(slot, object_id)) {
+      if (!queue_missing_objects(slot, now_ms, group_id, object_id, 1U) &&
+          slot->frontier_unqueued_since_ms == 0)
+        slot->frontier_unqueued_since_ms = now_ms;
+    }
+    return;
+  }
+  uint64_t missing_count = end_excl - first_missing;
+  if (missing_count > 0 && missing_count <= 32U) {
+    if (!queue_missing_objects(slot, now_ms, group_id, first_missing,
+                               missing_count) &&
+        slot->frontier_unqueued_since_ms == 0)
+      slot->frontier_unqueued_since_ms = now_ms;
+  } else if (missing_count > 32U && slot->frontier_unqueued_since_ms == 0) {
+    slot->frontier_unqueued_since_ms = now_ms;
+  }
+}
+
+void transport_recovery_observe_frontier(transport_object_gap_state_t *gap,
+                                         int64_t now_ms, uint64_t group_id,
+                                         uint64_t object_id,
+                                         bool has_active_assembler) {
+  transport_group_gap_slot_t *slot = sync_gap_group(gap, group_id);
+  if (slot)
+    observe_frontier_slot(gap, slot, now_ms, group_id, object_id,
+                          has_active_assembler);
+}
+
+static void
+refill_single_frontier_gap_slot(transport_conn_t *conn, uint8_t alias,
+                                transport_subscription_state_t *sub_state,
+                                transport_group_gap_slot_t *gslot,
+                                int64_t now_ms) {
+  transport_object_gap_state_t *gap = &sub_state->object_gap;
+  if (gslot->group_id < sub_state->dedup.min_active_group_id) {
+    gslot->pending_mask = 0;
+    gslot->frontier_seen_initialized = false;
+    return;
+  }
+  if (gslot->pending_mask != 0 && gslot->frontier_seen_initialized &&
+      gslot->max_frontier_object_id >= gslot->pending_base &&
+      gslot->max_frontier_object_id - gslot->pending_base >= 32U) {
+    for (uint32_t bit = 0; bit < 32U; bit++) {
+      if ((gslot->pending_mask & (UINT32_C(1) << bit)) == 0)
+        continue;
+      uint64_t oid = gslot->pending_base + bit;
+      for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
+        const transport_recovery_window_t *w = &gap->recovery_windows[i];
+        if (w->active && w->group_id == gslot->group_id &&
+            oid >= w->first_object_id && oid <= w->final_object_id) {
+          gslot->pending_mask &= ~(UINT32_C(1) << bit);
+          break;
+        }
+      }
+    }
+  }
+  if (gslot->pending_mask != 0 || !gslot->frontier_seen_initialized)
+    return;
+  uint64_t cur = gslot->frontier_scan_next;
+  if (gap->baseline_initialized && gap->baseline_group_id == gslot->group_id &&
+      cur <= gap->baseline_object_id && gap->baseline_object_id < UINT64_MAX)
+    cur = gap->baseline_object_id + 1U;
+  if (gap->acked_initialized && gap->acked_group_id == gslot->group_id &&
+      cur <= gap->acked_object_id && gap->acked_object_id < UINT64_MAX)
+    cur = gap->acked_object_id + 1U;
+  const transport_group_horizon_t *gh =
+      find_group_horizon_const(&sub_state->dedup, gslot->group_id);
+  if (gh && gh->object_initialized &&
+      gh->max_object_id >= QLINQ_RECOVERY_HISTORY_OBJECTS) {
+    uint64_t floor_oid =
+        gh->max_object_id - QLINQ_RECOVERY_HISTORY_OBJECTS + 1U;
+    if (cur < floor_oid)
+      cur = floor_oid;
+  }
+  while (cur <= gslot->max_frontier_object_id) {
+    const transport_recovery_window_t *covering_win = NULL;
+    for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
+      const transport_recovery_window_t *w = &gap->recovery_windows[i];
+      if (w->active && w->group_id == gslot->group_id &&
+          cur >= w->first_object_id && cur <= w->final_object_id) {
+        covering_win = w;
+        break;
+      }
+    }
+    if (covering_win) {
+      if (covering_win->final_object_id == UINT64_MAX) {
+        gslot->frontier_scan_next = UINT64_MAX;
+        return;
+      }
+      cur = covering_win->final_object_id + 1U;
+      continue;
+    }
+    if (gap_slot_is_terminal(gslot, cur) ||
+        transport_dedup_should_drop(&sub_state->dedup, gslot->group_id, cur) ||
+        transport_find_assembler(conn, alias, gslot->group_id, cur) != NULL) {
+      if (cur == UINT64_MAX)
+        return;
+      cur++;
+      continue;
+    }
+    gslot->frontier_scan_next = cur;
+    int64_t origin_ms = gslot->frontier_unqueued_since_ms != 0
+                            ? gslot->frontier_unqueued_since_ms
+                            : now_ms;
+    uint64_t max_end = gslot->max_frontier_object_id;
+    if (max_end - cur >= 32U)
+      max_end = cur + 31U;
+    gslot->pending_base = cur;
+
+    gslot->pending_cursor = 0;
+    gslot->detected_at_ms = origin_ms;
+    gslot->first_missing_at_ms = origin_ms;
+    for (uint64_t oid = cur; oid <= max_end; oid++) {
+      bool in_win = false;
+      for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
+        const transport_recovery_window_t *w = &gap->recovery_windows[i];
+        if (w->active && w->group_id == gslot->group_id &&
+            oid >= w->first_object_id && oid <= w->final_object_id) {
+          in_win = true;
+          break;
+        }
+      }
+      if (!in_win && !gap_slot_is_terminal(gslot, oid) &&
+          !transport_dedup_should_drop(&sub_state->dedup, gslot->group_id,
+                                       oid) &&
+          transport_find_assembler(conn, alias, gslot->group_id, oid) == NULL) {
+        gslot->pending_mask |= UINT32_C(1) << (uint32_t)(oid - cur);
+      }
+      if (oid == UINT64_MAX)
+        break;
+    }
+    if (gslot->max_frontier_object_id <= max_end)
+      gslot->frontier_unqueued_since_ms = 0;
+
+    return;
+  }
+  gslot->frontier_scan_next = cur;
+  gslot->frontier_unqueued_since_ms = 0;
+}
+
+void transport_recovery_refill_frontier_gaps(transport_conn_t *conn,
+                                             uint8_t alias, int64_t now_ms) {
+  if (!conn)
+    return;
+  transport_subscription_state_t *sub_state =
+      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+  if (!sub_state)
+    return;
+  transport_object_gap_state_t *gap = &sub_state->object_gap;
+  for (uint8_t pass = 0; pass < QLINQ_GAP_GROUP_SLOTS; pass++) {
+    uint8_t idx = (gap->active_slot ^ 1U ^ pass) & 1U;
+    if (pass == 0 && !transport_gap_slot_in_use(&gap->groups[idx]))
+      continue;
+    refill_single_frontier_gap_slot(conn, alias, sub_state, &gap->groups[idx],
+                                    now_ms);
   }
 }
 
@@ -539,16 +1272,42 @@ transport_recovery_checkpoint(transport_conn_t *conn,
         transport_object_gap(conn, checkpoint->alias);
     if (checkpoint->first_object_id != checkpoint->final_object_id ||
         (gap->checkpoint_initialized &&
-         checkpoint->final_object_id < gap->last_checkpoint_object_id) ||
+         (checkpoint->group_id < gap->checkpoint_group_id ||
+          (checkpoint->group_id == gap->checkpoint_group_id &&
+           checkpoint->final_object_id < gap->last_checkpoint_object_id))) ||
         !send_or_defer_checkpoint_ack(conn, checkpoint->alias,
                                       checkpoint->group_id,
                                       checkpoint->final_object_id))
       return "protocol error: invalid recovery baseline";
     gap->checkpoint_initialized = true;
+    gap->checkpoint_group_id = checkpoint->group_id;
     gap->last_checkpoint_object_id = checkpoint->final_object_id;
+    record_group_checkpoint(gap, checkpoint->group_id,
+                            checkpoint->final_object_id);
     gap->baseline_initialized = true;
     gap->baseline_group_id = checkpoint->group_id;
     gap->baseline_object_id = checkpoint->final_object_id;
+    transport_group_gap_slot_t *active = transport_gap_active_slot(gap);
+    if (active->group_id == checkpoint->group_id &&
+        active->frontier_scan_next <= checkpoint->final_object_id &&
+        checkpoint->final_object_id < UINT64_MAX)
+      active->frontier_scan_next = checkpoint->final_object_id + 1U;
+    transport_group_gap_slot_t *prev =
+        &gap->groups[(gap->active_slot ^ 1U) & 1U];
+    if (transport_gap_slot_in_use(prev)) {
+      if (checkpoint->group_id > prev->group_id) {
+        memset(prev, 0, sizeof(*prev));
+      } else if (prev->group_id == checkpoint->group_id &&
+                 prev->frontier_scan_next <= checkpoint->final_object_id &&
+                 checkpoint->final_object_id < UINT64_MAX) {
+        prev->frontier_scan_next = checkpoint->final_object_id + 1U;
+      }
+    }
+    transport_subscription_state_t *sub_st = transport_subscriptions_get_state(
+        &conn->receive_subscriptions, checkpoint->alias);
+    if (sub_st)
+      transport_dedup_note_control_group(&sub_st->dedup, checkpoint->group_id,
+                                         checkpoint->final_object_id, false);
   } else if (!receive_recovery_checkpoint(conn, checkpoint->alias,
                                           checkpoint->group_id,
                                           checkpoint->first_object_id,
@@ -560,12 +1319,18 @@ transport_recovery_checkpoint(transport_conn_t *conn,
 
 const char *transport_recovery_finish(transport_conn_t *conn,
                                       const qlinq_wire_track_end_t *end) {
+  transport_subscription_state_t *sub_st = transport_subscriptions_get_state(
+      &conn->receive_subscriptions, end->alias);
+  if (sub_st)
+    transport_dedup_note_control_group(&sub_st->dedup, end->group_id,
+                                       end->final_object_id, true);
   transport_object_gap_state_t *gap = transport_object_gap(conn, end->alias);
   bool acknowledge =
       (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) != 0;
   uint64_t first_object_id;
   if (acknowledge && gap->checkpoint_initialized) {
-    if (end->final_object_id <= gap->last_checkpoint_object_id) {
+    if (end->group_id == gap->checkpoint_group_id &&
+        end->final_object_id <= gap->last_checkpoint_object_id) {
       bool outstanding = false;
       for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++)
         outstanding |= gap->recovery_windows[i].active;
@@ -578,7 +1343,9 @@ const char *transport_recovery_finish(transport_conn_t *conn,
       }
       return NULL;
     }
-    first_object_id = gap->last_checkpoint_object_id + 1U;
+    first_object_id = end->group_id > gap->checkpoint_group_id
+                          ? 0
+                          : gap->last_checkpoint_object_id + 1U;
   } else {
     first_object_id =
         end->final_object_id >= 31 ? end->final_object_id - 31 : 0;
@@ -731,12 +1498,16 @@ static void retire_due_objects(transport_conn_t *conn, int64_t now_ms,
         transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
     uint64_t generation = state->generation;
     transport_object_gap_state_t *gap = &state->object_gap;
-    if (retirement_due(&profile, gap->first_missing_at_ms, now_ms)) {
-      for (unsigned bit = 0; bit < 32 && *budget; bit++) {
-        if (!(gap->pending_mask & (UINT32_C(1) << bit)))
-          continue;
-        if (!transport_recovery_retire(conn, alias, gap->group_id,
-                                       gap->pending_base + bit))
+    for (size_t pass = 0; pass < QLINQ_GAP_GROUP_SLOTS; pass++) {
+      transport_group_gap_slot_t *gslot =
+          &gap->groups[(gap->active_slot ^ 1U ^ pass) & 1U];
+      while (*budget && gslot->pending_mask &&
+             retirement_due(&profile, gslot->first_missing_at_ms, now_ms)) {
+        /* A terminal notification can refill this slot with another gap.
+         * Re-evaluate the current base and age after each retirement. */
+        unsigned bit = (unsigned)__builtin_ctz(gslot->pending_mask);
+        if (!transport_recovery_retire(conn, alias, gslot->group_id,
+                                       gslot->pending_base + bit))
           return;
         --*budget;
         if (!recovery_subscription_current(conn, alias, generation))
@@ -745,13 +1516,9 @@ static void retire_due_objects(transport_conn_t *conn, int64_t now_ms,
     }
     for (size_t j = 0; j < QLINQ_RECOVERY_MAX_WINDOWS && *budget; j++) {
       transport_recovery_window_t *window = &gap->recovery_windows[j];
-      if (!window->active ||
-          !retirement_due(&profile, window->created_at_ms, now_ms))
-        continue;
-      for (unsigned bit = 0; bit < QLINQ_RECOVERY_WINDOW_OBJECTS && *budget;
-           bit++) {
-        if (!(window->missing_mask & (UINT32_C(1) << bit)))
-          continue;
+      while (*budget && window->active && window->missing_mask &&
+             retirement_due(&profile, window->created_at_ms, now_ms)) {
+        unsigned bit = (unsigned)__builtin_ctz(window->missing_mask);
         if (!transport_recovery_retire(conn, alias, window->group_id,
                                        window->first_object_id + bit))
           return;
@@ -782,9 +1549,12 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
       if (asm_slot->total_symbols == 0)
         continue;
       if (now_nack_ms >= assembler_deadline_ms(t, asm_slot)) {
+        uint8_t expired_alias = asm_slot->track_id;
+        uint64_t expired_group = asm_slot->group_id;
+        uint64_t expired_object = asm_slot->object_id;
         moq_track_id_t resolved_track;
         if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
-                                                  asm_slot->track_id,
+                                                  expired_alias,
                                                   &resolved_track) == 0) {
           transport_track_profile_t profile =
               transport_get_receive_track_profile(t, &resolved_track);
@@ -793,26 +1563,49 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
                              now_nack_ms) &&
               (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) !=
                   0) {
-            (void)transport_recovery_retire(conn, asm_slot->track_id,
-                                            asm_slot->group_id,
-                                            asm_slot->object_id);
+            (void)transport_recovery_retire(conn, expired_alias, expired_group,
+                                            expired_object);
             continue;
           }
           bool terminal = !profile.checkpoint_recovery ||
                           (!profile.reactive_repair &&
                            (conn->peer_capabilities &
                             QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0);
+          transport_subscription_state_t *sub_st =
+              transport_subscriptions_get_state(&conn->receive_subscriptions,
+                                                expired_alias);
+          uint64_t disp_group = 0, disp_object = 0;
+          bool displaced = false;
+          if (sub_st) {
+            if (terminal)
+              transport_dedup_mark_terminal(&sub_st->dedup, expired_group,
+                                            expired_object);
+            else
+              displaced = transport_dedup_save_partial(
+                  &sub_st->dedup, expired_group, expired_object,
+                  asm_slot->delivered_mask, asm_slot->total_symbols,
+                  &disp_group, &disp_object);
+          }
+          transport_release_assembler(t, asm_slot);
+          if (displaced && profile.checkpoint_recovery) {
+            uint64_t gen = sub_st ? sub_st->generation : 0;
+            (void)transport_recovery_retire(conn, expired_alias, disp_group,
+                                            disp_object);
+            if (!recovery_subscription_current(conn, expired_alias, gen))
+              continue;
+          }
           transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT_LOST,
                                   .conn = conn,
                                   .track_id = resolved_track,
                                   .loss_terminal = terminal,
                                   .object = {.track_id = resolved_track,
-                                             .group_id = asm_slot->group_id,
-                                             .object_id = asm_slot->object_id}};
+                                             .group_id = expired_group,
+                                             .object_id = expired_object}};
           t->stats.ep.fec_objects_lost++;
           transport_emit_event(t, &ev);
+        } else {
+          transport_release_assembler(t, asm_slot);
         }
-        transport_release_assembler(t, asm_slot);
         continue;
       }
     }
@@ -853,68 +1646,84 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
       transport_object_gap_state_t *gap = transport_object_gap(conn, alias);
       if (!gap)
         continue;
-      if (gap->pending_mask != 0 &&
-          now_nack_ms - gap->detected_at_ms >= QLINQ_FEC_NACK_DELAY_MS) {
-        int64_t idle_timeout = (int64_t)t->fec_assembler_timeout_ms;
-        int64_t default_max_age =
-            idle_timeout >
-                    INT64_MAX / (int64_t)QLINQ_FEC_ASSEMBLER_MAX_AGE_FACTOR
-                ? INT64_MAX
-                : idle_timeout * (int64_t)QLINQ_FEC_ASSEMBLER_MAX_AGE_FACTOR;
-        int64_t gap_max_age =
-            profile.policy.enabled && profile.policy.max_object_age_ms != 0
-                ? (int64_t)profile.policy.max_object_age_ms
-                : default_max_age;
-        if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) ==
-                0 &&
-            now_nack_ms - gap->first_missing_at_ms >= gap_max_age) {
-          /* expire stale uncheckpointed gap bits when peer lacks retirement */
-          gap->pending_mask = 0;
-          gap->pending_cursor = 0;
-        }
-        uint32_t first_bit = gap->pending_cursor % 32U;
-        bool completed_pass = true;
-        bool sent_any = false;
-        for (uint32_t attempt = 0; attempt < 32; attempt++) {
-          uint32_t bit = (first_bit + attempt) % 32U;
-          if ((gap->pending_mask & (1U << bit)) == 0)
-            continue;
-          if (object_nack_budget == 0) {
-            completed_pass = false;
-            break;
+      for (size_t pass = 0; pass < QLINQ_GAP_GROUP_SLOTS; pass++) {
+        transport_group_gap_slot_t *gslot =
+            &gap->groups[(gap->active_slot ^ 1U ^ pass) & 1U];
+        if (gslot->pending_mask != 0 &&
+            now_nack_ms - gslot->detected_at_ms >= QLINQ_FEC_NACK_DELAY_MS) {
+          int64_t idle_timeout = (int64_t)t->fec_assembler_timeout_ms;
+          int64_t default_max_age =
+              idle_timeout >
+                      INT64_MAX / (int64_t)QLINQ_FEC_ASSEMBLER_MAX_AGE_FACTOR
+                  ? INT64_MAX
+                  : idle_timeout * (int64_t)QLINQ_FEC_ASSEMBLER_MAX_AGE_FACTOR;
+          int64_t gap_max_age =
+              profile.policy.enabled && profile.policy.max_object_age_ms != 0
+                  ? (int64_t)profile.policy.max_object_age_ms
+                  : default_max_age;
+          if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) ==
+                  0 &&
+              now_nack_ms - gslot->first_missing_at_ms >= gap_max_age) {
+            /* expire stale uncheckpointed gap bits when peer lacks retirement
+             */
+            gslot->pending_mask = 0;
+            gslot->pending_cursor = 0;
           }
-          if (!profile.reactive_repair ||
-              (profile.policy.max_object_age_ms != 0 &&
-               now_nack_ms - gap->first_missing_at_ms >=
-                   profile.policy.max_object_age_ms)) {
-            if (transport_recovery_retire(conn, alias, gap->group_id,
-                                          gap->pending_base + bit))
+          uint32_t first_bit = gslot->pending_cursor % 32U;
+          bool completed_pass = true;
+          bool sent_any = false;
+          for (uint32_t attempt = 0; attempt < 32; attempt++) {
+            uint32_t bit = (first_bit + attempt) % 32U;
+            if ((gslot->pending_mask & (1U << bit)) == 0)
+              continue;
+            if (object_nack_budget == 0) {
+              completed_pass = false;
+              break;
+            }
+            const transport_subscription_state_t *cur_sub =
+                transport_subscriptions_get_state(&conn->receive_subscriptions,
+                                                  alias);
+            bool dedup_done = cur_sub && transport_dedup_should_drop(
+                                             &cur_sub->dedup, gslot->group_id,
+                                             gslot->pending_base + bit);
+            if (dedup_done || !profile.reactive_repair ||
+                (profile.policy.max_object_age_ms != 0 &&
+                 now_nack_ms - gslot->first_missing_at_ms >=
+                     profile.policy.max_object_age_ms)) {
+              uint64_t base = gslot->pending_base;
+              uint64_t group = gslot->group_id;
+              if (transport_recovery_retire(conn, alias, gslot->group_id,
+                                            gslot->pending_base + bit))
+                object_nack_budget--;
+              if (!recovery_subscription_current(conn, alias, generation))
+                goto next_receive_subscription;
+              if (gslot->group_id != group || gslot->pending_base != base) {
+                completed_pass = false;
+                break;
+              }
+              continue;
+            }
+            aggregate_wait = transport_repair_limiter_wait_ms(
+                &t->aggregate_nack_limiter,
+                t->limits.max_aggregate_nack_requests_per_second, now_nack_ms);
+            if (aggregate_wait != 0)
+              goto aggregate_nack_exhausted;
+            if (transport_recovery_send_nack(
+                    conn, (uint8_t)alias, gslot->group_id,
+                    gslot->pending_base + bit, NULL, 0, true)) {
+              gslot->pending_cursor = (uint8_t)((bit + 1U) % 32U);
+              sent_any = true;
               object_nack_budget--;
-            if (!recovery_subscription_current(conn, alias, generation))
-              goto next_receive_subscription;
-            continue;
+              t->recovery_conn_cursor = (c + 1U) % active_conns;
+            } else {
+              completed_pass = false;
+              break;
+            }
           }
-          aggregate_wait = transport_repair_limiter_wait_ms(
-              &t->aggregate_nack_limiter,
-              t->limits.max_aggregate_nack_requests_per_second, now_nack_ms);
-          if (aggregate_wait != 0)
-            goto aggregate_nack_exhausted;
-          if (transport_recovery_send_nack(conn, (uint8_t)alias, gap->group_id,
-                                           gap->pending_base + bit, NULL, 0,
-                                           true)) {
-            gap->pending_cursor = (uint8_t)((bit + 1U) % 32U);
-            sent_any = true;
-            object_nack_budget--;
-            t->recovery_conn_cursor = (c + 1U) % active_conns;
-          } else {
-            completed_pass = false;
-            break;
-          }
+          if (completed_pass && sent_any)
+            gslot->detected_at_ms = now_nack_ms;
         }
-        if (completed_pass && sent_any)
-          gap->detected_at_ms = now_nack_ms;
       }
-
       for (size_t window_index = 0;
            window_index < QLINQ_RECOVERY_MAX_WINDOWS && object_nack_budget > 0;
            window_index++) {
@@ -943,15 +1752,26 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
           uint64_t object_id = window->first_object_id + bit;
           if (object_id > window->final_object_id)
             continue;
-          if (!profile.reactive_repair ||
+          const transport_subscription_state_t *cur_sub =
+              transport_subscriptions_get_state(&conn->receive_subscriptions,
+                                                alias);
+          bool dedup_done =
+              cur_sub && transport_dedup_should_drop(
+                             &cur_sub->dedup, window->group_id, object_id);
+          if (dedup_done || !profile.reactive_repair ||
               (profile.policy.max_object_age_ms != 0 &&
                now_nack_ms - window->created_at_ms >=
                    profile.policy.max_object_age_ms)) {
+            uint64_t group = window->group_id;
+            uint64_t base = window->first_object_id;
             if (transport_recovery_retire(conn, alias, window->group_id,
                                           object_id))
               object_nack_budget--;
             if (!recovery_subscription_current(conn, alias, generation))
               goto next_receive_subscription;
+            if (!window->active || window->group_id != group ||
+                window->first_object_id != base)
+              break;
             continue;
           }
           if (transport_find_assembler(conn, alias, window->group_id,
@@ -1007,15 +1827,19 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
             transport_get_effective_repair_mode(t, conn, &resolved_track);
         uint16_t missing_count = 0;
         const uint16_t *missing = NULL;
+        uint16_t effective_k = asm_slot->k_known ? asm_slot->data_symbols
+                                                 : asm_slot->total_symbols;
         if (repair_mode == QLINQ_REPAIR_RATELESS) {
-          missing_count = asm_slot->received_count < asm_slot->data_symbols
-                              ? (uint16_t)(asm_slot->data_symbols -
-                                           asm_slot->received_count)
-                              : 1U;
+          if (asm_slot->received_count >= effective_k)
+            missing_count = 0;
+          else
+            missing_count = (uint16_t)(effective_k - asm_slot->received_count);
           if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
             missing_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
         } else {
-          for (uint16_t s = 0; s < asm_slot->total_symbols; s++) {
+          uint16_t scan_bound =
+              asm_slot->total_known ? asm_slot->total_symbols : effective_k;
+          for (uint16_t s = 0; s < scan_bound; s++) {
             if (!asm_slot->received_mask[s] &&
                 missing_count < TRANSPORT_REPAIR_MAX_SYMBOLS) {
               asm_slot->missing_indices[missing_count++] = s;
@@ -1111,8 +1935,10 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
     }
     if (expires < first_timeout)
       first_timeout = expires;
+    uint16_t effective_k =
+        assembler->k_known ? assembler->data_symbols : assembler->total_symbols;
     if (has_track && profile.reactive_repair &&
-        assembler->received_count < assembler->data_symbols) {
+        assembler->received_count < effective_k) {
       int64_t nack_due =
           add_clamped_ms(assembler->nack_sent ? assembler->last_nack_time_ms
                                               : assembler->first_symbol_time_ms,
@@ -1142,7 +1968,9 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
       const transport_recovery_window_t *window = &gap->recovery_windows[j];
       if (!window->active ||
           (first_window &&
-           window->first_object_id >= first_window->first_object_id))
+           (window->group_id > first_window->group_id ||
+            (window->group_id == first_window->group_id &&
+             window->first_object_id >= first_window->first_object_id))))
         continue;
       first_window = window;
     }
@@ -1159,12 +1987,16 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
     }
 
     if (profile.reactive_repair) {
-      if (gap->pending_mask != 0) {
-        int64_t nack_due =
-            add_clamped_ms(gap->detected_at_ms, QLINQ_FEC_NACK_DELAY_MS);
-        nack_due = clamp_nack_due(conn, now, nack_due, nack_stream_ready);
-        if (nack_due < first_timeout)
-          first_timeout = nack_due;
+      for (size_t pass = 0; pass < QLINQ_GAP_GROUP_SLOTS; pass++) {
+        const transport_group_gap_slot_t *gslot =
+            &gap->groups[(gap->active_slot ^ 1U ^ pass) & 1U];
+        if (gslot->pending_mask != 0) {
+          int64_t nack_due =
+              add_clamped_ms(gslot->detected_at_ms, QLINQ_FEC_NACK_DELAY_MS);
+          nack_due = clamp_nack_due(conn, now, nack_due, nack_stream_ready);
+          if (nack_due < first_timeout)
+            first_timeout = nack_due;
+        }
       }
       for (size_t j = 0; j < QLINQ_RECOVERY_MAX_WINDOWS; j++) {
         const transport_recovery_window_t *window = &gap->recovery_windows[j];
@@ -1204,7 +2036,12 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
       delay = profile.policy.max_object_age_ms;
     if (delay == INT64_MAX)
       continue;
-    int64_t first = gap->pending_mask ? gap->first_missing_at_ms : INT64_MAX;
+    int64_t first = INT64_MAX;
+    for (size_t j = 0; j < QLINQ_GAP_GROUP_SLOTS; j++) {
+      const transport_group_gap_slot_t *gslot = &gap->groups[j];
+      if (gslot->pending_mask && gslot->first_missing_at_ms < first)
+        first = gslot->first_missing_at_ms;
+    }
     for (size_t j = 0; j < QLINQ_RECOVERY_MAX_WINDOWS; j++) {
       const transport_recovery_window_t *window = &gap->recovery_windows[j];
       if (window->active && window->missing_mask &&

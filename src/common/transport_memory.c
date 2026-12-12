@@ -76,7 +76,7 @@ bool transport_assembler_grow(frame_assembler_t *assembler, uint16_t symbols,
                                  : symbol_size;
   size_t meta_bytes =
       (size_t)new_symbols *
-      (sizeof(uint8_t *) + sizeof(uint16_t) + 2U * sizeof(bool));
+      (sizeof(uint8_t *) + sizeof(uint16_t) + 3U * sizeof(bool));
   uint8_t **buffers = calloc(1, meta_bytes);
   uint8_t *storage = malloc((size_t)new_symbols * new_symbol_size);
   if (!buffers || !storage)
@@ -84,6 +84,7 @@ bool transport_assembler_grow(frame_assembler_t *assembler, uint16_t symbols,
   uint16_t *indices = (uint16_t *)(buffers + new_symbols);
   bool *received = (bool *)(indices + new_symbols);
   bool *missing = received + new_symbols;
+  bool *delivered = missing + new_symbols;
   for (size_t i = 0; i < new_symbols; i++)
     buffers[i] = storage + i * new_symbol_size;
   if (assembler->buffers && assembler->total_symbols > 0) {
@@ -98,6 +99,15 @@ bool transport_assembler_grow(frame_assembler_t *assembler, uint16_t symbols,
         received[i] = true;
       }
     }
+    if (assembler->delivered_mask) {
+      size_t copy_cap = assembler->capacity_symbols < new_symbols
+                            ? assembler->capacity_symbols
+                            : new_symbols;
+      for (size_t i = 0; i < copy_cap; i++) {
+        if (assembler->delivered_mask[i])
+          delivered[i] = true;
+      }
+    }
   }
 
   free(assembler->buffers);
@@ -106,6 +116,7 @@ bool transport_assembler_grow(frame_assembler_t *assembler, uint16_t symbols,
   assembler->buffer_storage = storage;
   assembler->received_mask = received;
   assembler->missing_mask = missing;
+  assembler->delivered_mask = delivered;
   assembler->missing_indices = indices;
   assembler->capacity_symbols = new_symbols;
   assembler->capacity_symbol_size = new_symbol_size;
@@ -122,7 +133,7 @@ size_t transport_assembler_required_bytes(uint16_t symbols,
   if (symbols == 0 || symbol_size == 0)
     return 0;
   return (size_t)symbols * (sizeof(uint8_t *) + (size_t)symbol_size +
-                            2U * sizeof(bool) + sizeof(uint16_t));
+                            3U * sizeof(bool) + sizeof(uint16_t));
 }
 
 size_t transport_assembler_capacity_bytes(const frame_assembler_t *assembler) {

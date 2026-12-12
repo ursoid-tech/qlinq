@@ -11,6 +11,7 @@ typedef struct {
   uint8_t alias;
   bool active;
   uint64_t sub_seq;
+  uint64_t subblock_cohort_id;
   quicly_stream_t *stream; /* egress stream for publishing */
 } track_subscription_t;
 

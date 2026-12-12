@@ -270,7 +270,9 @@ static void test_expired_before_append(void) {
   assert(!sender->pending_group.pending);
   assert(transport_publish_ex(sender, &object) == QLINQ_SEND_BUFFERED);
   assert(sender->pending_group.record_count == 1 &&
-         sender->pending_group.size == sizeof(bytes) + 2);
+         sender->pending_group.raw_size == sizeof(bytes) &&
+         sender->pending_group.size ==
+             sizeof(bytes) + QLINQ_WIRE_SYMBOL_FRAME_SIZE);
   for (unsigned i = 0; i < 20 && sender->pending_group.size != 0; i++) {
     (void)transport_publish_flush(sender);
     advance(f, 1);
@@ -329,8 +331,9 @@ static void test_zero_start(void) {
   sender->pending_group.record_count = 1;
   assert(transport_drive_time(sender, 100000000));
   assert(transport_publish_flush_grouped(sender));
-  assert(sender->fec_tracks[0].next_object_id == 1 &&
-         sender->fec_tracks[0].checkpoint_initialized &&
+  const transport_track_group_slot_t *ag =
+      transport_fec_track_active_group_const(&sender->fec_tracks[0]);
+  assert(ag->next_object_id == 1 && ag->checkpoint_initialized &&
          sender->stats.ep.publish_delivered == 0 &&
          !sender->pending_group.size);
   transport_destroy(sender);

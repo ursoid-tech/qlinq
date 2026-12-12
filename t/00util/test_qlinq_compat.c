@@ -25,12 +25,8 @@ static void legacy_event(void *data, const transport_event_t *event) {
         .type = MOQ_TRACK_DATA, .flags = legacy->flags, .name = "compat"};
     assert(transport_subscribe_conn(legacy->transport, event->conn, track));
   } else if (event->type == TRANSPORT_EVENT_OBJECT) {
-    size_t prefix = (legacy->flags &
-                     (MOQ_TRACK_FLAG_FEC_ENABLED | MOQ_TRACK_FLAG_FEC_RATELESS))
-                        ? 2
-                        : 0;
-    assert(event->object.size == sizeof(legacy->payload) + prefix);
-    assert(memcmp(event->object.data + prefix, legacy->payload,
+    assert(event->object.size == sizeof(legacy->payload));
+    assert(memcmp(event->object.data, legacy->payload,
                   sizeof(legacy->payload)) == 0);
     legacy->received++;
   }

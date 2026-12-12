@@ -521,3 +521,19 @@ bool transport_stream_write_track_checkpoint_ack_frame(
   return transport_stream_write_frame(stream, QLINQ_WIRE_TRACK_CHECKPOINT_ACK,
                                       payload, sizeof(payload));
 }
+
+bool transport_stream_write_block_frontier_frame(
+    quicly_stream_t *stream, uint8_t alias, uint64_t group_id,
+    uint64_t object_id, uint16_t final_k, bool group_end) {
+  uint8_t payload[QLINQ_WIRE_BLOCK_FRONTIER_SIZE];
+  qlinq_wire_block_frontier_t frontier = {.alias = alias,
+                                          .group_id = group_id,
+                                          .object_id = object_id,
+                                          .final_k = final_k,
+                                          .group_end = group_end};
+  if (qlinq_wire_encode_block_frontier(payload, sizeof(payload), &frontier) !=
+      QLINQ_WIRE_OK)
+    return false;
+  return transport_stream_write_frame(stream, QLINQ_WIRE_BLOCK_FRONTIER,
+                                      payload, sizeof(payload));
+}

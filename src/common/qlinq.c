@@ -498,30 +498,18 @@ static bool deliver_grouped_payload(qlinq_endpoint_t *endpoint,
                                     const moq_object_t *object,
                                     const uint8_t *data, size_t size,
                                     const transport_event_t *source) {
-  qlinq_wire_cursor_t cursor = {data, size};
-  while (cursor.remaining != 0) {
-    const uint8_t *record_data;
-    size_t record_size;
-    if (!qlinq_wire_next_record(&cursor, &record_data, &record_size)) {
-      queue_error(endpoint, QLINQ_STATUS_INVALID,
-                  cursor.remaining < 2U ? "malformed grouped record payload"
-                                        : "malformed grouped record length");
-      return false;
-    }
-    if (record_size == 0) {
-      queue_error(endpoint, QLINQ_STATUS_INVALID,
-                  "malformed grouped record length");
-      return false;
-    }
-    if (!deliver_record(endpoint, conn, track, object, record_data,
-                        record_size)) {
-      if (source)
-        reject_received_record(endpoint, source,
-                               endpoint->context->record_callback
-                                   ? "record callback rejected recovered record"
-                                   : "unable to queue recovered record");
-      return false;
-    }
+  if (size == 0) {
+    queue_error(endpoint, QLINQ_STATUS_INVALID,
+                "malformed grouped record length");
+    return false;
+  }
+  if (!deliver_record(endpoint, conn, track, object, data, size)) {
+    if (source)
+      reject_received_record(endpoint, source,
+                             endpoint->context->record_callback
+                                 ? "record callback rejected recovered record"
+                                 : "unable to queue recovered record");
+    return false;
   }
   return true;
 }
@@ -564,7 +552,7 @@ get_or_create_stream_reorder(qlinq_stream_t *stream, transport_conn_t *conn) {
   entry->conn = conn;
   if (!qlinq_reorder_init(&entry->reorder, 4096U, 64U * 1024U * 1024U,
                           stream->ordered_checkpoint_recovery,
-                          !stream->ordered_checkpoint_recovery, false,
+                          !stream->ordered_checkpoint_recovery, true,
                           on_stream_reordered, entry, NULL)) {
     free(entry);
     return NULL;
@@ -835,7 +823,7 @@ static void on_transport_event(void *user_data,
                            .status = QLINQ_STATUS_OK};
     fill_event_stream(&event, &source->track_id, stream);
     if (stream) {
-      stream->objects_lost++;
+      qlinq_reorder_count_loss(&stream->objects_lost, 1);
       if (stream->ordered && source->loss_terminal) {
         qlinq_stream_reorder_t *entry =
             get_or_create_stream_reorder(stream, source->conn);

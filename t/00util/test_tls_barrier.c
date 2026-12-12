@@ -284,7 +284,7 @@ static size_t frame(uint8_t *out, uint8_t type, const void *payload,
   memcpy(out + QLINQ_WIRE_FRAME_HEADER_SIZE, payload, size);
   return QLINQ_WIRE_FRAME_HEADER_SIZE + size;
 }
-static size_t controls(uint8_t *out) {
+static size_t controls(uint8_t *out, bool block_frontier) {
   qlinq_wire_hello_t hello = {.role = QLINQ_WIRE_ROLE_CLIENT,
                               .max_paths = 1,
                               .capabilities = QLINQ_WIRE_CAP_RELIABLE |
@@ -293,6 +293,8 @@ static size_t controls(uint8_t *out) {
                               .max_fec_object_size = 1024,
                               .max_subscriptions = 8,
                               .max_datagram_size = 1200};
+  if (block_frontier)
+    hello.capabilities |= QLINQ_WIRE_CAP_BLOCK_FRONTIER;
   uint8_t payload[256];
   assert(qlinq_wire_encode_hello(payload, sizeof(payload), &hello) ==
          QLINQ_WIRE_OK);
@@ -333,7 +335,8 @@ static void synthetic(unsigned failure, bool split) {
   conn->authenticated = false;
   conn->protocol_ready = false;
   uint8_t bytes[4096];
-  size_t size = controls(bytes);
+  const bool missing_block_frontier = failure == 5;
+  size_t size = controls(bytes, !missing_block_frontier);
   inject_stream = conn->stream;
   inject_data = bytes;
   inject_size = split ? 3 : size;
@@ -390,6 +393,17 @@ static void synthetic(unsigned failure, bool split) {
     assert(conn->tls.policy_accepted && conn->tls.selected_group == 4588);
     transport_protocol_resume_deferred(conn);
     assert(s.auth == 1 && s.objects == 2 && s.subscribed == 1);
+  } else if (missing_block_frontier) {
+    assert(conn->tls.policy_accepted && !conn->hello_received);
+    assert(!s.connected && !s.auth && !s.ready && !s.objects && !s.subscribed);
+    assert(quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING);
+    uint64_t offending;
+    const char *reason;
+    int remote;
+    assert(quicly_get_close_reason(conn->quic, &offending, &reason, &remote) ==
+           TRANSPORT_APP_ERROR_PROTOCOL);
+    assert(!remote && reason &&
+           !strcmp(reason, "protocol error: invalid HELLO"));
   } else {
     assert(conn->tls.exchange == QLINQ_TLS_EXCHANGE_REJECTED);
     assert(!conn->tls.policy_accepted && !s.auth && !s.ready && !s.connected &&
@@ -410,7 +424,7 @@ static void synthetic(unsigned failure, bool split) {
   transport_tls_observe(conn);
   assert(completion_logs == logged + 1);
   printf("synthetic failure=%u split=%d connected=%u auth=%u ready=%u "
-         "objects=%u subscriptions=%u reason=%s\n",
+         "objects=%u subscriptions=%u tls=%s\n",
          failure, split, s.connected, s.auth, s.ready, s.objects, s.subscribed,
          conn->tls.rejection_reason[0] ? conn->tls.rejection_reason
                                        : "accepted");
@@ -469,7 +483,7 @@ int main(void) {
   real_pair(2, 2, NULL, "untrusted", false, false);
   real_pair(2, 2, NULL, NULL, true, false);
   real_pair(2, 2, NULL, NULL, false, true);
-  for (unsigned failure = 0; failure <= 4; failure++)
+  for (unsigned failure = 0; failure <= 5; failure++)
     synthetic(failure, false);
   synthetic(0, true);
   pending_bounds(false);

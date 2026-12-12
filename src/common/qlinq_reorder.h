@@ -6,15 +6,28 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct qlinq_reorder_slot {
-  uint8_t *data;
+typedef struct qlinq_reorder_record {
+  struct qlinq_reorder_record *next;
   size_t size;
-  uint64_t object_id;
-  int64_t received_at_ms;
-  bool active;
-  bool retired;
+  size_t charge;
+  uint16_t symbol_index;
+  uint16_t symbol_span;
   bool keyframe;
   uint8_t priority;
+  uint8_t data[];
+} qlinq_reorder_record_t;
+
+typedef struct qlinq_reorder_slot {
+  qlinq_reorder_record_t *records;
+  size_t bytes;
+  size_t record_count;
+  uint64_t object_id;
+  int64_t received_at_ms;
+  uint16_t next_symbol;
+  uint16_t data_symbols;
+  bool active;
+  bool retired;
+  bool symbol_framed;
 } qlinq_reorder_slot_t;
 
 typedef bool (*qlinq_reorder_emit_fn)(void *ctx, uint64_t group_id,
@@ -29,18 +42,40 @@ typedef enum {
   QLINQ_REORDER_NO_MEMORY,
 } qlinq_reorder_result_t;
 
-typedef struct qlinq_reorder {
+#define QLINQ_REORDER_GROUP_SLOTS 2U
+
+typedef struct qlinq_reorder_group {
   qlinq_reorder_slot_t *slots;
-  size_t capacity;
-  size_t max_bytes;
-  size_t bytes;
   size_t active_count;
   uint64_t group_id;
   uint64_t next_object_id;
   int64_t startup_at_ms;
+  int64_t staged_at_ms;
   bool initialized;
-  bool awaiting_baseline;
   bool startup;
+  bool exhausted; /* UINT64_MAX has been consumed in this group. */
+} qlinq_reorder_group_t;
+
+static inline bool qlinq_reorder_group_past(const qlinq_reorder_group_t *g,
+                                            uint64_t object_id) {
+  return g->exhausted || object_id < g->next_object_id;
+}
+
+static inline void qlinq_reorder_count_loss(uint64_t *lost, uint64_t count) {
+  if (lost)
+    *lost = count > UINT64_MAX - *lost ? UINT64_MAX : *lost + count;
+}
+
+typedef struct qlinq_reorder {
+  qlinq_reorder_group_t groups[QLINQ_REORDER_GROUP_SLOTS];
+  uint8_t head_slot;
+  size_t capacity;
+  size_t max_bytes;
+  size_t bytes;
+  bool awaiting_baseline;
+  bool speculative_head;
+  bool head_emitted;
+  bool past_first_group;
   bool checkpoint_recovery;
   bool allow_fixedrate_heuristics;
   bool flush_on_group_change;
@@ -48,6 +83,24 @@ typedef struct qlinq_reorder {
   void *emit_ctx;
   uint64_t *objects_lost;
 } qlinq_reorder_t;
+
+static inline qlinq_reorder_group_t *qlinq_reorder_head(qlinq_reorder_t *r) {
+  return r ? &r->groups[r->head_slot & 1U] : NULL;
+}
+
+static inline const qlinq_reorder_group_t *
+qlinq_reorder_head_const(const qlinq_reorder_t *r) {
+  return r ? &r->groups[r->head_slot & 1U] : NULL;
+}
+
+static inline qlinq_reorder_group_t *qlinq_reorder_staged(qlinq_reorder_t *r) {
+  return r ? &r->groups[(r->head_slot ^ 1U) & 1U] : NULL;
+}
+
+static inline const qlinq_reorder_group_t *
+qlinq_reorder_staged_const(const qlinq_reorder_t *r) {
+  return r ? &r->groups[(r->head_slot ^ 1U) & 1U] : NULL;
+}
 
 bool qlinq_reorder_init(qlinq_reorder_t *r, size_t capacity, size_t max_bytes,
                         bool checkpoint_recovery,
@@ -58,6 +111,7 @@ bool qlinq_reorder_init(qlinq_reorder_t *r, size_t capacity, size_t max_bytes,
 void qlinq_reorder_reset(qlinq_reorder_t *r);
 void qlinq_reorder_destroy(qlinq_reorder_t *r);
 bool qlinq_reorder_has_pending(const qlinq_reorder_t *r);
+size_t qlinq_reorder_pending_records(const qlinq_reorder_t *r);
 
 bool qlinq_reorder_sync_baseline(qlinq_reorder_t *r, transport_conn_t *conn,
                                  const moq_track_id_t *track);

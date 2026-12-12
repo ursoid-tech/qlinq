@@ -37,7 +37,12 @@ static void receive_symbol(transport_conn_t *conn, uint8_t alias, uint64_t id,
                                     .symbol_size = 3,
                                     .original_size = 3U * symbols};
   (void)qlinq_wire_encode_fec_header(packet, sizeof(packet), &header);
-  memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, "abc", 3);
+  if (index == 0) {
+    uint8_t prefix[3] = {0, (uint8_t)(3U * symbols - 2U), 'a'};
+    memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, prefix, 3);
+  } else {
+    memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, "abc", 3);
+  }
   conn->transport->receive_datagram.cb(&conn->transport->receive_datagram,
                                        conn->quic,
                                        ptls_iovec_init(packet, sizeof(packet)));
@@ -97,7 +102,7 @@ static int check_lazy_receive_state(void) {
   conn->negotiated_limits.max_fec_record_bytes = 1024;
 
   transport_object_gap_state_t *gap = transport_object_gap(conn, 8);
-  REQUIRE(gap && !gap->seen_initialized);
+  REQUIRE(gap && !transport_gap_active_slot(gap)->seen_initialized);
   uint64_t refusals_before = t->stats.ep.resource_limit_errors;
   size_t attempts_before = receive_allocation_attempts;
   fail_receive_allocation = true;
@@ -106,8 +111,8 @@ static int check_lazy_receive_state(void) {
   REQUIRE(!conn->receive &&
           receive_allocation_attempts == attempts_before + 1U &&
           t->stats.ep.resource_limit_errors == refusals_before + 1U &&
-          !gap->seen_initialized && !records && !t->assembler_memory_bytes &&
-          !t->assembler_pool_bytes);
+          !transport_gap_active_slot(gap)->seen_initialized && !records &&
+          !t->assembler_memory_bytes && !t->assembler_pool_bytes);
 
   receive_symbol(conn, 8, 0, 0, 2); /* retry the same valid symbol */
   transport_receive_state_t *receive = conn->receive;
@@ -279,8 +284,12 @@ static void check_recovered_record(void *data, const transport_event_t *event) {
   if (event->type != TRANSPORT_EVENT_OBJECT)
     return;
   record->records++;
-  if (event->object.size != sizeof(record->expected) ||
-      memcmp(event->object.data, record->expected, sizeof(record->expected)))
+  bool grouped = event->track_id.type == MOQ_TRACK_DATA;
+  size_t exp_sz =
+      grouped ? sizeof(record->expected) - 2U : sizeof(record->expected);
+  const uint8_t *exp_ptr = grouped ? record->expected + 2U : record->expected;
+  if (event->object.size != exp_sz ||
+      memcmp(event->object.data, exp_ptr, exp_sz) != 0)
     record->corrupted = true;
 }
 
@@ -314,6 +323,8 @@ static int check_fec_loss_recovery(void) {
     uint8_t *parity_blocks[4];
     for (size_t i = 0; i < sizeof(record.expected); i++)
       record.expected[i] = (uint8_t)(i * 37U + i / 64U);
+    record.expected[0] = 0;
+    record.expected[1] = (uint8_t)(sizeof(record.expected) - 2U);
     for (size_t i = 0; i < 4; i++) {
       data_blocks[i] = record.expected + i * 64;
       parity_blocks[i] = parity[i];
@@ -483,7 +494,7 @@ static int check_callback_and_completion_lifetimes(void) {
       for (uint16_t index = 0; index <= sources; index++) {
         uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 3];
         qlinq_wire_fec_header_t header = {.alias = 8,
-                                          .group_id = 42,
+                                          .group_id = 1,
                                           .object_id = 0,
                                           .symbol_index = index,
                                           .total_symbols = sources + 1,

@@ -34,6 +34,8 @@ typedef struct {
   uint16_t total_symbols;
   uint16_t data_symbols;
   uint16_t symbol_size;
+  uint16_t prev_block_k;
+  bool symbol_framed;
   uint16_t next_repair_symbol;
   uint16_t next_systematic_repair_symbol;
   uint32_t remaining_repair_symbols;

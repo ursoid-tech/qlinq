@@ -532,6 +532,8 @@ typedef struct {
   uint64_t publish_blocked_sent_cache;
   uint64_t publish_blocked_stream_sendbuf;
   uint64_t publish_blocked_control_pending;
+  /* Records delivered from systematic symbols before block completion. */
+  uint64_t early_records_delivered;
 } qlinq_endpoint_stats_t;
 
 typedef struct {

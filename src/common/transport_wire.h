@@ -8,7 +8,7 @@
 #define QLINQ_WIRE_VERSION 2U
 #define QLINQ_WIRE_FRAME_HEADER_SIZE 8U
 #define QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE 20U
-#define QLINQ_WIRE_FEC_HEADER_SIZE 44U
+#define QLINQ_WIRE_FEC_HEADER_SIZE 58U
 #define QLINQ_WIRE_TELEMETRY_SIZE 24U
 #define QLINQ_WIRE_HELLO_SIZE 20U
 #define QLINQ_WIRE_FLEXICAST_BIND_SIZE 16U
@@ -16,11 +16,33 @@
 #define QLINQ_WIRE_TRACK_CHECKPOINT_SIZE 28U
 #define QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE 17U
 #define QLINQ_WIRE_OBJECT_RETIRE_SIZE 17U
+#define QLINQ_WIRE_BLOCK_FRONTIER_SIZE 33U
+#define QLINQ_WIRE_SYMBOL_FRAME_SIZE 9U
+#define QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE 19U
+#define QLINQ_WIRE_SUBRECORD_HEADER_SIZE 8U
 #define QLINQ_WIRE_MAX_TRACK_NAME 63U
 #define QLINQ_WIRE_MAX_NACK_SYMBOLS 1024U
 #define QLINQ_WIRE_NACK_WHOLE_OBJECT 0x01U
 #define QLINQ_WIRE_NACK_RATELESS 0x02U
 #define QLINQ_WIRE_CHECKPOINT_BASELINE 0x01U
+
+#define QLINQ_WIRE_FEC_FLAG_KEYFRAME 0x01U
+#define QLINQ_WIRE_FEC_FLAG_EOB 0x02U
+#define QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK 0x04U
+#define QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED 0x08U
+#define QLINQ_WIRE_FEC_FLAG_PARITY 0x10U
+#define QLINQ_WIRE_FEC_FLAGS_KNOWN                                             \
+  (QLINQ_WIRE_FEC_FLAG_KEYFRAME | QLINQ_WIRE_FEC_FLAG_EOB |                    \
+   QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK | QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |        \
+   QLINQ_WIRE_FEC_FLAG_PARITY)
+
+#define QLINQ_WIRE_SYM_KIND_MASK 0x07U
+#define QLINQ_WIRE_SYM_WHOLE 0x01U
+#define QLINQ_WIRE_SYM_FRAG_START 0x02U
+#define QLINQ_WIRE_SYM_FRAG_CONT 0x03U
+#define QLINQ_WIRE_SYM_FRAG_END 0x04U
+#define QLINQ_WIRE_SYM_MULTI_RECORD 0x05U
+#define QLINQ_WIRE_SYM_FLAG_SUBBLOCK 0x10U
 
 typedef enum {
   QLINQ_WIRE_OK = 0,
@@ -45,7 +67,8 @@ typedef enum {
   QLINQ_WIRE_TRACK_CHECKPOINT = 12,
   QLINQ_WIRE_TRACK_CHECKPOINT_ACK = 13,
   QLINQ_WIRE_OBJECT_RETIRE = 14,
-  QLINQ_WIRE_OBJECT_RETIRE_ACK = 15
+  QLINQ_WIRE_OBJECT_RETIRE_ACK = 15,
+  QLINQ_WIRE_BLOCK_FRONTIER = 16
 } qlinq_wire_frame_type_t;
 
 #define QLINQ_WIRE_ROLE_CLIENT 0U
@@ -61,12 +84,14 @@ typedef enum {
 #define QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS 0x00000080U
 #define QLINQ_WIRE_CAP_RATELESS_REPAIR 0x00000100U
 #define QLINQ_WIRE_CAP_RECOVERY_RETIREMENT 0x00000200U
+#define QLINQ_WIRE_CAP_BLOCK_FRONTIER 0x00000400U
 #define QLINQ_WIRE_CAP_KNOWN                                                   \
   (QLINQ_WIRE_CAP_RELIABLE | QLINQ_WIRE_CAP_DATAGRAM |                         \
    QLINQ_WIRE_CAP_FEC_REED_SOLOMON | QLINQ_WIRE_CAP_FEC_RATELESS |             \
    QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION |                  \
    QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM | QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS |   \
-   QLINQ_WIRE_CAP_RATELESS_REPAIR | QLINQ_WIRE_CAP_RECOVERY_RETIREMENT)
+   QLINQ_WIRE_CAP_RATELESS_REPAIR | QLINQ_WIRE_CAP_RECOVERY_RETIREMENT |       \
+   QLINQ_WIRE_CAP_BLOCK_FRONTIER)
 
 typedef enum {
   QLINQ_WIRE_DATAGRAM_FEC = 1,
@@ -112,6 +137,7 @@ typedef struct {
 typedef struct {
   uint8_t alias;
   bool is_keyframe;
+  uint8_t flags;
   uint8_t priority;
   uint8_t path_id;
   uint64_t group_id;
@@ -122,7 +148,32 @@ typedef struct {
   uint16_t symbol_size;
   uint32_t original_size;
   uint64_t send_time_ns;
+  uint16_t wire_payload_size;
+  uint16_t prev_block_k;
 } qlinq_wire_fec_header_t;
+
+typedef struct {
+  uint8_t kind;
+  bool subblock;
+  uint16_t content_len;
+  uint64_t frame_id;
+  uint8_t subblock_index;
+  uint8_t subblock_count;
+} qlinq_wire_symbol_frame_t;
+
+static inline size_t qlinq_wire_symbol_frame_header_size(bool subblock) {
+  return subblock ? QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE
+                  : QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+}
+
+qlinq_wire_result_t
+qlinq_wire_encode_symbol_frame(uint8_t *dst, size_t capacity,
+                               const qlinq_wire_symbol_frame_t *frame,
+                               size_t *written);
+qlinq_wire_result_t
+qlinq_wire_decode_symbol_frame(const uint8_t *src, size_t len,
+                               qlinq_wire_symbol_frame_t *frame,
+                               const uint8_t **content, size_t *header_len);
 
 /* wire payload bytes for a symbol, or 0 for invalid geometry */
 size_t qlinq_wire_fec_payload_size(const qlinq_wire_fec_header_t *header);
@@ -185,11 +236,33 @@ qlinq_wire_result_t
 qlinq_wire_decode_object_retire(const uint8_t *src, size_t len,
                                 qlinq_wire_object_retire_t *retire);
 
+#define QLINQ_WIRE_FRONTIER_GROUP_END 0x8000U
+
+typedef struct {
+  uint8_t alias;
+  uint64_t group_id;
+  uint64_t object_id;
+  uint16_t final_k;
+  bool group_end;
+} qlinq_wire_block_frontier_t;
+
+qlinq_wire_result_t
+qlinq_wire_encode_block_frontier(uint8_t *dst, size_t capacity,
+                                 const qlinq_wire_block_frontier_t *frontier);
+qlinq_wire_result_t
+qlinq_wire_decode_block_frontier(const uint8_t *src, size_t len,
+                                 qlinq_wire_block_frontier_t *frontier);
+
 /* Borrow the next length-prefixed DATA record, including empty records.
  * On exhaustion or truncation, return false without advancing the cursor.
  * Callers decide whether empty records and incomplete tails are acceptable. */
 bool qlinq_wire_next_record(qlinq_wire_cursor_t *cursor, const uint8_t **data,
                             size_t *size);
+
+/* Packed symbol rows use a two-byte length and six reserved bytes. */
+void qlinq_wire_write_subrecord_header(uint8_t *dst, uint16_t record_len);
+bool qlinq_wire_next_subrecord(qlinq_wire_cursor_t *cursor,
+                               const uint8_t **data, size_t *size);
 
 bool qlinq_wire_frame_type_is_known(uint8_t type);
 
@@ -232,6 +305,12 @@ qlinq_wire_decode_track_object(const uint8_t *src, size_t len,
 qlinq_wire_result_t
 qlinq_wire_encode_fec_header(uint8_t *dst, size_t capacity,
                              const qlinq_wire_fec_header_t *header);
+/* Write one symbol and return the full datagram length, or zero on error.
+ * Callers supply the framed source length and whether the block is open.
+ * A closed block's geometry determines EOB, parity, and the parity length. */
+size_t qlinq_wire_write_fec_symbol(uint8_t *dst, size_t capacity,
+                                   qlinq_wire_fec_header_t header,
+                                   const uint8_t *symbol);
 qlinq_wire_result_t
 qlinq_wire_decode_fec_header(const uint8_t *src, size_t len,
                              qlinq_wire_fec_header_t *header);

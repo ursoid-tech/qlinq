@@ -39,8 +39,13 @@ typedef struct {
   uint8_t *buffer_storage;
   bool *received_mask;
   bool *missing_mask;
+  bool *delivered_mask;
   uint16_t *missing_indices;
   uint8_t priority;
+  bool is_keyframe;
+  bool k_known;
+  bool total_known;
+  bool symbol_framed;
   bool pooled;
   bool nack_sent;
   int64_t first_symbol_time_ms;
