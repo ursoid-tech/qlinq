@@ -308,8 +308,110 @@ static void test_retained_ecn(void) {
   transport_egress_destroy(&egress);
 }
 
+typedef struct {
+  uint64_t allowed_incarnation;
+  uint64_t canceled_work_id;
+  unsigned sent_work, canceled_work;
+  size_t sent_packets;
+  size_t canceled_packets;
+  size_t sent_bytes;
+  size_t canceled_bytes;
+} meta_test_ctx_t;
+
+static bool test_meta_validator(void *context, int path_token,
+                                const transport_egress_meta_t *meta) {
+  (void)path_token;
+  const meta_test_ctx_t *ctx = context;
+  if (!meta || !meta->has_app_payload)
+    return true;
+  return meta->socket_incarnation == ctx->allowed_incarnation &&
+         meta->work_id != ctx->canceled_work_id;
+}
+
+static void test_meta_outcome(void *context, int path_token,
+                              const transport_egress_meta_t *meta,
+                              size_t packets, size_t bytes, bool sent) {
+  (void)path_token;
+  meta_test_ctx_t *ctx = context;
+  assert(meta && meta->has_app_payload);
+  assert(meta->work_id < 8);
+  if (sent) {
+    ctx->sent_work |= 1U << meta->work_id;
+    ctx->sent_packets += packets;
+    ctx->sent_bytes += bytes;
+  } else {
+    ctx->canceled_work |= 1U << meta->work_id;
+    ctx->canceled_packets += packets;
+    ctx->canceled_bytes += bytes;
+  }
+}
+
+static void test_retained_meta_validation(void) {
+  transport_egress_t egress;
+  assert(transport_egress_init(&egress, 16, 4096));
+  meta_test_ctx_t ctx = {.allowed_incarnation = 10};
+  egress.sender = test_sender;
+  egress.sender_context = &ctx;
+  egress.validator = test_meta_validator;
+  egress.outcome = test_meta_outcome;
+
+  struct sockaddr_in destination = {.sin_family = AF_INET,
+                                    .sin_port = htons(2)};
+  uint8_t bytes[32] = {0};
+  struct iovec vec = {bytes, sizeof(bytes)};
+
+  transport_egress_meta_t meta_stale = {
+      .work_id = 2, .socket_incarnation = 9, .has_app_payload = true};
+
+  /* Immediate rejection before send when validator fails */
+  failure = 0;
+  assert(!transport_egress_submit_pktinfo_meta(
+      &egress, 1, (const struct sockaddr *)&destination, sizeof(destination),
+      NULL, 0, &vec, &meta_stale, 1, 0, 0));
+  assert(egress.packets_dropped == 1 && ctx.canceled_packets == 1 &&
+         ctx.canceled_bytes == sizeof(bytes));
+
+  /* Only the first vector is accepted. The other two retain separate owners,
+   * one of which becomes ineligible while the socket is blocked. */
+  uint8_t payloads[3][32];
+  struct iovec batch[3];
+  transport_egress_meta_t owners[3];
+  for (size_t i = 0; i < 3; i++) {
+    for (size_t j = 0; j < sizeof(payloads[i]); j++)
+      payloads[i][j] = (uint8_t)(i + 13 * j);
+    batch[i] = (struct iovec){payloads[i], sizeof(payloads[i])};
+    owners[i] = (transport_egress_meta_t){
+        .work_id = 3 + i, .socket_incarnation = 10, .has_app_payload = true};
+  }
+  inspect_payloads = true;
+  next_sequence = 0;
+  expected_size = sizeof(bytes);
+  send_allowance = 1;
+  assert(transport_egress_submit_pktinfo_meta(
+      &egress, 1, (const struct sockaddr *)&destination, sizeof(destination),
+      NULL, 0, batch, owners, 3, 0, 0));
+  assert(egress.count == 2 && ctx.sent_work == (1U << 3));
+  failure = EAGAIN;
+  assert(transport_egress_flush(&egress, 1));
+  assert(egress.count == 2);
+  ctx.canceled_work_id = 4;
+  failure = 0;
+  next_sequence = 2;
+  send_allowance = 1;
+  assert(!transport_egress_flush(&egress, 1));
+  assert(egress.count == 0 && next_sequence == 3);
+  assert(ctx.canceled_packets == 2 && ctx.sent_packets == 2 &&
+         ctx.sent_bytes == 2 * sizeof(bytes) &&
+         ctx.canceled_bytes == ctx.sent_bytes);
+  assert(ctx.sent_work == ((1U << 3) | (1U << 5)) &&
+         ctx.canceled_work == ((1U << 2) | (1U << 4)));
+  inspect_payloads = false;
+  transport_egress_destroy(&egress);
+}
+
 int main(void) {
   test_retained_ecn();
+  test_retained_meta_validation();
   test_queue_pressure(false);
   test_queue_pressure(true);
   test_retained_grouping_policy();

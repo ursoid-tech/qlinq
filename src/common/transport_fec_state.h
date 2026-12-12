@@ -35,6 +35,7 @@ typedef struct {
   size_t size;
   uint8_t priority;
   bool is_keyframe;
+  qlinq_route_policy_t route_policy;
   uint16_t total_symbols;
   uint16_t data_symbols;
   uint16_t symbol_size;

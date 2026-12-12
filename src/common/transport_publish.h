@@ -14,6 +14,18 @@ typedef struct {
   bool rate_known;
 } transport_publication_path_t;
 
+qlinq_scheduler_path_t transport_scheduler_datagram_path(
+    transport_conn_t *conn, const transport_publication_path_t *path,
+    const qlinq_route_policy_t *route, size_t capacity, fp_t rate, fp_t latency,
+    fp_t loss, size_t queue);
+
+static inline uint32_t transport_scheduler_horizon_ms(fp_t horizon) {
+  if (horizon == FP_MAX || horizon <= 0)
+    return 0;
+  uint64_t ms = (uint64_t)(((fp_wide_t)horizon * 1000) / FP_ONE);
+  return ms == 0 ? 1U : (ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms);
+}
+
 size_t transport_publish_collect_paths(
     transport_t *t, transport_conn_t *conn, size_t symbol_bytes,
     size_t payload_bytes, uint64_t now_ns,
@@ -42,6 +54,7 @@ void transport_publish_flush_idle_frontiers(transport_t *t, int64_t now_ms);
 bool transport_publish_frontier_ready(transport_t *t,
                                       const transport_fec_track_state_t *track);
 void transport_publish_service_open_blocks(transport_t *t);
+bool transport_publish_flush_group_bucket(transport_t *t, size_t bucket_index);
 bool transport_publish_finish_grouped(transport_t *t,
                                       const moq_track_id_t *track_id,
                                       uint64_t *final_object_id,

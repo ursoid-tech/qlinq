@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define TRANSPORT_REPAIR_MAX_SYMBOLS 64U
+#define TRANSPORT_REPAIR_MAX_SYMBOLS QLINQ_MAX_REPAIR_BATCH_SYMBOLS
 
 typedef struct {
   uint64_t tokens_milli;

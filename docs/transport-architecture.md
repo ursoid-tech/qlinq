@@ -23,6 +23,7 @@ scheduling, and bounded storage.
 | `transport_recovery.c` | Receive gaps, checkpoint acknowledgements, recovery requests, and assembler expiration |
 | `transport_repair_policy.c` | Endpoint and per-track FEC repair policy configuration and evaluation |
 | `transport_policy_scheduler.c` | Unified multipath and proactive FEC allocation scheduler |
+| `transport_scheduler.c` | Public scheduler path snapshots and proposal validation |
 | `transport_tracks.c` | Small delivery-class validation and profile derivation |
 | `transport_wire.c` | Versioned, bounded byte-level encoding and decoding |
 | `transport_stream.c` | Bounded retained stream frames and QUIC acknowledgement accounting |
@@ -157,6 +158,23 @@ the scope ID.
   native path. Quicly pulls payloads as it builds packets. Committing a packet
   releases its entries. Abandoning a packet makes the same entries available
   for retry. Entries waiting for a pull or a commit occupy a path queue slot.
+- A unicast publisher can attach an allowed-uplink mask and a scheduler tag to
+  a stream or record. FEC groups and cached repairs keep the policy chosen at
+  admission. Reliable byte ranges keep their stream's policy through ACK or
+  retransmission. An enabled empty mask permits no payload.
+- Applications install `qlinq_scheduler_ops_t` on the endpoint to select
+  datagram allocations or reliable work. The transport checks proposals against
+  the current paths, per-path capacity and the socket queue shared by sibling
+  paths. A deferred reliable stream can be woken with
+  `qlinq_endpoint_wake_scheduler()` on the owner thread.
+- A custom initial FEC planner sees a grouped block at closure, when the full
+  source and parity counts are known. The built-in planner sends sealed
+  systematic rows before closure, including when a custom hook handles only
+  repairs. Scoped reliable sends use single-packet batches to preserve the
+  stream's policy through an asynchronous socket retry.
+- A staged datagram carries its route and socket incarnation alongside its
+  bytes. On Quicly commit, its metadata follows the corresponding encrypted
+  packet into retained egress. The host checks the binding again on retry.
 - `transport_wire` owns versioned frame encoding/decoding and grouped-record
   decoding.
 - Path measurements and scheduler state belong to a connection; one client's

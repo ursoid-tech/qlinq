@@ -11,6 +11,7 @@
 #include "transport_recovery.h"
 #include "transport_publish.h"
 #include "transport_repair.h"
+#include "transport_scheduler.h"
 #include "transport_stream.h"
 #include "transport_subscriptions.h"
 #include "transport_tls.h"
@@ -347,7 +348,7 @@ bool transport_owner_ok(transport_t *t) {
     return false;
   if (pthread_equal(t->owner_thread, pthread_self()))
     return !t->log_callback_active && !t->interface_callback_active &&
-           !t->host_callback_active;
+           !t->host_callback_active && !t->scheduler_callback_active;
   atomic_fetch_add_explicit(&t->cross_thread_violations, 1,
                             memory_order_relaxed);
   return false;
@@ -424,17 +425,30 @@ static void accumulate_egress_stats(transport_stats_t *stats,
     stats->ep.egress_peak_bytes = egress->peak_bytes;
 }
 
-/* MAX_DATA still allows STREAM retransmits; active list clears on next send */
+static bool stream_has_usable_path(const transport_conn_t *conn,
+                                   const quicly_stream_t *stream);
+
+static quicly_stream_t *pending_stream(quicly_linklist_t *node) {
+  return (void *)((char *)node -
+                  offsetof(quicly_stream_t,
+                           _send_aux.pending_link.default_scheduler));
+}
+
+/* Charge DRR against independently runnable STREAM work. During a DATAGRAM
+ * send, the path scheduler temporarily hides application streams from Quicly.
+ * MAX_DATA can still allow STREAM retransmissions. */
 static bool transport_conn_has_stream_work(const transport_conn_t *conn) {
-  if (!quicly_has_pending_stream_data(conn->quic))
+  int blocked = quicly_is_blocked(conn->quic);
+  if (!quicly_default_stream_scheduler.can_send(
+          &quicly_default_stream_scheduler, conn->quic, blocked))
     return false;
-  if (!quicly_is_blocked(conn->quic))
-    return true;
-  if (conn->stream && quicly_stream_can_send(conn->stream, 0))
-    return true;
-  for (size_t i = 0; i < conn->send_subscriptions.capacity; i++) {
-    const track_subscription_t *sub = &conn->send_subscriptions.entries[i];
-    if (sub->active && sub->stream && quicly_stream_can_send(sub->stream, 0))
+  struct st_quicly_default_scheduler_state_t *sched =
+      &((struct _st_quicly_conn_public_t *)conn->quic)->_default_scheduler;
+  for (quicly_linklist_t *node = sched->active.next; node != &sched->active;
+       node = node->next) {
+    quicly_stream_t *stream = pending_stream(node);
+    if ((!blocked || quicly_stream_can_send(stream, 0)) &&
+        stream_has_usable_path(conn, stream))
       return true;
   }
   return false;
@@ -513,9 +527,6 @@ size_t transport_select_datagram_path_for_size(transport_conn_t *conn,
   return best;
 }
 
-#define QLINQ_DGRAM_STAGE_CAPACITY                                             \
-  (TRANSPORT_MAX_SEND_PATHS * QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY)
-
 static transport_staged_dgram_t *staged_at(transport_conn_t *conn,
                                            size_t offset) {
   return &conn->dgram_stage[(conn->dgram_stage_head + offset) %
@@ -547,6 +558,62 @@ static void remove_staged_datagram(transport_conn_t *conn, size_t offset) {
   conn->dgram_stage_count--;
 }
 
+/* Socket slots compact after interface removal. Validate the stored identity
+ * against the socket that owns the native path at this service turn. */
+static const transport_local_path_t *
+native_path_socket(const transport_conn_t *conn, size_t path) {
+  quicly_path_stats_t stats;
+  if (quicly_get_path_stats(conn->quic, path, &stats) != 0)
+    return NULL;
+  const transport_t *t = conn->transport;
+  struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+  for (size_t i = 0; i < t->socket_count; i++)
+    local_addrs[i] = t->sockets[i].local_addr;
+  size_t index = transport_path_socket_for_source(local_addrs, t->socket_count,
+                                                  &stats.local.sa);
+  return index != SIZE_MAX ? &t->sockets[index] : NULL;
+}
+
+static bool staged_route_valid(const transport_conn_t *conn,
+                               const transport_queued_datagram_meta_t *m,
+                               size_t path) {
+  if (!m->active)
+    return true;
+  const transport_local_path_t *socket = native_path_socket(conn, path);
+  return socket && m->socket_incarnation == socket->incarnation &&
+         m->uplink_id == socket->uplink_id &&
+         qlinq_route_policy_allows_uplink(&m->route_policy, socket->uplink_id,
+                                          socket->egress_confined);
+}
+
+static void emit_scheduler_outcome(transport_t *t,
+                                   qlinq_scheduler_outcome_kind_t kind,
+                                   uint64_t work_id, uint32_t peer_id,
+                                   uint8_t uplink_id, uint64_t tag,
+                                   size_t symbols, size_t bytes) {
+  if (!t || !t->has_scheduler_ops || work_id == 0)
+    return;
+  qlinq_scheduler_outcome_t outcome = {
+      .kind = kind,
+      .work_id = work_id,
+      .peer_id = peer_id,
+      .uplink_mask =
+          uplink_id < TRANSPORT_MAX_PATHS ? (UINT32_C(1) << uplink_id) : 0U,
+      .tag = tag,
+      .symbols = symbols,
+      .bytes = bytes};
+  transport_scheduler_emit_outcome(t, &outcome);
+}
+
+static void cancel_staged_datagram(transport_conn_t *conn, size_t offset) {
+  const transport_queued_datagram_meta_t *m = &staged_at(conn, offset)->meta;
+  if (m->active)
+    emit_scheduler_outcome(conn->transport, QLINQ_SCHEDULER_OUTCOME_CANCELED,
+                           m->work_id, conn->id, m->uplink_id,
+                           m->route_policy.tag, 1, m->bytes);
+  remove_staged_datagram(conn, offset);
+}
+
 static transport_staged_dgram_t *
 next_staged_datagram(transport_conn_t *conn, size_t path, size_t max_len) {
   if (!conn || !max_len || path >= TRANSPORT_MAX_QUIC_PATHS ||
@@ -557,10 +624,17 @@ next_staged_datagram(transport_conn_t *conn, size_t path, size_t max_len) {
   if (physical < conn->transport->socket_count &&
       conn->transport->sockets[physical].egress.count != 0)
     return NULL;
-  for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+  for (size_t i = 0; i < conn->dgram_stage_count;) {
     transport_staged_dgram_t *d = staged_at(conn, i);
-    if (d->quic_path == path && !d->in_flight_pkt && d->len <= max_len)
-      return d;
+    if (d->quic_path == path && !d->in_flight_pkt) {
+      if (!staged_route_valid(conn, &d->meta, path)) {
+        cancel_staged_datagram(conn, i);
+        continue;
+      }
+      if (d->len <= max_len)
+        return d;
+    }
+    i++;
   }
   return NULL;
 }
@@ -582,7 +656,7 @@ static int qlinq_dgram_peek(quicly_datagram_scheduler_t *sched,
     return 0;
   *len = d->len;
   *token = d->token;
-  *isolate = 0;
+  *isolate = d->meta.active;
   return 1;
 }
 
@@ -597,6 +671,10 @@ static int qlinq_dgram_write(quicly_datagram_scheduler_t *sched,
   transport_staged_dgram_t *d = staged_at(conn, offset);
   if (d->in_flight_pkt || d->len != len)
     return -1;
+  if (!staged_route_valid(conn, &d->meta, path)) {
+    cancel_staged_datagram(conn, offset);
+    return -1;
+  }
   if (len != 0)
     memcpy(dst, d->data, len);
   d->in_flight_pkt = true;
@@ -614,8 +692,22 @@ static void qlinq_dgram_commit(quicly_datagram_scheduler_t *sched,
     return;
   for (size_t i = 0; i < count; i++) {
     size_t offset = staged_token_offset(conn, path, records[i].token);
-    if (offset != SIZE_MAX && staged_at(conn, offset)->in_flight_pkt)
-      remove_staged_datagram(conn, offset);
+    if (offset == SIZE_MAX || !staged_at(conn, offset)->in_flight_pkt)
+      continue;
+    const transport_queued_datagram_meta_t *m = &staged_at(conn, offset)->meta;
+    if (m->active && records[i].packet_index < conn->packet_meta_count) {
+      conn->packet_meta[records[i].packet_index] =
+          (transport_egress_meta_t){.has_app_payload = true,
+                                    .work_id = m->work_id,
+                                    .peer_id = conn->id,
+                                    .socket_incarnation = m->socket_incarnation,
+                                    .uplink_id = m->uplink_id,
+                                    .route_policy = m->route_policy,
+                                    .reason = m->reason,
+                                    .bytes = (uint32_t)m->bytes,
+                                    .symbols = 1};
+    }
+    remove_staged_datagram(conn, offset);
   }
   if (path < TRANSPORT_MAX_QUIC_PATHS && !conn->dgram_stage_path_counts[path])
     quicly_datagram_scheduler_notify(quic, path);
@@ -663,7 +755,7 @@ static void qlinq_dgram_discard(quicly_datagram_scheduler_t *sched,
     if (path == SIZE_MAX || d->quic_path == path) {
       if (d->in_flight_pkt)
         transport_dgram_lane_refund(conn, d->drr_charge);
-      remove_staged_datagram(conn, i);
+      cancel_staged_datagram(conn, i);
     } else {
       i++;
     }
@@ -684,10 +776,10 @@ static quicly_datagram_scheduler_t qlinq_datagram_scheduler = {
     .count_path = qlinq_dgram_count,
     .discard_path = qlinq_dgram_discard};
 
-bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
-                                           size_t path_index,
-                                           size_t payload_limit,
-                                           ptls_iovec_t datagram) {
+bool transport_queue_datagram_on_quic_path_meta(
+    transport_conn_t *conn, size_t path_index, size_t payload_limit,
+    ptls_iovec_t datagram, uint64_t work_id, qlinq_scheduler_reason_t reason,
+    const qlinq_route_policy_t *policy) {
   if (!conn || !conn->quic || path_index >= TRANSPORT_MAX_QUIC_PATHS ||
       (!datagram.base && datagram.len != 0) || payload_limit == 0 ||
       datagram.len > payload_limit ||
@@ -696,6 +788,25 @@ bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
   size_t live_limit = quicly_get_datagram_payload_limit(conn->quic, path_index);
   if (live_limit == 0 || datagram.len > live_limit)
     return false;
+  transport_queued_datagram_meta_t meta = {0};
+  if (work_id != 0 || (policy && (policy->enabled || policy->tag))) {
+    const transport_local_path_t *socket = native_path_socket(conn, path_index);
+    if (!socket ||
+        (policy && policy->enabled &&
+         !conn->transport->drive_host.supports_egress_confinement) ||
+        (policy && !qlinq_route_policy_allows_uplink(policy, socket->uplink_id,
+                                                     socket->egress_confined)))
+      return false;
+    meta = (transport_queued_datagram_meta_t){.active = true,
+                                              .socket_incarnation =
+                                                  socket->incarnation,
+                                              .uplink_id = socket->uplink_id,
+                                              .reason = reason,
+                                              .work_id = work_id,
+                                              .bytes = datagram.len};
+    if (policy)
+      meta.route_policy = *policy;
+  }
   if (!conn->dgram_stage) {
     conn->dgram_stage =
         calloc(QLINQ_DGRAM_STAGE_CAPACITY, sizeof(*conn->dgram_stage));
@@ -714,6 +825,7 @@ bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
   *staged_at(conn, conn->dgram_stage_count) =
       (transport_staged_dgram_t){.token = conn->next_dgram_token,
                                  .data = copy,
+                                 .meta = meta,
                                  .quic_path = path_index,
                                  .len = (uint16_t)datagram.len};
   conn->dgram_stage_count++;
@@ -722,11 +834,120 @@ bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
   return true;
 }
 
+bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
+                                           size_t path_index,
+                                           size_t payload_limit,
+                                           ptls_iovec_t datagram) {
+  return transport_queue_datagram_on_quic_path_meta(
+      conn, path_index, payload_limit, datagram, 0,
+      QLINQ_SCHEDULER_REASON_INITIAL, NULL);
+}
+
+bool transport_queue_datagram_meta(transport_conn_t *conn, size_t path_index,
+                                   ptls_iovec_t datagram, uint64_t work_id,
+                                   qlinq_scheduler_reason_t reason,
+                                   const qlinq_route_policy_t *policy) {
+  return transport_queue_datagram_on_quic_path_meta(
+      conn, path_index, transport_datagram_payload_limit(conn, path_index),
+      datagram, work_id, reason, policy);
+}
+
 bool transport_queue_datagram(transport_conn_t *conn, size_t path_index,
                               ptls_iovec_t datagram) {
   return transport_queue_datagram_on_quic_path(
       conn, path_index, transport_datagram_payload_limit(conn, path_index),
       datagram);
+}
+
+typedef struct {
+  bool callback_active;
+  bool external_active;
+} scheduler_callback_guard_t;
+
+static scheduler_callback_guard_t enter_scheduler_callback(transport_t *t) {
+  scheduler_callback_guard_t prev = {
+      .callback_active = t->scheduler_callback_active,
+      .external_active =
+          t->scheduler_external_active ? *t->scheduler_external_active : false};
+  t->scheduler_callback_active = true;
+  if (t->scheduler_external_active)
+    *t->scheduler_external_active = true;
+  return prev;
+}
+
+static void leave_scheduler_callback(transport_t *t,
+                                     scheduler_callback_guard_t prev) {
+  if (t->scheduler_external_active)
+    *t->scheduler_external_active = prev.external_active;
+  t->scheduler_callback_active = prev.callback_active;
+}
+
+void transport_scheduler_emit_outcome(
+    transport_t *t, const qlinq_scheduler_outcome_t *outcome) {
+  if (!t || !outcome || !t->has_scheduler_ops || !t->scheduler_ops.on_outcome)
+    return;
+  scheduler_callback_guard_t prev = enter_scheduler_callback(t);
+  t->scheduler_ops.on_outcome(t->scheduler_user_data, t->scheduler_endpoint,
+                              outcome);
+  leave_scheduler_callback(t, prev);
+}
+
+qlinq_scheduler_result_t transport_scheduler_invoke_plan_datagram(
+    transport_t *t, const qlinq_scheduler_datagram_input_t *input,
+    qlinq_scheduler_datagram_plan_t *plan) {
+  if (!t || !input || !plan || !t->has_scheduler_ops ||
+      !t->scheduler_ops.plan_datagram)
+    return QLINQ_SCHEDULER_DEFER;
+  t->stats.ep.scheduler_invocations++;
+  scheduler_callback_guard_t prev = enter_scheduler_callback(t);
+  qlinq_scheduler_result_t res = t->scheduler_ops.plan_datagram(
+      t->scheduler_user_data, t->scheduler_endpoint, input, plan);
+  leave_scheduler_callback(t, prev);
+  return res;
+}
+
+qlinq_scheduler_result_t transport_scheduler_invoke_select_reliable(
+    transport_t *t, const qlinq_scheduler_reliable_input_t *input,
+    qlinq_scheduler_reliable_plan_t *plan) {
+  if (!t || !input || !plan || !t->has_scheduler_ops ||
+      !t->scheduler_ops.select_reliable)
+    return QLINQ_SCHEDULER_DEFER;
+  t->stats.ep.scheduler_invocations++;
+  scheduler_callback_guard_t prev = enter_scheduler_callback(t);
+  qlinq_scheduler_result_t res = t->scheduler_ops.select_reliable(
+      t->scheduler_user_data, t->scheduler_endpoint, input, plan);
+  leave_scheduler_callback(t, prev);
+  return res;
+}
+
+bool transport_wake_scheduler(transport_t *t) {
+  if (!transport_owner_ok(t))
+    return false;
+  size_t count = transport_connection_count(t);
+  for (size_t i = 0; i < count; i++) {
+    transport_conn_t *conn = transport_connection_at(t, i);
+    if (!conn)
+      continue;
+    conn->admission_retry_at_ns = 0;
+    conn->scheduler_retry_at_ms = 0;
+    conn->scheduler_retry_pending = false;
+  }
+  t->send_backlog = true;
+  return true;
+}
+
+static void wake_deferred_schedulers_on_state_change(transport_t *t) {
+  if (!t)
+    return;
+  size_t count = transport_connection_count(t);
+  for (size_t i = 0; i < count; i++) {
+    transport_conn_t *conn = transport_connection_at(t, i);
+    if (conn && conn->scheduler_retry_pending &&
+        conn->scheduler_retry_at_ms == INT64_MAX) {
+      conn->scheduler_retry_pending = false;
+      conn->scheduler_retry_at_ms = 0;
+    }
+  }
 }
 
 static void copy_interface_name(char destination[64], const char *name) {
@@ -762,8 +983,10 @@ static void abandon_removed_paths(transport_conn_t *conn) {
     if (!stats.abandoned &&
         quicly_abandon_path(conn->quic, stats.path_id,
                             QUICLY_PATH_ABANDON_ERROR_APPLICATION) == 0 &&
-        conn->transport)
+        conn->transport) {
       conn->transport->topology_generation++;
+      wake_deferred_schedulers_on_state_change(conn->transport);
+    }
   }
 }
 
@@ -777,7 +1000,7 @@ static void discard_oversized_datagrams(transport_conn_t *conn, size_t path) {
   for (size_t i = 0; i < conn->dgram_stage_count;) {
     const transport_staged_dgram_t *d = staged_at(conn, i);
     if (d->quic_path == path && !d->in_flight_pkt && d->len > mtu)
-      remove_staged_datagram(conn, i);
+      cancel_staged_datagram(conn, i);
     else
       i++;
   }
@@ -839,6 +1062,472 @@ static bool transport_conn_has_sendable_datagrams(transport_conn_t *conn) {
   return false;
 }
 
+static bool is_reliable_app_stream(const transport_conn_t *conn,
+                                   const quicly_stream_t *stream) {
+  return conn && stream && stream->stream_id >= 0 && stream != conn->stream;
+}
+
+static bool stream_allowed_on_uplink(const transport_conn_t *conn,
+                                     const quicly_stream_t *stream,
+                                     uint8_t uplink_id, bool egress_confined) {
+  if (!is_reliable_app_stream(conn, stream))
+    return true;
+  const transport_stream_ctx_t *ctx = stream->data;
+  if (!ctx)
+    return true;
+  return qlinq_route_policy_allows_uplink(&ctx->route_policy, uplink_id,
+                                          egress_confined);
+}
+
+static bool is_scoped_stream(const transport_conn_t *conn,
+                             const quicly_stream_t *stream) {
+  if (!is_reliable_app_stream(conn, stream) || !stream->data)
+    return false;
+  const transport_stream_ctx_t *ctx = stream->data;
+  return conn->transport->has_scheduler_ops || ctx->route_policy.enabled ||
+         ctx->route_policy.tag != 0;
+}
+
+static bool stream_can_emit_on_current_send(const transport_conn_t *conn,
+                                            const quicly_stream_t *stream) {
+  if (!is_reliable_app_stream(conn, stream))
+    return true;
+  if (conn->pending_send_meta.has_app_payload &&
+      conn->current_send_selected_stream != stream)
+    return false;
+  /* Native path schedulers may send without a QLINQ path selection. Only an
+   * unscoped application stream can emit without that ownership context. */
+  if (!conn->current_send_in_progress)
+    return stream->data && !is_scoped_stream(conn, stream);
+  if (!conn->current_send_allow_app_streams)
+    return false;
+  if (conn->current_send_selected_stream &&
+      stream != conn->current_send_selected_stream)
+    return false;
+  return stream_allowed_on_uplink(conn, stream, conn->current_send_uplink_id,
+                                  conn->current_send_egress_confined);
+}
+
+static bool stream_has_usable_path(const transport_conn_t *conn,
+                                   const quicly_stream_t *stream) {
+  if (!conn || !conn->transport || !conn->quic)
+    return false;
+  if (!is_reliable_app_stream(conn, stream))
+    return true;
+  const transport_t *t = conn->transport;
+  if (conn->scheduler_retry_pending) {
+    int64_t now_ms = transport_now_ms((transport_t *)t);
+    if (conn->scheduler_retry_at_ms == INT64_MAX ||
+        now_ms < conn->scheduler_retry_at_ms)
+      return false;
+  }
+  const transport_stream_ctx_t *ctx = stream->data;
+  if (!ctx || !ctx->route_policy.enabled)
+    return true;
+  for (size_t path = 0; path < TRANSPORT_MAX_QUIC_PATHS; path++) {
+    quicly_path_stats_t stats;
+    if (!quicly_is_path_available(conn->quic, path) ||
+        quicly_get_path_stats(conn->quic, path, &stats) != 0 ||
+        transport_path_is_suspect(&stats))
+      continue;
+    for (size_t physical = 0; physical < t->socket_count; physical++) {
+      if (transport_path_matches_local(&stats,
+                                       &t->sockets[physical].local_addr) &&
+          qlinq_route_policy_allows_uplink(
+              &ctx->route_policy, t->sockets[physical].uplink_id,
+              t->sockets[physical].egress_confined))
+        return true;
+    }
+  }
+  return false;
+}
+
+static bool has_scoped_stream_work(const transport_conn_t *conn) {
+  struct st_quicly_default_scheduler_state_t *sched =
+      &((struct _st_quicly_conn_public_t *)conn->quic)->_default_scheduler;
+  quicly_linklist_t *lists[] = {&sched->active, &sched->blocked};
+  for (size_t i = 0; i < 2; i++)
+    for (quicly_linklist_t *node = lists[i]->next; node != lists[i];
+         node = node->next)
+      if (is_scoped_stream(conn, pending_stream(node)))
+        return true;
+  return false;
+}
+
+static int qlinq_stream_scheduler_can_send(quicly_stream_scheduler_t *self,
+                                           quicly_conn_t *quic,
+                                           int conn_is_saturated) {
+  if (!quicly_default_stream_scheduler.can_send(self, quic, conn_is_saturated))
+    return 0;
+  transport_conn_t *conn = *(transport_conn_t **)quicly_get_data(quic);
+  if (!conn)
+    return 1;
+  struct st_quicly_default_scheduler_state_t *sched =
+      &((struct _st_quicly_conn_public_t *)quic)->_default_scheduler;
+  for (quicly_linklist_t *node = sched->active.next; node != &sched->active;
+       node = node->next) {
+    quicly_stream_t *stream = pending_stream(node);
+    if (conn->current_send_in_progress) {
+      if (stream_can_emit_on_current_send(conn, stream))
+        return 1;
+    } else {
+      if (stream_has_usable_path(conn, stream))
+        return 1;
+    }
+  }
+  return 0;
+}
+
+static void link_stream_tail(struct st_quicly_default_scheduler_state_t *sched,
+                             quicly_stream_t *stream, int conn_is_blocked) {
+  if (!quicly_linklist_is_linked(
+          &stream->_send_aux.pending_link.default_scheduler)) {
+    quicly_linklist_t *slot = &sched->active;
+    if (conn_is_blocked && !quicly_stream_can_send(stream, 0))
+      slot = &sched->blocked;
+    quicly_linklist_insert(slot->prev,
+                           &stream->_send_aux.pending_link.default_scheduler);
+  }
+}
+
+static quicly_error_t
+qlinq_stream_scheduler_do_send(quicly_stream_scheduler_t *self,
+                               quicly_conn_t *quic, quicly_send_context_t *s) {
+  (void)self;
+  transport_conn_t *conn = *(transport_conn_t **)quicly_get_data(quic);
+  struct st_quicly_default_scheduler_state_t *sched =
+      &((struct _st_quicly_conn_public_t *)quic)->_default_scheduler;
+  int conn_is_blocked = quicly_is_blocked(quic);
+  quicly_error_t ret = 0;
+
+  if (!conn_is_blocked)
+    quicly_linklist_insert_list(&sched->active, &sched->blocked);
+
+  quicly_linklist_t *node = sched->active.next;
+  while (quicly_can_send_data(quic, s) && node != &sched->active) {
+    quicly_stream_t *stream = pending_stream(node);
+    quicly_linklist_t *next_node = node->next;
+
+    if (conn && !stream_can_emit_on_current_send(conn, stream)) {
+      node = next_node;
+      continue;
+    }
+
+    quicly_linklist_unlink(&stream->_send_aux.pending_link.default_scheduler);
+    if (conn_is_blocked && !quicly_stream_can_send(stream, 0)) {
+      quicly_linklist_insert(sched->blocked.prev,
+                             &stream->_send_aux.pending_link.default_scheduler);
+      node = next_node;
+      continue;
+    }
+
+    if ((ret = quicly_send_stream(stream, s)) != 0) {
+      if (ret == QUICLY_ERROR_SENDBUF_FULL) {
+        assert(quicly_stream_can_send(stream, 1));
+        link_stream_tail(sched, stream, conn_is_blocked);
+      }
+      break;
+    }
+    if (is_scoped_stream(conn, stream)) {
+      const transport_stream_ctx_t *ctx = stream->data;
+      size_t physical = conn->current_send_path < TRANSPORT_MAX_QUIC_PATHS
+                            ? conn->scheduler_sockets[conn->current_send_path]
+                            : SIZE_MAX;
+      uint64_t incarnation =
+          physical < conn->transport->socket_count
+              ? conn->transport->sockets[physical].incarnation
+              : 0;
+      conn->current_send_selected_stream = stream;
+      conn->pending_send_meta =
+          (transport_egress_meta_t){.has_app_payload = true,
+                                    .peer_id = conn->id,
+                                    .work_id = ctx->work_id,
+                                    .route_policy = ctx->route_policy,
+                                    .uplink_id = conn->current_send_uplink_id,
+                                    .socket_incarnation = incarnation};
+    }
+    conn_is_blocked = quicly_is_blocked(quic);
+    if (quicly_stream_can_send(stream, 1))
+      link_stream_tail(sched, stream, conn_is_blocked);
+
+    node = sched->active.next;
+  }
+  return ret;
+}
+
+static void qlinq_stream_scheduler_update_state(quicly_stream_scheduler_t *self,
+                                                quicly_stream_t *stream) {
+  quicly_default_stream_scheduler.update_state(self, stream);
+}
+
+static quicly_stream_scheduler_t qlinq_stream_scheduler = {
+    .can_send = qlinq_stream_scheduler_can_send,
+    .do_send = qlinq_stream_scheduler_do_send,
+    .update_state = qlinq_stream_scheduler_update_state};
+
+static quicly_error_t send_on_path_scoped(transport_conn_t *conn,
+                                          quicly_send_context_t *send_context,
+                                          size_t path, bool allow_app_streams,
+                                          quicly_stream_t *selected_stream,
+                                          size_t *packets_sent) {
+  transport_t *t = conn->transport;
+  size_t physical = conn->scheduler_sockets[path];
+  conn->current_send_in_progress = true;
+  conn->current_send_path = path;
+  conn->current_send_uplink_id =
+      physical < t->socket_count ? t->sockets[physical].uplink_id : UINT8_MAX;
+  conn->current_send_egress_confined =
+      physical < t->socket_count && t->sockets[physical].egress_confined;
+  conn->current_send_allow_app_streams = allow_app_streams;
+  conn->current_send_selected_stream = selected_stream;
+
+  conn->pending_send_meta =
+      (transport_egress_meta_t){.peer_id = conn->id, .uplink_id = UINT8_MAX};
+  quicly_error_t ret =
+      quicly_send_on_path(conn->quic, send_context, path, packets_sent);
+  if (ret != 0 || *packets_sent == 0)
+    conn->pending_send_meta =
+        (transport_egress_meta_t){.peer_id = conn->id, .uplink_id = UINT8_MAX};
+  conn->current_send_in_progress = false;
+  conn->current_send_path = SIZE_MAX;
+  conn->current_send_uplink_id = UINT8_MAX;
+  conn->current_send_egress_confined = false;
+  conn->current_send_allow_app_streams = false;
+  conn->current_send_selected_stream = NULL;
+  return ret;
+}
+
+static bool send_staged_datagrams(transport_conn_t *conn,
+                                  quicly_send_context_t *send_context,
+                                  quicly_error_t *out_ret) {
+  quicly_conn_t *quic = conn->quic;
+  transport_t *t = conn->transport;
+  if (!quicly_has_datagram_frames(quic))
+    return false;
+  size_t first = conn->feedback_path % TRANSPORT_MAX_QUIC_PATHS;
+  for (size_t offset = 0; offset < TRANSPORT_MAX_QUIC_PATHS; offset++) {
+    size_t path = (first + offset) % TRANSPORT_MAX_QUIC_PATHS;
+    if (!transport_path_mask_test(&conn->scheduler_paths, path) ||
+        !path_has_sendable_datagrams(conn, path) ||
+        !quicly_is_path_available(quic, path))
+      continue;
+    size_t datagram_physical = conn->scheduler_sockets[path];
+    if (datagram_physical < t->socket_count &&
+        !transport_egress_can_accept(&t->sockets[datagram_physical].egress, 64U,
+                                     64U * 1500U))
+      continue;
+    quicly_path_stats_t stats;
+    if (quicly_get_path_stats(quic, path, &stats) != 0)
+      continue;
+    if (stats.abandoned || transport_path_is_suspect(&stats)) {
+      quicly_discard_datagram_frames(quic, path);
+      continue;
+    }
+    size_t packets_sent = 0;
+    quicly_error_t ret = send_on_path_scoped(conn, send_context, path, false,
+                                             NULL, &packets_sent);
+    if (ret != 0) {
+      *out_ret = ret;
+      return true;
+    }
+    if (packets_sent != 0) {
+      conn->feedback_path = (path + 1U) % TRANSPORT_MAX_QUIC_PATHS;
+      *out_ret = 0;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool schedule_reliable_with_plugin(
+    transport_conn_t *conn, quicly_send_context_t *send_context,
+    struct st_quicly_default_scheduler_state_t *sched, const size_t *quic_paths,
+    const path_t *paths, size_t count, bool *allow_app_streams,
+    bool *feedback_only, quicly_error_t *out_ret) {
+  transport_t *t = conn->transport;
+  quicly_conn_t *quic = conn->quic;
+  int64_t now_ms = transport_now_ms(t);
+  if (conn->scheduler_retry_pending &&
+      conn->scheduler_retry_at_ms != INT64_MAX &&
+      now_ms >= conn->scheduler_retry_at_ms) {
+    conn->scheduler_retry_pending = false;
+    conn->scheduler_retry_at_ms = 0;
+  }
+  if (conn->scheduler_retry_pending) {
+    *allow_app_streams = false;
+    *feedback_only = true;
+    return false;
+  }
+
+  size_t rel_count =
+      count < QLINQ_MAX_QUIC_PATHS ? count : QLINQ_MAX_QUIC_PATHS;
+  qlinq_scheduler_path_t rel_paths[QLINQ_MAX_QUIC_PATHS];
+  memset(rel_paths, 0, sizeof(rel_paths));
+  for (size_t p = 0; p < rel_count; p++) {
+    size_t qpath = quic_paths[p];
+    size_t physical = conn->scheduler_sockets[qpath];
+    if (physical >= t->socket_count)
+      continue;
+    const transport_local_path_t *sock = &t->sockets[physical];
+    quicly_path_stats_t stats = {0};
+    (void)quicly_get_path_stats(quic, qpath, &stats);
+    size_t q_max = quicly_get_max_datagram_frames_path(quic, qpath);
+    size_t q_num = quicly_get_num_datagram_frames_path(quic, qpath);
+    size_t q_avail = q_max > q_num ? q_max - q_num : 0;
+    uint64_t base_token = transport_scheduler_path_token(physical, qpath);
+    size_t egress_pkts_avail = sock->egress.capacity > sock->egress.count
+                                   ? sock->egress.capacity - sock->egress.count
+                                   : 0;
+    size_t egress_bytes_avail =
+        sock->egress.max_bytes > sock->egress.bytes
+            ? sock->egress.max_bytes - sock->egress.bytes
+            : 0;
+    rel_paths[p] = (qlinq_scheduler_path_t){
+        .path_token = base_token ? (base_token | (sock->incarnation << 32)) : 0,
+        .uplink_id = sock->uplink_id,
+        .active = true,
+        .egress_confined = sock->egress_confined,
+        .policy_allowed = true,
+        .incarnation = sock->incarnation,
+        .datagram_payload_limit =
+            quicly_get_datagram_payload_limit(quic, qpath),
+        .queue_available = q_avail,
+        .capacity = q_avail,
+        .queued_datagrams = q_num,
+        .queued_egress_bytes = sock->egress.bytes,
+        .egress_packets_available = egress_pkts_avail,
+        .egress_bytes_available = egress_bytes_avail,
+        .smoothed_rtt_ms = transport_path_rtt_ms(&stats),
+        .cwnd_bytes = stats.cwnd,
+        .bytes_in_flight = stats.bytes_in_flight,
+        .delivery_rate_pps = (double)FP_TO_FLOAT(paths[p].b),
+        .latency_ms = (double)FP_TO_FLOAT(paths[p].l) * 1000.0,
+        .loss_rate = (double)FP_TO_FLOAT(paths[p].p),
+        .queue_symbols = paths[p].q};
+    snprintf(rel_paths[p].interface_name, sizeof(rel_paths[p].interface_name),
+             "%s", sock->interface_name);
+  }
+
+  qlinq_scheduler_reliable_work_t rel_work[QLINQ_MAX_RELIABLE_WORK];
+  quicly_stream_t *work_streams[QLINQ_MAX_RELIABLE_WORK];
+  size_t work_count = 0;
+  for (quicly_linklist_t *node = sched->active.next;
+       node != &sched->active && work_count < QLINQ_MAX_RELIABLE_WORK;
+       node = node->next) {
+    quicly_stream_t *stream = pending_stream(node);
+    if (!is_reliable_app_stream(conn, stream))
+      continue;
+    transport_stream_ctx_t *ctx = stream->data;
+    if (!ctx)
+      continue;
+    uint32_t allowed_mask = 0;
+    for (size_t p = 0; p < rel_count; p++) {
+      if (rel_paths[p].active && qlinq_route_policy_allows_uplink(
+                                     &ctx->route_policy, rel_paths[p].uplink_id,
+                                     rel_paths[p].egress_confined))
+        allowed_mask |= UINT32_C(1) << p;
+    }
+    /* skip ineligible streams so they cannot hide runnable streams */
+    if (allowed_mask == 0 ||
+        !quicly_stream_can_send(stream, !quicly_is_blocked(quic)))
+      continue;
+    if (ctx->work_id == 0)
+      ctx->work_id = transport_next_work_id(t);
+    uint64_t written = ctx->streambuf.egress.bytes_written;
+    uint64_t sent = stream->sendstate.size_inflight;
+    uint64_t acked = stream->sendstate.acked.ranges[0].end;
+    rel_work[work_count] = (qlinq_scheduler_reliable_work_t){
+        .work_id = ctx->work_id,
+        .content_type = (qlinq_content_type_t)ctx->track_id.type,
+        .priority = ctx->priority,
+        .unsent_bytes = written > sent ? (size_t)(written - sent) : 0U,
+        .inflight_bytes = sent > acked ? (size_t)(sent - acked) : 0U,
+        .route_policy = ctx->route_policy,
+        .allowed_path_mask = allowed_mask};
+    snprintf(rel_work[work_count].stream_name,
+             sizeof(rel_work[work_count].stream_name), "%s",
+             ctx->track_id.name);
+    work_streams[work_count] = stream;
+    work_count++;
+  }
+
+  if (work_count == 0)
+    return false;
+
+  qlinq_scheduler_reliable_input_t rel_input = {.peer_id = conn->id,
+                                                .topology_generation =
+                                                    t->topology_generation,
+                                                .work = rel_work,
+                                                .work_count = work_count,
+                                                .paths = rel_paths,
+                                                .path_count = rel_count};
+  qlinq_scheduler_reliable_plan_t rel_plan = {0};
+  for (size_t w = 0; w < work_count; w++) {
+    if (rel_work[w].allowed_path_mask != 0) {
+      size_t p = (size_t)__builtin_ctz(rel_work[w].allowed_path_mask);
+      rel_plan.work_id = rel_work[w].work_id;
+      rel_plan.path_token = rel_paths[p].path_token;
+      break;
+    }
+  }
+  qlinq_scheduler_result_t res =
+      transport_scheduler_invoke_select_reliable(t, &rel_input, &rel_plan);
+  if (res == QLINQ_SCHEDULER_USE_DEFAULT) {
+    *allow_app_streams = true;
+    return false;
+  }
+  if (res == QLINQ_SCHEDULER_DEFER) {
+    t->stats.ep.scheduler_defers++;
+    conn->scheduler_retry_pending = true;
+    conn->scheduler_retry_at_ms =
+        rel_plan.retry_after_ms == 0
+            ? INT64_MAX
+            : ((uint64_t)rel_plan.retry_after_ms >
+                       (uint64_t)(INT64_MAX - now_ms)
+                   ? INT64_MAX
+                   : now_ms + (int64_t)rel_plan.retry_after_ms);
+    *allow_app_streams = false;
+    *feedback_only = true;
+    return false;
+  }
+  if (res == QLINQ_SCHEDULER_COMMIT &&
+      transport_scheduler_validate_reliable_plan(&t->scheduler_ops, &rel_input,
+                                                 &rel_plan)) {
+    t->stats.ep.scheduler_commits++;
+    quicly_stream_t *selected_stream = NULL;
+    for (size_t w = 0; w < work_count; w++) {
+      if (rel_work[w].work_id == rel_plan.work_id) {
+        selected_stream = work_streams[w];
+        break;
+      }
+    }
+    size_t selected_p = 0;
+    for (size_t p = 0; p < rel_count; p++) {
+      if (rel_paths[p].path_token == rel_plan.path_token) {
+        selected_p = p;
+        break;
+      }
+    }
+    transport_stream_ctx_t *sel_ctx =
+        selected_stream ? selected_stream->data : NULL;
+    size_t before_bytes = sel_ctx ? sel_ctx->emitted_bytes : 0;
+    size_t packets_sent = 0;
+    *out_ret = send_on_path_scoped(conn, send_context, quic_paths[selected_p],
+                                   true, selected_stream, &packets_sent);
+    size_t after_bytes = sel_ctx ? sel_ctx->emitted_bytes : 0;
+    if (sel_ctx && after_bytes > before_bytes)
+      emit_scheduler_outcome(
+          t, QLINQ_SCHEDULER_OUTCOME_COMMITTED, rel_plan.work_id, conn->id,
+          rel_paths[selected_p].uplink_id, sel_ctx->route_policy.tag,
+          packets_sent, after_bytes - before_bytes);
+    return true;
+  }
+  t->stats.ep.scheduler_validation_errors++;
+  *allow_app_streams = false;
+  *feedback_only = true;
+  return false;
+}
+
 static quicly_error_t
 qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
                           quicly_conn_t *quic,
@@ -849,40 +1538,10 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
     return 0;
   transport_t *t = conn->transport;
 
-  /* Datagram publication has already assigned a QUIC path. Several remote
-   * paths can share one local socket. In particular, a listener's telemetry on
-   * its second remote path must not remain runnable but permanently unsent. */
-  if (quicly_has_datagram_frames(quic)) {
-    size_t first = conn->feedback_path % TRANSPORT_MAX_QUIC_PATHS;
-    for (size_t offset = 0; offset < TRANSPORT_MAX_QUIC_PATHS; offset++) {
-      size_t path = (first + offset) % TRANSPORT_MAX_QUIC_PATHS;
-      if (!transport_path_mask_test(&conn->scheduler_paths, path) ||
-          !path_has_sendable_datagrams(conn, path) ||
-          !quicly_is_path_available(quic, path))
-        continue;
-      size_t datagram_physical = conn->scheduler_sockets[path];
-      if (datagram_physical < t->socket_count &&
-          !transport_egress_can_accept(&t->sockets[datagram_physical].egress,
-                                       64U, 64U * 1500U))
-        continue;
-      quicly_path_stats_t stats;
-      if (quicly_get_path_stats(quic, path, &stats) != 0)
-        continue;
-      if (stats.abandoned || transport_path_is_suspect(&stats)) {
-        quicly_discard_datagram_frames(quic, path);
-        continue;
-      }
-      size_t packets_sent = 0;
-      quicly_error_t ret =
-          quicly_send_on_path(quic, send_context, path, &packets_sent);
-      if (ret != 0)
-        return ret;
-      if (packets_sent != 0) {
-        conn->feedback_path = (path + 1U) % TRANSPORT_MAX_QUIC_PATHS;
-        return 0;
-      }
-    }
-  }
+  /* datagram publication already assigned a QUIC path; drain runnable paths */
+  quicly_error_t staged_ret = 0;
+  if (send_staged_datagrams(conn, send_context, &staged_ret))
+    return staged_ret;
 
   size_t quic_paths[TRANSPORT_MAX_QUIC_PATHS];
   path_t paths[TRANSPORT_MAX_QUIC_PATHS];
@@ -970,31 +1629,120 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
   if (count == 0)
     return 0;
 
-  /* Reliable streams recover with QUIC retransmission. A one-packet FEC
-   * plan can reserve a fictitious parity packet even for tiny loss rates.
-   * Use expected transmission cost for both the first choice and fallbacks;
-   * Quicly still enforces congestion, pacing, and stream eligibility. */
-  size_t feedback_start = conn->feedback_path % count;
-  transport_path_mask_t attempted_paths = {0};
-  for (size_t attempt = 0; attempt < count; attempt++) {
-    size_t index =
-        feedback_only
-            ? (feedback_start + attempt) % count
-            : transport_stream_select_path(paths, count, &attempted_paths);
-    if (index == SIZE_MAX)
-      break;
-    /* do not retry an empty send path */
-    transport_path_mask_set(&attempted_paths, index);
-    size_t packets_sent = 0;
-    quicly_error_t ret = quicly_send_on_path(quic, send_context,
-                                             quic_paths[index], &packets_sent);
-    if (ret != 0)
-      return ret;
-    if (packets_sent != 0) {
-      if (feedback_only)
-        conn->feedback_path = (index + 1U) % count;
-      break;
+  struct st_quicly_default_scheduler_state_t *sched =
+      &((struct _st_quicly_conn_public_t *)quic)->_default_scheduler;
+  if (!quicly_is_blocked(quic))
+    quicly_linklist_insert_list(&sched->active, &sched->blocked);
+
+  bool has_control_stream = false;
+  bool has_app_streams = false;
+  quicly_stream_t *head_app_stream = NULL;
+  for (quicly_linklist_t *node = sched->active.next; node != &sched->active;
+       node = node->next) {
+    quicly_stream_t *stream = pending_stream(node);
+    if (!is_reliable_app_stream(conn, stream)) {
+      has_control_stream = true;
+    } else {
+      has_app_streams = true;
+      if (!head_app_stream &&
+          quicly_stream_can_send(stream, !quicly_is_blocked(quic))) {
+        for (size_t p = 0; p < count; p++) {
+          size_t physical = conn->scheduler_sockets[quic_paths[p]];
+          if (physical < t->socket_count &&
+              stream_allowed_on_uplink(conn, stream,
+                                       t->sockets[physical].uplink_id,
+                                       t->sockets[physical].egress_confined)) {
+            head_app_stream = stream;
+            break;
+          }
+        }
+      }
     }
+  }
+
+  bool allow_app_streams = true;
+  if (has_control_stream &&
+      (conn->scheduler_retry_pending ||
+       (t->has_scheduler_ops &&
+        transport_scheduler_supports_track(&t->scheduler_ops,
+                                           QLINQ_DELIVERY_RELIABLE)))) {
+    allow_app_streams = false;
+  } else if (!feedback_only && has_app_streams && !has_control_stream &&
+             t->has_scheduler_ops &&
+             transport_scheduler_supports_track(&t->scheduler_ops,
+                                                QLINQ_DELIVERY_RELIABLE)) {
+    quicly_error_t plugin_ret = 0;
+    if (schedule_reliable_with_plugin(conn, send_context, sched, quic_paths,
+                                      paths, count, &allow_app_streams,
+                                      &feedback_only, &plugin_ret))
+      return plugin_ret;
+  }
+
+  /* reliable streams recover with QUIC retransmission; select by expected cost
+   */
+  size_t feedback_start = conn->feedback_path % count;
+  transport_path_mask_t head_disallowed_paths = {0};
+  if (!feedback_only && allow_app_streams && !has_control_stream &&
+      head_app_stream) {
+    for (size_t p = 0; p < count; p++) {
+      size_t physical = conn->scheduler_sockets[quic_paths[p]];
+      if (physical >= t->socket_count ||
+          !stream_allowed_on_uplink(conn, head_app_stream,
+                                    t->sockets[physical].uplink_id,
+                                    t->sockets[physical].egress_confined))
+        transport_path_mask_set(&head_disallowed_paths, p);
+    }
+  }
+
+  transport_path_mask_t attempted_paths = head_disallowed_paths;
+  quicly_stream_t *target_stream =
+      (!feedback_only && allow_app_streams && !has_control_stream)
+          ? head_app_stream
+          : NULL;
+  for (size_t pass = 0; pass < 2; pass++) {
+    for (size_t attempt = 0; attempt < count; attempt++) {
+      size_t index =
+          feedback_only
+              ? (feedback_start + attempt) % count
+              : transport_stream_select_path(paths, count, &attempted_paths);
+      if (index == SIZE_MAX)
+        break;
+      transport_path_mask_set(&attempted_paths,
+                              index); /* do not retry an empty send path */
+      transport_stream_ctx_t *sel_ctx =
+          target_stream ? target_stream->data : NULL;
+      size_t before_bytes = sel_ctx ? sel_ctx->emitted_bytes : 0;
+      size_t packets_sent = 0;
+      quicly_error_t ret =
+          send_on_path_scoped(conn, send_context, quic_paths[index],
+                              allow_app_streams, target_stream, &packets_sent);
+      if (ret != 0)
+        return ret;
+      size_t after_bytes = sel_ctx ? sel_ctx->emitted_bytes : 0;
+      if (sel_ctx && after_bytes > before_bytes) {
+        size_t physical = conn->scheduler_sockets[quic_paths[index]];
+        uint8_t uplink_id = physical < t->socket_count
+                                ? t->sockets[physical].uplink_id
+                                : UINT8_MAX;
+        emit_scheduler_outcome(t, QLINQ_SCHEDULER_OUTCOME_COMMITTED,
+                               sel_ctx->work_id, conn->id, uplink_id,
+                               sel_ctx->route_policy.tag, packets_sent,
+                               after_bytes - before_bytes);
+      }
+      if (packets_sent != 0) {
+        if (feedback_only)
+          conn->feedback_path = (index + 1U) % count;
+        return 0;
+      }
+    }
+    if (feedback_only ||
+        transport_path_mask_next(&head_disallowed_paths, 0) == SIZE_MAX)
+      break;
+    attempted_paths = (transport_path_mask_t){0};
+    for (size_t i = 0; i < count; i++)
+      if (!transport_path_mask_test(&head_disallowed_paths, i))
+        transport_path_mask_set(&attempted_paths, i);
+    target_stream = NULL;
   }
   return 0;
 }
@@ -1071,6 +1819,44 @@ static ssize_t submit_to_host(void *context, int fd,
     }
   errno = ENODEV;
   return -1;
+}
+
+static bool validate_socket_egress_packet(void *context, int fd,
+                                          const transport_egress_meta_t *meta) {
+  if (!meta || !meta->has_app_payload)
+    return true;
+  transport_t *t = context;
+  if (!t)
+    return false;
+  for (size_t i = 0; i < t->socket_count; i++) {
+    const transport_local_path_t *socket = &t->sockets[i];
+    if (socket->egress_id != fd)
+      continue;
+    if (meta->socket_incarnation != 0 &&
+        socket->incarnation != meta->socket_incarnation)
+      return false;
+    if (meta->uplink_id != UINT8_MAX && socket->uplink_id != meta->uplink_id)
+      return false;
+    if (!qlinq_route_policy_allows_uplink(
+            &meta->route_policy, socket->uplink_id, socket->egress_confined))
+      return false;
+    return true;
+  }
+  return false;
+}
+
+static void record_socket_egress_outcome(void *context, int fd,
+                                         const transport_egress_meta_t *meta,
+                                         size_t packets, size_t bytes,
+                                         bool sent) {
+  (void)fd;
+  if (!meta || !meta->has_app_payload)
+    return;
+  emit_scheduler_outcome(context,
+                         sent ? QLINQ_SCHEDULER_OUTCOME_SENT
+                              : QLINQ_SCHEDULER_OUTCOME_CANCELED,
+                         meta->work_id, meta->peer_id, meta->uplink_id,
+                         meta->route_policy.tag, packets, bytes);
 }
 
 static size_t configured_address_index(const transport_t *t,
@@ -1170,8 +1956,9 @@ const char *transport_engine_open_path(transport_t *t,
     if (cfg_idx < TRANSPORT_MAX_PATHS)
       uplink_id = (uint8_t)cfg_idx;
   }
-  if (restrict_egress && (!path.egress_confined || path.interface_index == 0 ||
-                          !path.interface_name[0])) {
+  if (restrict_egress &&
+      (!t->drive_host.supports_egress_confinement || !path.egress_confined ||
+       path.interface_index == 0 || !path.interface_name[0])) {
     t->host_callback_active = true;
     t->drive_host.close(t->drive_host.context, &path);
     t->host_callback_active = false;
@@ -1181,7 +1968,8 @@ const char *transport_engine_open_path(transport_t *t,
   socket->incarnation = identity;
   socket->uplink_id = uplink_id;
   socket->restrict_egress = restrict_egress;
-  socket->egress_confined = path.egress_confined;
+  socket->egress_confined =
+      path.egress_confined && t->drive_host.supports_egress_confinement;
   socket->egress_id =
       (int)path.id; /* opaque incarnation; never a real descriptor */
   socket->local_addr = path.local;
@@ -1196,6 +1984,8 @@ const char *transport_engine_open_path(transport_t *t,
   }
   socket->egress.sender = submit_to_host;
   socket->egress.sender_context = t;
+  socket->egress.validator = validate_socket_egress_packet;
+  socket->egress.outcome = record_socket_egress_outcome;
   return NULL;
 }
 
@@ -1332,6 +2122,7 @@ static void try_open_pending_paths(transport_t *t, transport_conn_t *conn,
     if (ret == 0) {
       t->sockets[local_index].open_pending = false;
       t->topology_generation++;
+      wake_deferred_schedulers_on_state_change(t);
     } else if (ret == QUICLY_ERROR_PACKET_IGNORED) {
       /* The peer may not have supplied a path ID or CID yet. */
       t->sockets[local_index].open_retry_at_ms = now + QLINQ_PATH_OPEN_RETRY_MS;
@@ -1438,6 +2229,8 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     return NULL;
   }
   if (!config->drive_host || !config->callback ||
+      (ep->route_policy.enabled &&
+       !config->drive_host->supports_egress_confinement) ||
       !transport_endpoint_config_valid(ep, true) ||
       (ep->remote_address_count != 0 &&
        (ep->reconnect_initial_delay_ms != 0
@@ -1525,6 +2318,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
                   "invalid repair policy: %s", repair_policy_error);
     goto Fail;
   }
+  t->route_policy = ep->route_policy;
   t->repair_policy_config = ep->repair_policy;
   if ((grp->minimum_rate_bytes_per_second != 0 &&
        grp->maximum_rate_bytes_per_second != 0 &&
@@ -1677,6 +2471,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   t->quic_ctx.path_scheduler = &qlinq_path_scheduler;
   t->quic_ctx.datagram_scheduler = &qlinq_datagram_scheduler;
   t->path_probe_interval_ms = ep->path_probe_interval_ms;
+  t->quic_ctx.stream_scheduler = &qlinq_stream_scheduler;
 
   t->quic_ctx.egress[0].cc.initcwnd_packets =
       ep->initial_cwnd_packets != 0 ? ep->initial_cwnd_packets : 100;
@@ -1888,6 +2683,17 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     }
   }
 
+  if (ep->scheduler_ops) {
+    t->has_scheduler_ops = true;
+    t->scheduler_ops = *ep->scheduler_ops;
+    snprintf(t->scheduler_name, sizeof(t->scheduler_name), "%s",
+             ep->scheduler_ops->name);
+    t->scheduler_ops.name = t->scheduler_name;
+    t->scheduler_user_data = ep->scheduler_user_data;
+    t->scheduler_endpoint = config->scheduler_endpoint;
+    t->scheduler_external_active = config->scheduler_external_active;
+  }
+
   return t;
 
 Fail:
@@ -1970,10 +2776,10 @@ void transport_destroy(transport_t *t) {
     transport_tls_free_cid_encryptor(t->quic_ctx.cid_encryptor);
   }
 
-  if (t->pending_group.data) {
-    free(t->pending_group.data);
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    free(t->pending_groups[b].data);
+    free(t->pending_groups[b].raw_data);
   }
-  free(t->pending_group.raw_data);
   free(t->delivery_buffer);
 
   if (t->verifier_initialized) {
@@ -1981,6 +2787,12 @@ void transport_destroy(transport_t *t) {
   }
 
   dispose_tls_identity(&t->tls_ctx, &t->sign_cert);
+
+  if (t->has_scheduler_ops && t->scheduler_ops.on_destroy) {
+    scheduler_callback_guard_t prev = enter_scheduler_callback(t);
+    t->scheduler_ops.on_destroy(t->scheduler_user_data, t->scheduler_endpoint);
+    leave_scheduler_callback(t, prev);
+  }
 
   free(t->conns);
   if (t->host_dispose)
@@ -2050,6 +2862,7 @@ static void add_interface(transport_t *t,
     socket->open_pending = true;
   }
   t->topology_generation++;
+  wake_deferred_schedulers_on_state_change(t);
 
   transport_log(t, QLINQ_LOG_INFO, "ifmon", 0, local_index,
                 "opened socket for local IP %s", ip_str);
@@ -2079,6 +2892,7 @@ static void remove_interface(transport_t *t,
         .egress_id = -1, .uplink_id = UINT8_MAX, .remote_index = SIZE_MAX};
     t->interface_generation++;
     t->topology_generation++;
+    wake_deferred_schedulers_on_state_change(t);
     transport_log(t, QLINQ_LOG_INFO, "ifmon", 0, i,
                   "removed socket for local IP");
     /* A returning client socket gets a new ephemeral port. With no surviving
@@ -2334,6 +3148,7 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
           *quicly_get_data(new_quic) = target;
           t->conns[t->conn_count++] = target;
           t->topology_generation++;
+          wake_deferred_schedulers_on_state_change(t);
           transport_connection_cache_remember(t, target);
           t->stats.ep.connections_accepted++;
         }
@@ -2374,6 +3189,11 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
         receive_dest = (struct sockaddr *)&t->sockets[fd_idx].local_addr;
       quicly_error_t ret =
           quicly_receive(target->quic, receive_dest, psa, &decoded);
+      if (target->scheduler_retry_pending &&
+          target->scheduler_retry_at_ms == INT64_MAX) {
+        target->scheduler_retry_pending = false;
+        target->scheduler_retry_at_ms = 0;
+      }
       transport_tls_observe(target);
       if (ret != 0 && ret != QUICLY_ERROR_PACKET_IGNORED &&
           (ret != QUICLY_ERROR_STATE_EXHAUSTION ||
@@ -2542,6 +3362,7 @@ static void service_connections(transport_t *t, uint64_t now) {
       quicly_address_t dest, src;
       struct iovec dgrams[64];
       size_t num_dgrams = 64;
+      transport_egress_meta_t packet_meta[64] = {0};
       /* qlinq_path_scheduler_send chooses one path for each native batch.
        * Quicly may consume the whole output batch on that path, so bound
        * stream-only multipath batches to keep a single decision from steering
@@ -2563,15 +3384,27 @@ static void service_connections(transport_t *t, uint64_t now) {
         if (mixed)
           stream_bytes_before = stats.num_bytes.stream_data_sent;
       }
+      if (has_scoped_stream_work(conn))
+        num_dgrams = 1;
       if (num_dgrams > remaining)
         num_dgrams = remaining;
       /* Save this classification: quicly_send may drain queued DATAGRAMs.
        * Stream-only output uses smaller UDP aggregates independently of the
        * native batch size; retained egress must carry the same limit. */
+      conn->pending_send_meta = (transport_egress_meta_t){
+          .peer_id = conn->id, .uplink_id = UINT8_MAX};
+      conn->packet_meta = packet_meta;
+      conn->packet_meta_count = num_dgrams;
       quicly_error_t send_res =
           quicly_send(conn->quic, &dest, &src, dgrams, &num_dgrams,
                       t->send_buffer, sizeof(t->send_buffer));
+      conn->packet_meta = NULL;
+      conn->packet_meta_count = 0;
       if (send_res == 0) {
+        if (conn->pending_send_meta.has_app_payload && num_dgrams) {
+          assert(num_dgrams == 1 && !packet_meta[0].has_app_payload);
+          packet_meta[0] = conn->pending_send_meta;
+        }
         if (conn->quic_ready && quicly_get_stats(conn->quic, &stats) == 0) {
           observe_quic_cc_state(conn, &stats);
           if (mixed && num_dgrams != 0) {
@@ -2615,6 +3448,9 @@ static void service_connections(transport_t *t, uint64_t now) {
 
         if (out_fd_index == SIZE_MAX) {
           t->stats.ep.udp_send_errors += num_dgrams;
+          for (size_t k = 0; k < num_dgrams; k++)
+            record_socket_egress_outcome(t, -1, &packet_meta[k], 1,
+                                         dgrams[k].iov_len, false);
           transport_log(t, QLINQ_LOG_ERROR, "udp", conn->id, SIZE_MAX,
                         "no socket matches QUIC source address");
           continue;
@@ -2649,21 +3485,25 @@ static void service_connections(transport_t *t, uint64_t now) {
           egress_ifindex = t->sockets[out_fd_index].interface_index;
         }
 
-        if (!transport_egress_submit_pktinfo(
+        if (!transport_egress_submit_pktinfo_meta(
                 &t->sockets[out_fd_index].egress,
                 t->sockets[out_fd_index].egress_id, &dest.sa,
                 quicly_get_socklen(&dest.sa), egress_source, egress_ifindex,
-                dgrams, num_dgrams, gso_segments,
+                dgrams, packet_meta, num_dgrams, gso_segments,
                 quicly_send_get_ecn_bits(conn->quic)))
           transport_log(t, QLINQ_LOG_WARNING, "udp", conn->id, out_fd_index,
                         "egress queue exhausted");
-      } else if (send_res == QUICLY_ERROR_FREE_CONNECTION) {
-        discard_connection(conn, send_res, NULL);
-        if (t->is_server)
-          i--;
-        active_count = transport_connection_count(t);
-        break;
       } else {
+        for (size_t k = 0; k < num_dgrams; k++)
+          record_socket_egress_outcome(t, -1, &packet_meta[k], 1,
+                                       dgrams[k].iov_len, false);
+        if (send_res == QUICLY_ERROR_FREE_CONNECTION) {
+          discard_connection(conn, send_res, NULL);
+          if (t->is_server)
+            i--;
+          active_count = transport_connection_count(t);
+          break;
+        }
         if (send_res != QUICLY_ERROR_STATE_EXHAUSTION ||
             quicly_close(conn->quic, send_res, "send failure") != 0) {
           discard_connection(conn, send_res, "send failure");
@@ -2677,8 +3517,9 @@ static void service_connections(transport_t *t, uint64_t now) {
   }
 }
 
-static int64_t group_flush_deadline(const transport_t *t) {
-  const transport_pending_group_t *group = &t->pending_group;
+static int64_t group_bucket_flush_deadline(const transport_t *t,
+                                           size_t bucket_index) {
+  const transport_pending_group_t *group = &t->pending_groups[bucket_index];
   if (group->size == 0 ||
       group->started_at_ms > INT64_MAX - QLINQ_GROUP_FLUSH_MS)
     return INT64_MAX;
@@ -2692,22 +3533,35 @@ static int64_t group_flush_deadline(const transport_t *t) {
   return deadline;
 }
 
+static int64_t group_flush_deadline(const transport_t *t) {
+  int64_t earliest = INT64_MAX;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    int64_t deadline = group_bucket_flush_deadline(t, b);
+    if (deadline < earliest)
+      earliest = deadline;
+  }
+  return earliest;
+}
+
 static void flush_group_on_timer(transport_t *t) {
   int64_t now = transport_now_ms(t);
   transport_publish_flush_idle_frontiers(t, now);
-  int64_t deadline = group_flush_deadline(t);
-  if (deadline == INT64_MAX || now < deadline ||
-      transport_publish_flush_grouped(t))
-    return;
-  /* preserve the group's original age and frozen identity after failure;
-   * explicit publish/flush/finish calls do not consult this timer deadline */
-  now = transport_now_ms(t);
-  t->pending_group.flush_retry_at_ms =
-      now > INT64_MAX - QLINQ_GROUP_FLUSH_RETRY_MS
-          ? INT64_MAX
-          : now + QLINQ_GROUP_FLUSH_RETRY_MS;
-  t->pending_group.flush_retry_cache_releases =
-      t->stats.ep.recovery_cache_releases;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    int64_t deadline = group_bucket_flush_deadline(t, b);
+    if (deadline == INT64_MAX || now < deadline)
+      continue;
+    if (transport_publish_flush_group_bucket(t, b))
+      continue;
+    /* preserve the group's original age and frozen identity after failure;
+     * explicit publish/flush/finish calls do not consult this timer deadline */
+    int64_t retry_now = transport_now_ms(t);
+    t->pending_groups[b].flush_retry_at_ms =
+        retry_now > INT64_MAX - QLINQ_GROUP_FLUSH_RETRY_MS
+            ? INT64_MAX
+            : retry_now + QLINQ_GROUP_FLUSH_RETRY_MS;
+    t->pending_groups[b].flush_retry_cache_releases =
+        t->stats.ep.recovery_cache_releases;
+  }
 }
 
 bool transport_engine_begin_turn(transport_t *t) {
@@ -2747,9 +3601,17 @@ void transport_engine_end_turn(transport_t *t) {
   if (!transport_owner_ok(t) || !t->turn_active || t->tick_active)
     return;
   t->tick_active = true;
-  if (t->pending_group.size != 0 && t->pending_group.flush_retry_at_ms != 0 &&
-      t->pending_group.flush_retry_cache_releases !=
-          t->stats.ep.recovery_cache_releases)
+  bool should_retry_group = false;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    if (t->pending_groups[b].size != 0 &&
+        t->pending_groups[b].flush_retry_at_ms != 0 &&
+        t->pending_groups[b].flush_retry_cache_releases !=
+            t->stats.ep.recovery_cache_releases) {
+      should_retry_group = true;
+      break;
+    }
+  }
+  if (should_retry_group)
     flush_group_on_timer(t);
   const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
   if (fc)
@@ -3455,17 +4317,25 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
   transport_track_profile_t profile = transport_get_track_profile(t, track_id);
 
   /* A partially published group keeps its encoding on retries and blocks new
-   * grouped data tracks until its remaining recipients accept it. */
-  const transport_pending_group_t *group = &t->pending_group;
-  if (profile.grouped_records && group->size != 0 && group->symbol_size != 0) {
-    for (size_t c = 0; c < transport_connection_count(t); c++) {
-      transport_conn_t *conn = transport_connection_at(t, c);
-      if (transport_publish_recipient_eligible(t, conn, &group->track_id) &&
-          !conn->fec_group_delivered &&
-          transport_select_datagram_path_for_size(
-              conn, QLINQ_WIRE_FEC_HEADER_SIZE + group->symbol_size) ==
-              SIZE_MAX)
-        return false;
+   * grouped data tracks in the same policy bucket until its remaining
+   * recipients accept it. */
+  if (profile.grouped_records) {
+    for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+      const transport_pending_group_t *group = &t->pending_groups[b];
+      if (group->size == 0 || group->symbol_size == 0)
+        continue;
+      if (!qlinq_route_policy_equal(&group->route_policy,
+                                    &profile.route_policy))
+        continue;
+      for (size_t c = 0; c < transport_connection_count(t); c++) {
+        transport_conn_t *conn = transport_connection_at(t, c);
+        if (transport_publish_recipient_eligible(t, conn, &group->track_id) &&
+            !conn->fec_groups_delivered[b] &&
+            transport_select_datagram_path_for_size(
+                conn, QLINQ_WIRE_FEC_HEADER_SIZE + group->symbol_size) ==
+                SIZE_MAX)
+          return false;
+      }
     }
   }
   const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
@@ -3499,12 +4369,21 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
 
     if (profile.reliable) {
       quicly_stream_t *stream = subscription ? subscription->stream : NULL;
-      if (stream &&
-          !transport_stream_can_accept(stream,
-                                       QLINQ_WIRE_FRAME_HEADER_SIZE +
-                                           QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE,
-                                       true))
-        return false;
+      if (stream) {
+        const transport_stream_ctx_t *ctx = stream->data;
+        if (ctx && ctx->route_policy_set &&
+            !qlinq_route_policy_equal(&ctx->route_policy,
+                                      &profile.route_policy) &&
+            (ctx->retained_frame_bytes != 0 ||
+             ctx->streambuf.egress.vecs.size != 0))
+          return false;
+        if (!transport_stream_can_accept(
+                stream,
+                QLINQ_WIRE_FRAME_HEADER_SIZE +
+                    QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE,
+                true))
+          return false;
+      }
     } else {
       if (transport_stream_control_pending(conn->stream))
         return false;
@@ -3530,7 +4409,10 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
           if (egress->count < egress->capacity * 3U / 4U &&
               egress->bytes < egress->max_bytes * 3U / 4U &&
               transport_path_matches_local(&stats,
-                                           &t->sockets[physical].local_addr))
+                                           &t->sockets[physical].local_addr) &&
+              qlinq_route_policy_allows_uplink(
+                  &profile.route_policy, t->sockets[physical].uplink_id,
+                  t->sockets[physical].egress_confined))
             owned = true;
         }
         size_t capacity = quicly_get_max_datagram_frames_path(conn->quic, path);
@@ -3565,13 +4447,17 @@ int64_t transport_get_first_timeout(transport_t *t) {
                               ? t->aggregate_nack_retry_at_ms
                               : INT64_MAX;
   size_t active_conns = transport_connection_count(t);
-  const transport_pending_group_t *group = &t->pending_group;
-  /* The next service turn seals the last row even when the group stays open. */
-  if (group->size != 0 && !group->pending && !group->retiring &&
-      group->sealed_symbols < group->symbol_count)
-    return 0;
-
-  bool needs_measurement_tick = group->size != 0;
+  bool needs_measurement_tick = false;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    const transport_pending_group_t *group = &t->pending_groups[b];
+    if (!group->size)
+      continue;
+    /* Seal a new row on the next service turn, even while its group is open. */
+    if (!group->pending && !group->retiring &&
+        group->sealed_symbols < group->symbol_count)
+      return 0;
+    needs_measurement_tick = true;
+  }
   for (size_t f = 0; f < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; f++) {
     const transport_fec_track_state_t *track = &t->fec_tracks[f];
     if (!track->active || track->pending_frontier_count == 0)
@@ -3626,6 +4512,18 @@ int64_t transport_get_first_timeout(transport_t *t) {
                                : timer_now + (int64_t)delay_ms;
         if (retry_at < first_timeout)
           first_timeout = retry_at;
+      }
+    }
+    if (conn->scheduler_retry_pending &&
+        conn->scheduler_retry_at_ms != INT64_MAX) {
+      int64_t timer_now = transport_now_ms(t);
+      if (conn->scheduler_retry_at_ms <= timer_now) {
+        conn->scheduler_retry_pending = false;
+        conn->scheduler_retry_at_ms = 0;
+        if (timer_now < first_timeout)
+          first_timeout = timer_now;
+      } else if (conn->scheduler_retry_at_ms < first_timeout) {
+        first_timeout = conn->scheduler_retry_at_ms;
       }
     }
     int64_t recovery_at = transport_recovery_deadline(conn);
@@ -3712,7 +4610,7 @@ bool transport_set_repair_policy(transport_t *t,
        direction++) {
     for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
       const transport_track_policy_t *entry = &t->track_policies[direction][i];
-      if (entry->active &&
+      if (entry->active && entry->repair_active &&
           !qlinq_repair_policy_resolve(policy, &entry->config,
                                        &track_resolved[direction][i], NULL, 0))
         return false;
@@ -3724,7 +4622,7 @@ bool transport_set_repair_policy(transport_t *t,
        direction++) {
     for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
       transport_track_policy_t *entry = &t->track_policies[direction][i];
-      if (entry->active)
+      if (entry->active && entry->repair_active)
         entry->effective = track_resolved[direction][i];
     }
   }
@@ -3773,15 +4671,21 @@ static bool set_track_repair_policy(transport_t *t,
   }
   for (size_t direction = 0; direction < TRANSPORT_TRACK_DIRECTIONS;
        direction++) {
-    if (!slots[direction])
+    transport_track_policy_t *slot = slots[direction];
+    if (!slot)
       continue;
     if (policy->present == 0) {
-      memset(slots[direction], 0, sizeof(*slots[direction]));
+      slot->config = (qlinq_repair_policy_t){0};
+      slot->effective = (qlinq_effective_repair_policy_t){0};
+      slot->repair_active = false;
+      if (!slot->route_active)
+        memset(slot, 0, sizeof(*slot));
     } else {
-      *slots[direction] = (transport_track_policy_t){.track_id = *track_id,
-                                                     .config = *policy,
-                                                     .effective = effective,
-                                                     .active = true};
+      slot->track_id = *track_id;
+      slot->config = *policy;
+      slot->effective = effective;
+      slot->repair_active = true;
+      slot->active = true;
     }
   }
   return true;
@@ -3812,7 +4716,132 @@ void transport_clear_directional_track_repair_policy(
   for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
     transport_track_policy_t *entry = &t->track_policies[direction][i];
     if (entry->active && transport_track_id_equal(&entry->track_id, track_id)) {
-      memset(entry, 0, sizeof(*entry));
+      entry->config = (qlinq_repair_policy_t){0};
+      entry->effective = (qlinq_effective_repair_policy_t){0};
+      entry->repair_active = false;
+      if (!entry->route_active)
+        memset(entry, 0, sizeof(*entry));
+      return;
+    }
+  }
+}
+
+bool transport_set_route_policy(transport_t *t,
+                                const qlinq_route_policy_t *policy) {
+  if (!transport_owner_ok(t) || !policy || !qlinq_route_policy_valid(policy) ||
+      (policy->enabled &&
+       (t->flexicast_enabled || !t->drive_host.supports_egress_confinement)))
+    return false;
+  t->route_policy = *policy;
+  for (size_t direction = 0; direction < TRANSPORT_TRACK_DIRECTIONS;
+       direction++) {
+    for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+      transport_track_policy_t *entry = &t->track_policies[direction][i];
+      if (entry->active && entry->route_active)
+        qlinq_route_policy_resolve(&t->route_policy, &entry->route_config,
+                                   &entry->route_effective);
+    }
+  }
+  wake_deferred_schedulers_on_state_change(t);
+  return true;
+}
+
+bool transport_get_route_policy(const transport_t *t,
+                                qlinq_route_policy_t *policy) {
+  if (!t || !transport_owner_ok((transport_t *)t) || !policy)
+    return false;
+  *policy = t->route_policy;
+  return true;
+}
+
+static bool set_track_route_policy(transport_t *t,
+                                   const moq_track_id_t *track_id,
+                                   const qlinq_route_policy_t *policy,
+                                   unsigned directions) {
+  if (!transport_owner_ok(t) || !transport_track_id_valid(track_id) ||
+      !policy || !qlinq_route_policy_valid(policy) ||
+      (policy->enabled &&
+       (t->flexicast_enabled || !t->drive_host.supports_egress_confinement)))
+    return false;
+  bool has_override = policy->enabled || policy->tag != 0;
+  qlinq_route_policy_t effective;
+  qlinq_route_policy_resolve(&t->route_policy, policy, &effective);
+
+  transport_track_policy_t *slots[TRANSPORT_TRACK_DIRECTIONS] = {0};
+  for (size_t direction = 0; direction < TRANSPORT_TRACK_DIRECTIONS;
+       direction++) {
+    if (!(directions & (1U << direction)))
+      continue;
+    transport_track_policy_t *available = NULL;
+    for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+      transport_track_policy_t *entry = &t->track_policies[direction][i];
+      if (entry->active &&
+          transport_track_id_equal(&entry->track_id, track_id)) {
+        slots[direction] = entry;
+        break;
+      }
+      if (!entry->active && !available)
+        available = entry;
+    }
+    if (has_override && !slots[direction]) {
+      if (!available)
+        return false;
+      slots[direction] = available;
+    }
+  }
+  for (size_t direction = 0; direction < TRANSPORT_TRACK_DIRECTIONS;
+       direction++) {
+    transport_track_policy_t *slot = slots[direction];
+    if (!slot)
+      continue;
+    if (!has_override) {
+      slot->route_config = (qlinq_route_policy_t){0};
+      slot->route_effective = (qlinq_route_policy_t){0};
+      slot->route_active = false;
+      if (!slot->repair_active)
+        memset(slot, 0, sizeof(*slot));
+    } else {
+      slot->track_id = *track_id;
+      slot->route_config = *policy;
+      slot->route_effective = effective;
+      slot->route_active = true;
+      slot->active = true;
+    }
+  }
+  wake_deferred_schedulers_on_state_change(t);
+  return true;
+}
+
+bool transport_set_track_route_policy(transport_t *t,
+                                      const moq_track_id_t *track_id,
+                                      const qlinq_route_policy_t *policy) {
+  return set_track_route_policy(t, track_id, policy,
+                                (1U << TRANSPORT_TRACK_DIRECTIONS) - 1U);
+}
+
+bool transport_set_directional_track_route_policy(
+    transport_t *t, const moq_track_id_t *track_id,
+    const qlinq_route_policy_t *policy, transport_track_direction_t direction) {
+  if ((unsigned)direction >= TRANSPORT_TRACK_DIRECTIONS)
+    return false;
+  return set_track_route_policy(t, track_id, policy, 1U << direction);
+}
+
+void transport_clear_directional_track_route_policy(
+    transport_t *t, const moq_track_id_t *track_id,
+    transport_track_direction_t direction) {
+  if (!transport_owner_ok(t) || !transport_track_id_valid(track_id) ||
+      (unsigned)direction >= TRANSPORT_TRACK_DIRECTIONS)
+    return;
+  for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+    transport_track_policy_t *entry = &t->track_policies[direction][i];
+    if (entry->active && transport_track_id_equal(&entry->track_id, track_id)) {
+      entry->route_config = (qlinq_route_policy_t){0};
+      entry->route_effective = (qlinq_route_policy_t){0};
+      entry->route_active = false;
+      if (!entry->repair_active)
+        memset(entry, 0, sizeof(*entry));
+      wake_deferred_schedulers_on_state_change(t);
       return;
     }
   }
@@ -3824,12 +4853,41 @@ get_directional_track_profile(const transport_t *t,
                               transport_track_direction_t direction) {
   if (!t || !track_id)
     return transport_track_profile(track_id);
+  const qlinq_effective_repair_policy_t *repair = &t->repair_policy;
+  qlinq_route_policy_t route = t->route_policy;
   for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
     const transport_track_policy_t *entry = &t->track_policies[direction][i];
-    if (entry->active && transport_track_id_equal(&entry->track_id, track_id))
-      return transport_track_profile_resolve(track_id, &entry->effective);
+    if (entry->active && transport_track_id_equal(&entry->track_id, track_id)) {
+      if (entry->repair_active)
+        repair = &entry->effective;
+      if (entry->route_active)
+        route = entry->route_effective;
+      break;
+    }
   }
-  return transport_track_profile_resolve(track_id, &t->repair_policy);
+  transport_track_profile_t profile =
+      transport_track_profile_resolve(track_id, repair);
+  profile.route_policy = route;
+  return profile;
+}
+
+bool transport_get_directional_track_route_policy(
+    const transport_t *t, const moq_track_id_t *track_id,
+    qlinq_route_policy_t *effective, transport_track_direction_t direction) {
+  if (!t || !transport_owner_ok((transport_t *)t) ||
+      !transport_track_id_valid(track_id) || !effective ||
+      (unsigned)direction >= TRANSPORT_TRACK_DIRECTIONS)
+    return false;
+  *effective =
+      get_directional_track_profile(t, track_id, direction).route_policy;
+  return true;
+}
+
+bool transport_get_track_route_policy(const transport_t *t,
+                                      const moq_track_id_t *track_id,
+                                      qlinq_route_policy_t *effective) {
+  return transport_get_directional_track_route_policy(t, track_id, effective,
+                                                      TRANSPORT_TRACK_SEND);
 }
 
 bool transport_get_directional_track_repair_policy(

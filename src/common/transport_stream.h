@@ -39,6 +39,12 @@ typedef struct {
   bool is_control;
   bool alias_bound;
   uint8_t alias;
+  uint64_t work_id;
+  moq_track_id_t track_id;
+  uint8_t priority;
+  bool route_policy_set;
+  qlinq_route_policy_t route_policy;
+  size_t emitted_bytes;
 } transport_stream_ctx_t;
 
 /* yield new datagram admission while control bytes need sending */

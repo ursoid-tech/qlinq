@@ -53,7 +53,11 @@ static void check_constrained_multipath(void) {
   moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
                           .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
                           .name = "partial-capacity"};
+  moq_track_id_t gtrack = {.type = MOQ_TRACK_DATA,
+                           .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                           .name = "grouped-pbr"};
   fixture_subscribe(&f, &f.client, track);
+  fixture_subscribe(&f, &f.client, gtrack);
   for (size_t i = 0; i < 100; i++)
     fixture_tick(&f);
 
@@ -197,6 +201,136 @@ static void check_constrained_multipath(void) {
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) ==
          p1_before + 1U);
   assert(deadline_cached->remaining_repair_symbols == budget_before - 1U);
+
+  /* Cached object's route_policy survives later track route-policy changes:
+   * repairs for an already-sent object stay confined to its original uplinks.
+   */
+  for (size_t i = 0; i < 20; i++)
+    fixture_tick(&f);
+  t->sockets[0].uplink_id = 0;
+  t->sockets[0].egress_confined = true;
+  t->sockets[1].uplink_id = 1;
+  t->sockets[1].egress_confined = true;
+  assert(transport_mock_path_state(t, 0, 100000, 5, 0.0f));
+  assert(transport_mock_path_state(t, 1, 100000, 5, 0.0f));
+  qlinq_repair_policy_t no_deadline = {.present = QLINQ_REPAIR_REACTIVE,
+                                       .reactive_repair = true};
+  assert(transport_set_track_repair_policy(t, &track, &no_deadline));
+  qlinq_route_policy_t pol_u1 = {
+      .enabled = true, .allowed_uplinks = 0x2U, .tag = 77};
+  qlinq_route_policy_t pol_u0 = {
+      .enabled = true, .allowed_uplinks = 0x1U, .tag = 88};
+  assert(transport_set_track_route_policy(t, &track, &pol_u1));
+  moq_object_t pinned_obj = {.track_id = track,
+                             .group_id = 3,
+                             .object_id = 0,
+                             .data = payload,
+                             .size = sizeof(payload)};
+  p0_before = quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic);
+  p1_before = quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic);
+  assert(transport_publish_ex(t, &pinned_obj) == QLINQ_SEND_SENT);
+  assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic) ==
+         p0_before);
+  assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) >
+         p1_before);
+  fixture_receive(&f, &f.client, f.client.objects + 1U);
+
+  /* Change live track route policy to uplink 0 only; repairs for group 3 must
+   * still use uplink 1 from the cached object's route_policy. */
+  assert(transport_set_track_route_policy(t, &track, &pol_u0));
+  p0_before = quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic);
+  p1_before = quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic);
+  inject_nack(conn->stream, alias, 3, 0, missing, 1);
+  assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic) ==
+         p0_before);
+  assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) ==
+         p1_before + 1U);
+  for (size_t i = 0; i < 20; i++)
+    fixture_tick(&f);
+
+  /* Exhaust the only permitted repair path. Neither a finite horizon nor
+   * an unlimited one can authorize a repair on the other uplink. */
+  sent_object_cache_t *pinned_cache =
+      transport_sent_cache_find(&t->sent_cache, &track, 3, 0);
+  assert(pinned_cache);
+  while (quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) <
+         QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY)
+    assert(transport_queue_datagram(conn, paths[1].quic, frame));
+  p0_before = quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic);
+  budget_before = pinned_cache->remaining_repair_symbols;
+  int64_t expiry = pinned_cache->expires_at_ms;
+  for (int finite = 0; finite <= 1; finite++) {
+    pinned_cache->expires_at_ms = finite ? transport_now_ms(t) + 50 : 0;
+    inject_nack(conn->stream, alias, 3, 0, missing, 1);
+    assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic) ==
+           p0_before);
+    assert(pinned_cache->remaining_repair_symbols == budget_before);
+  }
+  pinned_cache->expires_at_ms = expiry;
+  quicly_discard_datagram_frames(conn->quic, paths[1].quic);
+
+  /* Policy-partitioned grouping buckets: records with incompatible route_policy
+   * on a grouped track do not mix into one FEC block, and blocking one class's
+   * uplink does not block the other class's bucket from flushing. */
+  uint8_t rec_u0_bytes[64], rec_u1_bytes[64];
+  memset(rec_u0_bytes, 0xa1, sizeof(rec_u0_bytes));
+  memset(rec_u1_bytes, 0xb2, sizeof(rec_u1_bytes));
+  moq_object_t rec_u0 = {.track_id = gtrack,
+                         .data = rec_u0_bytes,
+                         .size = sizeof(rec_u0_bytes),
+                         .route_policy = pol_u0};
+  moq_object_t rec_u1 = {.track_id = gtrack,
+                         .data = rec_u1_bytes,
+                         .size = sizeof(rec_u1_bytes),
+                         .route_policy = pol_u1};
+  assert(transport_publish_ex(t, &rec_u0) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_ex(t, &rec_u1) == QLINQ_SEND_BUFFERED);
+  size_t active_buckets = 0;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++)
+    if (t->pending_groups[b].size > 0)
+      active_buckets++;
+  assert(active_buckets == 2);
+
+  /* Block uplink 0's datagram queue; flushing grouped buckets must still flush
+   * uplink 1's bucket while keeping uplink 0's bucket buffered. */
+  while (quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic) <
+         QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY)
+    assert(transport_queue_datagram(conn, paths[0].quic, frame));
+  p1_before = quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic);
+  transport_publish_service_open_blocks(t);
+  assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) >
+         p1_before);
+  bool found_open = false;
+  for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+    const transport_staged_dgram_t *d =
+        &conn->dgram_stage[(conn->dgram_stage_head + i) %
+                           QLINQ_DGRAM_STAGE_CAPACITY];
+    qlinq_wire_fec_header_t h;
+    if (qlinq_wire_decode_fec_header(d->data, d->len, &h) != QLINQ_WIRE_OK ||
+        !(h.flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK))
+      continue;
+    assert(d->quic_path == paths[1].quic);
+    assert(qlinq_route_policy_equal(&d->meta.route_policy, &pol_u1));
+    found_open = true;
+  }
+  assert(found_open);
+  assert(!transport_publish_flush_grouped(t));
+  active_buckets = 0;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++)
+    if (t->pending_groups[b].size > 0)
+      active_buckets++;
+  assert(active_buckets == 1);
+
+  /* Queued datagram validation cancels restricted datagrams if socket
+   * confinement is lost before quicly drains the path queue. */
+  t->sockets[1].egress_confined = false;
+  fixture_tick(&f);
+  assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) == 0);
+  t->sockets[1].egress_confined = true;
+
+  for (size_t i = 0; i < 40; i++)
+    fixture_tick(&f);
+  assert(transport_publish_flush_grouped(t));
   fixture_destroy(&f);
 }
 

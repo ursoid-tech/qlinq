@@ -7,6 +7,7 @@
 #include "transport_internal.h"
 #include "transport_publish.h"
 #include "transport_tls.h"
+#include "transport_scheduler.h"
 #include "transport_tracks.h"
 #include "transport_wire.h"
 
@@ -53,6 +54,7 @@ struct qlinq_stream {
   qlinq_endpoint_t *endpoint;
   moq_track_id_t track;
   qlinq_repair_policy_t repair_policy;
+  qlinq_route_policy_t route_policy;
   qlinq_stream_direction_t direction;
   qlinq_stream_state_t state;
   uint64_t records_sent;
@@ -75,6 +77,7 @@ struct qlinq_endpoint {
   qlinq_peer_state_t *peers;
   qlinq_secret_t secret;
   qlinq_repair_policy_t repair_policy;
+  qlinq_route_policy_t route_policy;
   uint64_t records_received;
   uint64_t record_events_queued;
   uint64_t record_payload_bytes_copied;
@@ -99,6 +102,7 @@ struct qlinq_context {
   bool in_record_callback;
   bool in_interface_callback;
   bool writable_pending;
+  bool in_scheduler_callback;
   qlinq_endpoint_t *endpoints;
   qlinq_endpoint_t *closed_endpoints;
   qlinq_event_node_t *event_head;
@@ -124,7 +128,7 @@ _Static_assert(TRANSPORT_MAX_PATHS == QLINQ_MAX_PATHS,
 static bool context_access(const qlinq_context_t *context) {
   return context && pthread_equal(context->owner_thread, pthread_self()) &&
          !context->in_log && !context->in_record_callback &&
-         !context->in_interface_callback;
+         !context->in_interface_callback && !context->in_scheduler_callback;
 }
 
 static bool endpoint_access(const qlinq_endpoint_t *endpoint) {
@@ -161,20 +165,11 @@ uint8_t qlinq_delivery_flags(qlinq_delivery_t delivery) {
   return 0;
 }
 
-static qlinq_delivery_t flags_delivery(uint8_t flags) {
-  if ((flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
-    return QLINQ_DELIVERY_RELIABLE;
-  if ((flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0)
-    return QLINQ_DELIVERY_RATELESS;
-  if ((flags & MOQ_TRACK_FLAG_FEC_ENABLED) != 0)
-    return QLINQ_DELIVERY_FIXEDRATE;
-  return QLINQ_DELIVERY_DATAGRAM;
-}
-
 static bool stream_matches(const qlinq_stream_t *stream,
                            const moq_track_id_t *track) {
   return stream && track && stream->track.type == track->type &&
-         flags_delivery(stream->track.flags) == flags_delivery(track->flags) &&
+         transport_track_delivery(stream->track.flags) ==
+             transport_track_delivery(track->flags) &&
          strcmp(stream->track.name, track->name) == 0;
 }
 
@@ -419,7 +414,7 @@ static void fill_event_stream(qlinq_event_t *event, const moq_track_id_t *track,
                               qlinq_stream_t *stream) {
   event->stream = stream;
   event->content_type = (qlinq_content_type_t)track->type;
-  event->delivery = flags_delivery(track->flags);
+  event->delivery = transport_track_delivery(track->flags);
   memcpy(event->stream_name, track->name, sizeof(event->stream_name));
   event->stream_name[sizeof(event->stream_name) - 1U] = '\0';
 }
@@ -901,6 +896,7 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
   endpoint->listener = listener;
   endpoint->active = true;
   endpoint->repair_policy = config->repair_policy;
+  endpoint->route_policy = config->route_policy;
   endpoint->interface_callback = config->interface_callback;
   endpoint->interface_user_data = config->interface_user_data;
   if (!qlinq_secret_copy(&endpoint->secret, config->security.shared_secret,
@@ -920,6 +916,8 @@ static qlinq_endpoint_t *open_endpoint(qlinq_context_t *context,
   transport_config.interface_callback =
       config->interface_callback ? on_transport_interface : NULL;
   transport_config.interface_user_data = endpoint;
+  transport_config.scheduler_endpoint = endpoint;
+  transport_config.scheduler_external_active = &context->in_scheduler_callback;
 
   endpoint->transport = transport_create(&transport_config);
   if (!endpoint->transport) {
@@ -1151,6 +1149,7 @@ bool qlinq_validate_stream_config(
       strlen(config->name) >= QLINQ_STREAM_NAME_CAPACITY ||
       !content_type_valid(config->content_type) ||
       !qlinq_delivery_valid(config->delivery) ||
+      !qlinq_route_policy_valid(&config->route_policy) ||
       (config->repair_policy.present != 0 &&
        (config->delivery == QLINQ_DELIVERY_DATAGRAM ||
         config->delivery == QLINQ_DELIVERY_RELIABLE)))
@@ -1167,6 +1166,22 @@ void qlinq_stream_to_track(const qlinq_stream_config_t *config,
   memcpy(out->name, config->name, strlen(config->name) + 1U);
 }
 
+qlinq_status_t qlinq_endpoint_wake_scheduler(qlinq_endpoint_t *endpoint) {
+  if (!endpoint_access(endpoint))
+    return QLINQ_STATUS_STATE;
+  if (!endpoint->active || !endpoint->transport) {
+    set_status(endpoint->context, QLINQ_STATUS_STATE);
+    return QLINQ_STATUS_STATE;
+  }
+  if (!transport_wake_scheduler(endpoint->transport)) {
+    set_status(endpoint->context, QLINQ_STATUS_STATE);
+    return QLINQ_STATUS_STATE;
+  }
+  endpoint->service_pending = true;
+  set_status(endpoint->context, QLINQ_STATUS_OK);
+  return QLINQ_STATUS_OK;
+}
+
 static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
                                    const qlinq_stream_config_t *config,
                                    qlinq_stream_direction_t direction) {
@@ -1174,7 +1189,14 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
     return NULL;
 
   if (!endpoint->active || !endpoint->transport ||
-      !qlinq_validate_stream_config(config, &endpoint->repair_policy)) {
+      !qlinq_validate_stream_config(config, &endpoint->repair_policy) ||
+      (config->route_policy.enabled &&
+       (endpoint->transport->flexicast_enabled ||
+        !endpoint->transport->drive_host.supports_egress_confinement)) ||
+      (direction == QLINQ_STREAM_PUBLISH &&
+       endpoint->transport->has_scheduler_ops &&
+       !transport_scheduler_allows_delivery(&endpoint->transport->scheduler_ops,
+                                            config->delivery))) {
     set_status(endpoint->context, QLINQ_STATUS_INVALID);
     return NULL;
   }
@@ -1197,12 +1219,23 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
     set_status(endpoint->context, QLINQ_STATUS_NO_MEMORY);
     return NULL;
   }
+  transport_track_direction_t policy_dir = direction == QLINQ_STREAM_PUBLISH
+                                               ? TRANSPORT_TRACK_SEND
+                                               : TRANSPORT_TRACK_RECEIVE;
   if ((config->delivery == QLINQ_DELIVERY_FIXEDRATE ||
        config->delivery == QLINQ_DELIVERY_RATELESS) &&
       !transport_set_directional_track_repair_policy(
-          endpoint->transport, &track, &config->repair_policy,
-          direction == QLINQ_STREAM_PUBLISH ? TRANSPORT_TRACK_SEND
-                                            : TRANSPORT_TRACK_RECEIVE)) {
+          endpoint->transport, &track, &config->repair_policy, policy_dir)) {
+    free(stream);
+    set_status(endpoint->context, QLINQ_STATUS_RESOURCE_LIMIT);
+    return NULL;
+  }
+  if (!transport_set_directional_track_route_policy(
+          endpoint->transport, &track, &config->route_policy, policy_dir)) {
+    if (config->delivery == QLINQ_DELIVERY_FIXEDRATE ||
+        config->delivery == QLINQ_DELIVERY_RATELESS)
+      transport_clear_directional_track_repair_policy(endpoint->transport,
+                                                      &track, policy_dir);
     free(stream);
     set_status(endpoint->context, QLINQ_STATUS_RESOURCE_LIMIT);
     return NULL;
@@ -1210,6 +1243,7 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   stream->endpoint = endpoint;
   stream->track = track;
   stream->repair_policy = config->repair_policy;
+  stream->route_policy = config->route_policy;
   stream->direction = direction;
   stream->state = QLINQ_STREAM_OPEN;
   if (direction == QLINQ_STREAM_SUBSCRIBE) {
@@ -1271,10 +1305,13 @@ void qlinq_stream_close(qlinq_stream_t *stream) {
       stream->endpoint->transport)
     (void)transport_unsubscribe(stream->endpoint->transport, stream->track);
   if (stream->endpoint->transport) {
-    transport_clear_directional_track_repair_policy(
-        stream->endpoint->transport, &stream->track,
+    transport_track_direction_t policy_dir =
         stream->direction == QLINQ_STREAM_PUBLISH ? TRANSPORT_TRACK_SEND
-                                                  : TRANSPORT_TRACK_RECEIVE);
+                                                  : TRANSPORT_TRACK_RECEIVE;
+    transport_clear_directional_track_repair_policy(stream->endpoint->transport,
+                                                    &stream->track, policy_dir);
+    transport_clear_directional_track_route_policy(stream->endpoint->transport,
+                                                   &stream->track, policy_dir);
   }
   destroy_stream_reorders(stream);
   stream->active_sub_conn = NULL;
@@ -1308,8 +1345,25 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
 
   if (!record || stream->state != QLINQ_STREAM_OPEN ||
       stream->direction != QLINQ_STREAM_PUBLISH ||
-      !stream->endpoint->transport || (record->size != 0 && !record->data))
+      !stream->endpoint->transport || (record->size != 0 && !record->data) ||
+      !qlinq_route_policy_valid(&record->route_policy) ||
+      (stream->endpoint->transport->flexicast_enabled &&
+       record->route_policy.enabled))
     return QLINQ_SEND_INVALID;
+
+  if (transport_track_delivery(stream->track.flags) ==
+          QLINQ_DELIVERY_RELIABLE &&
+      (record->route_policy.enabled || record->route_policy.tag != 0)) {
+    qlinq_route_policy_t effective = {0};
+    qlinq_route_policy_t resolved = {0};
+    if (!transport_get_directional_track_route_policy(
+            stream->endpoint->transport, &stream->track, &effective,
+            TRANSPORT_TRACK_SEND) ||
+        !qlinq_route_policy_resolve(&effective, &record->route_policy,
+                                    &resolved) ||
+        !qlinq_route_policy_equal(&resolved, &effective))
+      return QLINQ_SEND_INVALID;
+  }
 
   moq_object_t object = {.track_id = stream->track,
                          .group_id = record->group_id,
@@ -1317,7 +1371,8 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                          .data = record->data,
                          .size = record->size,
                          .is_keyframe = record->keyframe,
-                         .priority = record->priority};
+                         .priority = record->priority,
+                         .route_policy = record->route_policy};
   stream->endpoint->service_pending = true;
   qlinq_send_result_t result =
       transport_publish_ex(stream->endpoint->transport, &object);
@@ -1700,7 +1755,7 @@ qlinq_stream_set_repair_policy(qlinq_stream_t *stream,
     set_status(stream->endpoint->context, QLINQ_STATUS_STATE);
     return QLINQ_STATUS_STATE;
   }
-  qlinq_delivery_t delivery = flags_delivery(stream->track.flags);
+  qlinq_delivery_t delivery = transport_track_delivery(stream->track.flags);
   if (policy->present != 0 && (delivery == QLINQ_DELIVERY_DATAGRAM ||
                                delivery == QLINQ_DELIVERY_RELIABLE)) {
     set_status(stream->endpoint->context, QLINQ_STATUS_INVALID);
@@ -1752,4 +1807,99 @@ bool qlinq_stream_get_repair_policy(
 
 int64_t qlinq_monotonic_ms(void) {
   return transport_get_time_ms();
+}
+
+bool qlinq_endpoint_get_route_policy(qlinq_endpoint_t *endpoint,
+                                     qlinq_route_policy_t *configured) {
+  if (!endpoint_access(endpoint))
+    return false;
+  if (!endpoint->active || !endpoint->transport || !configured) {
+    set_status(endpoint->context, QLINQ_STATUS_INVALID);
+    return false;
+  }
+  *configured = endpoint->route_policy;
+  set_status(endpoint->context, QLINQ_STATUS_OK);
+  return true;
+}
+
+qlinq_status_t
+qlinq_endpoint_set_route_policy(qlinq_endpoint_t *endpoint,
+                                const qlinq_route_policy_t *policy) {
+  if (!endpoint_access(endpoint))
+    return QLINQ_STATUS_STATE;
+  if (!endpoint->active || !endpoint->transport || !policy ||
+      !transport_set_route_policy(endpoint->transport, policy)) {
+    set_status(endpoint->context, QLINQ_STATUS_INVALID);
+    return QLINQ_STATUS_INVALID;
+  }
+  endpoint->route_policy = *policy;
+  endpoint->context->writable_pending = true;
+  for (qlinq_stream_t *s = endpoint->streams; s; s = s->next) {
+    if (s->state == QLINQ_STREAM_OPEN && s->direction == QLINQ_STREAM_PUBLISH &&
+        !transport_is_track_ready(endpoint->transport, &s->track))
+      s->writable_announced = false;
+  }
+  endpoint->service_pending = true;
+  set_status(endpoint->context, QLINQ_STATUS_OK);
+  return QLINQ_STATUS_OK;
+}
+
+qlinq_status_t
+qlinq_stream_set_route_policy(qlinq_stream_t *stream,
+                              const qlinq_route_policy_t *policy) {
+  if (!stream_access(stream))
+    return QLINQ_STATUS_STATE;
+  if (!policy) {
+    set_status(stream->endpoint->context, QLINQ_STATUS_INVALID);
+    return QLINQ_STATUS_INVALID;
+  }
+  if (stream->state != QLINQ_STREAM_OPEN || !stream->endpoint->active ||
+      !stream->endpoint->transport) {
+    set_status(stream->endpoint->context, QLINQ_STATUS_STATE);
+    return QLINQ_STATUS_STATE;
+  }
+  if (!transport_set_directional_track_route_policy(
+          stream->endpoint->transport, &stream->track, policy,
+          stream->direction == QLINQ_STREAM_PUBLISH
+              ? TRANSPORT_TRACK_SEND
+              : TRANSPORT_TRACK_RECEIVE)) {
+    set_status(stream->endpoint->context, QLINQ_STATUS_INVALID);
+    return QLINQ_STATUS_INVALID;
+  }
+  stream->route_policy = *policy;
+  stream->endpoint->context->writable_pending = true;
+  if (stream->direction == QLINQ_STREAM_PUBLISH &&
+      !transport_is_track_ready(stream->endpoint->transport, &stream->track))
+    stream->writable_announced = false;
+  stream->endpoint->service_pending = true;
+  set_status(stream->endpoint->context, QLINQ_STATUS_OK);
+  return QLINQ_STATUS_OK;
+}
+
+bool qlinq_stream_get_route_policy(qlinq_stream_t *stream,
+                                   qlinq_route_policy_t *configured,
+                                   qlinq_route_policy_t *effective) {
+  if (!stream_access(stream))
+    return false;
+  if (!configured && !effective) {
+    set_status(stream->endpoint->context, QLINQ_STATUS_INVALID);
+    return false;
+  }
+  if (stream->state != QLINQ_STREAM_OPEN || !stream->endpoint->active ||
+      !stream->endpoint->transport) {
+    set_status(stream->endpoint->context, QLINQ_STATUS_STATE);
+    return false;
+  }
+  if (effective && !transport_get_directional_track_route_policy(
+                       stream->endpoint->transport, &stream->track, effective,
+                       stream->direction == QLINQ_STREAM_PUBLISH
+                           ? TRANSPORT_TRACK_SEND
+                           : TRANSPORT_TRACK_RECEIVE)) {
+    set_status(stream->endpoint->context, QLINQ_STATUS_INVALID);
+    return false;
+  }
+  if (configured)
+    *configured = stream->route_policy;
+  set_status(stream->endpoint->context, QLINQ_STATUS_OK);
+  return true;
 }

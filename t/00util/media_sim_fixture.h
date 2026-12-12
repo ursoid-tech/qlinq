@@ -153,11 +153,10 @@ static inline void media_rig_step_ms(media_sim_rig_t *rig, unsigned ms) {
   media_rig_step_ms_track(rig, ms, NULL);
 }
 
-static inline media_sim_rig_t *
-media_rig_create_path(uint16_t port, size_t max_udp_payload,
-                      size_t max_assemblers, bool ordered,
-                      bool checkpoint_recovery, uint64_t delay_ns,
-                      uint32_t initial_cwnd_packets) {
+static inline media_sim_rig_t *media_rig_create_path(
+    uint16_t port, size_t max_udp_payload, size_t max_assemblers, bool ordered,
+    bool checkpoint_recovery, uint64_t delay_ns, uint32_t initial_cwnd_packets,
+    const qlinq_scheduler_ops_t *sender_ops, void *scheduler_user_data) {
   media_sim_rig_t *rig = calloc(1, sizeof(*rig));
   assert(rig != NULL);
   rig->net.now_ns = 1000ULL * MEDIA_MS;
@@ -173,6 +172,10 @@ media_rig_create_path(uint16_t port, size_t max_udp_payload,
         i == 0, port, i == 0 ? "127.0.0.1" : "127.0.0.2", NULL,
         i == 0 ? NULL : "127.0.0.1", NULL, media_on_rig_event, &rig->ep[i]);
     cfg.ep.initial_cwnd_packets = initial_cwnd_packets;
+    if (i == 0) {
+      cfg.ep.scheduler_ops = sender_ops;
+      cfg.ep.scheduler_user_data = scheduler_user_data;
+    }
     cfg.drive_host = &rig->hosts[i];
     cfg.ep.limits.max_udp_payload_bytes =
         max_udp_payload ? max_udp_payload : 1472U;
@@ -207,7 +210,7 @@ static inline media_sim_rig_t *
 media_rig_create(uint16_t port, size_t max_udp_payload, size_t max_assemblers,
                  bool ordered, bool checkpoint_recovery) {
   return media_rig_create_path(port, max_udp_payload, max_assemblers, ordered,
-                               checkpoint_recovery, 0, 0);
+                               checkpoint_recovery, 0, 0, NULL, NULL);
 }
 
 static inline void media_set_max_fec_bytes(media_sim_rig_t *rig,

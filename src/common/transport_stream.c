@@ -269,6 +269,7 @@ void transport_stream_egress_emit(quicly_stream_t *stream, size_t off,
   suffix.vecs.capacity -= index;
   suffix.off_in_first_vec = 0;
   quicly_sendbuf_emit(stream, &suffix, position - prefix, dst, len, wrote_all);
+  ctx->emitted_bytes += *len;
 }
 
 ptls_iovec_t transport_stream_ingress_get(quicly_stream_t *stream) {

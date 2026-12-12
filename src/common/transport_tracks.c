@@ -2,6 +2,16 @@
 
 #include <string.h>
 
+qlinq_delivery_t transport_track_delivery(uint8_t flags) {
+  if ((flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
+    return QLINQ_DELIVERY_RELIABLE;
+  if ((flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0)
+    return QLINQ_DELIVERY_RATELESS;
+  if ((flags & MOQ_TRACK_FLAG_FEC_ENABLED) != 0)
+    return QLINQ_DELIVERY_FIXEDRATE;
+  return QLINQ_DELIVERY_DATAGRAM;
+}
+
 bool transport_track_type_valid(uint8_t type) {
   return type == MOQ_TRACK_VIDEO || type == MOQ_TRACK_AUDIO ||
          type == MOQ_TRACK_INPUT || type == MOQ_TRACK_TEXT ||

@@ -340,6 +340,49 @@ static void test_zero_start(void) {
   free(net);
 }
 
+static void test_partitioned_bucket_expiry(void) {
+  deadline_fixture_t *f = create_fixture(2);
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "partitioned-expiry"};
+  subscribe(f, track);
+  transport_t *sender = f->nodes[0].transport;
+  sender->drive_host.supports_egress_confinement = true;
+  sender->sockets[0].uplink_id = 0;
+  sender->sockets[0].egress_confined = true;
+  set_age(sender, &track, 25, true);
+  assert(transport_mock_path_state(sender, 0, 100000, 5, 0));
+
+  uint8_t bytes_a[80] = {21};
+  uint8_t bytes_b[80] = {22};
+  moq_object_t obj_a = {
+      .track_id = track,
+      .data = bytes_a,
+      .size = sizeof(bytes_a),
+      .route_policy = {.enabled = true, .allowed_uplinks = 0x1U, .tag = 1}};
+  moq_object_t obj_b = {
+      .track_id = track,
+      .data = bytes_b,
+      .size = sizeof(bytes_b),
+      .route_policy = {.enabled = true, .allowed_uplinks = 0x1U, .tag = 2}};
+  assert(transport_publish_ex(sender, &obj_a) == QLINQ_SEND_BUFFERED);
+  /* Age only bucket A past its 25 ms horizon before buffering bucket B. */
+  age_group(f, 100);
+  assert(transport_publish_ex(sender, &obj_b) == QLINQ_SEND_BUFFERED);
+  for (unsigned i = 0; i < 20; i++) {
+    if (transport_publish_flush(sender))
+      break;
+    advance(f, 1);
+  }
+  assert(transport_publish_flush(sender));
+  advance(f, 100);
+  assert(f->endpoints[1].lost == 1 && f->endpoints[1].endpoint.objects == 1);
+  assert(f->endpoints[1].endpoint.payload_size == sizeof(bytes_b) &&
+         memcmp(f->endpoints[1].endpoint.payload, bytes_b, sizeof(bytes_b)) ==
+             0);
+  destroy_fixture(f);
+}
+
 int main(void) {
   test_unsent_expiry(false, false);
   test_unsent_expiry(true, true);
@@ -350,6 +393,7 @@ int main(void) {
   test_expired_before_append();
   test_unsubscribe_on_expiry();
   test_zero_start();
+  test_partitioned_bucket_expiry();
   puts("===PUBLICATION DEADLINES OK===");
   return 0;
 }

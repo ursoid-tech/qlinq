@@ -269,11 +269,13 @@ static void run(size_t failed_path, bool bidirectional) {
         &stats);
     assert(warm_paths[p] != SIZE_MAX);
   }
+  size_t offered_before_warmup = offered;
   for (size_t i = 0; i < 4000; i++) {
     forced_path = warm_paths[i % 2];
     publish(&f.client, track, &offered);
     fixture_tick(&f);
-    if (path_stats(&f.client, 0).acked > 10 &&
+    if (f.server.objects > offered_before_warmup &&
+        path_stats(&f.client, 0).acked > 10 &&
         path_stats(&f.client, 1).acked > 10 && !path_is_suspect(&f.client, 0) &&
         !path_is_suspect(&f.client, 1))
       break;
@@ -289,6 +291,8 @@ static void run(size_t failed_path, bool bidirectional) {
               offered);
     assert(warm.acked > 10 && !transport_path_is_suspect(&warm));
   }
+  /* ACKs and probes alone can warm both paths while reliable data stalls. */
+  assert(f.server.objects > offered_before_warmup);
   dropped_fds[0] =
       transport_poll_host(f.client.transport)->sockets[failed_path].fd;
   dropped_fds[1] =

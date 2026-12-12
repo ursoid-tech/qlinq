@@ -1,4 +1,5 @@
 #include "transport_publish.h"
+#include "transport_scheduler.h"
 
 #include "fec.h"
 #include "portable_sockets.h"
@@ -27,12 +28,14 @@ typedef struct {
 
 static qlinq_send_result_t
 publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
-                  const publication_frame_meta_t *meta, bool grouped);
+                  const publication_frame_meta_t *meta,
+                  transport_pending_group_t *group);
 
 static qlinq_send_result_t publish_object(transport_t *t,
                                           const moq_object_t *obj,
-                                          size_t fec_limit, bool grouped) {
-  return publish_object_ex(t, obj, fec_limit, NULL, grouped);
+                                          size_t fec_limit,
+                                          transport_pending_group_t *group) {
+  return publish_object_ex(t, obj, fec_limit, NULL, group);
 }
 
 /* Recovery membership must match the publication mode even while a peer is
@@ -73,7 +76,7 @@ static bool recipient_eligible_for_meta(const transport_t *t,
   return true;
 }
 
-/* A publication can become ineligible between grouped flushes. Preserve the
+/* A publication can become ineligible between group flushes. Preserve the
  * reason at the API boundary: callers otherwise cannot distinguish a missing
  * subscription from a connection that has begun closing. */
 static void publish_log_no_recipients(transport_t *t,
@@ -121,6 +124,12 @@ static void publish_log_no_recipients(transport_t *t,
 static bool publication_valid(transport_t *t, const moq_object_t *obj) {
   if (!transport_owner_ok(t) || !obj ||
       !transport_track_id_valid(&obj->track_id) ||
+      !qlinq_route_policy_valid(&obj->route_policy) ||
+      (obj->route_policy.enabled &&
+       (t->flexicast_enabled || !t->drive_host.supports_egress_confinement)) ||
+      (t->has_scheduler_ops &&
+       !transport_scheduler_allows_delivery(
+           &t->scheduler_ops, transport_track_delivery(obj->track_id.flags))) ||
       (obj->size > 0 && !obj->data))
     return false;
 
@@ -184,6 +193,7 @@ typedef struct {
   publication_credit_t credit;
   uint16_t trimmed_parity_size;
   bool multipath_budget;
+  uint64_t work_id;
 } publication_plan_t;
 
 typedef struct {
@@ -411,14 +421,14 @@ publication_deadline_latency(transport_conn_t *conn,
 static fp_t publication_horizon(transport_t *t,
                                 const transport_track_profile_t *profile,
                                 const sent_object_cache_t *retained,
-                                bool grouped) {
+                                const transport_pending_group_t *group) {
   if (retained && retained->expires_at_ms > 0)
     return transport_policy_remaining_horizon(retained->expires_at_ms,
                                               transport_now_ms(t));
   if (!profile->policy.enabled || profile->policy.max_object_age_ms == 0)
     return FP_MAX;
-  if (grouped && t->pending_group.size != 0) {
-    int64_t start_ms = (int64_t)t->pending_group.started_at_ms;
+  if (group && group->size != 0) {
+    int64_t start_ms = (int64_t)group->started_at_ms;
     uint32_t age_ms = profile->policy.max_object_age_ms;
     int64_t expires_at_ms = (uint64_t)age_ms > (uint64_t)(INT64_MAX - start_ms)
                                 ? INT64_MAX
@@ -728,14 +738,203 @@ static bool trim_schedule_prefix(transport_schedule_t *schedule,
   return skip_prefix == 0;
 }
 
+static qlinq_send_result_t plan_datagrams_external(
+    transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
+    const transport_track_profile_t *profile, publication_plan_t *plan,
+    uint16_t retained_total, size_t max_total, fp_t horizon,
+    uint64_t admission_now, size_t active_paths, size_t wire_symbol_size,
+    bool *use_default) {
+  if (use_default)
+    *use_default = false;
+  size_t symbol_size = plan->symbol_size;
+  size_t data_symbols = plan->data_symbols;
+  bool use_fec = profile->fec_enabled || profile->fec_rateless;
+  qlinq_scheduler_path_t sched_paths[TRANSPORT_MAX_SEND_PATHS];
+  memset(sched_paths, 0, sizeof(sched_paths));
+
+  size_t allowed_paths = 0;
+  for (size_t i = 0; i < active_paths; i++) {
+    const transport_local_path_t *sock = &t->sockets[plan->paths[i].physical];
+    if (qlinq_route_policy_allows_uplink(&obj->route_policy, sock->uplink_id,
+                                         sock->egress_confined))
+      allowed_paths++;
+  }
+  bool ext_multipath = allowed_paths > 1;
+  plan->multipath_budget = ext_multipath;
+
+  for (size_t i = 0; i < active_paths; i++) {
+    const transport_publication_path_t *p = &plan->paths[i];
+    size_t cap = ext_multipath
+                     ? transport_publish_path_capacity(conn, p, admission_now)
+                     : p->available;
+    sched_paths[i] = transport_scheduler_datagram_path(
+        conn, p, &obj->route_policy, cap, p->state.b_ewma,
+        publication_deadline_latency(conn, p, horizon), p->state.p_ewma,
+        p->state.q_ewma);
+  }
+
+  size_t max_codec_parity =
+      data_symbols < max_total ? max_total - data_symbols : 0U;
+  size_t min_parity = 0;
+  size_t default_parity = 0;
+  size_t max_parity = use_fec ? max_codec_parity : 0U;
+  if (retained_total != 0) {
+    if (retained_total < data_symbols || retained_total > max_total)
+      return QLINQ_SEND_FAILED;
+    min_parity = default_parity = max_parity = retained_total - data_symbols;
+  } else if (use_fec) {
+    if (!profile->proactive_fec) {
+      min_parity = 0;
+      default_parity = 0;
+      max_parity = 0;
+    } else if (profile->policy.enabled) {
+      size_t requested = profile->fec_enabled && data_symbols > 1 ? 1U : 0U;
+      transport_protection_plan_t prot = {0};
+      if (!transport_repair_policy_plan(&profile->policy, data_symbols,
+                                        requested, QLINQ_FEC_MAX_TOTAL_SYMBOLS,
+                                        &prot))
+        return QLINQ_SEND_FAILED;
+      default_parity = prot.initial_parity;
+      max_parity = prot.initial_extra_limit < max_codec_parity
+                       ? prot.initial_extra_limit
+                       : max_codec_parity;
+      min_parity = profile->policy.min_initial_parity_symbols < max_parity
+                       ? profile->policy.min_initial_parity_symbols
+                       : max_parity;
+    } else {
+      default_parity = profile->fec_enabled && data_symbols > 1 ? 1U : 0U;
+      min_parity = 0;
+      max_parity = max_codec_parity;
+    }
+  }
+
+  if (!retained_total && plan->credit.account &&
+      max_parity > plan->credit.budget) {
+    max_parity = plan->credit.budget;
+    if (min_parity > max_parity)
+      min_parity = max_parity;
+    if (default_parity > max_parity)
+      default_parity = max_parity;
+  }
+
+  uint32_t remaining_budget_ms = transport_scheduler_horizon_ms(horizon);
+
+  uint64_t work_id = transport_next_work_id(t);
+  qlinq_scheduler_datagram_input_t input = {
+      .work_id = work_id,
+      .peer_id = conn->id,
+      .topology_generation = t->topology_generation,
+      .reason = QLINQ_SCHEDULER_REASON_INITIAL,
+      .content_type = (qlinq_content_type_t)obj->track_id.type,
+      .delivery = transport_track_delivery(obj->track_id.flags),
+      .group_id = obj->group_id,
+      .sequence = obj->object_id,
+      .object_bytes = obj->size,
+      .symbol_size = symbol_size,
+      .wire_symbol_size = wire_symbol_size,
+      .data_symbols = data_symbols,
+      .min_parity_symbols = min_parity,
+      .default_parity_symbols = default_parity,
+      .max_parity_symbols = max_parity,
+      .repair_symbol_count = 0,
+      .priority = obj->priority,
+      .keyframe = obj->is_keyframe,
+      .rateless_repair = false,
+      .remaining_budget_ms = remaining_budget_ms,
+      .route_policy = obj->route_policy,
+      .repair_policy = profile->policy,
+      .paths = sched_paths,
+      .path_count = active_paths};
+  snprintf(input.stream_name, sizeof(input.stream_name), "%s",
+           obj->track_id.name);
+
+  qlinq_scheduler_datagram_plan_t out_plan = {.parity_symbols = default_parity};
+  qlinq_scheduler_result_t res =
+      transport_scheduler_invoke_plan_datagram(t, &input, &out_plan);
+  if (res == QLINQ_SCHEDULER_USE_DEFAULT) {
+    if (use_default)
+      *use_default = true;
+    return QLINQ_SEND_SENT;
+  }
+  if (res == QLINQ_SCHEDULER_DEFER) {
+    t->stats.ep.scheduler_defers++;
+    if (out_plan.retry_after_ms > 0) {
+      uint64_t wait_ns = (uint64_t)out_plan.retry_after_ms * 1000000ULL;
+      uint64_t at_ns = wait_ns > UINT64_MAX - admission_now
+                           ? UINT64_MAX
+                           : admission_now + wait_ns;
+      if (conn->admission_retry_at_ns == 0 ||
+          at_ns < conn->admission_retry_at_ns)
+        conn->admission_retry_at_ns = at_ns;
+    }
+    return QLINQ_SEND_WOULD_BLOCK;
+  }
+
+  bool valid = res == QLINQ_SCHEDULER_COMMIT &&
+               transport_scheduler_validate_datagram_plan(&t->scheduler_ops,
+                                                          &input, &out_plan);
+  if (valid && horizon != FP_MAX) {
+    for (size_t i = 0; i < active_paths; i++) {
+      size_t alloc =
+          out_plan.source_symbols[i] + out_plan.parity_symbols_by_path[i];
+      if (alloc == 0)
+        continue;
+      path_t p_i = {
+          .b = plan->paths[i].state.b_ewma,
+          .l = publication_deadline_latency(conn, &plan->paths[i], horizon),
+          .p = plan->paths[i].state.p_ewma,
+          .q = plan->paths[i].state.q_ewma};
+      if (schedule_path_finish(&p_i, alloc) > horizon) {
+        valid = false;
+        break;
+      }
+    }
+  }
+  if (!valid) {
+    t->stats.ep.scheduler_validation_errors++;
+    return QLINQ_SEND_WOULD_BLOCK;
+  }
+
+  t->stats.ep.scheduler_commits++;
+  plan->work_id = work_id;
+  memset(&plan->schedule, 0, sizeof(plan->schedule));
+  plan->schedule.parity_symbols = out_plan.parity_symbols;
+  for (size_t i = 0; i < active_paths; i++) {
+    plan->schedule.paths[i].m = out_plan.source_symbols[i];
+    plan->schedule.paths[i].x =
+        out_plan.source_symbols[i] + out_plan.parity_symbols_by_path[i];
+  }
+  plan->path_count = active_paths;
+  plan->total_symbols = data_symbols + out_plan.parity_symbols;
+  return QLINQ_SEND_SENT;
+}
+
+static size_t filter_publication_paths(const transport_t *t,
+                                       const qlinq_route_policy_t *route,
+                                       transport_publication_path_t *paths,
+                                       size_t count) {
+  if (!route->enabled)
+    return count;
+  size_t kept = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const transport_local_path_t *sock = &t->sockets[paths[i].physical];
+    if (qlinq_route_policy_allows_uplink(route, sock->uplink_id,
+                                         sock->egress_confined))
+      paths[kept++] = paths[i];
+  }
+  return kept;
+}
+
 static qlinq_send_result_t
 plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                const transport_track_profile_t *profile,
                publication_plan_t *plan, uint16_t retained_total,
-               const publication_frame_meta_t *meta, bool grouped) {
+               const publication_frame_meta_t *meta,
+               const transport_pending_group_t *group) {
   size_t data_symbols = plan->data_symbols;
-  if (grouped && conn->fec_block_total_planned && !retained_total)
-    retained_total = conn->fec_block_total_planned;
+  if (group && conn->fec_blocks_total_planned[group - t->pending_groups] &&
+      !retained_total)
+    retained_total = conn->fec_blocks_total_planned[group - t->pending_groups];
   const sent_object_cache_t *retained =
       (profile->reactive_repair || profile->checkpoint_recovery)
           ? transport_sent_cache_find(&t->sent_cache, &obj->track_id,
@@ -747,7 +946,8 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     retained_total = transport_sent_recipient_total(retained, conn->id);
   if (retained_total && retained_total < data_symbols)
     return QLINQ_SEND_INVALID;
-  size_t skip_prefix = grouped ? conn->fec_block_symbols_sent : 0;
+  size_t skip_prefix =
+      group ? conn->fec_blocks_symbols_sent[group - t->pending_groups] : 0;
   if (skip_prefix > (retained_total ? retained_total : data_symbols))
     return QLINQ_SEND_INVALID;
   plan->skip_prefix = skip_prefix;
@@ -838,9 +1038,38 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       if (paths[i].payload_limit < QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size)
         max_total =
             255U; /* a longer codeword would require full RaptorQ rows */
-  fp_t horizon = publication_horizon(t, profile, retained, grouped);
+  fp_t horizon = publication_horizon(t, profile, retained, group);
   if (horizon < 0)
     return QLINQ_SEND_WOULD_BLOCK;
+  if (t->has_scheduler_ops &&
+      transport_scheduler_supports_track(
+          &t->scheduler_ops, transport_track_delivery(obj->track_id.flags))) {
+    bool use_default = false;
+    qlinq_send_result_t result = plan_datagrams_external(
+        t, conn, obj, profile, plan, retained_total, max_total, horizon,
+        admission_now, active_paths, required_row ? required_row : symbol_size,
+        &use_default);
+    if (!use_default) {
+      if (result == QLINQ_SEND_SENT) {
+        if (plan->total_symbols > max_total ||
+            !trim_schedule_prefix(&plan->schedule, active_paths, skip_prefix))
+          return QLINQ_SEND_WOULD_BLOCK;
+        plan->trimmed_parity_size =
+            max_row < symbol_size &&
+                    transport_can_trim_rs_parity(conn->peer_capabilities,
+                                                 &obj->track_id,
+                                                 (uint16_t)plan->total_symbols)
+                ? max_row
+                : 0;
+      }
+      return result;
+    }
+  }
+  active_paths =
+      filter_publication_paths(t, &obj->route_policy, paths, active_paths);
+  if (!active_paths)
+    return QLINQ_SEND_WOULD_BLOCK;
+  plan->multipath_budget = active_paths > 1;
   for (;;) {
     path_state_t states[TRANSPORT_POLICY_PATHS];
     size_t capacities[TRANSPORT_POLICY_PATHS];
@@ -1022,6 +1251,8 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
           : 0;
   plan->path_count = active_paths;
   plan->total_symbols = total_symbols;
+  if (t->has_scheduler_ops)
+    plan->work_id = transport_next_work_id(t);
   return QLINQ_SEND_SENT;
 }
 
@@ -1133,12 +1364,11 @@ static size_t write_publication_symbol(transport_t *t, uint8_t *packet,
   return qlinq_wire_write_fec_symbol(packet, capacity, header, symbol);
 }
 
-static qlinq_send_result_t
-enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
-                const publication_plan_t *plan,
-                const publication_symbols_t *symbols,
-                const publication_frame_meta_t *meta, bool grouped,
-                size_t *emitted_parity) {
+static qlinq_send_result_t enqueue_symbols(
+    transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
+    const publication_plan_t *plan, const publication_symbols_t *symbols,
+    const publication_frame_meta_t *meta,
+    const transport_pending_group_t *group, size_t *emitted_parity) {
   size_t symbol_size = plan->symbol_size;
   size_t data_symbols = plan->data_symbols;
   size_t total_symbols = plan->total_symbols;
@@ -1163,34 +1393,47 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                                     .symbol_size = (uint16_t)symbol_size};
   header.wire_payload_size = plan->trimmed_parity_size;
   *emitted_parity = skip_prefix > data_symbols ? skip_prefix - data_symbols : 0;
-  size_t queued = 0;
+  size_t queued = 0, queued_bytes = 0;
+  uint32_t uplink_mask = 0;
+  qlinq_send_result_t status = QLINQ_SEND_SENT;
   for (size_t s = skip_prefix; s < total_symbols; s++) {
     size_t scheduled = transport_path_select_physical(
         plan->schedule.paths, active_paths, s - skip_prefix);
-    if (scheduled >= active_paths)
-      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
+    if (scheduled >= active_paths) {
+      status = queued ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
+      break;
+    }
     size_t mapped = paths[scheduled].quic;
-    if (mapped > UINT8_MAX)
-      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
+    if (mapped > UINT8_MAX) {
+      status = queued ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
+      break;
+    }
     header.path_id = (uint8_t)mapped;
     header.symbol_index = (uint16_t)s;
     size_t pkt_len = write_publication_symbol(t, pkt_buf, packet_capacity,
                                               header, obj, symbols, meta);
-    if (!pkt_len)
-      return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
+    if (!pkt_len) {
+      status = queued ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
+      break;
+    }
     ptls_iovec_t datagram = ptls_iovec_init(pkt_buf, pkt_len);
-    if (!transport_queue_datagram_on_quic_path(
-            conn, mapped, paths[scheduled].payload_limit, datagram)) {
+    if (!transport_queue_datagram_on_quic_path_meta(
+            conn, mapped, paths[scheduled].payload_limit, datagram,
+            plan->work_id, QLINQ_SCHEDULER_REASON_INITIAL,
+            &obj->route_policy)) {
       note_queue_block(t, path_cwnd_full(conn, mapped));
-      if (grouped && queued > 0)
-        conn->fec_block_total_planned = (uint16_t)total_symbols;
-      return (queued > 0 || skip_prefix > 0) ? QLINQ_SEND_PARTIAL
-                                             : QLINQ_SEND_WOULD_BLOCK;
+      if (group && queued > 0)
+        conn->fec_blocks_total_planned[group - t->pending_groups] =
+            (uint16_t)total_symbols;
+      status = (queued > 0 || skip_prefix > 0) ? QLINQ_SEND_PARTIAL
+                                               : QLINQ_SEND_WOULD_BLOCK;
+      break;
     }
     if (s >= data_symbols)
       *emitted_parity = s + 1U - data_symbols;
-    if (grouped)
-      conn->fec_block_symbols_sent = (uint16_t)(s + 1U);
+    if (group)
+      conn->fec_blocks_symbols_sent[group - t->pending_groups] =
+          (uint16_t)(s + 1U);
     count_publication_symbol(t, s < data_symbols,
                              pkt_len - QLINQ_WIRE_FEC_HEADER_SIZE);
     transport_conn_path_t *slot =
@@ -1198,8 +1441,23 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     if (plan->multipath_budget && !slot->state_overridden)
       transport_path_budget_charge(&slot->budget);
     queued++;
+    queued_bytes += pkt_len;
+    uint8_t uplink = t->sockets[paths[scheduled].physical].uplink_id;
+    if (uplink < QLINQ_MAX_PATHS)
+      uplink_mask |= UINT32_C(1) << uplink;
   }
-  return QLINQ_SEND_SENT;
+  if (plan->work_id && queued) {
+    qlinq_scheduler_outcome_t outcome = {.kind =
+                                             QLINQ_SCHEDULER_OUTCOME_COMMITTED,
+                                         .work_id = plan->work_id,
+                                         .peer_id = conn->id,
+                                         .uplink_mask = uplink_mask,
+                                         .tag = obj->route_policy.tag,
+                                         .symbols = queued,
+                                         .bytes = queued_bytes};
+    transport_scheduler_emit_outcome(t, &outcome);
+  }
+  return status;
 }
 
 #if QUICLY_HAVE_FLEXICAST
@@ -1219,15 +1477,14 @@ static bool flexicast_flow_matches_meta(const transport_t *t,
   return true;
 }
 
-static bool
-flexicast_group_needs_admission(const transport_t *t,
-                                const transport_flexicast_flow_t *flow,
-                                const moq_track_id_t *track) {
+static bool flexicast_group_needs_admission(
+    const transport_t *t, const transport_flexicast_flow_t *flow,
+    const moq_track_id_t *track, const transport_pending_group_t *group) {
   for (size_t i = 0; i < flow->member_count; i++) {
     const transport_flexicast_member_t *member = &flow->members[i];
     if (member->listening &&
         transport_publish_recipient_eligible(t, member->conn, track) &&
-        !member->conn->fec_group_delivered)
+        !member->conn->fec_groups_delivered[group - t->pending_groups])
       return true;
   }
   return false;
@@ -1238,12 +1495,14 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
     const transport_track_profile_t *profile, size_t symbol_size,
     size_t data_symbols, publication_symbols_t *cached,
     size_t *cached_total_symbols, uint16_t *sent_total_symbols,
-    const publication_frame_meta_t *meta, bool grouped) {
+    const publication_frame_meta_t *meta,
+    const transport_pending_group_t *group) {
   /* A blocked independent subscriber can keep a group pending after the
    * entire listening cohort accepted it, including packets still paced. */
   const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
   if (!fc || flow->listening_count == 0 ||
-      (grouped && !flexicast_group_needs_admission(t, flow, &obj->track_id)))
+      (group &&
+       !flexicast_group_needs_admission(t, flow, &obj->track_id, group)))
     return QLINQ_SEND_NO_SUBSCRIBERS;
   size_t parity_symbols = 0;
   bool scheduled = false;
@@ -1281,7 +1540,7 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
   publication_credit_t credit =
       prepare_parity_credit(&flow->parity_credit, obj, profile, data_symbols,
                             symbol_size, credit_trim, meta, retained_total);
-  fp_t horizon = publication_horizon(t, profile, retained, grouped);
+  fp_t horizon = publication_horizon(t, profile, retained, group);
   if (horizon < 0)
     return QLINQ_SEND_WOULD_BLOCK;
 
@@ -1460,12 +1719,12 @@ static qlinq_send_result_t publish_datagram_to_conn(
     size_t estimate_symbol_size, size_t data_symbols, uint16_t retained_total,
     publication_symbols_t *cached, size_t *cached_total_symbols,
     uint16_t *sent_total_symbols, const publication_frame_meta_t *meta,
-    bool grouped) {
+    const transport_pending_group_t *group) {
   publication_plan_t plan = {.symbol_size = symbol_size,
                              .estimate_symbol_size = estimate_symbol_size,
                              .data_symbols = data_symbols};
-  qlinq_send_result_t result = plan_datagrams(t, conn, obj, profile, &plan,
-                                              retained_total, meta, grouped);
+  qlinq_send_result_t result =
+      plan_datagrams(t, conn, obj, profile, &plan, retained_total, meta, group);
   if (result != QLINQ_SEND_SENT)
     return result;
   if (sent_total_symbols)
@@ -1481,11 +1740,17 @@ static qlinq_send_result_t publish_datagram_to_conn(
                               plan.total_symbols, cached, cached_total_symbols))
     return QLINQ_SEND_FAILED;
   size_t emitted_parity = 0;
-  result = enqueue_symbols(t, conn, obj, &plan, cached, meta, grouped,
+  result = enqueue_symbols(t, conn, obj, &plan, cached, meta, group,
                            &emitted_parity);
-  if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL)
-    settle_parity_credit(plan.credit, obj, plan.total_symbols - data_symbols,
-                         emitted_parity);
+  if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) {
+    size_t granted = plan.total_symbols - data_symbols;
+    /* reserve parity when a partially admitted grouped codeword is frozen so
+     * another route bucket cannot spend it */
+    if (group && result == QLINQ_SEND_PARTIAL &&
+        conn->fec_blocks_total_planned[group - t->pending_groups] != 0)
+      emitted_parity = granted;
+    settle_parity_credit(plan.credit, obj, granted, emitted_parity);
+  }
   if (result == QLINQ_SEND_SENT)
     conn->admission_retry_at_ns = 0;
   return result;
@@ -1509,9 +1774,11 @@ static bool fec_track_is_reclaimable(transport_t *t,
                                      const transport_fec_track_state_t *state) {
   if (!state->active)
     return false;
-  if (t->pending_group.size != 0 &&
-      transport_track_id_equal(&t->pending_group.track_id, &state->track_id))
-    return false;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b)
+    if (t->pending_groups[b].size &&
+        transport_track_id_equal(&t->pending_groups[b].track_id,
+                                 &state->track_id))
+      return false;
   size_t active_count = transport_connection_count(t);
   for (size_t i = 0; i < active_count; i++) {
     transport_conn_t *conn = transport_connection_at(t, i);
@@ -1718,11 +1985,15 @@ void transport_publish_checkpoint_member_added(transport_t *t,
                                                uint8_t alias) {
   /* A newly created subscription is a new recipient, even on an existing
    * connection that accepted this pending group under an earlier alias. */
-  if (t && conn && track_id && t->pending_group.size != 0 &&
-      transport_track_id_equal(track_id, &t->pending_group.track_id)) {
-    conn->fec_group_delivered = false;
-    conn->fec_block_symbols_sent = 0;
-    conn->fec_block_total_planned = 0;
+  if (t && conn && track_id) {
+    for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+      if (t->pending_groups[b].size &&
+          transport_track_id_equal(track_id, &t->pending_groups[b].track_id)) {
+        conn->fec_groups_delivered[b] = false;
+        conn->fec_blocks_symbols_sent[b] = 0;
+        conn->fec_blocks_total_planned[b] = 0;
+      }
+    }
   }
   if (!t || !conn || !track_id ||
       (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0 ||
@@ -1893,13 +2164,24 @@ bool transport_publish_recovery_ready(transport_t *t,
                                       const moq_track_id_t *track_id) {
   if (!t || !track_id)
     return false;
-  if (!transport_get_track_profile(t, track_id).checkpoint_recovery)
+  transport_track_profile_t profile = transport_get_track_profile(t, track_id);
+  if (!profile.checkpoint_recovery)
     return true;
   const transport_sent_cache_t *cache = &t->sent_cache;
-  size_t needed =
-      t->pending_group.size != 0
-          ? (size_t)t->pending_group.symbol_count * t->pending_group.row_stride
-          : 1;
+  const transport_pending_group_t *group = NULL;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b) {
+    const transport_pending_group_t *g = &t->pending_groups[b];
+    if (g->size && transport_track_id_equal(&g->track_id, track_id) &&
+        qlinq_route_policy_equal(&g->route_policy, &profile.route_policy)) {
+      group = g;
+      break;
+    }
+  }
+  if (!group && !profile.route_policy.enabled && !profile.route_policy.tag &&
+      t->pending_groups[0].size && !t->pending_groups[0].route_policy.enabled &&
+      !t->pending_groups[0].route_policy.tag)
+    group = &t->pending_groups[0];
+  size_t needed = group ? (size_t)group->symbol_count * group->row_stride : 1;
   if (needed == 0)
     needed = 1;
   if (cache->payload_bytes > transport_sent_cache_byte_limit(cache))
@@ -1913,8 +2195,7 @@ bool transport_publish_recovery_ready(transport_t *t,
    * needed only when the count or byte budget actually prevents admission. */
   if (slot && needed <= available)
     return true;
-  const moq_track_id_t *pending_track =
-      t->pending_group.size != 0 ? &t->pending_group.track_id : track_id;
+  const moq_track_id_t *pending_track = group ? &group->track_id : track_id;
   if (checkpoint_cache_is_protected(t, pending_track))
     return false;
   /* Preserve legacy eviction, without advertising protected entries as free
@@ -2111,6 +2392,39 @@ static bool enqueue_block_frontier(transport_t *t,
   return true;
 }
 
+static uint64_t
+pending_group_bucket_object_id(const transport_t *t, size_t bucket_index,
+                               const transport_track_group_slot_t *slot) {
+  const transport_pending_group_t *group = &t->pending_groups[bucket_index];
+  if (group->object_id_assigned)
+    return group->object_id;
+  uint64_t obj_id = slot ? slot->next_object_id : 0;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    if (b == bucket_index)
+      continue;
+    const transport_pending_group_t *other = &t->pending_groups[b];
+    if (other->size != 0 && other->object_id_assigned &&
+        other->group_id == group->group_id &&
+        transport_track_id_equal(&other->track_id, &group->track_id) &&
+        other->object_id >= obj_id)
+      obj_id = other->object_id + 1U;
+  }
+  return obj_id;
+}
+
+static uint64_t first_pending_object_id(const transport_t *t,
+                                        const moq_track_id_t *track,
+                                        uint64_t group_id) {
+  uint64_t first = UINT64_MAX;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b) {
+    const transport_pending_group_t *g = &t->pending_groups[b];
+    if (g->size && g->object_id_assigned && g->group_id == group_id &&
+        transport_track_id_equal(&g->track_id, track) && g->object_id < first)
+      first = g->object_id;
+  }
+  return first;
+}
+
 static bool flush_recovery_checkpoint(transport_t *t,
                                       transport_fec_track_state_t *track) {
   transport_track_group_slot_t *cur = transport_fec_track_active_group(track);
@@ -2118,6 +2432,12 @@ static bool flush_recovery_checkpoint(transport_t *t,
       !transport_get_track_profile(t, &track->track_id).checkpoint_recovery)
     return true;
   uint64_t final_object_id = cur->next_object_id - 1U;
+  uint64_t first_open =
+      first_pending_object_id(t, &track->track_id, cur->group_id);
+  if (!first_open)
+    return true;
+  if (final_object_id >= first_open)
+    final_object_id = first_open - 1U;
   if (cur->checkpoint_initialized &&
       cur->last_checkpoint_object_id >= final_object_id)
     return true;
@@ -2127,6 +2447,26 @@ static bool flush_recovery_checkpoint(transport_t *t,
     return false;
   return emit_rolling_checkpoint(t, track, cur->group_id, first_object_id,
                                  final_object_id);
+}
+
+/* One pending route can hold the contiguous checkpoint behind later buckets.
+ * Keep all reserved IDs inside the receiver's bounded recovery window. */
+static bool group_checkpoint_ready(transport_t *t,
+                                   transport_fec_track_state_t *track,
+                                   uint64_t object_id) {
+  const transport_track_group_slot_t *slot =
+      transport_fec_track_active_group_const(track);
+  if (!transport_get_track_profile(t, &track->track_id).checkpoint_recovery)
+    return true;
+  uint64_t first =
+      slot->checkpoint_initialized ? slot->last_checkpoint_object_id + 1U : 0;
+  if (object_id < first || object_id - first < QLINQ_RECOVERY_WINDOW_OBJECTS)
+    return true;
+  if (!flush_recovery_checkpoint(t, track))
+    return false;
+  first =
+      slot->checkpoint_initialized ? slot->last_checkpoint_object_id + 1U : 0;
+  return object_id < first || object_id - first < QLINQ_RECOVERY_WINDOW_OBJECTS;
 }
 
 static inline bool group_within_active_window(uint64_t group_id,
@@ -2209,14 +2549,15 @@ static bool track_group_within_lifetime(transport_t *t,
     has_max = true;
     max_gid = ts->max_seen_group_id;
   }
-  if (t->pending_group.size != 0 &&
-      transport_track_id_equal(&t->pending_group.track_id, track_id)) {
-    if (t->pending_group.group_id > group_id && ts &&
-        track_has_group(ts, group_id))
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b) {
+    const transport_pending_group_t *group = &t->pending_groups[b];
+    if (!group->size || !transport_track_id_equal(&group->track_id, track_id))
+      continue;
+    if (group->group_id > group_id && ts && track_has_group(ts, group_id))
       return false;
-    if (!has_max || t->pending_group.group_id > max_gid) {
+    if (!has_max || group->group_id > max_gid) {
       has_max = true;
-      max_gid = t->pending_group.group_id;
+      max_gid = group->group_id;
     }
   }
   if (!has_max)
@@ -2269,8 +2610,8 @@ static bool sync_fec_track_group(transport_t *t,
   return select_fec_track_group_slot(track, group_id) != NULL;
 }
 
-static bool pending_group_expired(transport_t *t) {
-  const transport_pending_group_t *group = &t->pending_group;
+static bool pending_group_expired(transport_t *t, size_t bucket_index) {
+  const transport_pending_group_t *group = &t->pending_groups[bucket_index];
   if (group->size == 0)
     return false;
   if (group->retiring)
@@ -2281,12 +2622,12 @@ static bool pending_group_expired(transport_t *t) {
       find_fec_track_state(t, &group->track_id, false);
   const transport_track_group_slot_t *slot =
       transport_fec_track_find_group_const(track, group->group_id);
-  uint64_t obj_id = slot ? slot->next_object_id : 0;
+  uint64_t obj_id = pending_group_bucket_object_id(t, bucket_index, slot);
   const sent_object_cache_t *retained =
       track ? transport_sent_cache_find(&t->sent_cache, &group->track_id,
                                         group->group_id, obj_id)
             : NULL;
-  return publication_horizon(t, &profile, retained, true) < 0;
+  return publication_horizon(t, &profile, retained, group) < 0;
 }
 
 /* An expired group still consumes its object ID. Announce its checkpoint
@@ -2294,10 +2635,10 @@ static bool pending_group_expired(transport_t *t) {
  * Missing recipients cannot ACK that checkpoint until their terminal outcome;
  * retain the group on control pressure so every recipient gets that outcome. */
 static bool retire_pending_group(transport_t *t,
-                                 transport_fec_track_state_t *track) {
+                                 transport_fec_track_state_t *track,
+                                 uint64_t object_id) {
   transport_track_group_slot_t *cur = transport_fec_track_active_group(track);
   uint64_t group_id = cur->group_id;
-  uint64_t object_id = cur->next_object_id;
   if (!transport_get_track_profile(t, &track->track_id).checkpoint_recovery) {
     (void)transport_sent_cache_release_object(&t->sent_cache, &track->track_id,
                                               group_id, object_id);
@@ -2311,7 +2652,11 @@ static bool retire_pending_group(transport_t *t,
                              : cur->last_checkpoint_object_id < object_id
                                  ? cur->last_checkpoint_object_id + 1U
                                  : object_id;
-  if (!emit_rolling_checkpoint(t, track, group_id, first_object_id, object_id))
+  /* An older bucket can still be issuing systematic rows. In that case send
+   * this object's explicit retirement now and announce the contiguous window
+   * when the older bucket closes. */
+  if (first_pending_object_id(t, &track->track_id, group_id) >= object_id &&
+      !emit_rolling_checkpoint(t, track, group_id, first_object_id, object_id))
     return false;
 
   bool succeeded = true;
@@ -2338,6 +2683,8 @@ static bool retire_pending_group(transport_t *t,
 
 static void reset_pending_group(transport_pending_group_t *group) {
   group->size = 0;
+  group->object_id_assigned = false;
+  group->route_policy = (qlinq_route_policy_t){0};
   group->raw_size = 0;
   group->symbol_count = 0;
   group->sealed_symbols = 0;
@@ -2393,8 +2740,44 @@ static bool ensure_group_raw_capacity(transport_pending_group_t *group,
   return true;
 }
 
+static size_t publication_symbol_size(transport_conn_t *conn,
+                                      const qlinq_route_policy_t *route) {
+  if (!conn || !conn->quic)
+    return 0;
+  if (!route->enabled)
+    return transport_connection_datagram_symbol_size(conn);
+  transport_t *t = conn->transport;
+  struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+  for (size_t i = 0; i < t->socket_count; ++i)
+    local_addrs[i] = t->sockets[i].local_addr;
+  size_t smallest = 0;
+  for (size_t n = 0; n < TRANSPORT_MAX_QUIC_PATHS; ++n) {
+    quicly_path_stats_t stats;
+    if (!quicly_is_path_available(conn->quic, n) ||
+        quicly_get_path_stats(conn->quic, n, &stats) != 0 ||
+        transport_path_is_suspect(&stats))
+      continue;
+    size_t phys = transport_path_socket_for_source(local_addrs, t->socket_count,
+                                                   &stats.local.sa);
+    if (phys >= t->socket_count ||
+        !qlinq_route_policy_allows_uplink(route, t->sockets[phys].uplink_id,
+                                          t->sockets[phys].egress_confined))
+      continue;
+    size_t limit = quicly_get_datagram_payload_limit(conn->quic, n);
+    if (limit <= QLINQ_WIRE_FEC_HEADER_SIZE)
+      continue;
+    size_t size = limit - QLINQ_WIRE_FEC_HEADER_SIZE;
+    if (size > QLINQ_FEC_MAX_SYMBOL_SIZE)
+      size = QLINQ_FEC_MAX_SYMBOL_SIZE;
+    if (!smallest || size < smallest)
+      smallest = size;
+  }
+  return smallest;
+}
+
 static size_t resolve_group_symbol_capacity(transport_t *t,
                                             const moq_track_id_t *track_id,
+                                            const qlinq_route_policy_t *route,
                                             size_t group_limit,
                                             bool *all_peers_ready) {
   size_t min_limit = 0;
@@ -2404,7 +2787,7 @@ static size_t resolve_group_symbol_capacity(transport_t *t,
     transport_conn_t *conn = transport_connection_at(t, i);
     if (!transport_publish_recipient_eligible(t, conn, track_id))
       continue;
-    size_t limit = transport_connection_datagram_symbol_size(conn);
+    size_t limit = publication_symbol_size(conn, route);
     if (limit == 0) {
       ready_all = false;
       continue;
@@ -2585,12 +2968,19 @@ static bool track_has_listening_flexicast(const transport_t *t,
 }
 
 /* emit sealed systematic symbols immediately as OPEN_BLOCK datagrams */
-static void emit_open_systematic_symbols(transport_t *t) {
-  transport_pending_group_t *group = &t->pending_group;
+static void emit_open_systematic_symbols(transport_t *t,
+                                         transport_pending_group_t *group) {
+  /* Wait for the closed block's final geometry before requesting a custom
+   * placement. */
+  if (t->has_scheduler_ops &&
+      transport_scheduler_supports_track(
+          &t->scheduler_ops, transport_track_delivery(group->track_id.flags)))
+    return;
   if (group->size == 0 || group->sealed_symbols == 0 || group->pending ||
       group->retiring)
     return;
-  if (track_has_listening_flexicast(t, &group->track_id))
+  if (!group->route_policy.enabled &&
+      track_has_listening_flexicast(t, &group->track_id))
     return;
 
   transport_fec_track_state_t *track_state =
@@ -2599,9 +2989,9 @@ static void emit_open_systematic_symbols(transport_t *t) {
     return;
   transport_track_group_slot_t *cur =
       transport_fec_track_active_group(track_state);
-  if (cur->has_objects && cur->next_object_id > 0 &&
-      cur->next_object_id % QLINQ_RECOVERY_WINDOW_OBJECTS == 0 &&
-      !flush_recovery_checkpoint(t, track_state))
+  uint64_t object_id =
+      pending_group_bucket_object_id(t, group - t->pending_groups, cur);
+  if (!group_checkpoint_ready(t, track_state, object_id))
     return;
 
   transport_track_profile_t profile =
@@ -2611,8 +3001,8 @@ static void emit_open_systematic_symbols(transport_t *t) {
                            ? fec_limit
                            : TRANSPORT_MAX_FEC_GROUP_SIZE;
   bool all_ready = false;
-  size_t cap = resolve_group_symbol_capacity(t, &group->track_id, group_limit,
-                                             &all_ready);
+  size_t cap = resolve_group_symbol_capacity(
+      t, &group->track_id, &group->route_policy, group_limit, &all_ready);
   if (!group->open_emitted) {
     if (!all_ready)
       return;
@@ -2627,17 +3017,16 @@ static void emit_open_systematic_symbols(transport_t *t) {
     bool protect = checkpoint_cache_is_protected(t, &group->track_id);
     moq_object_t probe = {.track_id = group->track_id,
                           .group_id = group->group_id,
-                          .object_id = cur->next_object_id,
+                          .object_id = object_id,
                           .data = group->data,
                           .size = (size_t)group->symbol_count * sym_size};
     if (!transport_sent_cache_can_store(&t->sent_cache, &probe, !protect))
       return;
   }
-  fp_t horizon = publication_horizon(t, &profile, NULL, true);
+  fp_t horizon = publication_horizon(t, &profile, NULL, group);
   if (horizon < 0)
     return;
 
-  uint64_t object_id = cur->next_object_id;
   uint16_t prev_k =
       (cur->has_closed_block && cur->group_id == group->group_id &&
        object_id > 0 && cur->last_closed_object_id + 1U == object_id)
@@ -2651,7 +3040,8 @@ static void emit_open_systematic_symbols(transport_t *t) {
     transport_conn_t *conn = transport_connection_at(t, c);
     if (!transport_publish_recipient_eligible(t, conn, &group->track_id))
       continue;
-    if (conn->fec_block_symbols_sent >= group->sealed_symbols)
+    if (conn->fec_blocks_symbols_sent[group - t->pending_groups] >=
+        group->sealed_symbols)
       continue;
     uint8_t alias = 0;
     if (transport_subscriptions_find_alias(&conn->send_subscriptions,
@@ -2660,8 +3050,8 @@ static void emit_open_systematic_symbols(transport_t *t) {
     if (transport_stream_control_pending(conn->stream))
       continue;
     uint16_t max_open_row = 0;
-    for (uint16_t s = conn->fec_block_symbols_sent; s < group->sealed_symbols;
-         s++) {
+    for (uint16_t s = conn->fec_blocks_symbols_sent[group - t->pending_groups];
+         s < group->sealed_symbols; s++) {
       if (group->row_lens[s] > max_open_row)
         max_open_row = group->row_lens[s];
     }
@@ -2670,10 +3060,13 @@ static void emit_open_systematic_symbols(transport_t *t) {
     transport_publication_path_t paths[TRANSPORT_POLICY_PATHS];
     size_t path_count = transport_publish_collect_paths(
         t, conn, sym_size, open_wire, admission_now, paths);
+    path_count =
+        filter_publication_paths(t, &group->route_policy, paths, path_count);
     if (path_count == 0)
       continue;
 
-    size_t count = group->sealed_symbols - conn->fec_block_symbols_sent;
+    size_t count = group->sealed_symbols -
+                   conn->fec_blocks_symbols_sent[group - t->pending_groups];
     path_state_t states[TRANSPORT_POLICY_PATHS];
     size_t capacities[TRANSPORT_POLICY_PATHS];
     bool multipath_budget = path_count > 1U;
@@ -2712,7 +3105,7 @@ static void emit_open_systematic_symbols(transport_t *t) {
     if (over || sum_x != count)
       continue;
 
-    size_t start_s = conn->fec_block_symbols_sent;
+    size_t start_s = conn->fec_blocks_symbols_sent[group - t->pending_groups];
     bool ok_all = true;
     for (size_t s = start_s; s < group->sealed_symbols; s++) {
       size_t scheduled =
@@ -2747,12 +3140,16 @@ static void emit_open_systematic_symbols(transport_t *t) {
         break;
       }
       ptls_iovec_t dgram = ptls_iovec_init(pkt_buf, pkt_len);
-      if (!transport_queue_datagram_on_quic_path(
-              conn, mapped, paths[scheduled].payload_limit, dgram)) {
+      if (!transport_queue_datagram_on_quic_path_meta(
+              conn, mapped, paths[scheduled].payload_limit, dgram, 0,
+              QLINQ_SCHEDULER_REASON_INITIAL, &group->route_policy)) {
         ok_all = false;
         break;
       }
-      conn->fec_block_symbols_sent = (uint16_t)(s + 1U);
+      conn->fec_blocks_symbols_sent[group - t->pending_groups] =
+          (uint16_t)(s + 1U);
+      group->object_id = object_id;
+      group->object_id_assigned = true;
       group->symbol_size = sym_size;
       group->open_emitted = true;
       count_publication_symbol(t, true, wire_len);
@@ -2806,11 +3203,12 @@ void transport_publish_flush_idle_frontiers(transport_t *t, int64_t now_ms) {
 void transport_publish_service_open_blocks(transport_t *t) {
   if (!t)
     return;
-  if (t->pending_group.size != 0 && !t->pending_group.pending &&
-      !t->pending_group.retiring) {
-    if (t->pending_group.sealed_symbols < t->pending_group.symbol_count)
-      t->pending_group.sealed_symbols = t->pending_group.symbol_count;
-    emit_open_systematic_symbols(t);
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b) {
+    transport_pending_group_t *group = &t->pending_groups[b];
+    if (group->size && !group->pending && !group->retiring) {
+      group->sealed_symbols = group->symbol_count;
+      emit_open_systematic_symbols(t, group);
+    }
   }
   for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
     if (t->fec_tracks[i].active && t->fec_tracks[i].pending_frontier_count != 0)
@@ -2820,21 +3218,22 @@ void transport_publish_service_open_blocks(transport_t *t) {
 
 static bool
 pending_group_has_wire_progress(const transport_t *t,
-                                const transport_pending_group_t *g) {
-  if (g->open_emitted)
+                                const transport_pending_group_t *group) {
+  if (group->open_emitted)
     return true;
   size_t count = transport_connection_count(t);
   for (size_t i = 0; i < count; i++) {
     const transport_conn_t *conn = transport_connection_at((transport_t *)t, i);
-    if (conn && (conn->fec_group_delivered || conn->fec_block_symbols_sent > 0))
+    if (conn && (conn->fec_groups_delivered[group - t->pending_groups] ||
+                 conn->fec_blocks_symbols_sent[group - t->pending_groups] > 0))
       return true;
   }
   return false;
 }
 
-static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
-                                       bool emit_frontier) {
-  transport_pending_group_t *group = &t->pending_group;
+static qlinq_send_result_t flush_group(transport_t *t,
+                                       transport_pending_group_t *group,
+                                       bool *expired, bool emit_frontier) {
   if (expired)
     *expired = false;
   if (group->size == 0)
@@ -2865,9 +3264,9 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
    * larger than the receiver's bounded recovery history. */
   transport_track_group_slot_t *cur =
       transport_fec_track_active_group(track_state);
-  if (cur->has_objects && cur->next_object_id > 0 &&
-      cur->next_object_id % QLINQ_RECOVERY_WINDOW_OBJECTS == 0 &&
-      !flush_recovery_checkpoint(t, track_state)) {
+  uint64_t object_id =
+      pending_group_bucket_object_id(t, group - t->pending_groups, cur);
+  if (!group_checkpoint_ready(t, track_state, object_id)) {
     t->stats.ep.publish_blocked_sent_cache++;
     return QLINQ_SEND_WOULD_BLOCK;
   }
@@ -2878,8 +3277,8 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
                            : TRANSPORT_MAX_FEC_GROUP_SIZE;
   if (!pending_group_has_wire_progress(t, group)) {
     bool all_ready = false;
-    size_t peer_cap = resolve_group_symbol_capacity(t, &group->track_id,
-                                                    group_limit, &all_ready);
+    size_t peer_cap = resolve_group_symbol_capacity(
+        t, &group->track_id, &group->route_policy, group_limit, &all_ready);
     if (all_ready && peer_cap > QLINQ_WIRE_SYMBOL_FRAME_SIZE &&
         peer_cap < group->row_stride) {
       if (!repack_pending_group_rows(group, peer_cap)) {
@@ -2899,12 +3298,14 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
     group->symbol_size = group->row_stride;
   }
 
-  uint64_t object_id = cur->next_object_id;
+  group->object_id = object_id;
+  group->object_id_assigned = true;
   uint16_t prev_k = (cur->has_closed_block && object_id > 0 &&
                      cur->last_closed_object_id + 1U == object_id)
                         ? cur->last_closed_k
                         : 0;
   moq_object_t obj = {.track_id = group->track_id,
+                      .route_policy = group->route_policy,
                       .group_id = cur->group_id,
                       .object_id = object_id,
                       .data = group->data,
@@ -2917,7 +3318,7 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
   bool was_pending = group->pending;
   bool had_open_emitted = group->open_emitted;
   group->pending = true;
-  if (pending_group_expired(t)) {
+  if (pending_group_expired(t, group - t->pending_groups)) {
     bool all_systematic_delivered = had_open_emitted;
     if (all_systematic_delivered) {
       size_t active_conns = transport_connection_count(t);
@@ -2927,7 +3328,8 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
         if (!transport_publish_recipient_eligible(t, conn, &group->track_id))
           continue;
         any_eligible = true;
-        if (conn->fec_block_symbols_sent < group->symbol_count) {
+        if (conn->fec_blocks_symbols_sent[group - t->pending_groups] <
+            group->symbol_count) {
           all_systematic_delivered = false;
           break;
         }
@@ -2975,7 +3377,7 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
           }
         }
       }
-      if (!retire_pending_group(t, track_state))
+      if (!retire_pending_group(t, track_state, object_id))
         return QLINQ_SEND_WOULD_BLOCK;
       if (expired)
         *expired = true;
@@ -2983,19 +3385,21 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
   } else {
     if (!publication_valid(t, &obj)) {
       if (was_pending || had_open_emitted) {
-        cur->next_object_id++;
+        if (cur->next_object_id <= object_id)
+          cur->next_object_id = object_id + 1U;
         cur->has_objects = true;
       }
       reset_pending_group(group);
       return QLINQ_SEND_INVALID;
     }
     qlinq_send_result_t result =
-        publish_object_ex(t, &obj, fec_limit, &meta, true);
+        publish_object_ex(t, &obj, fec_limit, &meta, group);
     if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL)
       return result;
     if (result != QLINQ_SEND_SENT && result != QLINQ_SEND_NO_SUBSCRIBERS) {
       if (was_pending || had_open_emitted) {
-        cur->next_object_id++;
+        if (cur->next_object_id <= object_id)
+          cur->next_object_id = object_id + 1U;
         cur->has_objects = true;
       }
       reset_pending_group(group);
@@ -3004,10 +3408,15 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
   }
   uint16_t closed_k = group->symbol_count;
   bool retired_block = group->retiring;
-  cur->next_object_id++;
+  if (cur->next_object_id <= object_id)
+    cur->next_object_id = object_id + 1U;
   cur->has_objects = true;
   track_state->finished = false;
-  if (!retired_block && closed_k > 0) {
+  if (!retired_block && closed_k > 0 && cur->has_closed_block &&
+      cur->last_closed_object_id > object_id) {
+    (void)enqueue_block_frontier(t, track_state, cur->group_id, object_id,
+                                 closed_k, false, had_open_emitted);
+  } else if (!retired_block && closed_k > 0) {
     cur->has_closed_block = true;
     cur->last_closed_object_id = object_id;
     cur->last_closed_k = closed_k;
@@ -3033,9 +3442,25 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired,
   return QLINQ_SEND_SENT;
 }
 
-bool transport_publish_flush_grouped(transport_t *t) {
-  qlinq_send_result_t result = flush_group(t, NULL, true);
+bool transport_publish_flush_group_bucket(transport_t *t, size_t bucket_index) {
+  if (!t || bucket_index >= TRANSPORT_MAX_GROUP_BUCKETS)
+    return false;
+  qlinq_send_result_t result =
+      flush_group(t, &t->pending_groups[bucket_index], NULL, true);
   return result == QLINQ_SEND_SENT || result == QLINQ_SEND_NO_SUBSCRIBERS;
+}
+
+bool transport_publish_flush_grouped(transport_t *t) {
+  if (!t)
+    return false;
+  bool all_flushed = true;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    if (t->pending_groups[b].size == 0)
+      continue;
+    if (!transport_publish_flush_group_bucket(t, b))
+      all_flushed = false;
+  }
+  return all_flushed;
 }
 
 bool transport_publish_flush(transport_t *t) {
@@ -3067,10 +3492,12 @@ bool transport_publish_finish_grouped(transport_t *t,
                                       bool *has_objects) {
   if (!t || !track_id || !final_object_id || !has_objects)
     return false;
-  if (t->pending_group.size > 0 &&
-      transport_track_id_equal(&t->pending_group.track_id, track_id) &&
-      !transport_publish_flush_grouped(t))
-    return false;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    if (t->pending_groups[b].size > 0 &&
+        transport_track_id_equal(&t->pending_groups[b].track_id, track_id) &&
+        !transport_publish_flush_group_bucket(t, b))
+      return false;
+  }
   transport_fec_track_state_t *state = find_fec_track_state(t, track_id, false);
   const transport_track_group_slot_t *slot =
       state ? transport_fec_track_active_group_const(state) : NULL;
@@ -3113,16 +3540,77 @@ static bool record_fits_fec_limit(size_t rec_size, size_t fec_limit) {
   return rec_size + frags * QLINQ_WIRE_SYMBOL_FRAME_SIZE <= fec_limit;
 }
 
+static qlinq_send_result_t select_group_bucket(transport_t *t,
+                                               const moq_object_t *obj,
+                                               size_t *out_bucket) {
+  if (!obj->route_policy.enabled && obj->route_policy.tag == 0 &&
+      (t->pending_groups[0].size == 0 ||
+       (!t->pending_groups[0].route_policy.enabled &&
+        t->pending_groups[0].route_policy.tag == 0))) {
+    *out_bucket = 0;
+    return QLINQ_SEND_SENT;
+  }
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    const transport_pending_group_t *g = &t->pending_groups[b];
+    if (g->size > 0 &&
+        qlinq_route_policy_equal(&g->route_policy, &obj->route_policy) &&
+        transport_track_id_equal(&g->track_id, &obj->track_id) &&
+        g->priority == obj->priority) {
+      *out_bucket = b;
+      return QLINQ_SEND_SENT;
+    }
+  }
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    const transport_pending_group_t *g = &t->pending_groups[b];
+    if (g->size > 0 &&
+        qlinq_route_policy_equal(&g->route_policy, &obj->route_policy)) {
+      *out_bucket = b;
+      return QLINQ_SEND_SENT;
+    }
+  }
+  for (size_t i = 0; i < TRANSPORT_MAX_GROUP_BUCKETS; i++) {
+    size_t b = (obj->route_policy.enabled || obj->route_policy.tag != 0)
+                   ? (i + 1U) % TRANSPORT_MAX_GROUP_BUCKETS
+                   : i;
+    if (t->pending_groups[b].size == 0) {
+      *out_bucket = b;
+      return QLINQ_SEND_SENT;
+    }
+  }
+  for (size_t i = 0; i < TRANSPORT_MAX_GROUP_BUCKETS; i++) {
+    size_t b = (i + 1U) % TRANSPORT_MAX_GROUP_BUCKETS;
+    qlinq_send_result_t res = flush_group(t, &t->pending_groups[b], NULL, true);
+    if (res == QLINQ_SEND_SENT || res == QLINQ_SEND_NO_SUBSCRIBERS) {
+      *out_bucket = b;
+      return QLINQ_SEND_SENT;
+    }
+    if (res != QLINQ_SEND_WOULD_BLOCK && res != QLINQ_SEND_PARTIAL)
+      return QLINQ_SEND_FAILED;
+  }
+  return QLINQ_SEND_WOULD_BLOCK;
+}
+
 static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
                                         size_t fec_limit) {
-  transport_pending_group_t *group = &t->pending_group;
   size_t group_limit = fec_limit < TRANSPORT_MAX_FEC_GROUP_SIZE
                            ? fec_limit
                            : TRANSPORT_MAX_FEC_GROUP_SIZE;
   if (!record_fits_fec_limit(obj->size, fec_limit) ||
       !track_group_within_lifetime(t, &obj->track_id, obj->group_id))
     return QLINQ_SEND_INVALID;
+  size_t bucket_index;
+  qlinq_send_result_t selection = select_group_bucket(t, obj, &bucket_index);
+  if (selection != QLINQ_SEND_SENT)
+    return selection;
+  transport_pending_group_t *group = &t->pending_groups[bucket_index];
 
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b) {
+    transport_pending_group_t *other = &t->pending_groups[b];
+    if (other != group && other->size && other->group_id < obj->group_id &&
+        transport_track_id_equal(&other->track_id, &obj->track_id) &&
+        !transport_publish_flush_group_bucket(t, b))
+      return QLINQ_SEND_WOULD_BLOCK;
+  }
   bool must_flush = false;
   if (group->size > 0) {
     size_t max_payload = group->row_stride > QLINQ_WIRE_SYMBOL_FRAME_SIZE
@@ -3143,9 +3631,10 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
             ? QLINQ_RS_SUBBLOCK_MAX_SYMBOLS
             : QLINQ_MAX_PENDING_GROUP_SYMBOLS;
     must_flush =
-        group->pending || pending_group_expired(t) ||
+        group->pending || pending_group_expired(t, group - t->pending_groups) ||
         !transport_track_id_equal(&group->track_id, &obj->track_id) ||
         group->group_id != obj->group_id || group->priority != obj->priority ||
+        !qlinq_route_policy_equal(&group->route_policy, &obj->route_policy) ||
         group->record_count >= QLINQ_MAX_PENDING_GROUP_RECORDS ||
         group->symbol_count + frags > window_limit ||
         framed_add > group_limit || group->size > group_limit - framed_add;
@@ -3154,7 +3643,7 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
   if (must_flush) {
     bool switching_track =
         !transport_track_id_equal(&group->track_id, &obj->track_id);
-    qlinq_send_result_t result = flush_group(t, NULL, switching_track);
+    qlinq_send_result_t result = flush_group(t, group, NULL, switching_track);
     /* This record has not been admitted while an earlier group is pending,
      * even when that group has already reached some recipients. */
     if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL)
@@ -3170,9 +3659,9 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
     size_t count = transport_connection_count(t);
     for (size_t i = 0; i < count; i++) {
       transport_conn_t *peer = transport_connection_at(t, i);
-      peer->fec_group_delivered = false;
-      peer->fec_block_symbols_sent = 0;
-      peer->fec_block_total_planned = 0;
+      peer->fec_groups_delivered[group - t->pending_groups] = false;
+      peer->fec_blocks_symbols_sent[group - t->pending_groups] = 0;
+      peer->fec_blocks_total_planned[group - t->pending_groups] = 0;
     }
     group->started_at_ms = now;
     group->flush_retry_at_ms = 0;
@@ -3181,6 +3670,9 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
     group->group_id = obj->group_id;
     group->priority = obj->priority;
     group->is_keyframe = obj->is_keyframe;
+    group->route_policy = obj->route_policy;
+    group->object_id = 0;
+    group->object_id_assigned = false;
     group->symbol_size = 0;
     group->symbol_count = 0;
     group->sealed_symbols = 0;
@@ -3188,8 +3680,8 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
     group->record_count = 0;
     group->open_emitted = false;
     group->retiring = false;
-    group->row_stride =
-        resolve_group_symbol_capacity(t, &obj->track_id, group_limit, NULL);
+    group->row_stride = resolve_group_symbol_capacity(
+        t, &obj->track_id, &obj->route_policy, group_limit, NULL);
     if (group->row_stride <= QLINQ_WIRE_SYMBOL_FRAME_SIZE)
       return QLINQ_SEND_INVALID;
   } else if (obj->is_keyframe) {
@@ -3214,14 +3706,14 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
   if (group->record_count >= QLINQ_MAX_PENDING_GROUP_RECORDS ||
       group->size >= group_limit || group->symbol_count >= 32U) {
     bool expired;
-    qlinq_send_result_t result = flush_group(t, &expired, false);
+    qlinq_send_result_t result = flush_group(t, group, &expired, false);
     if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL)
       return QLINQ_SEND_BUFFERED;
     return result == QLINQ_SEND_SENT && !expired ? QLINQ_SEND_SENT
                                                  : QLINQ_SEND_FAILED;
   }
   if (group->sealed_symbols > 0)
-    emit_open_systematic_symbols(t);
+    emit_open_systematic_symbols(t, group);
   return QLINQ_SEND_BUFFERED;
 }
 
@@ -3255,6 +3747,12 @@ static qlinq_send_result_t publish_reliable(transport_t *t,
         }
       }
       stream = sub->stream;
+      transport_stream_ctx_t *ctx = stream->data;
+      if (ctx && ctx->route_policy_set &&
+          !qlinq_route_policy_equal(&ctx->route_policy, &obj->route_policy) &&
+          (ctx->retained_frame_bytes != 0 ||
+           ctx->streambuf.egress.vecs.size != 0))
+        return QLINQ_SEND_WOULD_BLOCK;
       frame_len += QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE;
     }
     if (!transport_stream_can_accept_batch(stream, frame_len, &reserved_bytes,
@@ -3270,6 +3768,17 @@ static qlinq_send_result_t publish_reliable(transport_t *t,
       continue;
     track_subscription_t *sub =
         transport_subscriptions_find(&conn->send_subscriptions, &obj->track_id);
+    if (sub && sub->stream && sub->stream->data) {
+      transport_stream_ctx_t *ctx = sub->stream->data;
+      if ((ctx->route_policy_set &&
+           !qlinq_route_policy_equal(&ctx->route_policy, &obj->route_policy)) ||
+          ctx->work_id == 0)
+        ctx->work_id = transport_next_work_id(t);
+      ctx->track_id = obj->track_id;
+      ctx->priority = obj->priority;
+      ctx->route_policy = obj->route_policy;
+      ctx->route_policy_set = true;
+    }
     bool written =
         sub ? transport_stream_write_object_frame(sub->stream, sub->alias, obj)
             : transport_send_unicast(t, conn, obj->data, obj->size);
@@ -3391,6 +3900,10 @@ static bool subblock_k_feasible(transport_t *t, const moq_object_t *obj,
     size_t n = 0;
     transport_path_mask_t seen = {0};
     for (size_t phys = 0; phys < t->socket_count; phys++) {
+      if (!qlinq_route_policy_allows_uplink(&obj->route_policy,
+                                            t->sockets[phys].uplink_id,
+                                            t->sockets[phys].egress_confined))
+        continue;
       for (size_t nat = 0; nat < TRANSPORT_MAX_SEND_PATHS; nat++) {
         if (transport_path_mask_test(&seen, nat))
           continue;
@@ -3511,6 +4024,7 @@ effective_subblock_max_source_symbols(transport_t *t, const moq_object_t *obj,
 
 static bool conn_can_carry_subblock_stride(const transport_t *t,
                                            const transport_conn_t *conn,
+                                           const qlinq_route_policy_t *route,
                                            size_t cand_symbol_size,
                                            size_t max_rem_slice_bytes) {
   if (!t || !conn || !conn->quic ||
@@ -3531,6 +4045,9 @@ static bool conn_can_carry_subblock_stride(const transport_t *t,
   size_t path_cnt = 0;
   size_t total_cap = 0;
   for (size_t phys = 0; phys < t->socket_count; phys++) {
+    if (!qlinq_route_policy_allows_uplink(route, t->sockets[phys].uplink_id,
+                                          t->sockets[phys].egress_confined))
+      continue;
     for (size_t nat = 0; nat < TRANSPORT_MAX_SEND_PATHS; nat++) {
       if (transport_path_mask_test(&seen, nat))
         continue;
@@ -3557,7 +4074,8 @@ static bool conn_can_carry_subblock_stride(const transport_t *t,
 }
 
 static size_t resolve_resumed_subblock_symbol_size(
-    transport_t *t, const moq_track_id_t *track_id, uint64_t cohort_id,
+    transport_t *t, const moq_track_id_t *track_id,
+    const qlinq_route_policy_t *route, uint64_t cohort_id,
     size_t plan_symbol_size, size_t max_rem_slice_bytes, bool *out_no_members,
     bool *out_stranded) {
   *out_no_members = false;
@@ -3574,16 +4092,17 @@ static size_t resolve_resumed_subblock_symbol_size(
     if (!recipient_eligible_for_meta(t, conn, track_id, &cmeta))
       continue;
     member_count++;
-    size_t lim = transport_connection_datagram_symbol_size(conn);
+    size_t lim = publication_symbol_size(conn, route);
     if (lim == 0) {
-      if (conn_has_queue_full_send_path(t, conn))
+      if (route->enabled || conn_has_queue_full_send_path(t, conn))
         any_busy = true;
       continue;
     }
     if (cohort_min == 0 || lim < cohort_min)
       cohort_min = lim;
     size_t cand = lim < plan_symbol_size ? lim : plan_symbol_size;
-    if (conn_can_carry_subblock_stride(t, conn, cand, max_rem_slice_bytes) &&
+    if (conn_can_carry_subblock_stride(t, conn, route, cand,
+                                       max_rem_slice_bytes) &&
         (best_feasible == 0 || cand < best_feasible))
       best_feasible = cand;
   }
@@ -3602,9 +4121,9 @@ static size_t resolve_resumed_subblock_symbol_size(
       transport_conn_t *conn = transport_connection_at(t, c);
       if (!recipient_eligible_for_meta(t, conn, track_id, &cmeta))
         continue;
-      if (transport_connection_datagram_symbol_size(conn) == 0)
+      if (publication_symbol_size(conn, route) == 0)
         continue;
-      if (!conn_can_carry_subblock_stride(t, conn, preferred,
+      if (!conn_can_carry_subblock_stride(t, conn, route, preferred,
                                           max_rem_slice_bytes)) {
         all_nonbusy_fit_preferred = false;
         break;
@@ -3733,8 +4252,8 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
     bool no_members = false;
     bool stranded = false;
     use_symbol_size = resolve_resumed_subblock_symbol_size(
-        t, &obj->track_id, cohort_id, plan_symbol_size, max_rem_slice_bytes,
-        &no_members, &stranded);
+        t, &obj->track_id, &obj->route_policy, cohort_id, plan_symbol_size,
+        max_rem_slice_bytes, &no_members, &stranded);
     if (no_members || stranded) {
       /* original frame cohort departed or remaining members have paths too
        * narrow to fit the frozen slices within empty queue bounds */
@@ -3802,6 +4321,7 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
         transport_fec_track_active_group(track_state);
     uint64_t wire_oid = slot->next_object_id;
     moq_object_t sub_obj = {.track_id = obj->track_id,
+                            .route_policy = obj->route_policy,
                             .group_id = obj->group_id,
                             .object_id = wire_oid,
                             .data = row_buf,
@@ -3814,7 +4334,7 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
                                          .subblock_cohort_id = cohort_id,
                                          .prev_block_k = 0};
     qlinq_send_result_t last_res =
-        publish_object_ex(t, &sub_obj, fec_limit, &sub_meta, false);
+        publish_object_ex(t, &sub_obj, fec_limit, &sub_meta, NULL);
     if (last_res == QLINQ_SEND_SENT || last_res == QLINQ_SEND_PARTIAL) {
       slot->next_object_id = wire_oid + 1U;
       slot->has_objects = true;
@@ -3833,6 +4353,7 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
         track_state->idle_frontier_pending = saved_idle_pending;
         return QLINQ_SEND_WOULD_BLOCK;
       }
+      track_state->subblock_resume.route_policy = obj->route_policy;
       track_state->subblock_resume.active = true;
       track_state->subblock_resume.group_id = obj->group_id;
       track_state->subblock_resume.frame_id = obj->object_id;
@@ -3865,7 +4386,8 @@ static qlinq_send_result_t publish_subblocked_object(transport_t *t,
 
 static qlinq_send_result_t
 publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
-                  const publication_frame_meta_t *meta, bool grouped) {
+                  const publication_frame_meta_t *meta,
+                  transport_pending_group_t *group) {
   transport_track_profile_t profile =
       transport_get_track_profile(t, &obj->track_id);
   if (profile.reliable)
@@ -3878,13 +4400,16 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
     return QLINQ_SEND_INVALID;
   bool fixed_repair = profile.reactive_repair && !profile.fec_rateless;
   const sent_object_cache_t *retained =
-      fixed_repair ? transport_sent_cache_find(&t->sent_cache, &obj->track_id,
-                                               obj->group_id, obj->object_id)
-                   : NULL;
+      profile.reactive_repair || profile.checkpoint_recovery
+          ? transport_sent_cache_find(&t->sent_cache, &obj->track_id,
+                                      obj->group_id, obj->object_id)
+          : NULL;
   if (retained && retained->symbol_framed != symbol_framed)
     retained = NULL;
-  if (retained && (retained->size != obj->size ||
-                   memcmp(retained->data, obj->data, obj->size) != 0))
+  if (retained &&
+      (!qlinq_route_policy_equal(&retained->route_policy, &obj->route_policy) ||
+       retained->size != obj->size ||
+       memcmp(retained->data, obj->data, obj->size) != 0))
     return QLINQ_SEND_INVALID;
   bool protect_repair_cache = profile.checkpoint_recovery &&
                               checkpoint_cache_is_protected(t, &obj->track_id);
@@ -3904,11 +4429,13 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
     if (!recipient_eligible_for_meta(t, conn, &obj->track_id, meta))
       continue;
     recipients++;
-    size_t limit = transport_connection_datagram_symbol_size(conn);
+    size_t limit = publication_symbol_size(conn, &obj->route_policy);
     bool already_all_source =
-        grouped && t->pending_group.symbol_count > 0 &&
-        conn->fec_block_symbols_sent >= t->pending_group.symbol_count;
-    if (limit == 0 && grouped && !conn->fec_group_delivered &&
+        group && group->symbol_count > 0 &&
+        conn->fec_blocks_symbols_sent[group - t->pending_groups] >=
+            group->symbol_count;
+    if (limit == 0 && group &&
+        !conn->fec_groups_delivered[group - t->pending_groups] &&
         !already_all_source) {
       note_full_datagram_queues(conn);
       return QLINQ_SEND_WOULD_BLOCK;
@@ -3921,13 +4448,13 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
     publish_log_no_recipients(t, &obj->track_id);
     return QLINQ_SEND_NO_SUBSCRIBERS;
   }
-  if (!grouped && !symbol_framed &&
+  if (!group && !symbol_framed &&
       !track_group_within_lifetime(t, &obj->track_id, obj->group_id))
     return QLINQ_SEND_INVALID;
-  /* A partial grouped publication must keep its encoding across MTU changes
+  /* A partial group publication must keep its encoding across MTU changes
    * and retries. Newly joined recipients must accept that same geometry. */
-  if (grouped && t->pending_group.symbol_size != 0)
-    estimate_symbol_size = t->pending_group.symbol_size;
+  if (group && group->symbol_size != 0)
+    estimate_symbol_size = group->symbol_size;
   if (retained)
     estimate_symbol_size = retained->symbol_size;
   if (estimate_symbol_size == 0) {
@@ -3941,8 +4468,8 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
   size_t symbol_size = estimate_symbol_size;
   size_t data_symbols = 1;
   if (symbol_framed) {
-    if (grouped && t->pending_group.row_stride != 0)
-      symbol_size = t->pending_group.row_stride;
+    if (group && group->row_stride != 0)
+      symbol_size = group->row_stride;
     else if (meta && meta->row_stride != 0)
       symbol_size = meta->row_stride;
     if (symbol_size == 0 || data_size % symbol_size != 0)
@@ -3961,7 +4488,7 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
     if (profile.fec_enabled && !profile.fec_rateless &&
         subblock_max > QLINQ_RS_SUBBLOCK_MAX_SYMBOLS)
       subblock_max = QLINQ_RS_SUBBLOCK_MAX_SYMBOLS;
-    if (!grouped && (profile.fec_enabled || profile.fec_rateless)) {
+    if (!group && (profile.fec_enabled || profile.fec_rateless)) {
       transport_fec_track_state_t *ts =
           find_fec_track_state(t, &obj->track_id, false);
       if (ts && ts->subblock_resume.active &&
@@ -4002,7 +4529,7 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
   size_t active_count = transport_connection_count(t);
   bool created_fixed_entry = fixed_repair && retained == NULL;
   /* Reserve fixed geometry bookkeeping before sending: an allocation failure
-   * after a grouped recipient was marked delivered cannot be retried safely. */
+   * after a group recipient was marked delivered cannot be retried safely. */
   if (fixed_repair) {
     if (!transport_sent_cache_store(&t->sent_cache, obj, (uint16_t)data_symbols,
                                     (uint16_t)data_symbols,
@@ -4054,7 +4581,7 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
       uint16_t sent_symbols = 0;
       qlinq_send_result_t result = publish_datagram_to_flexicast(
           t, flow, obj, &profile, symbol_size, data_symbols, &cached_symbols,
-          &cached_total_symbols, &sent_symbols, meta, grouped);
+          &cached_total_symbols, &sent_symbols, meta, group);
       if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) {
         if (sent_symbols > maximum_sent_symbols)
           maximum_sent_symbols = sent_symbols;
@@ -4076,7 +4603,7 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
     if (!recipient_eligible_for_meta(t, conn, &obj->track_id, meta))
       continue;
     eligible++;
-    if (grouped && conn->fec_group_delivered) {
+    if (group && conn->fec_groups_delivered[group - t->pending_groups]) {
       delivered++;
       continue;
     }
@@ -4091,8 +4618,8 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
     }
     if (flexicast_delivered) {
       delivered++;
-      if (grouped)
-        conn->fec_group_delivered = true;
+      if (group)
+        conn->fec_groups_delivered[group - t->pending_groups] = true;
       continue;
     }
     /* Retain metadata for earlier shared deliveries, but do not bypass a
@@ -4116,15 +4643,15 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
     qlinq_send_result_t result = publish_datagram_to_conn(
         t, conn, obj, &profile, symbol_size, conn_est_symbol_size, data_symbols,
         fixed_repair ? recipient_totals[c] : 0, &cached_symbols,
-        &cached_total_symbols, &sent_symbols, meta, grouped);
+        &cached_total_symbols, &sent_symbols, meta, group);
     if ((result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) &&
         sent_symbols > maximum_sent_symbols)
       maximum_sent_symbols = sent_symbols;
     if (result == QLINQ_SEND_SENT) {
       recipient_totals[c] = sent_symbols;
       delivered++;
-      if (grouped)
-        conn->fec_group_delivered = true;
+      if (group)
+        conn->fec_groups_delivered[group - t->pending_groups] = true;
     } else if (result == QLINQ_SEND_NO_SUBSCRIBERS) {
       eligible--;
     } else {
@@ -4138,10 +4665,10 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
   }
   transport_arena_reset(&t->arena);
 
-  if ((delivered > 0 || partially_queued) && grouped)
-    t->pending_group.symbol_size = symbol_size;
+  if ((delivered > 0 || partially_queued) && group)
+    group->symbol_size = symbol_size;
 
-  if ((delivered > 0 || partially_queued) && !grouped && !symbol_framed) {
+  if ((delivered > 0 || partially_queued) && !group && !symbol_framed) {
     transport_fec_track_state_t *ts =
         find_fec_track_state(t, &obj->track_id, true);
     if (ts) {
@@ -4156,7 +4683,7 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
     }
   }
 
-  if (!grouped && delivered == 0 && !partially_queued && created_fixed_entry) {
+  if (!group && delivered == 0 && !partially_queued && created_fixed_entry) {
     (void)transport_sent_cache_release_object(&t->sent_cache, &obj->track_id,
                                               obj->group_id, obj->object_id);
   }
@@ -4198,8 +4725,8 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
                   : 0U;
         }
         if (profile.policy.enabled && profile.policy.max_object_age_ms != 0) {
-          int64_t start_ms = grouped && t->pending_group.size != 0
-                                 ? (int64_t)t->pending_group.started_at_ms
+          int64_t start_ms = group && group->size != 0
+                                 ? (int64_t)group->started_at_ms
                                  : transport_now_ms(t);
           uint32_t age_ms = profile.policy.max_object_age_ms;
           cached_entry->expires_at_ms =
@@ -4225,18 +4752,43 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
 
 static qlinq_send_result_t publish_record(transport_t *t,
                                           const moq_object_t *obj) {
-  if (!publication_valid(t, obj))
+  if (!obj || !transport_track_id_valid(&obj->track_id) ||
+      !qlinq_route_policy_valid(&obj->route_policy))
     return QLINQ_SEND_INVALID;
-  size_t fec_limit = publication_fec_limit(t, &obj->track_id);
   transport_track_profile_t profile =
       transport_get_track_profile(t, &obj->track_id);
+  if (profile.reliable &&
+      (obj->route_policy.enabled || obj->route_policy.tag != 0) &&
+      (profile.route_policy.enabled || profile.route_policy.tag != 0) &&
+      !qlinq_route_policy_equal(&obj->route_policy, &profile.route_policy))
+    return QLINQ_SEND_INVALID;
+  moq_object_t effective_obj = *obj;
+  qlinq_route_policy_resolve(&profile.route_policy, &obj->route_policy,
+                             &effective_obj.route_policy);
+  if (!profile.grouped_records &&
+      (profile.fec_enabled || profile.fec_rateless)) {
+    const transport_fec_track_state_t *state =
+        find_fec_track_state(t, &obj->track_id, false);
+    if (state && state->subblock_resume.active &&
+        state->subblock_resume.group_id == obj->group_id &&
+        state->subblock_resume.frame_id == obj->object_id) {
+      if ((obj->route_policy.enabled || obj->route_policy.tag) &&
+          !qlinq_route_policy_equal(&effective_obj.route_policy,
+                                    &state->subblock_resume.route_policy))
+        return QLINQ_SEND_INVALID;
+      effective_obj.route_policy = state->subblock_resume.route_policy;
+    }
+  }
+  if (!publication_valid(t, &effective_obj))
+    return QLINQ_SEND_INVALID;
+  size_t fec_limit = publication_fec_limit(t, &effective_obj.track_id);
   if (profile.grouped_records) {
     if (!record_fits_fec_limit(obj->size, fec_limit))
       return QLINQ_SEND_INVALID;
-    if (publication_needs_group(t, obj))
-      return group_record(t, obj, fec_limit);
+    if (publication_needs_group(t, &effective_obj))
+      return group_record(t, &effective_obj, fec_limit);
   }
-  return publish_object(t, obj, fec_limit, false);
+  return publish_object(t, &effective_obj, fec_limit, NULL);
 }
 
 qlinq_send_result_t transport_publish_ex(transport_t *t,

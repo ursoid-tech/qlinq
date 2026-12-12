@@ -114,7 +114,8 @@ IFMON_OBJS = $(IFMON_SRCS:.c=.o)
 
 # The protocol engine has an independent positive object list. Native network
 # I/O and the application polling loop are composed only into the public host.
-ENGINE_CORE_OBJS = src/common/transport_repair_policy.o \
+ENGINE_CORE_OBJS = src/common/transport_scheduler.o \
+                   src/common/transport_repair_policy.o \
                    src/common/transport_policy_scheduler.o \
                    src/common/cli_parse.o \
                    src/common/transport_config.o \
