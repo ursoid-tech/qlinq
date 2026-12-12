@@ -243,6 +243,35 @@ with_metrics_fixture('same address on distinct interfaces', sub {
     }
 });
 
+with_metrics_fixture('route classes and uplink metrics', sub {
+    my ($dir) = @_;
+    my $snap = {
+        state => 'connected', scheduler => 'default', topology_generation => 3,
+        route_policy_generation => 2, configured_uplink_mask => 3, active_uplink_mask => 1,
+        policy_rule_drops => 4, policy_no_allowed_path_drops => 5,
+        paths => [{ interface => 'eth0', address => '192.0.2.1', active => JSON::PP::true,
+                    egress_confined => JSON::PP::true, incarnation => 7 }],
+        classes => [{ name => 'wired', allowed_uplink_mask => 1, sent => 5, dropped_no_allowed_path => 5 },
+                    { name => 'general', allowed_uplink_mask => 3 }],
+    };
+    my (undef, $text) = with_snapshot_json($dir, encode_json($snap), sub {
+        return run_cli($dir, 0, 'metrics', 'office');
+    });
+    for my $key (qw(topology_generation route_policy_generation configured_uplink_mask active_uplink_mask)) {
+        is(metric_value($text, $key), $snap->{$key}, "exports $key");
+    }
+    is(metric_value($text, 'policy_rule_dropped_packets_total'), 4, 'exports rule drops');
+    is(metric_value($text, 'policy_no_allowed_path_dropped_packets_total'), 5, 'exports unavailable path drops');
+    my $path = 'tunnel="office",interface="eth0",address="192.0.2.1"';
+    for my $sample ('scheduler_info{tunnel="office",scheduler="default"} 1',
+                    "path_egress_confined{$path} 1", "path_incarnation{$path} 7",
+                    'class_tx_packets_total{tunnel="office",class="wired"} 5',
+                    'class_no_allowed_path_dropped_packets_total{tunnel="office",class="wired"} 5',
+                    'class_allowed_uplink_mask{tunnel="office",class="general"} 3') {
+        like($text, qr/^qlinq_tun_\Q$sample\E$/m, "exports $sample");
+    }
+});
+
 with_metrics_fixture('freshness and connection state', sub {
     my ($dir) = @_;
     for my $case (
@@ -276,7 +305,10 @@ with_metrics_fixture('malformed snapshot does not replace file', sub {
         '{"state":"connected","snapshot_age_ms":"1"}',
         '{"state":"connected","paths":{}}',
         '{"state":"connected","paths":[{"interface":"lo","address":"127.0.0.1","active":1}]}',
+        '{"state":"connected","paths":[{"interface":"lo","address":"127.0.0.1","active":true,"egress_confined":1}]}',
         '{"state":"connected","paths":[{"interface":"lo","address":"127.0.0.1","active":true},{"interface":"lo","address":"127.0.0.1","active":true}]}',
+        '{"state":"connected","classes":{}}',
+        '{"state":"connected","classes":[{"name":"duplicate"},{"name":"duplicate"}]}',
     ) {
         write_raw($output, "previous complete file\n");
         my (undef, $stdout) = with_snapshot_json($dir, $bad_json, sub {

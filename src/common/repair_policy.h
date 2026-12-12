@@ -66,6 +66,72 @@ typedef struct {
   uint32_t max_initial_extra_percent;
 } qlinq_effective_repair_policy_t;
 
+#ifndef QLINQ_MAX_PATHS
+#define QLINQ_MAX_PATHS 4U
+#endif
+
+/* enabled with an empty mask permits no uplink; disabled inherits enclosing
+ * configuration; nonzero tag identifies work to a scheduler */
+typedef struct {
+  bool enabled;
+  uint32_t allowed_uplinks;
+  uint64_t tag;
+} qlinq_route_policy_t;
+
+static inline bool
+qlinq_route_policy_valid(const qlinq_route_policy_t *policy) {
+  if (!policy)
+    return false;
+  if (!policy->enabled)
+    return policy->allowed_uplinks == 0;
+  return (policy->allowed_uplinks & ~((UINT32_C(1) << QLINQ_MAX_PATHS) - 1U)) ==
+         0;
+}
+
+static inline bool qlinq_route_policy_equal(const qlinq_route_policy_t *a,
+                                            const qlinq_route_policy_t *b) {
+  if (!a || !b)
+    return a == b;
+  return a->enabled == b->enabled && a->allowed_uplinks == b->allowed_uplinks &&
+         a->tag == b->tag;
+}
+
+static inline bool
+qlinq_route_policy_allows_uplink(const qlinq_route_policy_t *policy,
+                                 uint8_t uplink_id, bool egress_confined) {
+  if (!policy || !policy->enabled)
+    return true;
+  if (!egress_confined || uplink_id >= QLINQ_MAX_PATHS)
+    return false;
+  return (policy->allowed_uplinks & (UINT32_C(1) << uplink_id)) != 0;
+}
+
+static inline bool
+qlinq_route_policy_resolve(const qlinq_route_policy_t *base,
+                           const qlinq_route_policy_t *override_policy,
+                           qlinq_route_policy_t *effective) {
+  if (!effective)
+    return false;
+  if (base && !qlinq_route_policy_valid(base))
+    return false;
+  if (override_policy && !qlinq_route_policy_valid(override_policy))
+    return false;
+  qlinq_route_policy_t resolved = {false, 0, 0};
+  if (base)
+    resolved = *base;
+  if (override_policy) {
+    if (override_policy->enabled) {
+      resolved.enabled = true;
+      resolved.allowed_uplinks = override_policy->allowed_uplinks;
+      resolved.tag = override_policy->tag;
+    } else if (override_policy->tag != 0) {
+      resolved.tag = override_policy->tag;
+    }
+  }
+  *effective = resolved;
+  return true;
+}
+
 void qlinq_repair_policy_init(qlinq_repair_policy_t *policy);
 /* validate present fields without requiring a complete inherited policy */
 bool qlinq_repair_policy_validate(const qlinq_repair_policy_t *policy,

@@ -38,6 +38,8 @@ typedef struct {
 #define QLINQ_MIXED_DRR_MAX_DEFICIT_BYTES (2 * QLINQ_MIXED_DRR_QUANTUM_BYTES)
 /* Explicit native queue policy; read actual capacity through Quicly's API. */
 #define QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY 64U
+#define QLINQ_DGRAM_STAGE_CAPACITY                                             \
+  (TRANSPORT_MAX_SEND_PATHS * QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY)
 #define QLINQ_COMPLETED_OBJECTS (2U * TRANSPORT_HARD_MAX_ASSEMBLERS)
 #define QLINQ_ASSEMBLER_BUCKETS 2048U
 #define QLINQ_MIN_ASSEMBLER_WINDOW 8U
@@ -60,6 +62,7 @@ typedef struct {
   bool group_end;
   bool open_block;
 } transport_pending_frontier_t;
+#define TRANSPORT_MAX_GROUP_BUCKETS 8U
 
 typedef struct {
   bool active;
@@ -93,6 +96,7 @@ typedef struct {
     uint64_t group_id;
     uint64_t frame_id;
     uint64_t cohort_id;
+    qlinq_route_policy_t route_policy;
     size_t frame_size;
     size_t symbol_size;
     uint8_t subblock_count;
@@ -139,6 +143,9 @@ typedef struct {
   int64_t flush_retry_at_ms;
   uint64_t flush_retry_cache_releases;
   moq_track_id_t track_id;
+  qlinq_route_policy_t route_policy;
+  uint64_t object_id;
+  bool object_id_assigned;
   uint32_t record_count;
   size_t symbol_size; /* frozen once any recipient accepts this group */
   uint8_t priority;
@@ -152,6 +159,10 @@ typedef struct {
   moq_track_id_t track_id;
   qlinq_repair_policy_t config;
   qlinq_effective_repair_policy_t effective;
+  qlinq_route_policy_t route_config;
+  qlinq_route_policy_t route_effective;
+  bool repair_active;
+  bool route_active;
   bool active;
 } transport_track_policy_t;
 
@@ -165,6 +176,10 @@ typedef enum {
 typedef struct {
   int egress_id; /* bounded opaque incarnation used by retained egress */
   uint64_t drive_id;
+  uint64_t incarnation;
+  uint8_t uplink_id;
+  bool restrict_egress;
+  bool egress_confined;
   transport_t *owner;
   struct sockaddr_storage local_addr;
   socklen_t local_addr_len;
@@ -182,7 +197,11 @@ transport_local_path_info(const transport_local_path_t *path) {
   transport_drive_path_t info = {.id = path->drive_id,
                                  .local = path->local_addr,
                                  .local_len = path->local_addr_len,
-                                 .interface_index = path->interface_index};
+                                 .interface_index = path->interface_index,
+                                 .uplink_id = path->uplink_id,
+                                 .incarnation = path->incarnation,
+                                 .restrict_egress = path->restrict_egress,
+                                 .egress_confined = path->egress_confined};
   memcpy(info.interface_name, path->interface_name,
          sizeof(info.interface_name));
   return info;
@@ -259,6 +278,14 @@ struct transport_t {
   void *log_user_data;
   transport_interface_callback_t interface_callback;
   void *interface_user_data;
+  bool has_scheduler_ops;
+  qlinq_scheduler_ops_t scheduler_ops;
+  char scheduler_name[64];
+  void *scheduler_user_data;
+  qlinq_endpoint_t *scheduler_endpoint;
+  bool *scheduler_external_active;
+  bool scheduler_callback_active;
+  uint64_t next_work_id;
   bool is_server;
   bool shutting_down;
   bool reconnect_enabled;
@@ -275,6 +302,7 @@ struct transport_t {
   size_t num_configured_bind_addrs;
   char path_interface_names[TRANSPORT_MAX_PATHS][64];
   size_t num_path_interface_names;
+  uint64_t topology_generation;
   qlinq_limits_t limits;
   transport_stats_t stats;
   atomic_uint_fast64_t cross_thread_violations;
@@ -322,6 +350,7 @@ struct transport_t {
   qlinq_repair_mode_t repair_mode;
   qlinq_repair_policy_t repair_policy_config;
   qlinq_effective_repair_policy_t repair_policy;
+  qlinq_route_policy_t route_policy;
   transport_track_policy_t track_policies[TRANSPORT_TRACK_DIRECTIONS]
                                          [TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
   transport_repair_limiter_t aggregate_repair_limiter;
@@ -336,7 +365,10 @@ struct transport_t {
   arena_t arena;
   uint8_t send_buffer[64 * 1500];
 
-  transport_pending_group_t pending_group;
+  union {
+    transport_pending_group_t pending_group;
+    transport_pending_group_t pending_groups[TRANSPORT_MAX_GROUP_BUCKETS];
+  };
   transport_fec_track_state_t fec_tracks[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
 
   transport_fec_cache_t fec_cache;
@@ -369,8 +401,19 @@ struct transport_t {
   bool flexicast_interface_set;
 };
 
+typedef struct {
+  uint64_t work_id;
+  uint64_t socket_incarnation;
+  uint8_t uplink_id;
+  qlinq_scheduler_reason_t reason;
+  size_t bytes;
+  qlinq_route_policy_t route_policy;
+  bool active;
+} transport_queued_datagram_meta_t;
+
 /* entries stay owned by qlinq until quicly commits the packet */
 typedef struct {
+  transport_queued_datagram_meta_t meta;
   uint64_t token;
   uint8_t *data;
   size_t quic_path;
@@ -397,9 +440,18 @@ struct transport_conn_t {
   bool tls_deferred;
   quicly_stream_t *tls_deferred_head;
   size_t tls_deferred_bytes;
-  bool fec_group_delivered; /* This peer accepted the current grouped object. */
-  uint16_t fec_block_symbols_sent;
-  uint16_t fec_block_total_planned;
+  union {
+    bool fec_group_delivered; /* peer accepted current grouped object */
+    bool fec_groups_delivered[TRANSPORT_MAX_GROUP_BUCKETS];
+  };
+  union {
+    uint16_t fec_block_symbols_sent;
+    uint16_t fec_blocks_symbols_sent[TRANSPORT_MAX_GROUP_BUCKETS];
+  };
+  union {
+    uint16_t fec_block_total_planned;
+    uint16_t fec_blocks_total_planned[TRANSPORT_MAX_GROUP_BUCKETS];
+  };
   uint32_t peer_capabilities;
   qlinq_limits_t negotiated_limits;
   uint64_t stream_frames_received;
@@ -419,6 +471,17 @@ struct transport_conn_t {
   /* owned QUIC slots refreshed once per service pass, not per packet batch */
   transport_path_mask_t scheduler_paths;
   uint8_t scheduler_sockets[TRANSPORT_MAX_QUIC_PATHS];
+  int64_t scheduler_retry_at_ms;
+  bool scheduler_retry_pending;
+  bool current_send_in_progress;
+  size_t current_send_path;
+  uint8_t current_send_uplink_id;
+  bool current_send_egress_confined;
+  bool current_send_allow_app_streams;
+  quicly_stream_t *current_send_selected_stream;
+  transport_egress_meta_t pending_send_meta;
+  transport_egress_meta_t *packet_meta;
+  size_t packet_meta_count;
   struct {
     struct sockaddr_storage addr;
     uint32_t ifindex;
@@ -583,6 +646,9 @@ typedef struct {
 } transport_interface_event_t;
 bool transport_is_configured_address(const transport_t *,
                                      const struct sockaddr_storage *);
+uint8_t transport_resolve_uplink_id(const transport_t *t, const char *name);
+uint32_t transport_configured_uplink_mask(const transport_t *t);
+uint32_t transport_active_uplink_mask(const transport_t *t);
 const char *transport_engine_open_path(transport_t *, transport_local_path_t *);
 bool transport_drive_input_pending(transport_t *t);
 bool transport_engine_begin_turn(transport_t *t);
@@ -623,6 +689,27 @@ bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
                                            ptls_iovec_t datagram);
 bool transport_queue_datagram(transport_conn_t *conn, size_t path_index,
                               ptls_iovec_t datagram);
+bool transport_queue_datagram_on_quic_path_meta(
+    transport_conn_t *conn, size_t path_index, size_t payload_limit,
+    ptls_iovec_t datagram, uint64_t work_id, qlinq_scheduler_reason_t reason,
+    const qlinq_route_policy_t *route_policy);
+static inline uint64_t transport_next_work_id(transport_t *t) {
+  if (++t->next_work_id == 0)
+    ++t->next_work_id;
+  return t->next_work_id;
+}
+bool transport_queue_datagram_meta(transport_conn_t *conn, size_t path_index,
+                                   ptls_iovec_t datagram, uint64_t work_id,
+                                   qlinq_scheduler_reason_t reason,
+                                   const qlinq_route_policy_t *route_policy);
+void transport_scheduler_emit_outcome(transport_t *t,
+                                      const qlinq_scheduler_outcome_t *outcome);
+qlinq_scheduler_result_t transport_scheduler_invoke_plan_datagram(
+    transport_t *t, const qlinq_scheduler_datagram_input_t *input,
+    qlinq_scheduler_datagram_plan_t *plan);
+qlinq_scheduler_result_t transport_scheduler_invoke_select_reliable(
+    transport_t *t, const qlinq_scheduler_reliable_input_t *input,
+    qlinq_scheduler_reliable_plan_t *plan);
 transport_track_profile_t
 transport_get_track_profile(const transport_t *t,
                             const moq_track_id_t *track_id);
@@ -657,5 +744,14 @@ void transport_protocol_receive_datagram(transport_conn_t *conn,
 void transport_protocol_setup(transport_t *t);
 bool transport_protocol_send_hello(transport_conn_t *conn);
 void transport_protocol_maybe_emit_connected(transport_conn_t *conn);
+bool transport_set_directional_track_route_policy(
+    transport_t *t, const moq_track_id_t *track_id,
+    const qlinq_route_policy_t *policy, transport_track_direction_t direction);
+void transport_clear_directional_track_route_policy(
+    transport_t *t, const moq_track_id_t *track_id,
+    transport_track_direction_t direction);
+bool transport_get_directional_track_route_policy(
+    const transport_t *t, const moq_track_id_t *track_id,
+    qlinq_route_policy_t *effective, transport_track_direction_t direction);
 
 #endif

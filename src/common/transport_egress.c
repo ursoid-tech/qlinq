@@ -24,6 +24,9 @@ void transport_egress_destroy(transport_egress_t *egress) {
     return;
   for (size_t i = 0; i < egress->count; i++) {
     size_t slot = (egress->head + i) % egress->capacity;
+    if (egress->outcome && egress->packets[slot].meta.has_app_payload)
+      egress->outcome(egress->sender_context, -1, &egress->packets[slot].meta,
+                      1, egress->packets[slot].size, false);
     free(egress->packets[slot].data);
   }
   egress->packets_dropped += egress->count;
@@ -37,19 +40,37 @@ bool transport_egress_can_accept(const transport_egress_t *egress,
          bytes <= egress->max_bytes - egress->bytes;
 }
 
-static bool
-queue_remaining(transport_egress_t *egress, const struct sockaddr *destination,
-                socklen_t destination_len, const struct sockaddr *source,
-                uint32_t ifindex, const struct iovec *datagrams, size_t first,
-                size_t count, uint8_t max_gso_segments, uint8_t ecn) {
+static void emit_outcomes(transport_egress_t *egress, int path_token,
+                          const struct iovec *datagrams,
+                          const transport_egress_meta_t *meta, size_t first,
+                          size_t count, bool sent) {
+  if (!egress || !egress->outcome || !meta)
+    return;
+  for (size_t i = first; i < count; i++)
+    if (meta[i].has_app_payload)
+      egress->outcome(egress->sender_context, path_token, &meta[i], 1,
+                      datagrams ? datagrams[i].iov_len : 0, sent);
+}
+
+static bool queue_remaining(transport_egress_t *egress, int path_token,
+                            const struct sockaddr *destination,
+                            socklen_t destination_len,
+                            const struct sockaddr *source, uint32_t ifindex,
+                            const struct iovec *datagrams,
+                            const transport_egress_meta_t *meta, size_t first,
+                            size_t count, uint8_t max_gso_segments,
+                            uint8_t ecn) {
   size_t bytes = 0;
   for (size_t i = first; i < count; i++) {
-    if (datagrams[i].iov_len > SIZE_MAX - bytes)
+    if (datagrams[i].iov_len > SIZE_MAX - bytes) {
+      emit_outcomes(egress, path_token, datagrams, meta, first, count, false);
       return false;
+    }
     bytes += datagrams[i].iov_len;
   }
   if (!transport_egress_can_accept(egress, count - first, bytes)) {
     egress->packets_dropped += count - first;
+    emit_outcomes(egress, path_token, datagrams, meta, first, count, false);
     return false;
   }
 
@@ -66,6 +87,7 @@ queue_remaining(transport_egress_t *egress, const struct sockaddr *destination,
         queued--;
       }
       egress->packets_dropped += count - first;
+      emit_outcomes(egress, path_token, datagrams, meta, first, count, false);
       return false;
     }
     memcpy(copy, datagrams[i].iov_base, datagrams[i].iov_len);
@@ -74,6 +96,7 @@ queue_remaining(transport_egress_t *egress, const struct sockaddr *destination,
     packet->destination_len = destination_len;
     packet->max_gso_segments = max_gso_segments;
     packet->ecn = ecn;
+    packet->meta = meta ? meta[i] : (transport_egress_meta_t){0};
     memcpy(&packet->destination, destination, destination_len);
     if (source && source->sa_family != AF_UNSPEC) {
       memcpy(&packet->source, source,
@@ -115,6 +138,78 @@ static ssize_t send_batch(transport_egress_t *egress, int path_token,
   return sent > (ssize_t)count ? -1 : sent;
 }
 
+static bool
+submit_validated_batch(transport_egress_t *egress, int path_token,
+                       const struct sockaddr *destination,
+                       socklen_t destination_len, const struct sockaddr *source,
+                       uint32_t ifindex, const struct iovec *datagrams,
+                       const transport_egress_meta_t *meta, size_t count,
+                       size_t max_gso_segments, uint8_t ecn) {
+  size_t first = 0;
+  if (egress->count == 0) {
+    ssize_t sent =
+        send_batch(egress, path_token, destination, destination_len, source,
+                   ifindex, datagrams, count, max_gso_segments, ecn);
+    if (sent < 0) {
+      egress->send_errors++;
+      emit_outcomes(egress, path_token, datagrams, meta, 0, count, false);
+      return false;
+    } else {
+      first = (size_t)sent;
+      for (size_t i = 0; i < first; i++) {
+        egress->packets_sent++;
+        egress->bytes_sent += datagrams[i].iov_len;
+      }
+      emit_outcomes(egress, path_token, datagrams, meta, 0, first, true);
+      if (first < count)
+        egress->would_block++;
+    }
+  }
+  return first == count ||
+         queue_remaining(egress, path_token, destination, destination_len,
+                         source, ifindex, datagrams, meta, first, count,
+                         (uint8_t)max_gso_segments, ecn);
+}
+
+bool transport_egress_submit_pktinfo_meta(
+    transport_egress_t *egress, int path_token,
+    const struct sockaddr *destination, socklen_t destination_len,
+    const struct sockaddr *source, uint32_t ifindex,
+    const struct iovec *datagrams, const transport_egress_meta_t *meta,
+    size_t count, size_t max_gso_segments, uint8_t ecn) {
+  if (!egress || path_token < 0 || !destination || (!datagrams && count > 0) ||
+      destination_len > sizeof(struct sockaddr_storage) ||
+      max_gso_segments > TRANSPORT_EGRESS_BATCH || ecn > 3) {
+    emit_outcomes(egress, path_token, datagrams, meta, 0, count, false);
+    return false;
+  }
+  if (count == 0)
+    return true;
+
+  bool success = true;
+  for (size_t first = 0; first < count;) {
+    size_t end = first;
+    while (end < count && (!egress->validator ||
+                           egress->validator(egress->sender_context, path_token,
+                                             meta ? &meta[end] : NULL)))
+      end++;
+    if (end > first &&
+        !submit_validated_batch(egress, path_token, destination,
+                                destination_len, source, ifindex,
+                                datagrams + first, meta ? meta + first : NULL,
+                                end - first, max_gso_segments, ecn))
+      success = false;
+    if (end < count) {
+      egress->packets_dropped++;
+      emit_outcomes(egress, path_token, datagrams, meta, end, end + 1U, false);
+      success = false;
+      end++;
+    }
+    first = end;
+  }
+  return success;
+}
+
 bool transport_egress_submit_pktinfo(transport_egress_t *egress, int path_token,
                                      const struct sockaddr *destination,
                                      socklen_t destination_len,
@@ -123,35 +218,9 @@ bool transport_egress_submit_pktinfo(transport_egress_t *egress, int path_token,
                                      const struct iovec *datagrams,
                                      size_t count, size_t max_gso_segments,
                                      uint8_t ecn) {
-  if (!egress || path_token < 0 || !destination || (!datagrams && count > 0) ||
-      destination_len > sizeof(struct sockaddr_storage) ||
-      max_gso_segments > TRANSPORT_EGRESS_BATCH || ecn > 3)
-    return false;
-  if (count == 0)
-    return true;
-
-  size_t first = 0;
-  if (egress->count == 0) {
-    ssize_t sent =
-        send_batch(egress, path_token, destination, destination_len, source,
-                   ifindex, datagrams, count, max_gso_segments, ecn);
-    if (sent < 0) {
-      egress->send_errors++;
-      return false;
-    } else {
-      first = (size_t)sent;
-      for (size_t i = 0; i < first; i++) {
-        egress->packets_sent++;
-        egress->bytes_sent += datagrams[i].iov_len;
-      }
-      if (first < count)
-        egress->would_block++;
-    }
-  }
-  return first == count ||
-         queue_remaining(egress, destination, destination_len, source, ifindex,
-                         datagrams, first, count, (uint8_t)max_gso_segments,
-                         ecn);
+  return transport_egress_submit_pktinfo_meta(
+      egress, path_token, destination, destination_len, source, ifindex,
+      datagrams, NULL, count, max_gso_segments, ecn);
 }
 
 bool transport_egress_submit_ecn(transport_egress_t *egress, int path_token,
@@ -174,6 +243,25 @@ bool transport_egress_submit(transport_egress_t *egress, int path_token,
                                      max_gso_segments, 0);
 }
 
+static void pop_head_packet(transport_egress_t *egress, int path_token,
+                            bool sent) {
+  transport_egress_packet_t *packet = &egress->packets[egress->head];
+  if (sent) {
+    egress->packets_sent++;
+    egress->bytes_sent += packet->size;
+  } else {
+    egress->packets_dropped++;
+  }
+  egress->bytes -= packet->size;
+  if (egress->outcome && packet->meta.has_app_payload)
+    egress->outcome(egress->sender_context, path_token, &packet->meta, 1,
+                    packet->size, sent);
+  free(packet->data);
+  memset(packet, 0, sizeof(*packet));
+  egress->head = (egress->head + 1U) % egress->capacity;
+  egress->count--;
+}
+
 bool transport_egress_flush(transport_egress_t *egress, int path_token) {
   if (!egress || path_token < 0)
     return false;
@@ -183,10 +271,22 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
     struct iovec datagrams[TRANSPORT_EGRESS_BATCH];
     size_t batch = egress->count < budget ? egress->count : budget;
     transport_egress_packet_t *first = &egress->packets[egress->head];
-    size_t compatible = 0;
+    if (egress->validator &&
+        !egress->validator(egress->sender_context, path_token, &first->meta)) {
+      pop_head_packet(egress, path_token, false);
+      budget--;
+      success = false;
+      continue;
+    }
+    datagrams[0].iov_base = first->data;
+    datagrams[0].iov_len = first->size;
+    size_t compatible = 1;
     while (compatible < batch) {
       size_t slot = (egress->head + compatible) % egress->capacity;
       transport_egress_packet_t *packet = &egress->packets[slot];
+      if (egress->validator &&
+          !egress->validator(egress->sender_context, path_token, &packet->meta))
+        break;
       if (packet->ecn != first->ecn ||
           packet->max_gso_segments != first->max_gso_segments ||
           packet->destination_len != first->destination_len ||
@@ -208,15 +308,9 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
         first->ecn);
     if (sent < 0) {
       egress->send_errors++;
-      /* A hard error applies to the first unsent datagram. Retaining it
-       * forever would block unrelated connections sharing this socket.
-       * QUIC/FEC recovery owns retransmission of the dropped datagram. */
-      egress->packets_dropped++;
-      egress->bytes -= first->size;
-      free(first->data);
-      memset(first, 0, sizeof(*first));
-      egress->head = (egress->head + 1U) % egress->capacity;
-      egress->count--;
+      /* a hard error drops the first unsent datagram so unrelated connections
+       * on this socket are not blocked; QUIC/FEC owns retransmission */
+      pop_head_packet(egress, path_token, false);
       budget--;
       success = false;
       continue;
@@ -226,14 +320,7 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
       return success;
     }
     for (size_t i = 0; i < (size_t)sent; i++) {
-      transport_egress_packet_t *packet = &egress->packets[egress->head];
-      egress->packets_sent++;
-      egress->bytes_sent += packet->size;
-      egress->bytes -= packet->size;
-      free(packet->data);
-      memset(packet, 0, sizeof(*packet));
-      egress->head = (egress->head + 1U) % egress->capacity;
-      egress->count--;
+      pop_head_packet(egress, path_token, true);
       budget--;
     }
     if ((size_t)sent < compatible) {

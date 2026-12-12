@@ -1,11 +1,25 @@
 #ifndef QLINQ_TRANSPORT_EGRESS_H
 #define QLINQ_TRANSPORT_EGRESS_H
 
+#include "repair_policy.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+
+typedef struct {
+  uint64_t work_id;
+  uint32_t peer_id;
+  uint8_t uplink_id;
+  uint8_t reason;
+  uint16_t symbols;
+  uint32_t bytes;
+  qlinq_route_policy_t route_policy;
+  uint64_t socket_incarnation;
+  bool has_app_payload;
+} transport_egress_meta_t;
 
 typedef struct {
   struct sockaddr_storage destination;
@@ -14,6 +28,7 @@ typedef struct {
   uint32_t ifindex;
   uint8_t ecn;
   uint8_t max_gso_segments; /* 0 keeps the UDP adapter's default grouping. */
+  transport_egress_meta_t meta;
   uint8_t *data;
   size_t size;
 } transport_egress_packet_t;
@@ -23,10 +38,17 @@ typedef ssize_t (*transport_egress_sender_t)(void *, int,
                                              const struct sockaddr *, uint32_t,
                                              const struct iovec *, size_t,
                                              size_t, uint8_t);
+typedef bool (*transport_egress_validator_t)(void *, int,
+                                             const transport_egress_meta_t *);
+typedef void (*transport_egress_outcome_t)(void *, int,
+                                           const transport_egress_meta_t *,
+                                           size_t, size_t, bool);
 
 typedef struct {
   transport_egress_sender_t sender;
   void *sender_context;
+  transport_egress_validator_t validator;
+  transport_egress_outcome_t outcome;
   transport_egress_packet_t *packets;
   size_t capacity;
   size_t max_bytes;
@@ -69,6 +91,13 @@ bool transport_egress_submit_pktinfo(transport_egress_t *egress, int path_token,
                                      const struct iovec *datagrams,
                                      size_t count, size_t max_gso_segments,
                                      uint8_t ecn);
+/* meta is NULL or has one ownership record per encrypted UDP datagram. */
+bool transport_egress_submit_pktinfo_meta(
+    transport_egress_t *egress, int path_token,
+    const struct sockaddr *destination, socklen_t destination_len,
+    const struct sockaddr *source, uint32_t ifindex,
+    const struct iovec *datagrams, const transport_egress_meta_t *meta,
+    size_t count, size_t max_gso_segments, uint8_t ecn);
 bool transport_egress_flush(transport_egress_t *egress, int path_token);
 
 #endif

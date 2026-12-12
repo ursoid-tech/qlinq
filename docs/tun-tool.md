@@ -134,6 +134,50 @@ as a warning when another selected uplink is available. Interface changes are
 forwarded to the transport's path discovery/reconnect machinery. Check the
 `active` path state and increasing per-path wire counters to verify actual use.
 
+### Route inner packets by class
+
+Add classes and rules to the sending tunnel's profile to select uplinks before
+encapsulation. For a profile with `eth0` and `wwan0` in its `uplinks` list,
+merge these fields into its existing `config.json` object.
+
+```json
+{
+  "default_class": "general",
+  "fragment_class": "drop",
+  "classes": [
+    {"name": "wired", "allowed_uplinks": ["eth0"], "priority": 2},
+    {"name": "general"}
+  ],
+  "rules": [
+    {"pref": 100, "dscp": 46, "class": "wired"},
+    {"pref": 200, "proto": "tcp", "dport": 22, "class": "wired"}
+  ]
+}
+```
+
+The lowest matching `pref` wins. Each preference must be unique. Selectors
+can match IP family, source or destination CIDR (`src`, `dst`), protocol,
+TCP/UDP port or inclusive port range (`sport`, `dport`), and DSCP.
+Use `"action": "drop"` to discard matching packets. Unmatched packets follow
+`default_class`. First and later fragments both follow `fragment_class`,
+which defaults to `drop`. A profile supports up to 16 classes and 64 rules.
+
+Omitting `allowed_uplinks` permits every configured uplink. An empty list
+permits none. The peer only needs the usual matching track and delivery mode.
+Datagram, fixed-rate and rateless modes carry the class on each record.
+Reliable mode uses one stream, so every rule that forwards traffic, including
+the default and fragment actions, must select the same class. Drop rules can
+still vary by flow. Run `qlinq-tun diag office` after editing the profile.
+
+When the transport applies backpressure, the worker can hold one packet per
+class until `queue_ms` expires. A newer packet in that class is dropped while
+the slot is occupied. Other classes can continue sending.
+
+`status office --json` reports the active uplink mask and per-class counts for
+admission, transport sends and drops. The send count measures inner packets
+accepted by the transport. Per-path counters measure outer traffic, including
+QUIC control packets.
+
 ## Service and diagnostics
 
 For an automatically restarted boot service, stop a manually started instance

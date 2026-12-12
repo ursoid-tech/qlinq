@@ -51,6 +51,7 @@ typedef struct {
   size_t size;
   bool is_keyframe; /* true if object starts a new group */
   uint8_t priority; /* 0 = low, 1 = medium, 2 = high */
+  qlinq_route_policy_t route_policy;
 } moq_object_t;
 
 typedef enum {
@@ -178,6 +179,9 @@ typedef struct {
    * virtual/loopback exclusion when set */
   transport_interface_callback_t interface_callback;
   void *interface_user_data;
+  /* optional scheduler extension callbacks */
+  qlinq_endpoint_t *scheduler_endpoint;
+  bool *scheduler_external_active;
   /* optional externally driven internal host; NULL keeps the polling host */
   const struct transport_drive_host *drive_host;
   /* percentage of flexicast PATH_ACK attempts to drop in tests */
@@ -190,6 +194,7 @@ void transport_destroy(transport_t *t);
 
 /* drive the event loop and process timers */
 void transport_tick(transport_t *t);
+bool transport_wake_scheduler(transport_t *t);
 
 /* Detailed publication result. PARTIAL means at least one eligible peer was
  * queued successfully and at least one failed. */
@@ -325,6 +330,16 @@ bool transport_set_track_repair_policy(transport_t *t,
 bool transport_get_track_repair_policy(
     const transport_t *t, const moq_track_id_t *track_id,
     qlinq_effective_repair_policy_t *effective);
+bool transport_set_route_policy(transport_t *t,
+                                const qlinq_route_policy_t *policy);
+bool transport_get_route_policy(const transport_t *t,
+                                qlinq_route_policy_t *policy);
+bool transport_set_track_route_policy(transport_t *t,
+                                      const moq_track_id_t *track_id,
+                                      const qlinq_route_policy_t *policy);
+bool transport_get_track_route_policy(const transport_t *t,
+                                      const moq_track_id_t *track_id,
+                                      qlinq_route_policy_t *effective);
 
 typedef struct {
   size_t subscribers;

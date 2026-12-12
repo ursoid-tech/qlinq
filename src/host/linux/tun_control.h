@@ -3,6 +3,8 @@
 
 #include "tun_json.h"
 #include "qlinq.h"
+#include "tun_policy.h"
+#include <arpa/inet.h>
 #include <limits.h>
 #include <stddef.h>
 
@@ -12,6 +14,8 @@ typedef struct {
   char token[65];
   qlinq_tls_group_policy_t tls_group_policy;
   unsigned port, mtu, queue_ms, uplink_count, route_count;
+  tun_policy_t policy;
+  qlinq_route_policy_t reliable_route_policy;
 } tc_config;
 
 typedef struct {
@@ -56,6 +60,8 @@ typedef struct {
   size_t route_count;
   qlinq_delivery_t delivery;
   qlinq_tls_group_policy_t tls_group_policy;
+  const tun_policy_t *policy;
+  qlinq_route_policy_t reliable_route_policy;
 } tun_worker_config_t;
 
 bool tc_error(const char *format, ...);
@@ -63,14 +69,14 @@ bool tc_path(char out[PATH_MAX], const char *dir, const char *name);
 bool tc_secure_dir(const char *path, bool create);
 bool tc_profile_dir(const tc_args *args, char directory[PATH_MAX],
                     bool create_root);
-bool tc_validate(const tc_config *c);
+bool tc_validate(tc_config *c);
 bool tc_decode(const tj_doc *doc, const tj_node *obj, tc_config *config);
 bool tc_load(const char *directory, tc_config *config);
 void tc_write(FILE *out, const tc_config *config, bool redacted);
 int tc_init(const tc_args *args, const char *dir);
 int tc_pair(const tc_args *args, const char *dir, const tc_config *config);
-unsigned tc_addresses(const tc_config *config, char addresses[4][16],
-                      bool found[4]);
+unsigned tc_addresses(const tc_config *config, int family,
+                      char addresses[4][INET6_ADDRSTRLEN], bool found[4]);
 void tc_check(const char *directory, const tc_config *config, bool mock,
               bool running, tc_report *report);
 uint64_t tc_now_ms(void);

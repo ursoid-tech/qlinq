@@ -6,7 +6,7 @@ use Digest::SHA qw(sha256_hex);
 use File::Temp qw(tempdir);
 use IO::Socket::IP;
 use IPC::Open3 qw(open3);
-use JSON::PP qw(decode_json);
+use JSON::PP qw(decode_json encode_json);
 use POSIX qw(:sys_wait_h);
 use Symbol qw(gensym);
 use Test::More;
@@ -112,11 +112,18 @@ my $ok = eval {
     }
     my @ns = ('nsenter', '-t', $peer_pid, '-n');
 
+    # Keep the next-hop MAC stable when the second bridge port is attached.
+    run_checked('ip', 'link', 'add', 'br_srv', 'address', '02:00:00:00:77:01', 'type', 'bridge');
     run_checked('ip', 'link', 'add', 'veth_a', 'type', 'veth', 'peer', 'name', 'veth_b');
     run_checked('ip', 'link', 'set', 'veth_b', 'netns', $peer_pid);
-    run_checked('ip', 'addr', 'add', '172.30.77.1/24', 'dev', 'veth_a');
+    run_checked('ip', 'link', 'set', 'veth_a', 'master', 'br_srv');
+    run_checked('ip', 'addr', 'add', '172.30.77.1/24', 'dev', 'br_srv');
     run_checked('ip', 'link', 'set', 'veth_a', 'up');
+    run_checked('ip', 'link', 'set', 'br_srv', 'up');
     run_checked(@ns, 'ip', 'link', 'set', 'lo', 'up');
+    # Both client uplinks share one Ethernet segment. Each must advertise
+    # only its own source address so return traffic reaches the bound device.
+    run_checked(@ns, 'sysctl', '-qw', 'net.ipv4.conf.all.arp_ignore=1', 'net.ipv4.conf.all.arp_announce=2');
     run_checked(@ns, 'ip', 'addr', 'add', '172.30.77.2/24', 'dev', 'veth_b');
     run_checked(@ns, 'ip', 'link', 'set', 'veth_b', 'up');
 
@@ -157,13 +164,35 @@ my $ok = eval {
         die "traffic did not recover after $label\n";
     };
 
-    $cli->(0, 'init', 'server', '--listen', '172.30.77.1:19888', '--uplink', 'veth_a',
+    $cli->(0, 'init', 'server', '--listen', '172.30.77.1:19888', '--uplink', 'br_srv',
            '--interface', 'qt_a', '--run-as', 'nobody');
     $cli->(1, 'init', 'client', '--invite', "$dir/server/invite.json",
            '--uplink', 'veth_b', '--uplink', 'veth_c',
            '--interface', 'qt_b', '--run-as', 'nobody',
            '--route', '10.99.0.0/24');
     $cli->(0, 'pair', 'server', "$dir/client/peer.json");
+
+    if ($LEGACY_PEER eq $CLI) {
+        my $path = "$dir/client/config.json";
+        open my $in, '<', $path or die "open $path: $!";
+        my $cfg = decode_json(do { local $/; <$in> });
+        close $in;
+        $cfg->{classes} = [
+            {name => 'primary', allowed_uplinks => ['veth_b']},
+            {name => 'secondary', allowed_uplinks => ['veth_c']},
+            {name => 'general'}, {name => 'blocked', allowed_uplinks => []},
+        ];
+        $cfg->{default_class} = 'general';
+        $cfg->{rules} = [
+            {pref => 10, proto => 'udp', dport => 18094, dscp => 46, class => 'primary'},
+            {pref => 20, proto => 'udp', dport => 18094, dscp => 0, class => 'secondary'},
+            {pref => 30, proto => 'udp', dport => 18096, action => 'drop'},
+            {pref => 40, proto => 'udp', dport => 18097, class => 'blocked'},
+        ];
+        open my $out, '>', $path or die "open $path: $!";
+        print {$out} encode_json($cfg);
+        close $out or die "write $path: $!";
+    }
 
     my $inner_ok = eval {
         $cli->(0, 'up', 'server');
@@ -197,6 +226,7 @@ my $ok = eval {
         push @daemons, spawn_tcp_sender('fd88::1', 18090, $payload);
         push @daemons, spawn_udp_echo('fd88::1', 18091);
         push @daemons, spawn_udp_echo('10.88.0.1', 18089);
+        push @daemons, spawn_udp_echo('10.88.0.1', 18094) if $LEGACY_PEER eq $CLI;
         sleep(0.15);
 
         my $tcp_fetch = 'use IO::Socket::IP; use Digest::SHA qw(sha256_hex); '
@@ -232,7 +262,8 @@ my $ok = eval {
 
         run_checked('ip', 'link', 'add', 'veth_d', 'type', 'veth', 'peer', 'name', 'veth_c');
         run_checked('ip', 'link', 'set', 'veth_c', 'netns', $peer_pid);
-        run_checked('ip', 'addr', 'add', '172.31.77.1/24', 'dev', 'veth_d');
+        run_checked('ip', 'link', 'set', 'veth_d', 'master', 'br_srv');
+        run_checked('ip', 'addr', 'add', '172.31.77.1/24', 'dev', 'br_srv');
         run_checked('ip', 'link', 'set', 'veth_d', 'up');
         run_checked(@ns, 'ip', 'addr', 'add', '172.31.77.2/24', 'dev', 'veth_c');
         run_checked(@ns, 'ip', 'link', 'set', 'veth_c', 'up');
@@ -251,8 +282,81 @@ my $ok = eval {
         }
         is($active_paths, 2, 'hot-added secondary uplink validated');
 
+        my ($counts, $probe);
+        if ($LEGACY_PEER eq $CLI) {
+            my @ports = qw(veth_a veth_d);
+            for my $dev (@ports) {
+                # Count only the probe-sized outer packets at the receiving
+                # interfaces. QUIC ACKs are smaller and padded probes larger.
+                run_checked('tc', 'qdisc', 'add', 'dev', $dev, 'clsact');
+                run_checked('tc', 'filter', 'add', 'dev', $dev, 'ingress', 'protocol', 'ip',
+                            'u32', 'match', 'ip', 'protocol', 17, '0xff',
+                            'match', 'ip', 'dport', 19888, '0xffff',
+                            'match', 'u16', '0x0200', '0xfe00', 'at', 2, 'action', 'pass');
+            }
+            $counts = sub {
+                return map {
+                    my $filters = decode_json(run_checked('tc', '-j', '-s', 'filter', 'show',
+                                                        'dev', $_, 'ingress'));
+                    my ($filter) = grep { $_->{options}{actions} } @$filters;
+                    $filter->{options}{actions}[0]{stats}{packets} // die "missing tc count on $_";
+                } @ports;
+            };
+            # Reuse the same inner five-tuple while changing DSCP so an overly
+            # coarse classification cache also fails this test.
+            $probe = q{
+                use IO::Socket::IP;
+                use Socket qw(IPPROTO_IP IP_TOS);
+                my ($dscp, $expect) = @ARGV;
+                my $s = IO::Socket::IP->new(LocalPort => 18095, PeerHost => '10.88.0.1',
+                                            PeerPort => 18094, Proto => 'udp') or die $!;
+                setsockopt($s, IPPROTO_IP, IP_TOS, pack('i', $dscp << 2)) or die $!;
+                for my $i (1 .. ($expect ? 6 : 1)) {
+                    my $payload = chr($dscp + $i) x 680;
+                    $s->send($payload) == length($payload) or die $!;
+                    vec(my $read = '', fileno($s), 1) = 1;
+                    my $ready = select($read, undef, undef, $expect ? 3 : 1);
+                    die "unexpected echo after uplink loss" if !$expect && $ready;
+                    next unless $expect;
+                    die "missing echo for DSCP $dscp" unless $ready;
+                    $s->recv(my $data, 2048);
+                    die "wrong echo for DSCP $dscp" unless $data eq $payload;
+                }
+            };
+            for my $case ([46, 0], [0, 1], [46, 0]) {
+                my ($dscp, $allowed) = @$case;
+                my @before = $counts->();
+                run_checked(@ns, $^X, '-e', $probe, $dscp, 1);
+                my @after = $counts->();
+                for my $p (0, 1) {
+                    my $seen = $after[$p] - $before[$p];
+                    cmp_ok($seen, $p == $allowed ? '>' : '==', 0,
+                           "DSCP $dscp probe packets on $ports[$p]: $seen");
+                }
+            }
+            run_checked(@ns, $^X, '-MIO::Socket::IP', '-e',
+                q{for (18096,18097) { my $s = IO::Socket::IP->new(PeerHost => '10.88.0.1',
+                    PeerPort => $_, Proto => 'udp') or die $!; $s->send('drop') or die $!; }});
+            my $st;
+            for (1 .. 30) {
+                $st = decode_json($cli->(1, 'status', 'client', '--json'));
+                last if $st->{policy_rule_drops} && $st->{policy_no_allowed_path_drops};
+                sleep(0.1);
+            }
+            ok($st->{policy_rule_drops}, 'explicit drop rule counted');
+            ok($st->{policy_no_allowed_path_drops}, 'empty allowed-uplink class counted');
+        }
+
         run_checked(@ns, 'tc', 'qdisc', 'add', 'dev', 'veth_b', 'root', 'netem', 'loss', '100%');
         my $failover_ok = eval {
+            if ($probe) {
+                my @before_loss = $counts->();
+                run_checked(@ns, $^X, '-e', $probe, 46, 0);
+                my @after_loss = $counts->();
+                is($after_loss[1] - $before_loss[1], 0, 'blackholed class emits no probe packets on secondary');
+                run_checked(@ns, $^X, '-e', $probe, 0, 1);
+                pass('only the class pinned to the blackholed uplink loses delivery');
+            }
             run_checked(@ns, 'ping', '-c', '8', '-W', '2', '10.88.0.1');
             my $paths = decode_json($cli->(1, 'status', 'client', '--json'))->{paths} // [];
             ok((grep { ($_->{interface} // '') eq 'veth_c' && ($_->{tx_bytes} // 0) > 0 && ($_->{rx_bytes} // 0) > 0 } @$paths),
@@ -262,6 +366,19 @@ my $ok = eval {
         my $failover_err = $@;
         eval { run_checked(@ns, 'tc', 'qdisc', 'del', 'dev', 'veth_b', 'root'); };
         die $failover_err unless $failover_ok;
+
+        if ($probe) {
+            my @before_return = $counts->();
+            my $restored;
+            for (1 .. 5) {
+                $restored = eval { run_checked(@ns, $^X, '-e', $probe, 46, 1); 1 };
+                last if $restored;
+            }
+            ok($restored, 'primary class resumes delivery after its uplink returns') or diag($@);
+            my @after_return = $counts->();
+            cmp_ok($after_return[0] - $before_return[0], '>', 0, 'restored primary carries class packets');
+            is($after_return[1] - $before_return[1], 0, 'restored class remains off secondary');
+        }
 
         run_checked('ip', 'link', 'del', 'veth_d');
         $wait_traffic->('Secondary uplink removal');

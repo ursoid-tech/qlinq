@@ -515,6 +515,37 @@ static void phase_guards(void) {
   free(f);
 }
 
+static bool open_with_changed_id(void *context, transport_drive_path_t *path) {
+  sim_open(context, path);
+  path->id++;
+  return true;
+}
+
+static bool open_with_changed_incarnation(void *context,
+                                          transport_drive_path_t *path) {
+  sim_open(context, path);
+  path->incarnation++;
+  return true;
+}
+
+static void reject_changed_host_identity(void) {
+  sim_network_t *net = calloc(1, sizeof(*net));
+  assert(net);
+  net->now_ns = 1000000;
+  sim_node_t node = {0};
+  transport_drive_host_t host = sim_host(&node, net);
+  transport_config_t config = transport_test_multipath_config(
+      true, 19928, "127.0.0.1", NULL, NULL, NULL, fixture_event, NULL);
+  config.drive_host = &host;
+  host.open = open_with_changed_id;
+  assert(!transport_drive_create(&config));
+  assert(node.opens == 1 && node.closes == 1 && !node.path_count);
+  host.open = open_with_changed_incarnation;
+  assert(!transport_drive_create(&config));
+  assert(node.opens == 2 && node.closes == 2 && !node.path_count);
+  free(net);
+}
+
 int main(int argc, char **argv) {
   (void)argv;
   transport_drive_host_t invalid_host = {
@@ -526,6 +557,7 @@ int main(int argc, char **argv) {
                                        .ep.security.allow_insecure_peer = true,
                                        .drive_host = &invalid_host};
   assert(!test_create(&invalid_config));
+  reject_changed_host_identity();
   driven_fixture_t *zero = calloc(1, sizeof(*zero));
   assert(zero);
   create_at(zero, false, true, 1000000U);

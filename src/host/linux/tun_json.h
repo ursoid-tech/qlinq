@@ -8,7 +8,8 @@
 /* small bounded JSON reader for local profiles and control messages. no
  * allocation is based on an untrusted length; duplicate keys are rejected. */
 #define TJ_MAX_BYTES 65536
-#define TJ_MAX_NODES 512
+/* full policy profiles can contain 64 rules with ten key/value pairs each */
+#define TJ_MAX_NODES 2048
 typedef enum { TJ_OBJECT, TJ_ARRAY, TJ_STRING, TJ_NUMBER, TJ_LITERAL } tj_type;
 typedef struct {
   tj_type type;

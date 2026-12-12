@@ -1,6 +1,7 @@
 #include "portable_sockets.h"
 #include "transport_fixture.h"
 
+#include <errno.h>
 #include <stdio.h>
 
 #define CLIENTS 64
@@ -275,16 +276,111 @@ static int run_wildcard_stripes(const char *wildcard, const char *peer) {
   return !all_active;
 }
 
+static int run_egress_confinement_checks(void) {
+  transport_config_t config = transport_test_loopback_config(
+      true, 19870, transport_test_ignore_event, NULL);
+  config.log_callback = ignore_log;
+  transport_t *listener = transport_create(&config);
+  if (!listener)
+    return 1;
+  transport_drive_path_t path = {0};
+  if (transport_drive_paths(listener, &path, 1) != 1 ||
+      path.interface_index == 0 || !path.interface_name[0] ||
+      !path.egress_confined || path.uplink_id != 0 || path.incarnation == 0) {
+    transport_destroy(listener);
+    return 1;
+  }
+
+  /* configured uplink matching the resolved loopback device gets uplink_id 0
+   * and restricted egress confinement */
+  char lo_name[64];
+  snprintf(lo_name, sizeof(lo_name), "%s", path.interface_name);
+  transport_destroy(listener);
+
+  config.ep.path_interface_names[0] = lo_name;
+  config.ep.path_interface_count = 1;
+  listener = transport_create(&config);
+  if (!listener)
+    return 1;
+  if (transport_drive_paths(listener, &path, 1) != 1 || path.uplink_id != 0 ||
+      !path.restrict_egress || !path.egress_confined) {
+    transport_destroy(listener);
+    return 1;
+  }
+
+  /* host_send must reject stale incarnations and mismatched interface indices
+   * on a restricted path instead of falling back to an unconfined send */
+  uint8_t payload[16] = {0};
+  struct iovec iov = {.iov_base = payload, .iov_len = sizeof(payload)};
+  struct sockaddr_in dest = {.sin_family = AF_INET,
+                             .sin_port = htons(19871),
+                             .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}};
+  transport_drive_path_t stale = path;
+  stale.incarnation = path.incarnation + 99U;
+  errno = 0;
+  if (listener->drive_host.send(listener->drive_host.context, &stale,
+                                (const struct sockaddr *)&path.local,
+                                (const struct sockaddr *)&dest, sizeof(dest),
+                                path.interface_index, 0, 1, &iov, 1) >= 0 ||
+      errno != ESTALE) {
+    transport_destroy(listener);
+    return 1;
+  }
+  errno = 0;
+  if (listener->drive_host.send(
+          listener->drive_host.context, &path,
+          (const struct sockaddr *)&path.local, (const struct sockaddr *)&dest,
+          sizeof(dest), path.interface_index + 77U, 0, 1, &iov, 1) >= 0 ||
+      errno != ENETUNREACH) {
+    transport_destroy(listener);
+    return 1;
+  }
+  /* valid restricted send with matching source and interface index succeeds */
+  if (listener->drive_host.send(listener->drive_host.context, &path,
+                                (const struct sockaddr *)&path.local,
+                                (const struct sockaddr *)&dest, sizeof(dest),
+                                path.interface_index, 0, 1, &iov, 1) != 1) {
+    transport_destroy(listener);
+    return 1;
+  }
+  /* receive on a confined path rejects packets arriving on a different ifindex
+   */
+  struct sockaddr_storage peer_ss = {0};
+  memcpy(&peer_ss, &dest, sizeof(dest));
+  if (transport_drive_receive(listener, path.id, payload, sizeof(payload),
+                              &peer_ss, &path.local, path.interface_index + 1U,
+                              0)) {
+    transport_destroy(listener);
+    return 1;
+  }
+
+  /* restricted open on a nonexistent interface name must fail closed */
+  transport_drive_path_t bad_open = path;
+  bad_open.id = path.id + 500U;
+  ((struct sockaddr_in *)&bad_open.local)->sin_port = 0;
+  snprintf(bad_open.interface_name, sizeof(bad_open.interface_name),
+           "qlinq-noiface99");
+  bad_open.interface_index = 0;
+  bad_open.restrict_egress = true;
+  if (listener->drive_host.open(listener->drive_host.context, &bad_open)) {
+    listener->drive_host.close(listener->drive_host.context, &bad_open);
+    transport_destroy(listener);
+    return 1;
+  }
+  transport_destroy(listener);
+  return 0;
+}
+
 int main(void) {
   if (portable_socket_init())
     return 1;
-  int result = run_family("127.0.0.1", AF_INET) ||
-               run_family("::1", AF_INET6) || run_last_interface_recovery() ||
-               run_dual_wildcard() ||
-               run_partial_bind_failure("127.0.0.1", AF_INET) ||
-               run_partial_bind_failure("::1", AF_INET6) ||
-               run_wildcard_stripes("0.0.0.0", "127.0.0.1") ||
-               run_wildcard_stripes("::", "::1");
+  int result =
+      run_family("127.0.0.1", AF_INET) || run_family("::1", AF_INET6) ||
+      run_last_interface_recovery() || run_dual_wildcard() ||
+      run_partial_bind_failure("127.0.0.1", AF_INET) ||
+      run_partial_bind_failure("::1", AF_INET6) ||
+      run_wildcard_stripes("0.0.0.0", "127.0.0.1") ||
+      run_wildcard_stripes("::", "::1") || run_egress_confinement_checks();
   portable_socket_cleanup();
   if (!result)
     puts("===UNICAST BIND OWNERSHIP OK===");

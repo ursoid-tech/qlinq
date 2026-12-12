@@ -6,6 +6,7 @@
 #include "transport.h"
 #include "transport_internal.h"
 #include "transport_publish.h"
+#include "transport_scheduler.h"
 #include "transport_tracks.h"
 #include "transport_wire.h"
 
@@ -127,7 +128,10 @@ static bool validate_leg(const qlinq_bridge_leg_config_t *leg,
     return false;
 
   if ((is_upstream && leg->listen && ep->limits.max_connections > 1) ||
-      !qlinq_validate_stream_config(st, &ep->repair_policy))
+      !qlinq_validate_stream_config(st, &ep->repair_policy) ||
+      (st->route_policy.enabled && ep->group_delivery.enabled) ||
+      (!is_upstream &&
+       !transport_scheduler_allows_delivery(ep->scheduler_ops, st->delivery)))
     return false;
 
   if (ep->group_delivery.enabled) {
@@ -626,6 +630,7 @@ static transport_t *create_leg_transport(qlinq_bridge_t *bridge,
   tc.interface_callback =
       ep->interface_callback ? on_transport_interface : NULL;
   tc.interface_user_data = ctx;
+  tc.scheduler_external_active = &bridge->in_callback;
 
   transport_t *tp = transport_create(&tc);
   if (!tp)
@@ -641,6 +646,13 @@ static transport_t *create_leg_transport(qlinq_bridge_t *bridge,
     return NULL;
   }
 
+  if ((leg->stream.route_policy.enabled || leg->stream.route_policy.tag) &&
+      !transport_set_directional_track_route_policy(
+          tp, track, &leg->stream.route_policy,
+          ctx->is_upstream ? TRANSPORT_TRACK_RECEIVE : TRANSPORT_TRACK_SEND)) {
+    transport_destroy(tp);
+    return NULL;
+  }
   return tp;
 }
 

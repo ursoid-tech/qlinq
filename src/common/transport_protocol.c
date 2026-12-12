@@ -5,6 +5,7 @@
 #include "transport_policy_scheduler.h"
 #include "transport_publish.h"
 #include "transport_repair.h"
+#include "transport_scheduler.h"
 #include "transport_stream.h"
 #include "transport_tracks.h"
 #include "transport_tls.h"
@@ -250,21 +251,30 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
 typedef struct {
   transport_publication_path_t native[TRANSPORT_MAX_SEND_PATHS];
   path_t paths[TRANSPORT_MAX_SEND_PATHS];
+  bool policy_allowed[TRANSPORT_MAX_SEND_PATHS];
   size_t count;
+  uint16_t parity_len;
+  size_t wire_payload;
   size_t capacity[TRANSPORT_MAX_SEND_PATHS], queued[TRANSPORT_MAX_SEND_PATHS];
 } repair_placement_t;
 
-static void collect_repair_paths(transport_conn_t *conn, size_t packet_len,
-                                 fp_t horizon, repair_placement_t *plan) {
+static void collect_repair_paths(transport_conn_t *conn,
+                                 const qlinq_route_policy_t *route_policy,
+                                 size_t packet_len, fp_t horizon,
+                                 repair_placement_t *plan) {
   memset(plan, 0, sizeof(*plan));
-  uint64_t admission_ns = transport_now_ns(conn->transport);
+  transport_t *t = conn->transport;
+  plan->wire_payload = packet_len - QLINQ_WIRE_FEC_HEADER_SIZE;
+  uint64_t admission_ns = transport_now_ns(t);
   plan->count = transport_publish_collect_native_paths(
-      conn->transport, conn, packet_len, packet_len, admission_ns,
-      plan->native);
+      t, conn, packet_len, packet_len, admission_ns, plan->native);
   for (size_t i = 0; i < plan->count; i++) {
     const transport_publication_path_t *native = &plan->native[i];
     const transport_conn_path_t *slot =
         transport_conn_slot_for_native(conn, native->physical, native->quic);
+    const transport_local_path_t *sock = &t->sockets[native->physical];
+    plan->policy_allowed[i] = qlinq_route_policy_allows_uplink(
+        route_policy, sock->uplink_id, sock->egress_confined);
     fp_t success = FP_ONE - native->state.p_ewma;
     fp_t usable_b = success > 0 ? FP_MUL(native->state.b_ewma, success) : 0;
     fp_t latency = native->state.l_ewma;
@@ -285,6 +295,8 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
   size_t best = SIZE_MAX, fallback = SIZE_MAX;
   fp_t earliest = FP_MAX;
   for (size_t i = 0; i < plan->count; i++) {
+    if (!plan->policy_allowed[i])
+      continue;
     const transport_publication_path_t *native = &plan->native[i];
     const path_t *path = &plan->paths[i];
     if (path->x >= native->available ||
@@ -312,13 +324,19 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
   return best == SIZE_MAX && horizon == FP_MAX ? fallback : best;
 }
 
-static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
-                            const sent_object_cache_t *cached,
-                            const transport_repair_batch_t *repair,
-                            repair_placement_t *plan, fp_t horizon,
-                            uint16_t parity_len) {
+static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint8_t alias,
+                                      const sent_object_cache_t *cached,
+                                      const transport_repair_batch_t *repair,
+                                      repair_placement_t *plan, fp_t horizon,
+                                      size_t slot, size_t symbol_offset,
+                                      uint64_t work_id, size_t *wire_bytes,
+                                      uint32_t *uplink_mask) {
+  transport_t *t = conn->transport;
+  size_t path = plan->native[slot].quic;
+  uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_FEC_MAX_SYMBOL_SIZE];
   qlinq_wire_fec_header_t header = {
       .alias = alias,
+      .path_id = (uint8_t)path,
       .flags = cached->symbol_framed ? QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED : 0,
       .is_keyframe = cached->is_keyframe,
       .priority = cached->priority,
@@ -329,47 +347,168 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
       .symbol_size = repair->symbol_size,
       .original_size = (uint32_t)cached->size,
       .prev_block_k = cached->symbol_framed ? cached->prev_block_k : 0};
+  const uint8_t *sym_bytes =
+      repair->symbols + symbol_offset * repair->symbol_size;
+  header.symbol_index = repair->indices[symbol_offset];
+  header.wire_payload_size = plan->parity_len;
+  if (cached->symbol_framed && header.symbol_index < cached->data_symbols) {
+    qlinq_wire_symbol_frame_t sf;
+    size_t sf_hdr = 0;
+    if (qlinq_wire_decode_symbol_frame(sym_bytes, repair->symbol_size, &sf,
+                                       NULL, &sf_hdr) != QLINQ_WIRE_OK)
+      return false;
+    header.wire_payload_size = (uint16_t)(sf_hdr + sf.content_len);
+  }
+  header.send_time_ns = transport_now_ns(conn->transport);
+  size_t wire_len =
+      qlinq_wire_write_fec_symbol(packet, sizeof(packet), header, sym_bytes);
+  if (!wire_len)
+    return false;
+  if (!transport_queue_datagram_on_quic_path_meta(
+          conn, path, plan->native[slot].payload_limit,
+          ptls_iovec_init(packet, wire_len), work_id,
+          QLINQ_SCHEDULER_REASON_REPAIR, &cached->route_policy))
+    return false;
+  t->stats.ep.reactive_repair_bytes_sent +=
+      wire_len - QLINQ_WIRE_FEC_HEADER_SIZE;
+  t->stats.ep.datagram_framing_bytes_sent += QLINQ_WIRE_FEC_HEADER_SIZE;
+  plan->paths[slot].x++;
+  plan->queued[path]++;
+  transport_conn_path_t *target =
+      transport_conn_slot_for_native(conn, plan->native[slot].physical, path);
+  if (plan->count > 1 && horizon != FP_MAX && !target->state_overridden)
+    transport_path_budget_charge(&target->budget);
+  size_t physical = plan->native[slot].physical;
+  uint8_t uplink_id = t->sockets[physical].uplink_id;
+  if (uplink_id < TRANSPORT_MAX_PATHS)
+    *uplink_mask |= UINT32_C(1) << uplink_id;
+  *wire_bytes += wire_len;
+  return true;
+}
+
+static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
+                            const sent_object_cache_t *cached,
+                            const transport_repair_batch_t *repair,
+                            repair_placement_t *plan, fp_t horizon,
+                            uint64_t work_id, const size_t *scheduled) {
+  transport_t *t = conn->transport;
   size_t queued = 0;
+  size_t queued_bytes = 0;
+  uint32_t uplink_mask = 0;
+  size_t slot = 0;
   for (size_t i = 0; i < repair->count; i++) {
-    size_t slot = select_repair_path(plan, horizon);
-    if (slot == SIZE_MAX)
-      break;
-    size_t path = plan->native[slot].quic;
-    uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_FEC_MAX_SYMBOL_SIZE];
-    const uint8_t *sym_bytes = repair->symbols + i * repair->symbol_size;
-    header.path_id = (uint8_t)path;
-    header.symbol_index = repair->indices[i];
-    header.wire_payload_size = parity_len;
-    if (cached->symbol_framed && header.symbol_index < cached->data_symbols) {
-      qlinq_wire_symbol_frame_t sf;
-      size_t sf_hdr = 0;
-      if (qlinq_wire_decode_symbol_frame(sym_bytes, repair->symbol_size, &sf,
-                                         NULL, &sf_hdr) != QLINQ_WIRE_OK)
-        break;
-      header.wire_payload_size = (uint16_t)(sf_hdr + sf.content_len);
+    if (scheduled) {
+      while (slot < plan->count && plan->paths[slot].x >= scheduled[slot])
+        slot++;
+    } else {
+      slot = select_repair_path(plan, horizon);
     }
-    header.send_time_ns = transport_now_ns(conn->transport);
-    size_t wire_len =
-        qlinq_wire_write_fec_symbol(packet, sizeof(packet), header, sym_bytes);
-    if (!wire_len)
+    if (slot >= plan->count)
       break;
-    if (!transport_queue_datagram_on_quic_path(
-            conn, path, plan->native[slot].payload_limit,
-            ptls_iovec_init(packet, wire_len)))
+    if (!enqueue_one_repair_symbol(conn, alias, cached, repair, plan, horizon,
+                                   slot, i, work_id, &queued_bytes,
+                                   &uplink_mask))
       break;
-    conn->transport->stats.ep.reactive_repair_bytes_sent +=
-        wire_len - QLINQ_WIRE_FEC_HEADER_SIZE;
-    conn->transport->stats.ep.datagram_framing_bytes_sent +=
-        QLINQ_WIRE_FEC_HEADER_SIZE;
-    plan->paths[slot].x++;
-    plan->queued[path]++;
-    transport_conn_path_t *target =
-        transport_conn_slot_for_native(conn, plan->native[slot].physical, path);
-    if (plan->count > 1 && horizon != FP_MAX && !target->state_overridden)
-      transport_path_budget_charge(&target->budget);
     queued++;
   }
+  if (work_id != 0 && queued > 0) {
+    qlinq_scheduler_outcome_t outcome = {.kind =
+                                             QLINQ_SCHEDULER_OUTCOME_COMMITTED,
+                                         .work_id = work_id,
+                                         .peer_id = conn->id,
+                                         .uplink_mask = uplink_mask,
+                                         .tag = cached->route_policy.tag,
+                                         .symbols = queued,
+                                         .bytes = queued_bytes};
+    transport_scheduler_emit_outcome(t, &outcome);
+  }
   return queued;
+}
+
+static size_t queue_repairs_external(transport_conn_t *conn, uint8_t alias,
+                                     const moq_track_id_t *track,
+                                     const transport_track_profile_t *profile,
+                                     bool rateless_repair,
+                                     const sent_object_cache_t *cached,
+                                     const transport_repair_batch_t *repair,
+                                     repair_placement_t *plan, fp_t horizon) {
+  transport_t *t = conn->transport;
+  if (plan->count == 0 || repair->count == 0)
+    return 0;
+
+  qlinq_scheduler_path_t sched_paths[TRANSPORT_MAX_SEND_PATHS];
+  for (size_t i = 0; i < plan->count; i++) {
+    const transport_publication_path_t *native = &plan->native[i];
+    const path_t *sample = &plan->paths[i];
+    sched_paths[i] = transport_scheduler_datagram_path(
+        conn, native, &cached->route_policy, plan->capacity[native->quic],
+        sample->b, sample->l, sample->p, sample->q);
+  }
+
+  uint32_t remaining_budget_ms = transport_scheduler_horizon_ms(horizon);
+
+  uint64_t work_id = transport_next_work_id(t);
+  qlinq_scheduler_datagram_input_t input = {
+      .work_id = work_id,
+      .peer_id = conn->id,
+      .topology_generation = t->topology_generation,
+      .reason = QLINQ_SCHEDULER_REASON_REPAIR,
+      .content_type = (qlinq_content_type_t)track->type,
+      .delivery = transport_track_delivery(track->flags),
+      .group_id = cached->group_id,
+      .sequence = cached->object_id,
+      .object_bytes = cached->size,
+      .symbol_size = repair->symbol_size,
+      .wire_symbol_size = plan->wire_payload,
+      .data_symbols = cached->data_symbols,
+      .repair_symbol_count = repair->count,
+      .priority = cached->priority,
+      .keyframe = cached->is_keyframe,
+      .rateless_repair = rateless_repair,
+      .remaining_budget_ms = remaining_budget_ms,
+      .route_policy = cached->route_policy,
+      .repair_policy = profile->policy,
+      .paths = sched_paths,
+      .path_count = plan->count};
+  snprintf(input.stream_name, sizeof(input.stream_name), "%s", track->name);
+
+  qlinq_scheduler_datagram_plan_t out_plan = {0};
+  qlinq_scheduler_result_t res =
+      transport_scheduler_invoke_plan_datagram(t, &input, &out_plan);
+  if (res == QLINQ_SCHEDULER_USE_DEFAULT)
+    return queue_repairs(conn, alias, cached, repair, plan, horizon, work_id,
+                         NULL);
+  if (res == QLINQ_SCHEDULER_DEFER) {
+    t->stats.ep.scheduler_defers++;
+    return 0;
+  }
+
+  bool valid = res == QLINQ_SCHEDULER_COMMIT &&
+               transport_scheduler_validate_repair_plan(&t->scheduler_ops,
+                                                        &input, &out_plan);
+  if (valid && horizon != FP_MAX) {
+    for (size_t i = 0; i < plan->count; i++) {
+      size_t count = out_plan.repair_symbols_by_path[i];
+      if (!count)
+        continue;
+      const path_t *path = &plan->paths[i];
+      if (path->b <= 0 || path->p >= FP_ONE ||
+          FP_ADD(path->l,
+                 FP_DIV(FP_ADD(FP_FROM_INT(path->q), FP_FROM_INT(count)),
+                        path->b)) > horizon) {
+        valid = false;
+        break;
+      }
+    }
+  }
+  if (!valid) {
+    t->stats.ep.scheduler_validation_errors++;
+    return 0;
+  }
+
+  t->stats.ep.scheduler_commits++;
+  return queue_repairs(conn, alias, cached, repair, plan, horizon, work_id,
+                       out_plan.repair_symbols_by_path);
 }
 
 static bool receive_nack(transport_t *t, transport_conn_t *conn,
@@ -470,17 +609,22 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
                       (parity_len ? parity_len : cached->symbol_size);
   fp_t horizon = transport_policy_remaining_horizon(cached->expires_at_ms, now);
   repair_placement_t plan;
-  collect_repair_paths(conn, packet_len, horizon, &plan);
+  collect_repair_paths(conn, &cached->route_policy, packet_len, horizon, &plan);
   bool can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
   bool mtu_systematic_only = false;
   if (!can_queue && !parity_len && cached->max_framed_row_len > 0 &&
       cached->max_framed_row_len < cached->symbol_size) {
-    collect_repair_paths(
-        conn, QLINQ_WIRE_FEC_HEADER_SIZE + cached->max_framed_row_len, horizon,
-        &plan);
+    collect_repair_paths(conn, &cached->route_policy,
+                         QLINQ_WIRE_FEC_HEADER_SIZE +
+                             cached->max_framed_row_len,
+                         horizon, &plan);
     can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
     mtu_systematic_only = can_queue;
   }
+  plan.parity_len = parity_len;
+  bool external_sched =
+      t->has_scheduler_ops && t->scheduler_ops.plan_datagram &&
+      (t->scheduler_ops.capabilities & QLINQ_SCHEDULER_CAP_REPAIR);
   if (indices_valid && missing_count != 0 && !can_queue) {
     if (rateless && cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS)
       t->stats.ep.repair_rateless_exhausted++;
@@ -529,8 +673,13 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   if (repair.count > cached->remaining_repair_symbols)
     repair.count = cached->remaining_repair_symbols;
 
-  size_t queued = queue_repairs(conn, nack.alias, cached, &repair, &plan,
-                                horizon, parity_len);
+  size_t queued =
+      external_sched
+          ? queue_repairs_external(conn, nack.alias, &track, &profile, rateless,
+                                   cached, &repair, &plan, horizon)
+          : queue_repairs(conn, nack.alias, cached, &repair, &plan, horizon,
+                          t->has_scheduler_ops ? transport_next_work_id(t) : 0,
+                          NULL);
   if (queued < repair.count)
     t->stats.ep.repair_queue_failures++;
   if (cached->remaining_repair_symbols != UINT32_MAX) {

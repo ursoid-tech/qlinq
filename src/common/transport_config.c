@@ -1,5 +1,6 @@
 #include "transport_internal.h"
 #include "transport_stream.h"
+#include "transport_scheduler.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -23,6 +24,11 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
       ep->bind_address_count > TRANSPORT_MAX_PATHS ||
       ep->remote_address_count > TRANSPORT_MAX_PATHS ||
       ep->path_interface_count > TRANSPORT_MAX_PATHS ||
+      !qlinq_route_policy_valid(&ep->route_policy) ||
+      (ep->group_delivery.enabled &&
+       (ep->route_policy.enabled || ep->scheduler_ops)) ||
+      (ep->scheduler_ops &&
+       !transport_scheduler_ops_valid(ep->scheduler_ops)) ||
       ep->simulated_loss_rate > 100 ||
       ep->initial_cwnd_packets > TRANSPORT_MAX_INITIAL_CWND_PACKETS ||
       !qlinq_tls_group_policy_name(ep->security.tls_group_policy) ||
@@ -46,10 +52,13 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
       return false;
   }
   for (size_t i = 0; i < ep->path_interface_count; i++) {
-    if (!ep->path_interface_names[i] ||
+    if (!ep->path_interface_names[i] || !ep->path_interface_names[i][0] ||
         strlen(ep->path_interface_names[i]) >=
             sizeof(((transport_t *)0)->path_interface_names[0]))
       return false;
+    for (size_t j = 0; j < i; j++)
+      if (strcmp(ep->path_interface_names[i], ep->path_interface_names[j]) == 0)
+        return false;
   }
   return true;
 }

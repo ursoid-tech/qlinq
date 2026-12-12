@@ -64,6 +64,7 @@ t/assets/
 /t/00util/test_transport_wire
 /t/00util/test_tun_coalesce
 /t/00util/test_tun_json
+/t/00util/test_tun_policy
 /t/00util/test_tun_names
 /t/00util/test_tun_packet
 /t/00util/test_tun_queue

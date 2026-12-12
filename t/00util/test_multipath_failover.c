@@ -5,10 +5,10 @@
 #include <errno.h>
 #include <stdio.h>
 
-#define transport_udp_send_batch real_udp_send_batch
 #define transport_udp_send_batch_ecn real_udp_send_batch_ecn
+#define transport_udp_send_batch_pktinfo real_udp_send_batch_pktinfo
 #include "../../src/common/transport_udp.c"
-#undef transport_udp_send_batch
+#undef transport_udp_send_batch_pktinfo
 #undef transport_udp_send_batch_ecn
 
 /* Replace only the socket send boundary. Both real QLINQ schedulers and
@@ -25,8 +25,10 @@ static bool startup_delay, startup_released;
 static int64_t startup_hold_at;
 static size_t startup_early_secondary, startup_held_count, startup_delivered;
 static struct {
-  struct sockaddr_storage destination;
+  struct sockaddr_storage source, destination;
   socklen_t destination_len;
+  uint32_t ifindex;
+  uint8_t ecn;
   size_t size;
   uint8_t data[1500];
 } startup_held[64];
@@ -45,7 +47,16 @@ ssize_t transport_udp_send_batch_ecn(int fd, const struct sockaddr *destination,
                                      const struct iovec *datagrams,
                                      size_t count, size_t max_gso_segments,
                                      uint8_t ecn) {
-  (void)ecn; /* fault injector leaves send unmarked */
+  return transport_udp_send_batch_pktinfo(fd, destination, destination_len,
+                                          NULL, 0, datagrams, count,
+                                          max_gso_segments, ecn);
+}
+
+ssize_t transport_udp_send_batch_pktinfo(
+    int fd, const struct sockaddr *destination, socklen_t destination_len,
+    const struct sockaddr *source, uint32_t ifindex,
+    const struct iovec *datagrams, size_t count, size_t max_gso_segments,
+    uint8_t ecn) {
   assert(max_gso_segments == 0 || max_gso_segments == 6 ||
          max_gso_segments == 32);
   if (startup_client && startup_client->client_conn) {
@@ -67,6 +78,13 @@ ssize_t transport_udp_send_batch_ecn(int fd, const struct sockaddr *destination,
         size_t slot = startup_held_count++;
         memcpy(&startup_held[slot].destination, destination, destination_len);
         startup_held[slot].destination_len = destination_len;
+        startup_held[slot].source = (struct sockaddr_storage){0};
+        if (source && source->sa_family != AF_UNSPEC) {
+          assert(source->sa_family == destination->sa_family);
+          memcpy(&startup_held[slot].source, source, destination_len);
+        }
+        startup_held[slot].ifindex = ifindex;
+        startup_held[slot].ecn = ecn;
         startup_held[slot].size = datagrams[i].iov_len;
         memcpy(startup_held[slot].data, datagrams[i].iov_base,
                datagrams[i].iov_len);
@@ -78,21 +96,9 @@ ssize_t transport_udp_send_batch_ecn(int fd, const struct sockaddr *destination,
     dropped_packets += count;
     return (ssize_t)count;
   }
-  size_t sent = 0;
-  for (; sent < count; sent++) {
-    ssize_t ret;
-    do {
-      ret = sendto(fd, datagrams[sent].iov_base, datagrams[sent].iov_len, 0,
-                   destination, destination_len);
-    } while (ret < 0 && errno == EINTR);
-    if (ret < 0) {
-      if (sent || errno == EAGAIN || errno == EWOULDBLOCK)
-        return (ssize_t)sent;
-      return -1;
-    }
-    assert((size_t)ret == datagrams[sent].iov_len);
-  }
-  return (ssize_t)sent;
+  return real_udp_send_batch_pktinfo(fd, destination, destination_len, source,
+                                     ifindex, datagrams, count,
+                                     max_gso_segments, ecn);
 }
 
 static void check_ordered_object(fixture_endpoint_t *ep,
@@ -115,10 +121,13 @@ static void release_startup_flight(void) {
   for (size_t i = 0; i < startup_held_count; i++) {
     struct iovec datagram = {.iov_base = startup_held[i].data,
                              .iov_len = startup_held[i].size};
-    assert(real_udp_send_batch(
+    assert(real_udp_send_batch_pktinfo(
                transport_poll_host(startup_client)->sockets[0].fd,
                (struct sockaddr *)&startup_held[i].destination,
-               startup_held[i].destination_len, &datagram, 1, 0) == 1);
+               startup_held[i].destination_len,
+               (struct sockaddr *)&startup_held[i].source,
+               startup_held[i].ifindex, &datagram, 1, 0,
+               startup_held[i].ecn) == 1);
     startup_delivered++;
   }
 }
@@ -260,11 +269,13 @@ static void run(size_t failed_path, bool bidirectional) {
         &stats);
     assert(warm_paths[p] != SIZE_MAX);
   }
+  size_t offered_before_warmup = offered;
   for (size_t i = 0; i < 4000; i++) {
     forced_path = warm_paths[i % 2];
     publish(&f.client, track, &offered);
     fixture_tick(&f);
-    if (path_stats(&f.client, 0).acked > 10 &&
+    if (f.server.objects > offered_before_warmup &&
+        path_stats(&f.client, 0).acked > 10 &&
         path_stats(&f.client, 1).acked > 10 && !path_is_suspect(&f.client, 0) &&
         !path_is_suspect(&f.client, 1))
       break;
@@ -280,6 +291,8 @@ static void run(size_t failed_path, bool bidirectional) {
               offered);
     assert(warm.acked > 10 && !transport_path_is_suspect(&warm));
   }
+  /* ACKs and probes alone can warm both paths while reliable data stalls. */
+  assert(f.server.objects > offered_before_warmup);
   dropped_fds[0] =
       transport_poll_host(f.client.transport)->sockets[failed_path].fd;
   dropped_fds[1] =

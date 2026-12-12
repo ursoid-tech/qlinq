@@ -28,6 +28,7 @@ struct mtu_endpoint {
   size_t symbols, largest_symbol;
   uint64_t observe_group;
   size_t observed_symbols, observed_symbol_size, observed_source_bytes;
+  unsigned route_markers;
 };
 
 typedef struct {
@@ -81,6 +82,10 @@ static ssize_t send_mtu(void *context, const transport_drive_path_t *path,
 static void capture_datagram(quicly_receive_datagram_frame_t *self,
                              quicly_conn_t *quic, ptls_iovec_t payload) {
   mtu_endpoint_t *endpoint = ((capture_t *)self)->endpoint;
+  if (payload.len == 2 && payload.base[0] == 0xe1 && payload.base[1] < 8) {
+    endpoint->route_markers |= 1U << payload.base[1];
+    return;
+  }
   qlinq_wire_fec_header_t header;
   if (qlinq_wire_decode_fec_header(payload.base, payload.len, &header) ==
       QLINQ_WIRE_OK) {
@@ -371,6 +376,95 @@ static void pull_queue_ownership(void) {
   assert(scheduler->write(scheduler, quic, b, retry, dst, len) == 0);
   assert(dst[0] == 4);
   /* leave outstanding write on path b for connection teardown */
+  destroy(f);
+}
+
+static void test_route_metadata_on_pull_and_flush(void) {
+  mtu_fixture_t *f = create(1, 1280, 0);
+  step(f, 100);
+  transport_t *t = f->endpoints[0].base.transport;
+  transport_conn_t *conn = f->endpoints[0].base.conn;
+  quicly_conn_t *quic = conn->quic;
+  quicly_datagram_scheduler_t *scheduler = t->quic_ctx.datagram_scheduler;
+  size_t path = native_path(f, 0);
+  assert(path != SIZE_MAX);
+  t->drive_host.supports_egress_confinement = true;
+  t->sockets[0].uplink_id = 0;
+  t->sockets[0].egress_confined = true;
+
+  qlinq_route_policy_t route = {
+      .enabled = true, .allowed_uplinks = 1, .tag = 10};
+  uint8_t marker[] = {0xe1, 0};
+  ptls_iovec_t frame = ptls_iovec_init(marker, sizeof(marker));
+  assert(transport_queue_datagram_meta(conn, path, frame, 10,
+                                       QLINQ_SCHEDULER_REASON_INITIAL, &route));
+  size_t len;
+  uint64_t token;
+  int isolate;
+  uint8_t dst[sizeof(marker)];
+  assert(scheduler->peek(scheduler, quic, path, sizeof(dst), &len, &token,
+                         &isolate));
+  assert(len == sizeof(marker) && isolate);
+  assert(scheduler->write(scheduler, quic, path, token, dst, len) == 0);
+  quicly_datagram_packetized_t record = {.token = token, .payload_len = len};
+  scheduler->abandon(scheduler, quic, path, &record, 1);
+
+  uint64_t retry;
+  assert(scheduler->peek(scheduler, quic, path, sizeof(dst), &len, &retry,
+                         &isolate));
+  assert(retry == token && isolate);
+  t->sockets[0].egress_confined = false;
+  assert(scheduler->write(scheduler, quic, path, retry, dst, len) != 0);
+  marker[1] = 1;
+  assert(transport_queue_datagram(conn, path, frame));
+  step(f, 100);
+  assert(f->endpoints[1].route_markers == (1U << 1));
+
+  /* UDP backpressure can leave work staged or retained after encryption. */
+  t->sockets[0].egress_confined = true;
+  f->hosts[0].node.blocked = true;
+  for (uint8_t i = 2; i <= 3; i++) {
+    marker[1] = i;
+    route.tag = i;
+    assert(transport_queue_datagram_meta(
+        conn, path, frame, i, QLINQ_SCHEDULER_REASON_REPAIR, &route));
+  }
+  marker[1] = 4;
+  assert(transport_queue_datagram(conn, path, frame));
+  step(f, 20);
+  transport_egress_t *egress = &t->sockets[0].egress;
+  unsigned retained = 0;
+  for (size_t i = 0; i < egress->count; i++) {
+    const transport_egress_meta_t *meta =
+        &egress->packets[(egress->head + i) % egress->capacity].meta;
+    if (!meta->route_policy.enabled)
+      continue;
+    assert(meta->work_id == 2 || meta->work_id == 3);
+    assert(meta->route_policy.tag == meta->work_id);
+    assert(meta->reason == QLINQ_SCHEDULER_REASON_REPAIR);
+    assert(meta->socket_incarnation == t->sockets[0].incarnation);
+    assert(!(retained & (1U << meta->work_id)));
+    retained |= 1U << meta->work_id;
+  }
+  assert(retained != 0);
+  unsigned pending = retained;
+  for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+    const transport_staged_dgram_t *d =
+        &conn->dgram_stage[(conn->dgram_stage_head + i) %
+                           QLINQ_DGRAM_STAGE_CAPACITY];
+    if (!d->meta.route_policy.enabled)
+      continue;
+    assert(d->meta.work_id == 2 || d->meta.work_id == 3);
+    assert(d->meta.route_policy.tag == d->meta.work_id);
+    assert(d->meta.reason == QLINQ_SCHEDULER_REASON_REPAIR);
+    assert(!(pending & (1U << d->meta.work_id)));
+    pending |= 1U << d->meta.work_id;
+  }
+  assert(pending == ((1U << 2) | (1U << 3)));
+  t->sockets[0].egress_confined = false;
+  f->hosts[0].node.blocked = false;
+  step(f, 100);
+  assert(f->endpoints[1].route_markers == ((1U << 1) | (1U << 4)));
   destroy(f);
 }
 
@@ -765,6 +859,7 @@ static void variable_udp_batches(void) {
 
 int main(void) {
   pull_queue_ownership();
+  test_route_metadata_on_pull_and_flush();
   implicit_source_tails();
   implicit_tail_recovery();
   variable_udp_batches();

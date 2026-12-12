@@ -226,8 +226,80 @@ static void test_per_peer_credit_under_backpressure(void) {
   media_rig_destroy(rig);
 }
 
+typedef struct {
+  qlinq_route_policy_t route;
+  uint32_t peer;
+  bool rateless;
+  size_t requested, wire_size, symbol_size, calls;
+  uint64_t work_id;
+  qlinq_scheduler_outcome_t committed;
+} repair_probe_t;
+
+static qlinq_scheduler_result_t
+plan_one_repair(void *data, qlinq_endpoint_t *endpoint,
+                const qlinq_scheduler_datagram_input_t *input,
+                qlinq_scheduler_datagram_plan_t *plan) {
+  (void)endpoint;
+  repair_probe_t *probe = data;
+  assert(input->reason == QLINQ_SCHEDULER_REASON_REPAIR);
+  assert(input->peer_id == probe->peer && input->work_id != 0 &&
+         input->work_id != probe->work_id);
+  assert(qlinq_route_policy_equal(&input->route_policy, &probe->route));
+  assert(input->repair_symbol_count == probe->requested &&
+         input->wire_symbol_size == probe->wire_size &&
+         input->symbol_size == probe->symbol_size &&
+         input->rateless_repair == probe->rateless);
+  assert(input->path_count == 1 && input->paths[0].policy_allowed &&
+         input->paths[0].egress_confined && input->paths[0].uplink_id == 0);
+  probe->work_id = input->work_id;
+  probe->calls++;
+  plan->repair_symbols_by_path[0] = 1;
+  plan->path_tokens[0] = input->paths[0].path_token;
+  plan->topology_generation = input->topology_generation;
+  return QLINQ_SCHEDULER_COMMIT;
+}
+
+static void record_repair(void *data, qlinq_endpoint_t *endpoint,
+                          const qlinq_scheduler_outcome_t *outcome) {
+  (void)endpoint;
+  repair_probe_t *probe = data;
+  if (outcome->kind == QLINQ_SCHEDULER_OUTCOME_COMMITTED &&
+      outcome->work_id == probe->work_id)
+    probe->committed = *outcome;
+}
+
+static media_sim_rig_t *create_repair_rig(uint16_t port,
+                                          repair_probe_t *probe) {
+  const qlinq_scheduler_ops_t ops = {.version = QLINQ_SCHEDULER_OPS_VERSION,
+                                     .struct_size =
+                                         sizeof(qlinq_scheduler_ops_t),
+                                     .name = "one-repair",
+                                     .capabilities = QLINQ_SCHEDULER_CAP_REPAIR,
+                                     .plan_datagram = plan_one_repair,
+                                     .on_outcome = record_repair};
+  media_sim_rig_t *rig =
+      media_rig_create_path(port, 1472, 0, false, false, 0, 0, &ops, probe);
+  transport_t *tx = rig->ep[0].transport;
+  tx->drive_host.supports_egress_confinement = true;
+  tx->sockets[0].egress_confined = true;
+  tx->sockets[0].uplink_id = 0;
+  probe->peer = tx->conns[0]->id;
+  probe->route =
+      (qlinq_route_policy_t){.enabled = true, .allowed_uplinks = 1, .tag = 32};
+  return rig;
+}
+
+static void assert_repair_outcome(const repair_probe_t *probe, size_t bytes) {
+  assert(probe->committed.work_id == probe->work_id &&
+         probe->committed.peer_id == probe->peer &&
+         probe->committed.tag == probe->route.tag &&
+         probe->committed.uplink_mask == probe->route.allowed_uplinks &&
+         probe->committed.symbols == 1 && probe->committed.bytes == bytes);
+}
+
 static void test_indexed_parity_repairs(void) {
-  media_sim_rig_t *rig = media_rig_create(19120, 1472, 0, false, false);
+  repair_probe_t probe = {0};
+  media_sim_rig_t *rig = create_repair_rig(19120, &probe);
   qlinq_repair_policy_t policy = one_parity;
   policy.present |= QLINQ_REPAIR_REACTIVE;
   policy.reactive_repair = true;
@@ -235,6 +307,7 @@ static void test_indexed_parity_repairs(void) {
       subscribe_rs(rig, MOQ_TRACK_DATA, "rs/repair", &policy);
   transport_t *tx = rig->ep[0].transport;
   transport_conn_t *rx = rig->ep[1].conn;
+  assert(transport_set_track_route_policy(tx, &track, &probe.route));
   rs_capture_t cap = {0};
   observe(&rig->ep[1], &cap);
   uint8_t record[80];
@@ -248,7 +321,12 @@ static void test_indexed_parity_repairs(void) {
     assert(media_pub_ex(tx, track, group, 0, record, sizeof(record)) ==
            QLINQ_SEND_BUFFERED);
     sim_advance(&rig->net, 0);
-    assert(tx->pending_group.open_emitted);
+    bool open = false;
+    for (size_t i = 0; i < TRANSPORT_MAX_GROUP_BUCKETS; i++)
+      if (qlinq_route_policy_equal(&tx->pending_groups[i].route_policy,
+                                   &probe.route))
+        open |= tx->pending_groups[i].open_emitted;
+    assert(open);
     assert(transport_publish_flush(tx));
     media_rig_step_ms(rig, 20U);
     assert(cap.parity == parity_before + 1U);
@@ -260,9 +338,29 @@ static void test_indexed_parity_repairs(void) {
     media_saved_dgram_t original = cap.parity_packet;
     uint16_t missing[] = {0, h.symbol_index};
     uint64_t bytes_before = tx->stats.ep.reactive_repair_bytes_sent;
+    sent_object_cache_t *cached = transport_sent_cache_find(
+        &tx->sent_cache, &track, h.group_id, h.object_id);
+    assert(cached);
+    cached->remaining_repair_symbols = 3;
+    probe.requested = 2;
+    probe.wire_size = parity_len;
+    probe.symbol_size = h.symbol_size;
+    size_t sources_before = cap.sources;
     assert(transport_recovery_send_nack(rx, h.alias, h.group_id, h.object_id,
                                         missing, 2, false));
     media_rig_step_ms(rig, 20U);
+    assert(probe.calls == group * 2 + 1 &&
+           cached->remaining_repair_symbols == 2);
+    assert(cap.sources == sources_before + 1 &&
+           cap.parity == parity_before + 1U);
+    assert_repair_outcome(&probe, QLINQ_WIRE_FEC_HEADER_SIZE + source_len);
+    probe.requested = 1;
+    assert(transport_recovery_send_nack(rx, h.alias, h.group_id, h.object_id,
+                                        missing + 1, 1, false));
+    media_rig_step_ms(rig, 20U);
+    assert(probe.calls == group * 2 + 2 &&
+           cached->remaining_repair_symbols == 1);
+    assert_repair_outcome(&probe, original.len);
     assert(cap.parity == parity_before + 2U &&
            cap.last_parity.total_symbols == h.total_symbols &&
            cap.parity_packet.len == original.len);
@@ -271,6 +369,48 @@ static void test_indexed_parity_repairs(void) {
                   parity_len) == 0);
     assert(tx->stats.ep.reactive_repair_bytes_sent - bytes_before ==
            source_len + parity_len);
+  }
+  media_rig_destroy(rig);
+}
+
+static void test_partial_rateless_repairs(void) {
+  repair_probe_t probe = {.rateless = true, .requested = 2};
+  media_sim_rig_t *rig = create_repair_rig(19121, &probe);
+  transport_t *tx = rig->ep[0].transport;
+  transport_conn_t *rx = rig->ep[1].conn;
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_RATELESS, "rateless/partial");
+  qlinq_repair_policy_t policy = {.present = QLINQ_REPAIR_REACTIVE,
+                                  .reactive_repair = true};
+  assert(transport_set_track_repair_policy(tx, &track, &policy));
+  assert(transport_set_track_repair_policy(rx->transport, &track, &policy));
+  media_rig_subscribe_ex(rig, track, 20U);
+  assert(transport_set_track_route_policy(tx, &track, &probe.route));
+  rs_capture_t cap = {0};
+  observe(&rig->ep[1], &cap);
+  uint8_t frame[3000];
+  media_fill_pattern(frame, sizeof(frame), 1U);
+  assert(media_pub_ex(tx, track, 1, 0, frame, sizeof(frame)) ==
+         QLINQ_SEND_SENT);
+  media_rig_step_ms(rig, 40);
+  sent_object_cache_t *cached =
+      transport_sent_cache_find(&tx->sent_cache, &track, 1, 0);
+  assert(cached && cached->next_repair_symbol >= cached->data_symbols);
+  cached->remaining_repair_symbols = 3;
+  probe.wire_size = probe.symbol_size = cached->symbol_size;
+  uint16_t first_index = cached->next_repair_symbol;
+  uint8_t alias;
+  assert(transport_subscriptions_find_alias(&rx->receive_subscriptions, &track,
+                                            &alias) == 0);
+  for (size_t i = 0; i < 2; i++) {
+    size_t previous_parity = cap.parity;
+    assert(transport_recovery_send_nack(rx, alias, 1, 0, NULL, 2, false));
+    media_rig_step_ms(rig, 100);
+    assert(probe.calls == i + 1 && cap.parity == previous_parity + 1);
+    assert(cap.last_parity.symbol_index == first_index + i);
+    assert(cached->next_repair_symbol == first_index + i + 1 &&
+           cached->remaining_repair_symbols == 2 - i);
+    assert_repair_outcome(&probe, cap.parity_packet.len);
   }
   media_rig_destroy(rig);
 }
@@ -307,8 +447,8 @@ static void test_credit_hard_cap(void) {
 /* A sub-RTT send horizon leaves capacity for a second frame before any
  * ACK for the first frame returns. */
 static void test_pre_ack_window(void) {
-  media_sim_rig_t *rig =
-      media_rig_create_path(19108, 1472, 0, false, false, 15U * MEDIA_MS, 10U);
+  media_sim_rig_t *rig = media_rig_create_path(19108, 1472, 0, false, false,
+                                               15U * MEDIA_MS, 10U, NULL, NULL);
   qlinq_repair_policy_t policy = one_parity;
   policy.present |= QLINQ_REPAIR_MAX_AGE;
   policy.min_initial_parity_symbols = 6U;
@@ -362,12 +502,34 @@ static void test_large_grouped_record(void) {
   media_rig_destroy(rig);
 }
 
+static void assert_staged_frame_policy(const transport_conn_t *conn,
+                                       const qlinq_route_policy_t *policy) {
+  size_t rows = 0;
+  for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+    const transport_staged_dgram_t *d =
+        &conn->dgram_stage[(conn->dgram_stage_head + i) %
+                           QLINQ_DGRAM_STAGE_CAPACITY];
+    qlinq_wire_fec_header_t h;
+    if (qlinq_wire_decode_fec_header(d->data, d->len, &h) != QLINQ_WIRE_OK)
+      continue;
+    assert(qlinq_route_policy_equal(&d->meta.route_policy, policy));
+    rows++;
+  }
+  assert(rows > 0);
+}
+
 static void test_large_frame_resume(void) {
   media_sim_rig_t *rig = media_rig_create(19106, 1472, 0, false, false);
   media_set_max_fec_bytes(rig, 200000U);
   moq_track_id_t track =
       subscribe_rs(rig, MOQ_TRACK_VIDEO, "rs/large", &one_parity);
   transport_t *tx = rig->ep[0].transport;
+  tx->drive_host.supports_egress_confinement = true;
+  tx->sockets[0].uplink_id = 0;
+  tx->sockets[0].egress_confined = true;
+  qlinq_route_policy_t first = {
+      .enabled = true, .allowed_uplinks = 1, .tag = 17};
+  assert(transport_set_track_route_policy(tx, &track, &first));
   quicly_conn_t *quic = tx->conns[0]->quic;
   const size_t slots = quicly_get_max_datagram_frames_path(quic, 0);
   assert(slots == 64U);
@@ -383,6 +545,16 @@ static void test_large_frame_resume(void) {
   assert(transport_publish_ex(tx, &obj) == QLINQ_SEND_WOULD_BLOCK);
   size_t queued = quicly_get_num_datagram_frames_path(quic, 0);
   assert(queued > 0 && queued <= slots);
+  assert_staged_frame_policy(tx->conns[0], &first);
+  /* The next frame inherits this edit. The remainder of the accepted frame
+   * keeps its original policy across the backpressure retry. */
+  qlinq_route_policy_t next = {
+      .enabled = true, .allowed_uplinks = 2, .tag = 18};
+  assert(transport_set_track_route_policy(tx, &track, &next));
+  moq_object_t changed = obj;
+  changed.route_policy = next;
+  assert(transport_publish_ex(tx, &changed) == QLINQ_SEND_INVALID);
+  assert(quicly_get_num_datagram_frames_path(quic, 0) == queued);
   qlinq_send_result_t result = QLINQ_SEND_WOULD_BLOCK;
   for (unsigned i = 0; i < 200U && result == QLINQ_SEND_WOULD_BLOCK; i++) {
     media_rig_step_ms(rig, 1U);
@@ -390,6 +562,7 @@ static void test_large_frame_resume(void) {
     assert(quicly_get_num_datagram_frames_path(quic, 0) <= slots);
   }
   assert(result == QLINQ_SEND_SENT);
+  assert_staged_frame_policy(tx->conns[0], &first);
   media_rig_step_ms(rig, 80U);
   assert(cap.sources == 80U && cap.parity >= 2U);
   assert(cap.max_k <= 48U && cap.max_n <= slots);
@@ -403,6 +576,7 @@ int main(void) {
   test_open_block_and_trimmed_recovery();
   test_per_peer_credit_under_backpressure();
   test_indexed_parity_repairs();
+  test_partial_rateless_repairs();
   test_credit_hard_cap();
   test_large_grouped_record();
   test_large_frame_resume();

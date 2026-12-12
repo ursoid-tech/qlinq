@@ -330,7 +330,9 @@ bool transport_sent_cache_store(transport_sent_cache_t *cache,
     /* A partially queued publication is retried with the same object
      * identity. Keep one recovery entry and preserve any rateless ESI already
      * allocated from it. Conflicting reuse of an identity is invalid. */
-    if (existing->size != object->size ||
+    if (!qlinq_route_policy_equal(&existing->route_policy,
+                                  &object->route_policy) ||
+        existing->size != object->size ||
         memcmp(existing->data, object->data, object->size) != 0)
       return false;
     if (total_symbols > existing->total_symbols)
@@ -388,6 +390,7 @@ bool transport_sent_cache_store(transport_sent_cache_t *cache,
   entry->size = object->size;
   entry->priority = object->priority;
   entry->is_keyframe = object->is_keyframe;
+  entry->route_policy = object->route_policy;
   entry->total_symbols = total_symbols;
   entry->data_symbols = data_symbols;
   entry->symbol_size = symbol_size;

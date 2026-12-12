@@ -76,11 +76,35 @@ static const metric totals[] = {
      "Transport reconnect attempts during the worker lifetime."},
     {"queued_bytes", "transport_queued_bytes", "gauge",
      "Bytes currently queued for transport datagram egress."},
+    {"topology_generation", "topology_generation", "gauge",
+     "Current transport uplink topology generation."},
+    {"route_policy_generation", "route_policy_generation", "gauge",
+     "Current tunnel route policy generation."},
+    {"configured_uplink_mask", "configured_uplink_mask", "gauge",
+     "Bitmask of configured stable uplinks."},
+    {"active_uplink_mask", "active_uplink_mask", "gauge",
+     "Bitmask of stable uplinks with an open local path."},
+    {"policy_malformed_drops", "policy_malformed_dropped_packets_total",
+     "counter", "Outbound packets dropped by the PBR classifier as malformed."},
+    {"policy_fragment_drops", "policy_fragment_dropped_packets_total",
+     "counter", "Outbound fragmented packets dropped by the PBR classifier."},
+    {"policy_rule_drops", "policy_rule_dropped_packets_total", "counter",
+     "Outbound packets dropped by an explicit PBR rule or default drop."},
+    {"policy_queue_age_drops", "policy_queue_age_dropped_packets_total",
+     "counter",
+     "Classified packets dropped after reaching the queue age limit."},
+    {"policy_no_allowed_path_drops",
+     "policy_no_allowed_path_dropped_packets_total", "counter",
+     "Outbound packets dropped because no allowed uplink was active."},
 };
 
 static const metric path_metrics[] = {
     {"active", "path_active", "gauge",
      "Whether the physical path is active and validated in the last snapshot."},
+    {"egress_confined", "path_egress_confined", "gauge",
+     "Whether the physical path socket is confined to its uplink device."},
+    {"incarnation", "path_incarnation", "gauge",
+     "Monotonic incarnation token of the physical path."},
     {"rtt_ms", "path_rtt_seconds", "gauge",
      "Last RTT estimate for an active path; absent without a nonzero "
      "measurement."},
@@ -92,6 +116,29 @@ static const metric path_metrics[] = {
      "replaced."},
     {"packets_lost", "path_packets_lost", "gauge",
      "Packets lost on the current QUIC path connection; resets on reconnect."},
+};
+
+static const metric class_metrics[] = {
+    {"admitted", "class_admitted_packets_total", "counter",
+     "Packets classified into this routing class."},
+    {"sent", "class_tx_packets_total", "counter",
+     "Packets sent in this routing class."},
+    {"tx_bytes", "class_tx_bytes_total", "counter",
+     "Inner IP bytes sent in this routing class."},
+    {"dropped", "class_dropped_packets_total", "counter",
+     "Packets dropped in this routing class."},
+    {"dropped_no_allowed_path", "class_no_allowed_path_dropped_packets_total",
+     "counter",
+     "Packets dropped in this routing class because no allowed uplink was "
+     "active."},
+    {"deferred", "class_deferred_packets_total", "counter",
+     "Packets retained in this class while publication was blocked."},
+    {"dropped_queue_full", "class_queue_full_dropped_packets_total", "counter",
+     "Packets dropped because the class already held a packet for retry."},
+    {"dropped_queue_age", "class_queue_age_dropped_packets_total", "counter",
+     "Packets dropped when the class queue reached its age limit."},
+    {"allowed_uplink_mask", "class_allowed_uplink_mask", "gauge",
+     "Bitmask of configured uplinks allowed for this routing class."},
 };
 
 char *tm_format(const char *name, const tj_doc *doc, size_t *size) {
@@ -190,7 +237,7 @@ char *tm_format(const char *name, const tj_doc *doc, size_t *size) {
                      j < sizeof(path_metrics) / sizeof(path_metrics[0]);
        j++) {
     const metric *m = &path_metrics[j];
-    help(out, m->metric, m->type, m->description);
+    bool emitted_header = false;
     for (int i = paths->child; i >= 0; i = doc->nodes[i].next) {
       const tj_node *path = &doc->nodes[i];
       const tj_node *node = tj_get(doc, path, m->key);
@@ -198,19 +245,77 @@ char *tm_format(const char *name, const tj_doc *doc, size_t *size) {
         continue;
       uint64_t value;
       bool seconds = !strcmp(m->key, "rtt_ms");
-      if (!strcmp(m->key, "active"))
+      if (!strcmp(m->key, "active") || !strcmp(m->key, "egress_confined")) {
+        if (node->type != TJ_LITERAL ||
+            (strcmp(node->text, "true") && strcmp(node->text, "false")))
+          goto done;
         value = !strcmp(node->text, "true");
-      else if (!tj_u64(node, &value))
+      } else if (!tj_u64(node, &value))
         goto done;
       if (seconds &&
           (!value || strcmp(tj_get(doc, path, "active")->text, "true")))
         continue;
+      if (!emitted_header) {
+        help(out, m->metric, m->type, m->description);
+        emitted_header = true;
+      }
       sample(out, m->metric, name, tj_string(doc, path, "interface"),
              tj_string(doc, path, "address"));
       if (seconds)
         fprintf(out, "%" PRIu64 ".%03" PRIu64 "\n", value / 1000, value % 1000);
       else
         fprintf(out, "%" PRIu64 "\n", value);
+    }
+  }
+  const tj_node *scheduler_node = tj_get(doc, root, "scheduler");
+  if (scheduler_node && scheduler_node->type != TJ_STRING)
+    goto done;
+  const char *scheduler = scheduler_node ? scheduler_node->text : NULL;
+  if (scheduler && *scheduler) {
+    help(out, "scheduler_info", "gauge",
+         "Configured tunnel packet scheduler identity.");
+    fputs("qlinq_tun_scheduler_info{tunnel=", out);
+    label(out, name);
+    fputs(",scheduler=", out);
+    label(out, scheduler);
+    fputs("} 1\n", out);
+  }
+  const tj_node *classes = tj_get(doc, root, "classes");
+  if (classes && classes->type != TJ_ARRAY)
+    goto done;
+  for (int i = classes ? classes->child : -1; i >= 0; i = doc->nodes[i].next) {
+    const tj_node *cls = &doc->nodes[i];
+    const char *cname = tj_string(doc, cls, "name");
+    if (!cname || !*cname)
+      goto done;
+    for (int j = classes->child; j != i; j = doc->nodes[j].next) {
+      const char *other_name = tj_string(doc, &doc->nodes[j], "name");
+      if (other_name && !strcmp(cname, other_name))
+        goto done;
+    }
+  }
+  for (size_t j = 0; classes && classes->child >= 0 &&
+                     j < sizeof(class_metrics) / sizeof(class_metrics[0]);
+       j++) {
+    const metric *m = &class_metrics[j];
+    bool emitted_header = false;
+    for (int i = classes->child; i >= 0; i = doc->nodes[i].next) {
+      const tj_node *cls = &doc->nodes[i];
+      const tj_node *node = tj_get(doc, cls, m->key);
+      if (!node)
+        continue;
+      uint64_t value;
+      if (!tj_u64(node, &value))
+        goto done;
+      if (!emitted_header) {
+        help(out, m->metric, m->type, m->description);
+        emitted_header = true;
+      }
+      fprintf(out, "qlinq_tun_%s{tunnel=", m->metric);
+      label(out, name);
+      fputs(",class=", out);
+      label(out, tj_string(doc, cls, "name"));
+      fprintf(out, "} %" PRIu64 "\n", value);
     }
   }
   ok = true;
