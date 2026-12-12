@@ -325,7 +325,7 @@ examples/transit_benchmark: examples/transit_benchmark.o libqlinq.a
 examples/transit_udp_calibration: examples/transit_udp_calibration.o
 	$(CC) -o $@ $^ -lm
 
-check-transit-reports: examples/transit_benchmark
+check-transit-reports: examples/transit_benchmark t/assets/server.crt t/assets/server.key
 	python3 examples/test_multipath_transit_demo.py
 
 check-transit-smoke: check-transit-reports gencerts

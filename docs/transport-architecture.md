@@ -210,13 +210,22 @@ partial delivery, backpressure, invalid input, and internal failure. The legacy
 boolean wrapper returns false for partial delivery and all failures.
 Reliable publication reports backpressure when retained storage is full.
 `max_stream_egress_bytes` defaults to 2 MiB per stream and
-`max_total_stream_egress_bytes` to 16 MiB per transport. Hard bounds also limit
-retained frames to 256 per stream and vector capacity to 8,192 per transport.
+`max_total_stream_egress_bytes` to 16 MiB per transport. The endpoint vector
+limit is 8,192 slots or one slot per 2 KiB of configured total stream egress
+capacity, whichever is larger. Each stream's frame limit is one frame per
+64 bytes of configured stream capacity, up to the endpoint vector limit.
 Application data and retryable NACKs leave 64 KiB and 16 frames available on a
 control stream, plus 2 MiB and 256 vector slots across the transport, for
 essential control. Exhausting essential-control capacity closes the connection
 with a resource-limit error. Configuration must accommodate one maximum-sized
 reliable object plus control space.
+
+`max_stream_unsent_bytes` optionally limits the queue of a reliable data
+stream. Once its unsent wire bytes reach the threshold, publication returns
+`QLINQ_SEND_WOULD_BLOCK` until QUIC sends enough bytes to bring it below the
+threshold. Admission checks the backlog before each complete frame, so one
+frame may cross the threshold. Control streams are exempt. Zero disables this
+limit by default.
 
 New datagram admission also yields while the connection's control stream has
 unsent control bytes or control bytes pending retransmission. This lets the
@@ -263,6 +272,12 @@ include current and peak payload bytes and entry counts; repair counters
 separate coalesced requests from deferred requests.
 Checkpoint, completion, ACK, cache-release, cache-backpressure, pending-window,
 and oldest-unacknowledged-age counters expose bounded recovery behavior.
+Endpoint statistics distinguish bytes admitted for reliable records, FEC source
+symbols, parity, repairs and framing from UDP bytes handed to the socket.
+Publication counters identify path budget, datagram queue, congestion window,
+sent cache, stream buffer and pending control as sources of backpressure.
+The QUIC counters count entries into congestion-limited and application-limited
+states on each connection's primary path.
 
 Component-level tests cover these ownership and lookup boundaries. End-to-end
 tests cover connection establishment, authentication, reliable streams,
@@ -277,6 +292,11 @@ transit benchmark (`examples/transit_benchmark.c`) and qualification runner
 delivery modes (`QLINQ_DELIVERY_FIXEDRATE`, `QLINQ_DELIVERY_RATELESS`, and
 `QLINQ_DELIVERY_RELIABLE`) and record kernel
 queue occupancy, UDP send shares, goodput, delivery, and completion latency.
+The transit benchmark timestamps records at scheduled production. Use
+`--workload audio` for 20 ms ticks or `--workload video` for 60 fps bursts.
+`--mode auto` alternates records between a reliable stream and a datagram lane.
+`--producer-queue` bounds each lane's backlog in records. Sender summaries
+account for every scheduled record as admitted or expired before admission.
 Run the report-validator tests with `make check-transit-reports` (or
 `python3 examples/test_multipath_transit_demo.py`).
 

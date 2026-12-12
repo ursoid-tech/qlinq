@@ -233,6 +233,7 @@ struct transport_t {
 
   transport_fec_cache_t fec_cache;
   size_t assembler_memory_bytes;
+  size_t assembler_peak_memory_bytes;
   size_t assembler_pool_bytes;
   uint8_t *delivery_buffer;
   size_t delivery_buffer_capacity;
@@ -304,6 +305,8 @@ struct transport_conn_t {
   } local_ifindex_cache[TRANSPORT_MAX_PATHS];
   transport_repair_limiter_t repair_request_limiter;
   transport_repair_limiter_t nack_request_limiter;
+  bool cc_state_initialized;
+  bool was_cc_limited;
 };
 
 _Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,

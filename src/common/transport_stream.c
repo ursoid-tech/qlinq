@@ -53,6 +53,9 @@ static bool stream_can_accept_reserved(quicly_stream_t *stream,
   size_t stream_limit = t->limits.max_stream_egress_bytes;
   size_t endpoint_limit = t->limits.max_total_stream_egress_bytes;
   size_t vector_limit = TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS;
+  size_t scaled_vectors = endpoint_limit / 2048U;
+  if (scaled_vectors > vector_limit)
+    vector_limit = scaled_vectors;
   /* Bound tiny control frames without making large-object throughput depend on
    * a fixed frame count. The retained-byte and vector budgets below remain the
    * hard resource limits. */
@@ -77,6 +80,14 @@ static bool stream_can_accept_reserved(quicly_stream_t *stream,
   if (frame_limit == 0)
     return false;
   size_t frame_bytes = sizeof(retained_frame_t) + frame_len;
+  /* Check the backlog before adding the next whole frame. One frame can cross
+   * the threshold, so even a frame larger than it can make progress. QUIC's
+   * high-water mark includes sent bytes still waiting for acknowledgement. */
+  if (!ctx->is_control && t->limits.max_stream_unsent_bytes &&
+      sb->bytes_written > stream->sendstate.size_inflight &&
+      sb->bytes_written - stream->sendstate.size_inflight >=
+          t->limits.max_stream_unsent_bytes)
+    return false;
   size_t stream_bytes = ctx->retained_frame_bytes +
                         sb->vecs.capacity * sizeof(quicly_sendbuf_vec_t);
   if (sb->vecs.size >= frame_limit || stream_bytes > stream_limit ||

@@ -293,6 +293,8 @@ bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
     else
       t->assembler_pool_bytes = 0;
     t->assembler_memory_bytes += old_bytes;
+    if (t->assembler_memory_bytes > t->assembler_peak_memory_bytes)
+      t->assembler_peak_memory_bytes = t->assembler_memory_bytes;
     assembler->pooled = false;
     return true;
   }
@@ -332,6 +334,8 @@ bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
     return false;
   t->assembler_memory_bytes =
       used_without_old + transport_assembler_capacity_bytes(assembler);
+  if (t->assembler_memory_bytes > t->assembler_peak_memory_bytes)
+    t->assembler_peak_memory_bytes = t->assembler_memory_bytes;
   return true;
 }
 
@@ -1824,6 +1828,31 @@ static void discard_connection(transport_conn_t *conn, quicly_error_t error,
   }
 }
 
+static void observe_quic_cc_state(transport_conn_t *conn) {
+  quicly_stats_t stats;
+  if (!conn->quic_ready || quicly_get_stats(conn->quic, &stats) != 0)
+    return;
+  bool cc_limited;
+  if (stats.cc.type == &quicly_cc_type_bbr) {
+    cc_limited = stats.cc.state.bbr.rst.app_limited == 0 && stats.cc.cwnd != 0;
+  } else if (stats.cc.type == &quicly_cc_type_cubic) {
+    cc_limited = stats.cc.state.pico.cubic.cc_limited != 0;
+  } else {
+    quicly_path_stats_t path;
+    if (quicly_get_path_stats(conn->quic, 0, &path) != 0 || path.cwnd == 0)
+      return;
+    cc_limited = path.bytes_in_flight >= path.cwnd;
+  }
+  if (conn->cc_state_initialized && cc_limited == conn->was_cc_limited)
+    return;
+  conn->cc_state_initialized = true;
+  conn->was_cc_limited = cc_limited;
+  if (cc_limited)
+    conn->transport->stats.ep.quic_cc_limited_entries++;
+  else
+    conn->transport->stats.ep.quic_app_limited_entries++;
+}
+
 void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
                               size_t len, struct sockaddr_storage *source,
                               const struct sockaddr_storage *destination,
@@ -1969,6 +1998,7 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
         discard_connection(target, ret, "receive failure");
         break;
       }
+      observe_quic_cc_state(target);
     }
   }
 }
@@ -2142,6 +2172,7 @@ static void service_connections(transport_t *t, uint64_t now) {
           quicly_send(conn->quic, &dest, &src, dgrams, &num_dgrams,
                       t->send_buffer, sizeof(t->send_buffer));
       if (send_res == 0) {
+        observe_quic_cc_state(conn);
         if (num_dgrams == 0)
           break;
         remaining -= num_dgrams;
@@ -2682,6 +2713,7 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
   *stats = t->stats;
   stats->ep.codec_memory_bytes = t->fec_cache.memory.current;
   stats->codec_peak_memory_bytes = t->fec_cache.memory.peak;
+  stats->ep.codec_peak_memory_bytes = stats->codec_peak_memory_bytes;
   stats->codec_memory_refusals = t->fec_cache.memory.refusals;
   stats->ep.recovery_cache_payload_bytes = t->sent_cache.payload_bytes;
   stats->ep.recovery_cache_peak_payload_bytes =
@@ -2692,6 +2724,7 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
       atomic_load_explicit(&t->cross_thread_violations, memory_order_relaxed);
   stats->ep.active_connections = transport_connection_count(t);
   stats->ep.assembler_memory_bytes = t->assembler_memory_bytes;
+  stats->ep.assembler_peak_memory_bytes = t->assembler_peak_memory_bytes;
   stats->ep.active_group_flows = 0;
   stats->ep.active_group_members = 0;
   int64_t now_ms = transport_now_ms(t);
@@ -2730,6 +2763,8 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
     stats->ep.queued_packets += egress->count;
     stats->ep.queued_bytes += egress->bytes;
   }
+  stats->ep.udp_packets_sent = stats->udp_packets_sent;
+  stats->ep.udp_bytes_sent = stats->udp_bytes_sent;
   return true;
 }
 
