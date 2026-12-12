@@ -45,7 +45,10 @@ typedef struct {
   uint16_t next_repair_symbol;
   uint16_t next_systematic_repair_symbol;
   uint32_t remaining_repair_symbols;
-  int64_t expires_at_ms;
+  uint64_t expires_at_ns;
+  uint64_t origin_time_ns;
+  bool has_finite_record;
+  bool explicit_unlimited;
   bool policy_initialized;
   /* Fixed codecs retain the geometry actually sent to each recipient. */
   transport_sent_recipient_t *recipients;
@@ -129,5 +132,12 @@ fec_t *transport_fec_cache_get(transport_fec_cache_t *cache, fec_type_t type,
                                size_t data_symbols, size_t parity_symbols,
                                size_t symbol_size);
 void transport_fec_cache_destroy(transport_fec_cache_t *cache);
+
+static inline uint64_t
+transport_sent_cache_expires_ns(const sent_object_cache_t *cached) {
+  return cached ? cached->expires_at_ns : 0U;
+}
+uint64_t transport_fec_wire_budget_us(uint64_t expires_at_ns,
+                                      bool explicit_unlimited, uint64_t now_ns);
 
 #endif

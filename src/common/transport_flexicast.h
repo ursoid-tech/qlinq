@@ -2,6 +2,7 @@
 #define QLINQ_TRANSPORT_FLEXICAST_H
 
 #include "transport.h"
+#include "transport_egress.h"
 #include "transport_recovery_state.h"
 #include "transport_tracks.h"
 #include "transport_wire.h"
@@ -15,6 +16,10 @@
 #define TRANSPORT_FLEXICAST_SECRET_SIZE 32U
 #define TRANSPORT_FLEXICAST_MISSED_FEEDBACK_WINDOWS 3U
 #define TRANSPORT_FLEXICAST_QUEUE_CAPACITY 256U
+#define TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS                                    \
+  ((TRANSPORT_FLEXICAST_QUEUE_CAPACITY + 63U) / 64U)
+_Static_assert(TRANSPORT_FLEXICAST_QUEUE_CAPACITY <= 256U,
+               "flexicast queue tags must fit uint8_t");
 #define TRANSPORT_FLEXICAST_MEMBER_TRANSITIONS_PER_SECOND 16U
 #define TRANSPORT_FLEXICAST_REKEY_HOLDOFF_MS 250
 
@@ -49,7 +54,8 @@ typedef struct transport_flexicast_member_t {
   uint16_t transitions_in_window;
   uint64_t acknowledged_delivery_epoch;
   int64_t first_unacknowledged_ms; /* zero when no active delivery debt */
-  uint64_t payload_delivery_id;
+  uint64_t resolved_queue_tags[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS];
+  int64_t dispatch_retry_at_ms;
   int64_t ready_deadline_ms;
 } transport_flexicast_member_t;
 
@@ -70,8 +76,11 @@ typedef struct transport_flexicast_queued_payload_t {
   size_t packet_size;
   uint64_t packet_number;
   uint32_t packet_epoch;
-  uint64_t delivery_id;
+  uint64_t packet_stamped_ns;
+  transport_deadline_meta_t deadline;
+  uint64_t min_transit_us;
   size_t next_member;
+  uint8_t queue_tag;
   bool packet_ready;
   bool replicated;
   bool counted;
@@ -119,7 +128,7 @@ typedef struct transport_flexicast_flow_t {
   uint64_t pacing_remainder;
   int64_t pacing_last_refill_ms;
   int64_t dispatch_retry_at_ms;
-  uint64_t next_payload_delivery_id;
+  uint64_t active_queue_tags[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS];
   int64_t last_payload_sent_ms;
   quicly_flexicast_cc_config_t cc_config;
   transport_flexicast_member_t *members;
@@ -238,6 +247,10 @@ bool tf_reserve_queue_slots(transport_flexicast_flow_t *flow, size_t count,
 bool tf_rotate_source_flow(transport_t *t, transport_flexicast_flow_t *flow);
 bool tf_enqueue_payload(transport_t *, transport_flexicast_flow_t *,
                         ptls_iovec_t);
+bool tf_enqueue_payload_deadline(transport_t *, transport_flexicast_flow_t *,
+                                 ptls_iovec_t,
+                                 transport_deadline_meta_t deadline,
+                                 uint64_t min_transit_us);
 void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow);
 
 #else /* !QUICLY_HAVE_FLEXICAST */
@@ -295,6 +308,11 @@ typedef struct {
                               size_t slot_bytes);
   bool (*enqueue_payload)(transport_t *t, transport_flexicast_flow_t *flow,
                           ptls_iovec_t payload);
+  bool (*enqueue_payload_deadline)(transport_t *t,
+                                   transport_flexicast_flow_t *flow,
+                                   ptls_iovec_t payload,
+                                   transport_deadline_meta_t deadline,
+                                   uint64_t min_transit_us);
   void (*drain_paced_payloads)(transport_t *t,
                                transport_flexicast_flow_t *flow);
   void (*tick)(transport_t *t);

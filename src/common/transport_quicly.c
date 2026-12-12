@@ -244,9 +244,17 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
   assembler->total_known = false;
   assembler->symbol_framed = false;
   assembler->nack_sent = false;
+  assembler->gap_opened = false;
+  assembler->has_playout_deadline = false;
+  assembler->playout_unlimited = false;
+  assembler->nack_deadline_suppressed = false;
   assembler->first_symbol_time_ms = 0;
+  assembler->first_symbol_time_ns = 0;
   assembler->last_activity_time_ms = 0;
   assembler->last_nack_time_ms = 0;
+  assembler->playout_expires_ns = 0;
+  assembler->owd_deduct_us = 0;
+  assembler->origin_elapsed_ns = 0;
 }
 
 static void reclaim_pooled_assemblers(transport_t *t,
@@ -547,6 +555,8 @@ static size_t staged_token_offset(transport_conn_t *conn, size_t path,
 static void remove_staged_datagram(transport_conn_t *conn, size_t offset) {
   transport_staged_dgram_t *d = staged_at(conn, offset);
   conn->dgram_stage_path_counts[d->quic_path]--;
+  if (d->deadline.has_finite_record)
+    conn->dgram_finite_count--;
   free(d->data);
   if (offset == 0) {
     conn->dgram_stage_head =
@@ -614,6 +624,84 @@ static void cancel_staged_datagram(transport_conn_t *conn, size_t offset) {
   remove_staged_datagram(conn, offset);
 }
 
+/* A nonzero cutoff is the last viable departure on this exact native path. */
+static uint64_t departure_cutoff(uint64_t expires_ns, uint64_t owd_us) {
+  if (!expires_ns)
+    return 0;
+  uint64_t remaining_us = expires_ns / UINT64_C(1000);
+  if (owd_us >= remaining_us ||
+      QLINQ_DEADLINE_DECODE_MARGIN_US >= remaining_us - owd_us)
+    return 1;
+  return expires_ns -
+         (owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US) * UINT64_C(1000);
+}
+
+static uint64_t staged_cutoff(transport_conn_t *conn, size_t path,
+                              const transport_deadline_meta_t *deadline) {
+  if (!deadline->expires_at_ns)
+    return 0;
+  quicly_path_stats_t stats;
+  const transport_local_path_t *socket = native_path_socket(conn, path);
+  uint64_t owd_us = 0;
+  if (socket && quicly_get_path_stats(conn->quic, path, &stats) == 0)
+    transport_conn_path_latency_us(conn->transport, conn,
+                                   (size_t)(socket - conn->transport->sockets),
+                                   path, &stats, &owd_us, NULL, NULL);
+  return departure_cutoff(deadline->expires_at_ns, owd_us);
+}
+
+static bool obsolete_repair(const transport_conn_t *conn,
+                            const transport_deadline_meta_t *deadline) {
+  if (!deadline->is_repair)
+    return false;
+  const transport_subscription_state_t *sub = transport_subscriptions_get_state(
+      &conn->send_subscriptions, deadline->repair_alias);
+  if (!sub || (deadline->repair_sub_generation &&
+               deadline->repair_sub_generation != sub->generation))
+    return true;
+  const transport_checkpoint_ack_state_t *ack = &sub->checkpoint_ack;
+  return ack->acked_initialized &&
+         (ack->acked_group_id > deadline->repair_group_id ||
+          (ack->acked_group_id == deadline->repair_group_id &&
+           ack->acked_object_id >= deadline->repair_object_id));
+}
+
+static void count_deadline_drop(transport_t *t, bool expired, bool repair) {
+  if (expired)
+    t->stats.ep.publish_expired_before_wire++;
+  if (repair)
+    t->stats.ep.obsolete_repairs_dropped++;
+}
+
+static bool staged_deadline_expired(transport_conn_t *conn,
+                                    const transport_staged_dgram_t *d) {
+  uint64_t cutoff = staged_cutoff(conn, d->quic_path, &d->deadline);
+  bool expired = cutoff && transport_now_ns(conn->transport) >= cutoff;
+  if (!expired && !obsolete_repair(conn, &d->deadline))
+    return false;
+  count_deadline_drop(conn->transport, expired, d->deadline.is_repair);
+  return true;
+}
+
+void transport_flush_staged_datagrams(transport_t *t, transport_conn_t *conn) {
+  if (!t || !conn || !conn->quic)
+    return;
+  for (size_t i = 0; i < conn->dgram_stage_count;) {
+    const transport_staged_dgram_t *d = staged_at(conn, i);
+    if (!d->in_flight_pkt &&
+        (!quicly_is_path_available(conn->quic, d->quic_path) ||
+         !staged_route_valid(conn, &d->meta, d->quic_path) ||
+         staged_deadline_expired(conn, d))) {
+      size_t path = d->quic_path;
+      cancel_staged_datagram(conn, i);
+      if (!conn->dgram_stage_path_counts[path])
+        quicly_datagram_scheduler_notify(conn->quic, path);
+    } else {
+      i++;
+    }
+  }
+}
+
 static transport_staged_dgram_t *
 next_staged_datagram(transport_conn_t *conn, size_t path, size_t max_len) {
   if (!conn || !max_len || path >= TRANSPORT_MAX_QUIC_PATHS ||
@@ -624,19 +712,30 @@ next_staged_datagram(transport_conn_t *conn, size_t path, size_t max_len) {
   if (physical < conn->transport->socket_count &&
       conn->transport->sockets[physical].egress.count != 0)
     return NULL;
-  for (size_t i = 0; i < conn->dgram_stage_count;) {
-    transport_staged_dgram_t *d = staged_at(conn, i);
-    if (d->quic_path == path && !d->in_flight_pkt) {
-      if (!staged_route_valid(conn, &d->meta, path)) {
-        cancel_staged_datagram(conn, i);
+  for (;;) {
+    size_t best = SIZE_MAX;
+    uint64_t earliest = UINT64_MAX;
+    for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+      const transport_staged_dgram_t *d = staged_at(conn, i);
+      if (d->quic_path != path || d->in_flight_pkt || d->len > max_len)
         continue;
+      uint64_t expiry =
+          d->deadline.expires_at_ns ? d->deadline.expires_at_ns : UINT64_MAX;
+      if (best == SIZE_MAX || expiry < earliest) {
+        best = i;
+        earliest = expiry;
       }
-      if (d->len <= max_len)
-        return d;
+      if (!conn->dgram_finite_count)
+        break;
     }
-    i++;
+    if (best == SIZE_MAX)
+      return NULL;
+    transport_staged_dgram_t *d = staged_at(conn, best);
+    if (staged_route_valid(conn, &d->meta, path) &&
+        !staged_deadline_expired(conn, d))
+      return d;
+    cancel_staged_datagram(conn, best);
   }
-  return NULL;
 }
 
 static int qlinq_dgram_can_send(quicly_datagram_scheduler_t *sched,
@@ -656,7 +755,8 @@ static int qlinq_dgram_peek(quicly_datagram_scheduler_t *sched,
     return 0;
   *len = d->len;
   *token = d->token;
-  *isolate = d->meta.active;
+  *isolate =
+      d->meta.active || d->deadline.has_finite_record || d->deadline.is_repair;
   return 1;
 }
 
@@ -671,12 +771,17 @@ static int qlinq_dgram_write(quicly_datagram_scheduler_t *sched,
   transport_staged_dgram_t *d = staged_at(conn, offset);
   if (d->in_flight_pkt || d->len != len)
     return -1;
-  if (!staged_route_valid(conn, &d->meta, path)) {
+  if (!staged_route_valid(conn, &d->meta, path) ||
+      staged_deadline_expired(conn, d)) {
     cancel_staged_datagram(conn, offset);
     return -1;
   }
   if (len != 0)
     memcpy(dst, d->data, len);
+  if (d->is_fec)
+    (void)qlinq_wire_stamp_fec_deadline(
+        dst, len, d->deadline.origin_time_ns, d->deadline.expires_at_ns,
+        d->deadline.explicit_unlimited, transport_now_ns(conn->transport));
   d->in_flight_pkt = true;
   d->drr_charge = transport_dgram_lane_charge(conn, len);
   return 0;
@@ -694,18 +799,34 @@ static void qlinq_dgram_commit(quicly_datagram_scheduler_t *sched,
     size_t offset = staged_token_offset(conn, path, records[i].token);
     if (offset == SIZE_MAX || !staged_at(conn, offset)->in_flight_pkt)
       continue;
-    const transport_queued_datagram_meta_t *m = &staged_at(conn, offset)->meta;
-    if (m->active && records[i].packet_index < conn->packet_meta_count) {
-      conn->packet_meta[records[i].packet_index] =
-          (transport_egress_meta_t){.has_app_payload = true,
-                                    .work_id = m->work_id,
-                                    .peer_id = conn->id,
-                                    .socket_incarnation = m->socket_incarnation,
-                                    .uplink_id = m->uplink_id,
-                                    .route_policy = m->route_policy,
-                                    .reason = m->reason,
-                                    .bytes = (uint32_t)m->bytes,
-                                    .symbols = 1};
+    transport_staged_dgram_t *d = staged_at(conn, offset);
+    const transport_queued_datagram_meta_t *m = &d->meta;
+    if ((m->active || d->deadline.has_finite_record || d->deadline.is_repair) &&
+        records[i].packet_index < conn->packet_meta_count) {
+      transport_egress_meta_t *out =
+          &conn->packet_meta[records[i].packet_index];
+      *out = (transport_egress_meta_t){
+          .has_app_payload = true,
+          .work_id = m->work_id,
+          .peer_id = conn->id,
+          .socket_incarnation = m->socket_incarnation,
+          .uplink_id = m->active ? m->uplink_id : UINT8_MAX,
+          .route_policy = m->route_policy,
+          .reason = m->reason,
+          .bytes = (uint32_t)d->len,
+          .symbols = 1,
+          .quic_path = path};
+      /* Only the exclusive short-header packet can be discarded and rebuilt. */
+      if (!records[i].first_byte_at && !records[i].has_stream_frames &&
+          !records[i].has_other_datagram_frames) {
+        out->deadline = d->deadline;
+        out->cutoff_ns = staged_cutoff(conn, path, &d->deadline);
+        if (d->is_fec && d->deadline.has_finite_record) {
+          out->fec_data = d->data;
+          d->data = NULL;
+          out->fec_size = d->len;
+        }
+      }
     }
     remove_staged_datagram(conn, offset);
   }
@@ -780,16 +901,73 @@ bool transport_queue_datagram_on_quic_path_meta(
     transport_conn_t *conn, size_t path_index, size_t payload_limit,
     ptls_iovec_t datagram, uint64_t work_id, qlinq_scheduler_reason_t reason,
     const qlinq_route_policy_t *policy) {
+  return transport_queue_datagram_on_quic_path_deadline(
+      conn, path_index, payload_limit, datagram, work_id, reason, policy,
+      (transport_deadline_meta_t){0});
+}
+
+/* Applications cannot consume slots reserved by timed FEC awaiting socket
+ * writability. A retry returns that same record to the native queue. */
+static bool stage_has_room(const transport_conn_t *conn, bool retry) {
+  size_t free_slots = QLINQ_DGRAM_STAGE_CAPACITY - conn->dgram_stage_count;
+  if (free_slots == 0 || retry)
+    return free_slots != 0;
+  const transport_t *t = conn->transport;
+  size_t queued = 0;
+  for (size_t i = 0; i < t->socket_count; i++)
+    queued += t->sockets[i].egress.count;
+  if (queued < free_slots)
+    return true;
+  for (size_t i = 0; i < t->socket_count; i++) {
+    const transport_egress_t *egress = &t->sockets[i].egress;
+    for (size_t j = 0; j < egress->count; j++) {
+      const transport_egress_meta_t *meta =
+          &egress->packets[(egress->head + j) % egress->capacity].meta;
+      if (meta->fec_size && meta->peer_id == conn->id && --free_slots == 0)
+        return false;
+    }
+  }
+  return true;
+}
+
+static bool stage_datagram(transport_conn_t *conn, size_t path_index,
+                           size_t payload_limit, ptls_iovec_t datagram,
+                           uint64_t work_id, qlinq_scheduler_reason_t reason,
+                           const qlinq_route_policy_t *policy,
+                           transport_deadline_meta_t deadline, bool retry) {
   if (!conn || !conn->quic || path_index >= TRANSPORT_MAX_QUIC_PATHS ||
       (!datagram.base && datagram.len != 0) || payload_limit == 0 ||
-      datagram.len > payload_limit ||
-      conn->dgram_stage_count >= QLINQ_DGRAM_STAGE_CAPACITY)
+      datagram.len > payload_limit || !stage_has_room(conn, retry))
     return false;
   size_t live_limit = quicly_get_datagram_payload_limit(conn->quic, path_index);
   if (live_limit == 0 || datagram.len > live_limit)
     return false;
+  qlinq_wire_fec_header_t header;
+  bool is_fec = datagram.len >= QLINQ_WIRE_FEC_HEADER_SIZE &&
+                qlinq_wire_decode_fec_header(datagram.base, datagram.len,
+                                             &header) == QLINQ_WIRE_OK;
+  if (is_fec) {
+    if (!deadline.origin_time_ns)
+      deadline.origin_time_ns = header.origin_time_ns;
+    if (!deadline.expires_at_ns && !deadline.has_finite_record &&
+        !deadline.explicit_unlimited) {
+      uint64_t budget = header.remaining_budget_us;
+      if (budget == QLINQ_WIRE_BUDGET_EXPLICIT_NONE) {
+        deadline.explicit_unlimited = true;
+      } else if (budget == QLINQ_WIRE_BUDGET_EXPIRED) {
+        deadline.expires_at_ns = 1;
+      } else if (budget && header.send_time_ns) {
+        uint64_t duration_ns = budget * UINT64_C(1000); /* 48-bit wire value */
+        deadline.expires_at_ns = header.send_time_ns <= UINT64_MAX - duration_ns
+                                     ? header.send_time_ns + duration_ns
+                                     : UINT64_MAX;
+      }
+    }
+  }
+  deadline.has_finite_record |= deadline.expires_at_ns != 0;
   transport_queued_datagram_meta_t meta = {0};
-  if (work_id != 0 || (policy && (policy->enabled || policy->tag))) {
+  if (work_id != 0 || deadline.has_finite_record || deadline.is_repair ||
+      (policy && (policy->enabled || policy->tag))) {
     const transport_local_path_t *socket = native_path_socket(conn, path_index);
     if (!socket ||
         (policy && policy->enabled &&
@@ -824,14 +1002,26 @@ bool transport_queue_datagram_on_quic_path_meta(
     conn->next_dgram_token++;
   *staged_at(conn, conn->dgram_stage_count) =
       (transport_staged_dgram_t){.token = conn->next_dgram_token,
+                                 .deadline = deadline,
+                                 .is_fec = is_fec,
                                  .data = copy,
                                  .meta = meta,
                                  .quic_path = path_index,
                                  .len = (uint16_t)datagram.len};
   conn->dgram_stage_count++;
+  if (deadline.has_finite_record)
+    conn->dgram_finite_count++;
   conn->dgram_stage_path_counts[path_index]++;
   quicly_datagram_scheduler_notify(conn->quic, path_index);
   return true;
+}
+
+bool transport_queue_datagram_on_quic_path_deadline(
+    transport_conn_t *conn, size_t path_index, size_t payload_limit,
+    ptls_iovec_t datagram, uint64_t work_id, qlinq_scheduler_reason_t reason,
+    const qlinq_route_policy_t *policy, transport_deadline_meta_t deadline) {
+  return stage_datagram(conn, path_index, payload_limit, datagram, work_id,
+                        reason, policy, deadline, false);
 }
 
 bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
@@ -1011,6 +1201,7 @@ static void discard_oversized_datagrams(transport_conn_t *conn, size_t path) {
 static void refresh_scheduler_paths(transport_conn_t *conn) {
   transport_t *t = conn->transport;
   conn->scheduler_paths = (transport_path_mask_t){0};
+  transport_flush_staged_datagrams(t, conn);
   bool has_datagrams = quicly_has_datagram_frames(conn->quic) != 0;
   struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
   for (size_t i = 0; i < t->socket_count; i++)
@@ -1821,6 +2012,42 @@ static ssize_t submit_to_host(void *context, int fd,
   return -1;
 }
 
+static transport_conn_t *egress_connection(transport_t *t, uint32_t id) {
+  for (size_t i = 0; i < transport_connection_count(t); i++) {
+    transport_conn_t *conn = transport_connection_at(t, i);
+    if (conn && conn->id == id)
+      return conn;
+  }
+  return NULL;
+}
+
+static int restage_retained_fec(void *context,
+                                const transport_egress_meta_t *meta) {
+  transport_t *t = context;
+  transport_conn_t *conn = egress_connection(t, meta->peer_id);
+  if (!conn || !conn->quic)
+    return -1;
+  const transport_local_path_t *socket =
+      native_path_socket(conn, meta->quic_path);
+  if (!socket || socket->incarnation != meta->socket_incarnation)
+    return -1;
+  if (t->drive_host.writable) {
+    transport_drive_path_t path = transport_local_path_info(socket);
+    t->host_callback_active = true;
+    bool writable = t->drive_host.writable(t->drive_host.context, &path);
+    t->host_callback_active = false;
+    if (!writable)
+      return 0;
+  }
+  size_t limit = transport_datagram_payload_limit(conn, meta->quic_path);
+  return stage_datagram(conn, meta->quic_path, limit,
+                        ptls_iovec_init(meta->fec_data, meta->fec_size),
+                        meta->work_id, meta->reason, &meta->route_policy,
+                        meta->deadline, true)
+             ? 1
+             : -1;
+}
+
 static bool validate_socket_egress_packet(void *context, int fd,
                                           const transport_egress_meta_t *meta) {
   if (!meta || !meta->has_app_payload)
@@ -1828,6 +2055,13 @@ static bool validate_socket_egress_packet(void *context, int fd,
   transport_t *t = context;
   if (!t)
     return false;
+  if (meta->cutoff_ns && transport_now_ns(t) >= meta->cutoff_ns)
+    return false;
+  if (meta->deadline.is_repair) {
+    transport_conn_t *conn = egress_connection(t, meta->peer_id);
+    if (!conn || obsolete_repair(conn, &meta->deadline))
+      return false;
+  }
   for (size_t i = 0; i < t->socket_count; i++) {
     const transport_local_path_t *socket = &t->sockets[i];
     if (socket->egress_id != fd)
@@ -1852,6 +2086,15 @@ static void record_socket_egress_outcome(void *context, int fd,
   (void)fd;
   if (!meta || !meta->has_app_payload)
     return;
+  transport_t *t = context;
+  if (!sent) {
+    bool expired = meta->cutoff_ns && transport_now_ns(t) >= meta->cutoff_ns;
+    transport_conn_t *conn =
+        meta->deadline.is_repair ? egress_connection(t, meta->peer_id) : NULL;
+    bool obsolete = conn && obsolete_repair(conn, &meta->deadline);
+    if (expired || obsolete)
+      count_deadline_drop(t, expired, meta->deadline.is_repair);
+  }
   emit_scheduler_outcome(context,
                          sent ? QLINQ_SCHEDULER_OUTCOME_SENT
                               : QLINQ_SCHEDULER_OUTCOME_CANCELED,
@@ -1986,6 +2229,7 @@ const char *transport_engine_open_path(transport_t *t,
   socket->egress.sender_context = t;
   socket->egress.validator = validate_socket_egress_packet;
   socket->egress.outcome = record_socket_egress_outcome;
+  socket->egress.retry_fec = restage_retained_fec;
   return NULL;
 }
 
@@ -2298,6 +2542,17 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   }
   atomic_init(&t->cross_thread_violations, 0);
   t->limits = limits;
+  t->auto_repair_request_limit =
+      (ep->limits.max_repair_requests_per_second == 0);
+  t->auto_aggregate_nack_limit =
+      (ep->limits.max_aggregate_nack_requests_per_second == 0);
+  t->auto_aggregate_repair_limit =
+      (ep->limits.max_aggregate_repair_requests_per_second == 0);
+  t->configured_repair_request_limit = limits.max_repair_requests_per_second;
+  t->configured_aggregate_nack_limit =
+      limits.max_aggregate_nack_requests_per_second;
+  t->configured_aggregate_repair_limit =
+      limits.max_aggregate_repair_requests_per_second;
   t->fec_cache.memory.limit = limits.max_codec_memory_bytes;
   size_t recovery_object_bytes =
       limits.max_fec_record_bytes < TRANSPORT_MAX_FEC_GROUP_SIZE
@@ -3048,25 +3303,38 @@ static void observe_quic_cc_state(transport_conn_t *conn,
     conn->transport->stats.ep.quic_app_limited_entries++;
 }
 
+static struct sockaddr *begin_active_rx(const transport_t *t,
+                                        transport_conn_t *conn, size_t fd_idx,
+                                        struct sockaddr *dest,
+                                        const struct sockaddr *peer) {
+  if (!t->is_server &&
+      transport_address_is_wildcard(
+          (const struct sockaddr *)&t->sockets[fd_idx].local_addr) &&
+      transport_path_find_by_addresses(
+          conn->quic, (const struct sockaddr *)&t->sockets[fd_idx].local_addr,
+          peer) != SIZE_MAX)
+    dest = (struct sockaddr *)&t->sockets[fd_idx].local_addr;
+  conn->active_rx_valid = true;
+  conn->active_rx_quic_path =
+      transport_path_find_by_addresses(conn->quic, dest, peer);
+  conn->active_rx_local = dest;
+  conn->active_rx_remote = peer;
+  return dest;
+}
+
+static void end_active_rx(transport_conn_t *conn) {
+  conn->active_rx_valid = false;
+  conn->active_rx_quic_path = SIZE_MAX;
+  conn->active_rx_local = NULL;
+  conn->active_rx_remote = NULL;
+}
+
 void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
                               size_t len, struct sockaddr_storage *source,
                               const struct sockaddr_storage *destination,
                               uint32_t ifindex, uint8_t ecn) {
   t->sockets[fd_idx].bytes_received += len;
 
-  transport_conn_t *flexicast_source = NULL;
-  ptls_iovec_t flexicast_payload = ptls_iovec_init(NULL, 0);
-  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
-  if (fc &&
-      fc->receive_unicast_ecn(t, buf, len, (struct sockaddr *)source,
-                              &flexicast_source, &flexicast_payload, ecn)) {
-    if (flexicast_source && flexicast_payload.base &&
-        !(flexicast_source->authenticated &&
-          transport_simulated_loss(t, t->simulated_loss_rate)))
-      transport_protocol_receive_datagram(flexicast_source, flexicast_payload,
-                                          false);
-    return;
-  }
   struct sockaddr *psa = (struct sockaddr *)source;
 
   struct sockaddr_storage effective_dest = t->sockets[fd_idx].local_addr;
@@ -3084,6 +3352,24 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
       ((struct sockaddr_in *)&effective_dest)->sin_port = port;
     else if (effective_dest.ss_family == AF_INET6)
       ((struct sockaddr_in6 *)&effective_dest)->sin6_port = port;
+  }
+
+  transport_conn_t *flexicast_source = NULL;
+  ptls_iovec_t flexicast_payload = ptls_iovec_init(NULL, 0);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc && fc->receive_unicast_ecn(t, buf, len, psa, &flexicast_source,
+                                    &flexicast_payload, ecn)) {
+    if (flexicast_source && flexicast_payload.base &&
+        !(flexicast_source->authenticated &&
+          transport_simulated_loss(t, t->simulated_loss_rate))) {
+      struct sockaddr *fc_dest = begin_active_rx(
+          t, flexicast_source, fd_idx, (struct sockaddr *)&effective_dest, psa);
+      (void)fc_dest;
+      transport_protocol_receive_datagram(flexicast_source, flexicast_payload,
+                                          false);
+      end_active_rx(flexicast_source);
+    }
+    return;
   }
 
   quicly_decoded_packet_t decoded;
@@ -3178,17 +3464,11 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
 
     if (target) {
       /* keep wildcard client tuple stable when path uses unbound source IP */
-      struct sockaddr *receive_dest = (struct sockaddr *)&effective_dest;
-      if (!t->is_server &&
-          transport_address_is_wildcard(
-              (const struct sockaddr *)&t->sockets[fd_idx].local_addr) &&
-          transport_path_find_by_addresses(
-              target->quic,
-              (const struct sockaddr *)&t->sockets[fd_idx].local_addr,
-              psa) != SIZE_MAX)
-        receive_dest = (struct sockaddr *)&t->sockets[fd_idx].local_addr;
+      struct sockaddr *receive_dest = begin_active_rx(
+          t, target, fd_idx, (struct sockaddr *)&effective_dest, psa);
       quicly_error_t ret =
           quicly_receive(target->quic, receive_dest, psa, &decoded);
+      end_active_rx(target);
       if (target->scheduler_retry_pending &&
           target->scheduler_retry_at_ms == INT64_MAX) {
         target->scheduler_retry_pending = false;
@@ -3384,7 +3664,10 @@ static void service_connections(transport_t *t, uint64_t now) {
         if (mixed)
           stream_bytes_before = stats.num_bytes.stream_data_sent;
       }
-      if (has_scoped_stream_work(conn))
+      /* A rejected native packet counts toward QUIC congestion control. Bound
+       * speculative timed output to one packet before testing UDP acceptance.
+       */
+      if (conn->dgram_finite_count || has_scoped_stream_work(conn))
         num_dgrams = 1;
       if (num_dgrams > remaining)
         num_dgrams = remaining;
@@ -3453,6 +3736,8 @@ static void service_connections(transport_t *t, uint64_t now) {
                                          dgrams[k].iov_len, false);
           transport_log(t, QLINQ_LOG_ERROR, "udp", conn->id, SIZE_MAX,
                         "no socket matches QUIC source address");
+          for (size_t k = 0; k < num_dgrams; k++)
+            free(packet_meta[k].fec_data);
           continue;
         }
 
@@ -3493,7 +3778,11 @@ static void service_connections(transport_t *t, uint64_t now) {
                 quicly_send_get_ecn_bits(conn->quic)))
           transport_log(t, QLINQ_LOG_WARNING, "udp", conn->id, out_fd_index,
                         "egress queue exhausted");
+        for (size_t k = 0; k < num_dgrams; k++)
+          free(packet_meta[k].fec_data);
       } else {
+        for (size_t k = 0; k < 64U; k++)
+          free(packet_meta[k].fec_data);
         for (size_t k = 0; k < num_dgrams; k++)
           record_socket_egress_outcome(t, -1, &packet_meta[k], 1,
                                        dgrams[k].iov_len, false);
@@ -3524,6 +3813,39 @@ static int64_t group_bucket_flush_deadline(const transport_t *t,
       group->started_at_ms > INT64_MAX - QLINQ_GROUP_FLUSH_MS)
     return INT64_MAX;
   int64_t deadline = (int64_t)group->started_at_ms + QLINQ_GROUP_FLUSH_MS;
+  if (group->min_expires_ns) {
+    uint64_t slowest_owd_us = 0;
+    for (size_t i = 0; i < transport_connection_count(t); i++) {
+      transport_conn_t *conn = transport_connection_at((transport_t *)t, i);
+      if (!conn || !conn->quic ||
+          !transport_publish_recipient_eligible(t, conn, &group->track_id))
+        continue;
+      for (size_t path = 0; path < TRANSPORT_MAX_SEND_PATHS; path++) {
+        quicly_path_stats_t stats;
+        if (!quicly_is_path_available(conn->quic, path) ||
+            quicly_get_path_stats(conn->quic, path, &stats) ||
+            transport_path_is_suspect(&stats))
+          continue;
+        const transport_local_path_t *socket = native_path_socket(conn, path);
+        if (!socket || !qlinq_route_policy_allows_uplink(
+                           &group->route_policy, socket->uplink_id,
+                           socket->egress_confined))
+          continue;
+        uint64_t owd_us;
+        transport_conn_path_latency_us(t, conn, (size_t)(socket - t->sockets),
+                                       path, &stats, &owd_us, NULL, NULL);
+        if (owd_us > slowest_owd_us)
+          slowest_owd_us = owd_us;
+      }
+    }
+    int64_t latest =
+        (int64_t)(departure_cutoff(group->min_expires_ns, slowest_owd_us) /
+                  UINT64_C(1000000));
+    if (latest < (int64_t)group->started_at_ms)
+      latest = (int64_t)group->started_at_ms;
+    if (latest < deadline)
+      deadline = latest;
+  }
   /* a checkpoint ACK can make room before the retry timer; only actual cache
    * releases bypass backoff, not repeated readiness or timeout queries */
   if (group->flush_retry_cache_releases ==
@@ -3572,9 +3894,12 @@ bool transport_engine_begin_turn(transport_t *t) {
     return false;
   }
   t->turn_active = t->tick_active = true;
-  for (size_t i = 0; i < t->socket_count; i++)
-    (void)transport_egress_flush(&t->sockets[i].egress,
-                                 t->sockets[i].egress_id);
+  for (size_t i = 0; i < t->socket_count; i++) {
+    transport_local_path_t *socket = &t->sockets[i];
+    transport_egress_expire(&socket->egress, socket->egress_id,
+                            transport_now_ns(t));
+    (void)transport_egress_flush(&socket->egress, socket->egress_id);
+  }
 
   int64_t now_nack_ms = transport_now_ms(t);
   if (!t->is_server && !t->client_conn && t->reconnect_enabled &&
@@ -4466,9 +4791,17 @@ int64_t transport_get_first_timeout(transport_t *t) {
       return 0;
     needs_measurement_tick = true;
   }
-  for (size_t p = 0; !needs_measurement_tick && p < t->socket_count; p++) {
-    if (t->sockets[p].egress.count != 0)
-      needs_measurement_tick = true;
+  for (size_t p = 0; p < t->socket_count; p++) {
+    const transport_egress_t *egress = &t->sockets[p].egress;
+    if (!egress->count)
+      continue;
+    needs_measurement_tick = true;
+    if (egress->earliest_cutoff_ns) {
+      int64_t due =
+          (int64_t)((egress->earliest_cutoff_ns - 1U) / UINT64_C(1000000) + 1U);
+      if (due < first_timeout)
+        first_timeout = due;
+    }
   }
   for (size_t c = 0; c < active_conns; c++) {
     transport_conn_t *conn = transport_connection_at(t, c);

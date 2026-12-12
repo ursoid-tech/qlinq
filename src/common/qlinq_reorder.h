@@ -13,6 +13,9 @@ typedef struct qlinq_reorder_record {
   uint16_t symbol_index;
   uint16_t symbol_span;
   bool keyframe;
+  bool has_playout_deadline;
+  bool expired_placeholder;
+  uint64_t playout_expires_ns;
   uint8_t priority;
   uint8_t data[];
 } qlinq_reorder_record_t;
@@ -80,6 +83,10 @@ typedef struct qlinq_reorder {
   bool allow_fixedrate_heuristics;
   bool flush_on_group_change;
   qlinq_reorder_emit_fn emit;
+  void (*expired)(void *ctx, uint64_t group_id, uint64_t object_id);
+  transport_t *last_transport;
+  bool emitting_has_playout_deadline;
+  uint64_t emitting_expires_ns;
   void *emit_ctx;
   uint64_t *objects_lost;
 } qlinq_reorder_t;
@@ -120,20 +127,19 @@ int64_t qlinq_reorder_deadline_ms(const qlinq_reorder_t *r,
                                   const transport_t *t, transport_conn_t *conn,
                                   const moq_track_id_t *track);
 
-bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, const transport_t *t,
+bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, transport_t *t,
                                      transport_conn_t *conn,
                                      const moq_track_id_t *track,
                                      int64_t now_ms, bool force_step);
 
 bool qlinq_reorder_flush(qlinq_reorder_t *r);
 
-qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
-                                             const transport_t *t,
+qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r, transport_t *t,
                                              transport_conn_t *conn,
                                              const moq_track_id_t *track,
                                              const transport_event_t *ev);
 
-bool qlinq_reorder_object_lost(qlinq_reorder_t *r, const transport_t *t,
+bool qlinq_reorder_object_lost(qlinq_reorder_t *r, transport_t *t,
                                transport_conn_t *conn,
                                const moq_track_id_t *track,
                                const transport_event_t *ev);

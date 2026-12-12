@@ -9,6 +9,52 @@
 #include <stdlib.h>
 #include <string.h>
 
+static inline bool
+fc_tag_test(const uint64_t words[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS],
+            uint8_t tag) {
+  return (words[tag / 64U] & (UINT64_C(1) << (tag % 64U))) != 0;
+}
+
+static inline void
+fc_tag_set(uint64_t words[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS], uint8_t tag) {
+  words[tag / 64U] |= UINT64_C(1) << (tag % 64U);
+}
+
+static inline void
+fc_tag_clear(uint64_t words[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS], uint8_t tag) {
+  words[tag / 64U] &= ~(UINT64_C(1) << (tag % 64U));
+}
+
+static bool alloc_flow_queue_tag(transport_flexicast_flow_t *flow,
+                                 uint8_t *out_tag) {
+  if (!flow || !out_tag)
+    return false;
+  for (size_t w = 0; w < TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS; w++) {
+    uint64_t free_bits = ~flow->active_queue_tags[w];
+    if (free_bits == 0)
+      continue;
+    size_t idx = w * 64U + (size_t)__builtin_ctzll(free_bits);
+    if (idx >= TRANSPORT_FLEXICAST_QUEUE_CAPACITY)
+      break;
+    uint8_t tag = (uint8_t)idx;
+    fc_tag_set(flow->active_queue_tags, tag);
+    for (size_t m = 0; m < flow->member_count; m++)
+      fc_tag_clear(flow->members[m].resolved_queue_tags, tag);
+    *out_tag = tag;
+    return true;
+  }
+  return false;
+}
+
+/* Each live payload keeps a unique tag even if an earlier ring entry is
+ * removed. Resolving a later payload leaves all older deliveries independent.
+ */
+static bool
+member_payload_resolved(const transport_flexicast_member_t *member,
+                        const transport_flexicast_queued_payload_t *queued) {
+  return fc_tag_test(member->resolved_queue_tags, queued->queue_tag);
+}
+
 static transport_flexicast_queued_payload_t *
 queue_front(transport_flexicast_queue_t *queue) {
   if (!queue || queue->count == 0 || !queue->entries)
@@ -45,10 +91,10 @@ bool tf_reserve_queue_slots(transport_flexicast_flow_t *flow, size_t count,
   return true;
 }
 
-static bool
-queue_push_slot(transport_flexicast_flow_t *flow, ptls_iovec_t payload,
-                size_t packet_capacity,
-                const transport_flexicast_queued_payload_t *partial) {
+static bool queue_push_slot(transport_flexicast_flow_t *flow,
+                            ptls_iovec_t payload, size_t packet_capacity,
+                            transport_deadline_meta_t deadline,
+                            uint64_t min_transit_us) {
   if (!flow || !payload.base || payload.len > SIZE_MAX - packet_capacity)
     return false;
   size_t needed = payload.len + packet_capacity;
@@ -61,29 +107,33 @@ queue_push_slot(transport_flexicast_flow_t *flow, ptls_iovec_t payload,
   transport_flexicast_queued_payload_t *slot = &queue->entries[tail];
   uint8_t *storage = slot->storage;
   size_t storage_capacity = slot->storage_capacity;
-  if (partial)
-    *slot = *partial;
-  else
-    memset(slot, 0, sizeof(*slot));
-  slot->storage = storage;
-  slot->storage_capacity = storage_capacity;
+  uint8_t tag;
+  if (!alloc_flow_queue_tag(flow, &tag))
+    return false;
   memcpy(storage, payload.base, payload.len);
-  slot->data = storage;
-  slot->size = payload.len;
-  slot->packet = storage + payload.len;
-  slot->packet_capacity = packet_capacity;
-  if (partial && partial->packet_ready && partial->packet &&
-      partial->packet_size > 0 && partial->packet_size <= packet_capacity)
-    memcpy(slot->packet, partial->packet, partial->packet_size);
+  *slot = (transport_flexicast_queued_payload_t){
+      .storage = storage,
+      .storage_capacity = storage_capacity,
+      .data = storage,
+      .size = payload.len,
+      .packet = storage + payload.len,
+      .packet_capacity = packet_capacity,
+      .deadline = deadline,
+      .min_transit_us = min_transit_us,
+      .queue_tag = tag};
   queue->count++;
   queue->bytes += payload.len;
   return true;
 }
 
-static void queue_pop(transport_flexicast_queue_t *queue) {
+static void queue_pop(transport_flexicast_flow_t *flow) {
+  if (!flow)
+    return;
+  transport_flexicast_queue_t *queue = &flow->data_queue;
   transport_flexicast_queued_payload_t *payload = queue_front(queue);
   if (!payload)
     return;
+  fc_tag_clear(flow->active_queue_tags, payload->queue_tag);
   queue->bytes =
       payload->size <= queue->bytes ? queue->bytes - payload->size : 0;
   uint8_t *storage = payload->storage;
@@ -95,13 +145,46 @@ static void queue_pop(transport_flexicast_queue_t *queue) {
   queue->count--;
 }
 
+static void queue_remove_at(transport_flexicast_flow_t *flow, size_t offset) {
+  if (!flow)
+    return;
+  transport_flexicast_queue_t *queue = &flow->data_queue;
+  if (offset >= queue->count || !queue->entries)
+    return;
+  if (offset == 0) {
+    queue_pop(flow);
+    return;
+  }
+  size_t cap = queue->capacity;
+  size_t head = queue->head;
+  transport_flexicast_queued_payload_t *victim =
+      &queue->entries[(head + offset) % cap];
+  fc_tag_clear(flow->active_queue_tags, victim->queue_tag);
+  queue->bytes = victim->size <= queue->bytes ? queue->bytes - victim->size : 0;
+  uint8_t *saved_storage = victim->storage;
+  size_t saved_cap = victim->storage_capacity;
+  for (size_t i = offset; i + 1U < queue->count; i++) {
+    queue->entries[(head + i) % cap] = queue->entries[(head + i + 1U) % cap];
+  }
+  transport_flexicast_queued_payload_t *tail =
+      &queue->entries[(head + queue->count - 1U) % cap];
+  memset(tail, 0, sizeof(*tail));
+  tail->storage = saved_storage;
+  tail->storage_capacity = saved_cap;
+  queue->count--;
+}
+
 size_t tf_clear_flow_queue(transport_flexicast_flow_t *flow) {
   if (!flow)
     return 0;
   size_t cleared = flow->data_queue.count;
   while (flow->data_queue.count != 0)
-    queue_pop(&flow->data_queue);
+    queue_pop(flow);
   flow->data_queue.head = 0;
+  memset(flow->active_queue_tags, 0, sizeof(flow->active_queue_tags));
+  for (size_t m = 0; m < flow->member_count; m++)
+    memset(flow->members[m].resolved_queue_tags, 0,
+           sizeof(flow->members[m].resolved_queue_tags));
   return cleared;
 }
 
@@ -417,30 +500,144 @@ account_protected_packet(transport_t *t, transport_flexicast_flow_t *flow,
   flow->last_payload_sent_ms = now;
 }
 
+static uint64_t flexicast_member_min_transit_us(
+    const transport_t *t, const transport_flexicast_member_t *member,
+    const struct sockaddr_storage *local_addrs, uint64_t fallback_us) {
+  quicly_path_stats_t stats;
+  size_t native;
+  size_t socket = transport_path_select_peer_egress(
+      member->conn->quic, local_addrs, t->socket_count, &stats, &native);
+  if (socket == SIZE_MAX)
+    return fallback_us;
+  uint64_t owd_us;
+  transport_conn_path_latency_us(t, member->conn, socket, native, &stats,
+                                 &owd_us, NULL, NULL);
+  return owd_us > UINT64_MAX - QLINQ_DEADLINE_DECODE_MARGIN_US
+             ? UINT64_MAX
+             : owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US;
+}
+
+static bool
+entry_needed_by_listener(const transport_t *t,
+                         const transport_flexicast_flow_t *flow,
+                         const transport_flexicast_member_t *member,
+                         const transport_flexicast_queued_payload_t *queued) {
+  return member->listening && !member_payload_resolved(member, queued) &&
+         transport_publish_recipient_eligible(t, member->conn, &flow->track_id);
+}
+
+static void
+abandon_member_datagram(transport_flexicast_flow_t *flow,
+                        const transport_flexicast_member_t *member,
+                        const transport_flexicast_queued_payload_t *queued) {
+  int complete;
+  (void)quicly_flexicast_abandon_datagram(flow->crypto, member->conn->id,
+                                          queued->packet_number, &complete);
+}
+
+static void abandon_unsent_flexicast_members(
+    transport_flexicast_flow_t *flow,
+    const transport_flexicast_queued_payload_t *queued) {
+  if (!flow || !queued || !queued->packet_ready)
+    return;
+  for (size_t i = 0; i < flow->member_count; i++) {
+    transport_flexicast_member_t *member = &flow->members[i];
+    if (member->conn && !member_payload_resolved(member, queued))
+      abandon_member_datagram(flow, member, queued);
+  }
+}
+
+static void expire_unsent_flexicast_members(
+    transport_t *t, transport_flexicast_flow_t *flow,
+    transport_flexicast_queued_payload_t *queued, uint64_t now_ns,
+    bool *out_any_remaining, bool *out_any_runnable, int64_t now_ms) {
+  bool any_rem = false;
+  bool any_run = false;
+  struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
+  if (queued->deadline.expires_at_ns) {
+    for (size_t i = 0; i < t->socket_count; i++)
+      local_addrs[i] = t->sockets[i].local_addr;
+  }
+  uint64_t rem_us = 0;
+  bool check_exp = (queued->deadline.expires_at_ns != 0);
+  if (check_exp) {
+    rem_us = queued->deadline.expires_at_ns > now_ns
+                 ? (queued->deadline.expires_at_ns - now_ns) / UINT64_C(1000)
+                 : 0U;
+  }
+  for (size_t i = 0; i < flow->member_count; i++) {
+    transport_flexicast_member_t *member = &flow->members[i];
+    if (!entry_needed_by_listener(t, flow, member, queued))
+      continue;
+    if (check_exp) {
+      uint64_t r_min_us = flexicast_member_min_transit_us(
+          t, member, local_addrs, queued->min_transit_us);
+      if (rem_us <= r_min_us) {
+        if (queued->packet_ready)
+          abandon_member_datagram(flow, member, queued);
+        t->stats.ep.publish_expired_before_wire++;
+        fc_tag_set(member->resolved_queue_tags, queued->queue_tag);
+        queued->replicated = true;
+        continue;
+      }
+    }
+    any_rem = true;
+    if (now_ms >= member->dispatch_retry_at_ms)
+      any_run = true;
+  }
+  if (out_any_remaining)
+    *out_any_remaining = any_rem;
+  if (out_any_runnable)
+    *out_any_runnable = any_run;
+}
+
 static flexicast_dispatch_result_t
 dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
-                 transport_flexicast_queued_payload_t *queued,
-                 bool app_limited) {
+                 transport_flexicast_queued_payload_t *queued, bool app_limited,
+                 bool already_expired) {
   if (flow->listening_count == 0)
     return FLEXICAST_DISPATCH_BLOCKED;
   int64_t now = transport_now_ms(t);
   if (now < flow->dispatch_retry_at_ms)
     return FLEXICAST_DISPATCH_BLOCKED;
+  uint64_t fc_now_ns = transport_now_ns(t);
+  if (!already_expired) {
+    bool any_remaining = false;
+    bool any_runnable = false;
+    expire_unsent_flexicast_members(t, flow, queued, fc_now_ns, &any_remaining,
+                                    &any_runnable, now);
+    if (!any_remaining)
+      return queued->counted ? FLEXICAST_DISPATCH_OK
+                             : FLEXICAST_DISPATCH_FAILED;
+    if (!any_runnable)
+      return FLEXICAST_DISPATCH_BLOCKED;
+  }
+
   if (queued->packet_ready && queued->packet_epoch != flow->key_epoch) {
     queued->packet_ready = false;
     queued->packet_size = 0;
     queued->next_member = 0;
-    queued->counted = false;
     /* keep interrupted replicated packet replicated across key rotation */
     queued->replicated = true;
+  } else if (queued->packet_ready && fc_now_ns > queued->packet_stamped_ns) {
+    abandon_unsent_flexicast_members(flow, queued);
+    queued->packet_ready = false;
+    queued->packet_size = 0;
+    queued->next_member = 0;
   }
   if (!queued->packet_ready) {
     size_t size = pacing_cost(flow, queued->size);
     if (size == 0 || size > t->limits.max_udp_payload_bytes ||
         size > queued->packet_capacity)
       return FLEXICAST_DISPATCH_FAILED;
-    if (size > pacing_available(t, flow))
+    if (!queued->counted && size > pacing_available(t, flow))
       return FLEXICAST_DISPATCH_BLOCKED;
+    if (queued->size >= QLINQ_WIRE_FEC_HEADER_SIZE) {
+      (void)qlinq_wire_stamp_fec_deadline(
+          queued->data, queued->size, queued->deadline.origin_time_ns,
+          queued->deadline.expires_at_ns, queued->deadline.explicit_unlimited,
+          fc_now_ns);
+    }
     int result = quicly_flexicast_send_datagram(
         flow->crypto, ptls_iovec_init(queued->data, queued->size),
         queued->packet, size, &queued->packet_size, &queued->packet_number,
@@ -460,33 +657,34 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
     }
     queued->packet_ready = true;
     queued->packet_epoch = flow->key_epoch;
-    if (queued->delivery_id == 0) {
-      if (++flow->next_payload_delivery_id == 0) {
-        flow->next_payload_delivery_id = 1;
-        for (size_t i = 0; i < flow->member_count; i++)
-          flow->members[i].payload_delivery_id = 0;
-      }
-      queued->delivery_id = flow->next_payload_delivery_id;
-    }
+    queued->packet_stamped_ns = fc_now_ns;
     for (size_t i = 0; i < flow->member_count; i++) {
       transport_flexicast_member_t *member = &flow->members[i];
-      if (!member->listening ||
-          member->payload_delivery_id == queued->delivery_id ||
-          !transport_publish_recipient_eligible(t, member->conn,
-                                                &flow->track_id)) {
-        int complete;
-        (void)quicly_flexicast_abandon_datagram(
-            flow->crypto, member->conn->id, queued->packet_number, &complete);
+      if (!entry_needed_by_listener(t, flow, member, queued)) {
+        abandon_member_datagram(flow, member, queued);
+        if (member->listening)
+          queued->replicated = true;
       }
     }
   }
 
-  /* snapshot local addresses for live socket lookup */
   struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
   for (size_t i = 0; i < t->socket_count; i++)
     local_addrs[i] = t->sockets[i].local_addr;
   if (!queued->replicated && flow->native_multicast &&
       t->flexicast_native_source && !t->flexicast_interface_down) {
+    if (queued->deadline.expires_at_ns != 0) {
+      uint64_t m_now_ns = transport_now_ns(t);
+      uint64_t m_rem_us =
+          queued->deadline.expires_at_ns > m_now_ns
+              ? (queued->deadline.expires_at_ns - m_now_ns) / UINT64_C(1000)
+              : 0U;
+      if (m_rem_us <= queued->min_transit_us) {
+        abandon_unsent_flexicast_members(flow, queued);
+        t->stats.ep.publish_expired_before_wire++;
+        return FLEXICAST_DISPATCH_FAILED;
+      }
+    }
     struct sockaddr *group = (struct sockaddr *)&t->flexicast_group_addr;
     struct sockaddr_storage source = multicast_source_address(t);
     size_t fd_index = transport_path_socket_for_source(
@@ -495,6 +693,11 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
         submit_protected_packet(t, fd_index, group, (struct sockaddr *)&source,
                                 true, flow_ecn_mark(t, NULL), queued);
     if (result > 0) {
+      for (size_t i = 0; i < flow->member_count; i++) {
+        if (flow->members[i].listening &&
+            !member_payload_resolved(&flow->members[i], queued))
+          fc_tag_set(flow->members[i].resolved_queue_tags, queued->queue_tag);
+      }
       account_protected_packet(t, flow, queued, NULL, 1U, app_limited);
       return FLEXICAST_DISPATCH_OK;
     }
@@ -514,51 +717,68 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
   }
   if (fanout == 0)
     fanout = 1U;
+  bool any_blocked = false;
+  size_t first_blocked = SIZE_MAX;
+  queued->next_member = 0;
   while (queued->next_member < flow->member_count) {
     transport_flexicast_member_t *member = &flow->members[queued->next_member];
-    if (!member->listening ||
-        member->payload_delivery_id == queued->delivery_id ||
-        !transport_publish_recipient_eligible(t, member->conn,
-                                              &flow->track_id)) {
+    if (!entry_needed_by_listener(t, flow, member, queued)) {
       queued->next_member++;
       continue;
     }
-    struct sockaddr_storage destination, peer_source;
-    size_t fd_index = transport_path_select_peer_egress(
-        member->conn->quic, local_addrs, t->socket_count, &destination,
-        &peer_source);
-    int result = submit_protected_packet(
-        t, fd_index, (const struct sockaddr *)&destination,
-        (const struct sockaddr *)&peer_source, false,
-        flow_ecn_mark(t, member->conn), queued);
-    if (result == 0) {
-      flow->dispatch_retry_at_ms = now + 10;
-      return FLEXICAST_DISPATCH_BLOCKED;
+    if (now < member->dispatch_retry_at_ms) {
+      if (!any_blocked) {
+        any_blocked = true;
+        first_blocked = queued->next_member;
+      }
+      queued->next_member++;
+      continue;
     }
+    quicly_path_stats_t stats;
+    size_t native;
+    size_t fd_index = transport_path_select_peer_egress(
+        member->conn->quic, local_addrs, t->socket_count, &stats, &native);
+    int result = fd_index == SIZE_MAX
+                     ? -1
+                     : submit_protected_packet(
+                           t, fd_index, &stats.remote.sa, &stats.local.sa,
+                           false, flow_ecn_mark(t, member->conn), queued);
+    if (result == 0) {
+      member->dispatch_retry_at_ms = now + 10;
+      if (!any_blocked) {
+        any_blocked = true;
+        first_blocked = queued->next_member;
+      }
+      queued->next_member++;
+      continue;
+    }
+    member->dispatch_retry_at_ms = 0;
     if (result > 0) {
       account_protected_packet(t, flow, queued, member, fanout, app_limited);
     } else {
-      int complete;
-      (void)quicly_flexicast_abandon_datagram(flow->crypto, member->conn->id,
-                                              queued->packet_number, &complete);
+      abandon_member_datagram(flow, member, queued);
       t->stats.ep.group_fallbacks++;
       t->stats.flexicast_pacing_dropped++;
     }
-    member->payload_delivery_id = queued->delivery_id;
+    fc_tag_set(member->resolved_queue_tags, queued->queue_tag);
     queued->next_member++;
+  }
+  if (any_blocked) {
+    queued->next_member = first_blocked;
+    return FLEXICAST_DISPATCH_BLOCKED;
   }
   /* rescan once in case member removal swapped a survivor into an earlier slot
    */
   for (size_t i = 0; i < flow->member_count; i++) {
     transport_flexicast_member_t *member = &flow->members[i];
-    if (member->listening &&
-        member->payload_delivery_id != queued->delivery_id &&
-        transport_publish_recipient_eligible(t, member->conn,
-                                             &flow->track_id)) {
+    if (entry_needed_by_listener(t, flow, member, queued)) {
       queued->next_member = i;
+      member->dispatch_retry_at_ms = now + 10;
       return FLEXICAST_DISPATCH_BLOCKED;
     }
   }
+  if (!queued->counted)
+    return FLEXICAST_DISPATCH_FAILED;
   return FLEXICAST_DISPATCH_OK;
 }
 
@@ -575,48 +795,43 @@ bool transport_flexicast_can_queue(const transport_t *t,
   return true;
 }
 
-static bool queue_payload(transport_t *t, transport_flexicast_flow_t *flow,
-                          ptls_iovec_t payload, size_t packet_capacity,
-                          const transport_flexicast_queued_payload_t *partial) {
-  if (payload.len > SIZE_MAX - packet_capacity ||
-      !transport_flexicast_can_queue(t, flow, 1, payload.len)) {
-    t->stats.flexicast_pacing_backpressure++;
-    return false;
-  }
-  return queue_push_slot(flow, payload, packet_capacity, partial);
-}
-
 bool tf_enqueue_payload(transport_t *t, transport_flexicast_flow_t *flow,
                         ptls_iovec_t payload) {
+  return tf_enqueue_payload_deadline(t, flow, payload,
+                                     (transport_deadline_meta_t){0}, 0);
+}
+
+bool tf_enqueue_payload_deadline(transport_t *t,
+                                 transport_flexicast_flow_t *flow,
+                                 ptls_iovec_t payload,
+                                 transport_deadline_meta_t deadline,
+                                 uint64_t min_transit_us) {
   if (!t || !flow || !flow->source || !flow->crypto || !payload.base ||
       flow->listening_count == 0)
     return false;
   size_t cost = pacing_cost(flow, payload.len);
   if (cost == 0 || cost > t->limits.max_udp_payload_bytes)
     return false;
-  if (flow->data_queue.count == 0 && cost <= sizeof(t->send_buffer) &&
-      payload.len <= SIZE_MAX - cost &&
-      transport_flexicast_can_queue(t, flow, 1, payload.len) &&
-      tf_reserve_queue_slots(flow, 1, payload.len + cost)) {
-    refresh_pacer_at(t, flow, transport_now_ms(t));
-    if (cost <= pacing_available(t, flow)) {
-      transport_flexicast_queued_payload_t direct = {
-          .data = (uint8_t *)payload.base,
-          .size = payload.len,
-          .packet = t->send_buffer,
-          .packet_capacity = sizeof(t->send_buffer)};
-      flexicast_dispatch_result_t result =
-          dispatch_payload(t, flow, &direct, true);
-      if (result == FLEXICAST_DISPATCH_OK)
-        return true;
-      if (result == FLEXICAST_DISPATCH_FAILED) {
-        t->stats.flexicast_pacing_dropped++;
-        return false;
-      }
-      return queue_push_slot(flow, payload, cost, &direct);
-    }
+  bool direct = flow->data_queue.count == 0;
+  if (!transport_flexicast_can_queue(t, flow, 1, payload.len) ||
+      !queue_push_slot(flow, payload, cost, deadline, min_transit_us)) {
+    t->stats.flexicast_pacing_backpressure++;
+    return false;
   }
-  return queue_payload(t, flow, payload, cost, NULL);
+  if (!direct)
+    return true;
+  refresh_pacer_at(t, flow, transport_now_ms(t));
+  if (cost > pacing_available(t, flow))
+    return true;
+  transport_flexicast_queued_payload_t *queued = queue_front(&flow->data_queue);
+  flexicast_dispatch_result_t result =
+      dispatch_payload(t, flow, queued, true, false);
+  if (result == FLEXICAST_DISPATCH_BLOCKED)
+    return true;
+  queue_pop(flow);
+  if (result == FLEXICAST_DISPATCH_FAILED)
+    t->stats.flexicast_pacing_dropped++;
+  return result == FLEXICAST_DISPATCH_OK;
 }
 
 void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow) {
@@ -631,23 +846,42 @@ void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow) {
     return;
   }
   refresh_pacer_at(t, flow, transport_now_ms(t));
-  while (flow->data_queue.count != 0) {
+  size_t idx = 0;
+  while (idx < flow->data_queue.count) {
+    size_t slot = (flow->data_queue.head + idx) % flow->data_queue.capacity;
     transport_flexicast_queued_payload_t *queued =
-        queue_front(&flow->data_queue);
+        &flow->data_queue.entries[slot];
     if (!queued || !queued->data)
       break;
+    uint64_t now_ns = transport_now_ns(t);
+    int64_t now_ms = transport_now_ms(t);
+    bool any_rem = false, any_run = false;
+    expire_unsent_flexicast_members(t, flow, queued, now_ns, &any_rem, &any_run,
+                                    now_ms);
+    if (!any_rem) {
+      if (!queued->counted)
+        t->stats.flexicast_pacing_dropped++;
+      queue_remove_at(flow, idx);
+      continue;
+    }
     size_t cost = pacing_cost(flow, queued->size);
     if (!queued->counted && cost > pacing_available(t, flow))
       break;
-    flexicast_dispatch_result_t result =
-        dispatch_payload(t, flow, queued, flow->data_queue.count <= 1);
-    if (result == FLEXICAST_DISPATCH_BLOCKED)
-      break;
-    if (result == FLEXICAST_DISPATCH_FAILED)
+    if (!any_run) {
+      idx++;
+      continue;
+    }
+    flexicast_dispatch_result_t result = dispatch_payload(
+        t, flow, queued, idx + 1U >= flow->data_queue.count, true);
+    if (result == FLEXICAST_DISPATCH_BLOCKED) {
+      if (now_ms < flow->dispatch_retry_at_ms)
+        break;
+      idx++;
+      continue;
+    }
+    if (result == FLEXICAST_DISPATCH_FAILED && !queued->counted)
       t->stats.flexicast_pacing_dropped++;
-    queue_pop(&flow->data_queue);
-    if (result != FLEXICAST_DISPATCH_OK)
-      break;
+    queue_remove_at(flow, idx);
   }
 }
 
@@ -723,14 +957,27 @@ int64_t transport_flexicast_get_first_timeout(transport_t *t) {
     if (flow->data_queue.count == 0 ||
         transport_flexicast_listening_members(flow) == 0)
       continue;
-    transport_flexicast_queued_payload_t *payload =
-        queue_front(&flow->data_queue);
-    if (!payload)
-      continue;
-    int64_t timeout =
-        pacing_ready_at(t, flow, pacing_cost(flow, payload->size), now);
-    if (timeout < first_timeout)
-      first_timeout = timeout;
+    if (flow->dispatch_retry_at_ms > 0 &&
+        flow->dispatch_retry_at_ms < first_timeout)
+      first_timeout = flow->dispatch_retry_at_ms;
+    for (size_t mi = 0; mi < flow->member_count; mi++) {
+      const transport_flexicast_member_t *m = &flow->members[mi];
+      if (m->listening && m->dispatch_retry_at_ms > 0 &&
+          m->dispatch_retry_at_ms < first_timeout)
+        first_timeout = m->dispatch_retry_at_ms;
+    }
+    for (size_t qi = 0; qi < flow->data_queue.count; qi++) {
+      const transport_flexicast_queued_payload_t *qp =
+          &flow->data_queue.entries[(flow->data_queue.head + qi) %
+                                    flow->data_queue.capacity];
+      if (!qp->counted) {
+        int64_t timeout =
+            pacing_ready_at(t, flow, pacing_cost(flow, qp->size), now);
+        if (timeout < first_timeout)
+          first_timeout = timeout;
+        break;
+      }
+    }
   }
   return first_timeout;
 }

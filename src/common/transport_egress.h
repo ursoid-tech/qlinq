@@ -10,6 +10,23 @@
 #include <sys/uio.h>
 
 typedef struct {
+  uint64_t origin_time_ns;
+  uint64_t expires_at_ns;
+  uint64_t repair_group_id;
+  uint64_t repair_object_id;
+  uint64_t repair_sub_generation;
+  uint8_t repair_alias;
+  bool has_finite_record;
+  bool explicit_unlimited;
+  bool is_repair;
+} transport_deadline_meta_t;
+
+typedef struct {
+  transport_deadline_meta_t deadline;
+  uint64_t cutoff_ns;
+  uint8_t *fec_data;
+  size_t fec_size;
+  size_t quic_path;
   uint64_t work_id;
   uint32_t peer_id;
   uint8_t uplink_id;
@@ -49,6 +66,9 @@ typedef struct {
   void *sender_context;
   transport_egress_validator_t validator;
   transport_egress_outcome_t outcome;
+  /* Positive transfers a retained FEC record to its native DATAGRAM lane.
+   * Zero defers the retry, negative cancels. */
+  int (*retry_fec)(void *, const transport_egress_meta_t *);
   transport_egress_packet_t *packets;
   size_t capacity;
   size_t max_bytes;
@@ -57,6 +77,7 @@ typedef struct {
   size_t bytes;
   size_t peak_count;
   size_t peak_bytes;
+  uint64_t earliest_cutoff_ns;
   uint64_t packets_sent;
   uint64_t bytes_sent;
   uint64_t would_block;
@@ -98,6 +119,8 @@ bool transport_egress_submit_pktinfo_meta(
     const struct sockaddr *source, uint32_t ifindex,
     const struct iovec *datagrams, const transport_egress_meta_t *meta,
     size_t count, size_t max_gso_segments, uint8_t ecn);
+void transport_egress_expire(transport_egress_t *egress, int path_token,
+                             uint64_t now_ns);
 bool transport_egress_flush(transport_egress_t *egress, int path_token);
 
 #endif

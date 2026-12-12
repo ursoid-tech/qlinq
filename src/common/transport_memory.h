@@ -48,9 +48,17 @@ typedef struct {
   bool symbol_framed;
   bool pooled;
   bool nack_sent;
+  bool gap_opened;
+  bool has_playout_deadline;
+  bool playout_unlimited;
+  bool nack_deadline_suppressed;
   int64_t first_symbol_time_ms;
+  uint64_t first_symbol_time_ns;
   int64_t last_activity_time_ms;
   int64_t last_nack_time_ms;
+  uint64_t playout_expires_ns;
+  uint64_t owd_deduct_us;
+  uint64_t origin_elapsed_ns;
 } frame_assembler_t;
 
 void transport_assembler_release(frame_assembler_t *assembler);

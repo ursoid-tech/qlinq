@@ -445,10 +445,10 @@ static int test_subscription_state_lifetime(void) {
   CHECK(state != NULL, "active state exists");
   CHECK(transport_subscriptions_next_alias(&table, 8) == 9,
         "active alias is unavailable");
-  transport_gap_active_slot(&state->object_gap)->pending_mask = 3;
+  transport_gap_active_slot(&state->object_gap)->pending.mask = 3;
   CHECK(!transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "other", 8) &&
             transport_subscriptions_get_state(&table, 8) == state &&
-            transport_gap_active_slot(&state->object_gap)->pending_mask == 3,
+            transport_gap_active_slot(&state->object_gap)->pending.mask == 3,
         "alias collision preserves incumbent recovery state");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
                                     MOQ_TRACK_FLAG_FEC_RATELESS, "one", 9) &&

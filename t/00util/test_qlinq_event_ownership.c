@@ -437,7 +437,7 @@ static int borrowed_callback_bridge(void) {
   endpoint.streams = &stream;
   endpoint.peers = &peer;
   CHECK(deliver_record(&endpoint, connection, &track, &object, payload,
-                       sizeof(payload)));
+                       sizeof(payload), false, 0));
   CHECK(audit.valid && audit.calls == 1 && endpoint.records_received == 1 &&
         stream.records_received == 1 && endpoint.record_events_queued == 0 &&
         endpoint.record_payload_bytes_copied == 0 &&
@@ -464,12 +464,93 @@ cleanup:
   return failed;
 }
 
+static int record_expiry_events(void) {
+  int failed = 0;
+  qlinq_event_t event = {0};
+  qlinq_context_t *context = qlinq_context_create(NULL);
+  transport_t transport = {.drive_now_ns = 100,
+                           .fec_assembler_timeout_ms = 100};
+  transport_conn_t conn = {.transport = &transport};
+  qlinq_endpoint_t endpoint = {
+      .context = context, .transport = &transport, .active = true};
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "expiry"};
+  qlinq_stream_t stream = {.endpoint = &endpoint,
+                           .track = track,
+                           .direction = QLINQ_STREAM_SUBSCRIBE,
+                           .state = QLINQ_STREAM_OPEN,
+                           .ordered = true};
+  qlinq_peer_state_t peer = {.connection = &conn, .id = 27};
+  endpoint.streams = &stream;
+  endpoint.peers = &peer;
+  uint8_t payload[] = {1, 2};
+  transport_event_t source = {.type = TRANSPORT_EVENT_OBJECT_EXPIRED,
+                              .conn = &conn,
+                              .track_id = track,
+                              .object = {.track_id = track, .group_id = 0},
+                              .block_symbol_framed = true,
+                              .block_symbol_span = 1,
+                              .block_data_symbols = 1};
+  CHECK(context);
+  on_transport_event(&endpoint, &source);
+  CHECK(qlinq_next_event(context, &event));
+  CHECK(event.type == QLINQ_EVENT_RECORD_EXPIRED && event.stream == &stream &&
+        event.peer_id == peer.id && event.record.group_id == 0 &&
+        event.record.sequence == 0 && !event.record.data && !event.record.size);
+  qlinq_event_release(&event);
+  CHECK(!qlinq_next_event(context, &event));
+
+  /* an in-order record can expire while owned by the public event queue */
+  source.type = TRANSPORT_EVENT_OBJECT;
+  source.object.object_id = 1;
+  source.object.data = payload;
+  source.object.size = sizeof(payload);
+  source.has_playout_deadline = true;
+  source.playout_expires_ns = 200;
+  on_transport_event(&endpoint, &source);
+  CHECK(context->queued_events == 1 &&
+        context->event_head->event.type == QLINQ_EVENT_RECORD);
+  transport.drive_now_ns = 200;
+  CHECK(qlinq_next_event(context, &event));
+  CHECK(event.type == QLINQ_EVENT_RECORD_EXPIRED &&
+        event.record.sequence == 1 && !event.record.data && !event.record.size);
+  qlinq_event_release(&event);
+
+  /* record 3 waits behind record 2, then expires as the reorder buffer drains
+   */
+  source.object.object_id = 3;
+  source.playout_expires_ns = 300;
+  on_transport_event(&endpoint, &source);
+  CHECK(!qlinq_next_event(context, &event));
+  transport.drive_now_ns = 300;
+  source.has_playout_deadline = false;
+  source.object.object_id = 2;
+  on_transport_event(&endpoint, &source);
+  CHECK(qlinq_next_event(context, &event));
+  CHECK(event.type == QLINQ_EVENT_RECORD && event.record.sequence == 2 &&
+        event.record.size == sizeof(payload) &&
+        memcmp(event.record.data, payload, sizeof(payload)) == 0);
+  qlinq_event_release(&event);
+  CHECK(qlinq_next_event(context, &event));
+  CHECK(event.type == QLINQ_EVENT_RECORD_EXPIRED &&
+        event.record.sequence == 3 && !event.record.data && !event.record.size);
+  qlinq_event_release(&event);
+  CHECK(!qlinq_next_event(context, &event) &&
+        transport.stats.ep.records_expired_at_playout == 2);
+cleanup:
+  qlinq_event_release(&event);
+  destroy_stream_reorders(&stream);
+  qlinq_context_destroy(context);
+  return failed;
+}
+
 int main(void) {
   for (size_t i = 0; i < 100; ++i)
     if (count_and_ownership() || bytes_and_message() ||
         writable_notifications() || borrowed_callback_bridge())
       return 1;
-  if (service_progress())
+  if (record_expiry_events() || service_progress())
     return 1;
   puts("===QLINQ EVENT OWNERSHIP OK===");
   return 0;

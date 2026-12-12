@@ -374,6 +374,7 @@ TRANSPORT_TESTS = t/00util/test_transport_bind \
 	t/00util/test_multipath_feedback \
 	t/00util/test_path_probe \
 	t/00util/test_datagram_mtu \
+	t/00util/test_media_deadlines \
 	t/00util/test_multipath_publication \
 	t/00util/test_multipath_nack \
 	t/00util/test_operational \
@@ -484,6 +485,7 @@ t/00util/test_publication_deadlines: t/00util/test_publication_deadlines.o $(ENG
 CHECK_BINARIES = $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) t/00util/test_tls_groups t/00util/test_recovery_latency t/00util/test_transport_engine t/00util/test_transport_drive $(QUICLY_INTEGRATION_TEST) t/00util/test_repair_policy t/00util/test_xfer_file t/00util/test_xfer_protocol t/00util/test_fec t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_policy t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST) \
 	t/00util/test_publication_deadlines \
 	t/00util/test_datagram_mtu \
+	t/00util/test_media_deadlines \
 	t/00util/test_path_probe \
 	t/00util/test_crypto_backend \
 	t/00util/test_qlinq_policy \

@@ -329,18 +329,27 @@ int main(void) {
   assert(plan.initial_parity == 0 && plan.total_extra_limit == 16 &&
          plan.reasons == TRANSPORT_PROTECTION_DISABLED);
   uint64_t expiry;
-  assert(transport_repair_policy_expiry(&e, 1000, 0, &expiry) && expiry == 0);
-  assert(transport_repair_policy_expiry(&e, 1000, 1050, &expiry) &&
-         expiry == 1050);
-  assert(!transport_repair_policy_expiry(&e, 1000, 1000, &expiry));
+  const uint64_t accepted_ns = UINT64_C(1000000000);
+  assert(transport_repair_policy_record_expiry_ns(&e, QLINQ_DEADLINE_INHERIT, 0,
+                                                  accepted_ns, &expiry) &&
+         expiry == 0);
   assert(qlinq_repair_policy_resolve(&p, NULL, &e, NULL, 0));
-  assert(transport_repair_policy_expiry(&e, 1000, 0, &expiry) &&
-         expiry == 1100);
-  assert(transport_repair_policy_expiry(&e, 1000, 1050, &expiry) &&
-         expiry == 1050);
-  assert(transport_repair_policy_expiry(&e, 1000, 1200, &expiry) &&
-         expiry == 1100);
-  assert(!transport_repair_policy_expiry(&e, UINT64_MAX - 99, 0, &expiry));
+  assert(transport_repair_policy_record_expiry_ns(&e, QLINQ_DEADLINE_INHERIT, 0,
+                                                  accepted_ns, &expiry) &&
+         expiry == accepted_ns + UINT64_C(100000000));
+  assert(transport_repair_policy_record_expiry_ns(&e, QLINQ_DEADLINE_FINITE, 50,
+                                                  accepted_ns, &expiry) &&
+         expiry == accepted_ns + 50000);
+  assert(transport_repair_policy_record_expiry_ns(&e, QLINQ_DEADLINE_FINITE, 0,
+                                                  accepted_ns, &expiry) &&
+         expiry == accepted_ns);
+  assert(transport_repair_policy_record_expiry_ns(&e, QLINQ_DEADLINE_NONE, 0,
+                                                  accepted_ns, &expiry) &&
+         expiry == 0);
+  assert(!transport_repair_policy_record_expiry_ns(
+      &e, QLINQ_DEADLINE_INHERIT, 0, UINT64_MAX - 99, &expiry));
+  assert(!transport_repair_policy_record_expiry_ns(
+      &e, QLINQ_DEADLINE_FINITE, UINT64_MAX, accepted_ns, &expiry));
   assert(transport_repair_policy_plan(&e, 32, SIZE_MAX, 35, &plan));
   assert(plan.initial_parity == 3 &&
          (plan.reasons & TRANSPORT_PROTECTION_CODEC_LIMIT));
