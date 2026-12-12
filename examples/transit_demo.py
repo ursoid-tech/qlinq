@@ -111,6 +111,10 @@ def run(args):
             common += ['--source-policy', args.source_policy, '--deadline-ms', str(args.deadline_ms)]
             common += ['--congestion-control', args.congestion_control, '--pacing', args.pacing]
             common += ['--service-wait-ms', str(args.service_wait_ms)]
+            if getattr(args, 'workload', 'continuous') != 'continuous':
+                common += ['--workload', args.workload]
+            if getattr(args, 'producer_queue', None) is not None:
+                common += ['--producer-queue', str(args.producer_queue)]
             if args.send_batch is not None:
                 common += ['--send-batch', str(args.send_batch)]
             if args.recovery_mbps is not None:
@@ -238,25 +242,29 @@ def main():
     p.add_argument('--warmup', type=positive, default=10)
     p.add_argument('--drain', type=positive, default=5)
     p.add_argument('--deadline-ms', type=positive, default=200,
-                   help='qlinq record delivery deadline from first submission; default 200 ms')
+                   help='measure on-time delivery from scheduled production (default 200 ms)')
     p.add_argument('--record-bytes', type=int, choices=range(32, 16001), default=None, metavar='32..16000',
                    help='application record bytes; default 8000, or 1250 UDP payload bytes for raw-udp')
     p.add_argument('--receive-objects', type=int, choices=range(1, 1025), default=1024, metavar='1..1024',
                    help='receive-object limit; default and maximum: 1024; payload memory is separately bounded')
-    p.add_argument('--mode', choices=['fixedrate', 'rateless', 'reliable', 'raw-udp'], default='fixedrate')
+    p.add_argument('--mode', choices=['fixedrate', 'rateless', 'reliable', 'datagram', 'auto', 'raw-udp'], default='fixedrate')
+    p.add_argument('--workload', choices=['continuous', 'audio', 'video'], default='continuous',
+                   help='record production cadence: continuous, 20 ms audio ticks, or 60 fps video bursts')
+    p.add_argument('--producer-queue', type=int, metavar='1..1048576',
+                   help='maximum queued source records per lane (default 16384), dropping the oldest on overflow')
     p.add_argument('--receive-delivery', choices=['queue', 'callback'], default='queue',
                    help='receiver record bridge: queue copies owned events; callback borrows records during service')
-    p.add_argument('--congestion-control', choices=['default', 'reno', 'pico', 'cubic'], default='default')
+    p.add_argument('--congestion-control', choices=['default', 'reno', 'pico', 'cubic', 'bbr'], default='default')
     p.add_argument('--pacing', choices=['default', 'off', 'on'], default='default')
     p.add_argument('--service-wait-ms', type=int, choices=range(0, 1001), default=1,
                    help='maximum qlinq_service poll wait per endpoint loop; default 1 ms')
     p.add_argument('--send-batch', type=int, choices=range(1, 4097),
-                   help='maximum records submitted after each service call; benchmark default 32')
+                   help='maximum records submitted per lane after each service call (default 32)')
     for option, default, maximum, description in LIMIT_OPTIONS:
         extra = {'metavar': '1..65535'} if maximum == 65535 else {}
         p.add_argument('--' + option, type=int, default=default, help=description, **extra)
     p.add_argument('--source-policy', choices=['discard', 'retry'], default='discard',
-                   help='discard rejected records, or retain one record and retry after service')
+                   help='discard a backpressured record or keep it queued for retry after service')
     p.add_argument('--sender-cpu', type=int, help='pin sender to an allowed logical CPU')
     p.add_argument('--receiver-cpu', type=int, help='pin receiver to an allowed logical CPU')
     p.add_argument('--router-cpus', type=router_cpus, metavar='FORWARD,REVERSE,...',
@@ -277,6 +285,10 @@ def main():
     args = p.parse_args()
     if args.seed is not None and not 1 <= args.seed <= 0xffffffff:
         p.error('seed must be in [1,4294967295]')
+    if args.producer_queue is not None and not 1 <= args.producer_queue <= 1048576:
+        p.error('producer-queue must be in [1,1048576]')
+    if args.mode == 'raw-udp' and (args.workload != 'continuous' or args.producer_queue is not None):
+        p.error('workload and producer-queue require a qlinq delivery mode')
     if args.loss_percent > 100:
         p.error('loss-percent must be in (0,100]')
     repair_options = [getattr(args, option.replace('-', '_'))

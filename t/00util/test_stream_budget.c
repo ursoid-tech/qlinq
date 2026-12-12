@@ -49,9 +49,11 @@ static transport_t *repair_fixture(transport_t **server) {
 static bool dispose(transport_t *t) {
   if (!t)
     return false;
+  bool control_released = true;
   transport_conn_t *conn = t->client_conn;
   if (conn) {
     quicly_free(conn->quic);
+    control_released = conn->stream == NULL;
     transport_subscriptions_destroy(&conn->send_subscriptions);
     transport_subscriptions_destroy(&conn->receive_subscriptions);
     if (conn->receive) {
@@ -66,7 +68,7 @@ static bool dispose(transport_t *t) {
                   t->stats.ep.stream_egress_frames == 0 &&
                   t->stats.ep.stream_egress_vector_capacity == 0;
   transport_destroy(t);
-  return released;
+  return released && control_released;
 }
 
 static bool acknowledge(quicly_stream_t *stream, size_t bytes) {
@@ -218,6 +220,7 @@ static int byte_limits_and_recovery(void) {
       transport_subscriptions_find(&conn->send_subscriptions, &track)->stream;
   CHECK(stream);
   CHECK(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
+  CHECK(t->stats.ep.publish_blocked_stream_sendbuf == 1);
   size_t retained = t->stats.ep.stream_egress_bytes;
   CHECK(retained <= TRANSPORT_STREAM_MAX_BYTES);
   size_t frame_size = QLINQ_WIRE_FRAME_HEADER_SIZE +
@@ -225,6 +228,7 @@ static int byte_limits_and_recovery(void) {
   CHECK(acknowledge(stream, frame_size / 2));
   CHECK(t->stats.ep.stream_egress_bytes == retained);
   CHECK(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
+  CHECK(t->stats.ep.publish_blocked_stream_sendbuf == 2);
   CHECK(acknowledge(stream, frame_size - frame_size / 2));
   CHECK(t->stats.ep.stream_egress_bytes == 0 &&
         t->stats.ep.stream_egress_vector_capacity == 0);
@@ -375,6 +379,62 @@ static int configurable_limits(void) {
   CHECK(t->stats.ep.stream_egress_bytes == 0);
   CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, payload,
                                      sizeof(payload)));
+cleanup:
+  if (t && !dispose(t))
+    failed = 1;
+  return failed;
+}
+
+static int unsent_bql_and_scaled_vectors(void) {
+  int failed = 0;
+  transport_config_t config = transport_test_loopback_config(
+      false, 19869, transport_test_ignore_event, NULL);
+  config.ep.limits = (qlinq_limits_t){
+      .max_reliable_record_bytes = 64U * 1024U,
+      .max_stream_egress_bytes = 16U * 1024U * 1024U,
+      .max_total_stream_egress_bytes = 32U * 1024U * 1024U,
+      .max_stream_unsent_bytes = 4096U,
+  };
+  transport_t *t = transport_create(&config);
+  CHECK(t && t->client_conn && t->client_conn->stream);
+  quicly_stream_t *stream;
+  CHECK(quicly_open_stream(t->client_conn->quic, &stream, 1) == 0);
+  uint8_t big[8192] = {0};
+  /* Each recipient can take one large frame on its empty data stream even
+   * after preflight has reserved endpoint memory for another recipient. */
+  quicly_stream_t *other;
+  CHECK(quicly_open_stream(t->client_conn->quic, &other, 1) == 0);
+  size_t frame_len = QLINQ_WIRE_FRAME_HEADER_SIZE + sizeof(big);
+  size_t bytes = 0, vectors = 0;
+  CHECK(transport_stream_can_accept_batch(stream, frame_len, &bytes, &vectors));
+  CHECK(transport_stream_can_accept_batch(other, frame_len, &bytes, &vectors));
+  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, big,
+                                     sizeof(big)));
+  CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
+  /* The control stream can queue a checkpoint even with its own unsent
+   * backlog above the data threshold. */
+  CHECK(transport_stream_write_frame(t->client_conn->stream, QLINQ_WIRE_UNICAST,
+                                     big, sizeof(big)));
+  CHECK(transport_stream_write_track_checkpoint_frame(t->client_conn->stream, 1,
+                                                      0, 0, 0, false));
+  /* Emitting bytes makes space before the peer's cumulative ACK. */
+  quicly_sendbuf_t *sb =
+      &((transport_stream_ctx_t *)stream->data)->streambuf.egress;
+  stream->sendstate.size_inflight = sb->bytes_written;
+  uint8_t chunk[2048] = {0};
+  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, chunk,
+                                     sizeof(chunk)));
+  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, chunk,
+                                     sizeof(chunk)));
+  CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, chunk,
+                                      sizeof(chunk)));
+  /* A 32 MiB total budget raises endpoint vector capacity above 8192. */
+  t->limits.max_stream_unsent_bytes = 0U;
+  size_t accepted = 0;
+  while (accepted < 12000U &&
+         transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1))
+    accepted++;
+  CHECK(accepted == 12000U);
 cleanup:
   if (t && !dispose(t))
     failed = 1;
@@ -837,6 +897,8 @@ static int repair_response_outcomes(void) {
         stats.ep.repair_cache_misses == 1 &&
         stats.ep.repair_build_failures == 1 &&
         stats.ep.repair_queue_failures == 0 &&
+        stats.ep.reactive_repair_bytes_sent == 2 &&
+        stats.ep.datagram_framing_bytes_sent == QLINQ_WIRE_FEC_HEADER_SIZE &&
         stats.ep.repair_symbols_sent == 1 && stats.ep.protocol_errors == 0);
 cleanup:
   if (!dispose(t))
@@ -1404,7 +1466,8 @@ int main(void) {
       checkpoint_repair_batch(1024, 3) || entry_limit_and_control_failure() ||
       byte_limits_and_recovery() || endpoint_vector_limit() ||
       single_stream_vector_headroom() || vector_capacity_compaction() ||
-      configurable_limits() || configured_frame_capacity(128U * 1024U, 2048) ||
+      configurable_limits() || unsent_bql_and_scaled_vectors() ||
+      configured_frame_capacity(128U * 1024U, 2048) ||
       configured_frame_capacity(256U * 1024U, 4096) ||
       retained_nack_retries(false) || retained_nack_retries(true) ||
       retained_nack_ack_gap(false) || retained_nack_ack_gap(true) ||

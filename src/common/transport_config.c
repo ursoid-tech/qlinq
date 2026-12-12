@@ -96,6 +96,7 @@ bool transport_limits_resolve(const qlinq_limits_t *configured,
   resolved->max_total_stream_egress_bytes =
       value_or_default(configured->max_total_stream_egress_bytes,
                        TRANSPORT_DEFAULT_TOTAL_STREAM_EGRESS_BYTES);
+  resolved->max_stream_unsent_bytes = configured->max_stream_unsent_bytes;
   resolved->max_recovery_cache_bytes =
       value_or_default(configured->max_recovery_cache_bytes,
                        TRANSPORT_DEFAULT_RECOVERY_CACHE_BYTES);

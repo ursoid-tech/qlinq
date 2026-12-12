@@ -394,14 +394,55 @@ static fp_t publication_horizon(transport_t *t,
   return transport_policy_horizon_seconds(profile->policy.max_object_age_ms);
 }
 
+static void note_queue_block(transport_t *t, bool cwnd_full) {
+  t->stats.ep.publish_blocked_quic_datagram_queue++;
+  if (cwnd_full)
+    t->stats.ep.publish_blocked_cwnd++;
+}
+
+static bool path_cwnd_full(transport_conn_t *conn, size_t path) {
+  quicly_path_stats_t stats;
+  return quicly_get_path_stats(conn->quic, path, &stats) == 0 &&
+         stats.cwnd > 0 && stats.bytes_in_flight >= stats.cwnd;
+}
+
+/* Quicly reports a zero payload limit for a full native queue as well as
+ * for an unusable path. Only charge queues on usable, locally owned paths. */
+static void note_full_datagram_queues(transport_conn_t *conn) {
+  transport_t *t = conn->transport;
+  bool full_queue = false, cwnd_full = false;
+  for (size_t path = 0; path < TRANSPORT_MAX_SEND_PATHS; path++) {
+    size_t capacity = quicly_get_max_datagram_frames_path(conn->quic, path);
+    if (capacity == 0 ||
+        quicly_get_num_datagram_frames_path(conn->quic, path) < capacity)
+      continue;
+    quicly_path_stats_t stats;
+    if (!quicly_is_path_available(conn->quic, path) ||
+        quicly_get_path_stats(conn->quic, path, &stats) != 0 ||
+        transport_path_is_suspect(&stats))
+      continue;
+    for (size_t i = 0; i < t->socket_count; i++) {
+      if (transport_path_matches_local(&stats, &t->sockets[i].local_addr)) {
+        full_queue = true;
+        cwnd_full |= stats.cwnd > 0 && stats.bytes_in_flight >= stats.cwnd;
+        break;
+      }
+    }
+  }
+  if (full_queue)
+    note_queue_block(t, cwnd_full);
+}
+
 static qlinq_send_result_t
 plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                const transport_track_profile_t *profile,
                publication_plan_t *plan, uint16_t retained_total,
                bool grouped) {
   /* yield new datagram admission until pending control can be emitted */
-  if (transport_stream_control_pending(conn->stream))
+  if (transport_stream_control_pending(conn->stream)) {
+    t->stats.ep.publish_blocked_control_pending++;
     return QLINQ_SEND_WOULD_BLOCK;
+  }
   uint64_t admission_now = transport_now_ns(t);
   size_t symbol_size = plan->symbol_size;
   size_t estimate_symbol_size = plan->estimate_symbol_size;
@@ -411,8 +452,10 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   size_t active_paths = transport_publish_collect_paths(
       t, conn, estimate_symbol_size, QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size,
       admission_now, paths);
-  if (active_paths == 0)
+  if (active_paths == 0) {
+    note_full_datagram_queues(conn);
     return QLINQ_SEND_WOULD_BLOCK;
+  }
 
   bool use_fec = profile->fec_enabled || profile->fec_rateless;
   const sent_object_cache_t *retained =
@@ -463,6 +506,9 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
         if (burst < symbols)
           burst = symbols;
         note_admission_retry(conn, slot, burst, symbols, admission_now);
+        t->stats.ep.publish_blocked_path_budget++;
+      } else if (symbols > paths[i].available) {
+        note_queue_block(t, path_cwnd_full(conn, paths[i].quic));
       }
       bool over_deadline =
           horizon != FP_MAX &&
@@ -611,6 +657,18 @@ static bool ensure_encoded_symbols(transport_t *t, const moq_object_t *obj,
   return true;
 }
 
+static void count_publication_symbol(transport_t *t, bool source,
+                                     size_t payload_size) {
+  if (source) {
+    t->stats.ep.proactive_source_symbols_sent++;
+    t->stats.ep.proactive_source_bytes_sent += payload_size;
+  } else {
+    t->stats.ep.proactive_parity_symbols_sent++;
+    t->stats.ep.proactive_parity_bytes_sent += payload_size;
+  }
+  t->stats.ep.datagram_framing_bytes_sent += QLINQ_WIRE_FEC_HEADER_SIZE;
+}
+
 static qlinq_send_result_t
 enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                 const publication_plan_t *plan,
@@ -663,8 +721,11 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     memcpy(pkt_buf + QLINQ_WIRE_FEC_HEADER_SIZE, symbol, payload_size);
     ptls_iovec_t datagram = ptls_iovec_init(pkt_buf, pkt_len);
     if (!transport_queue_datagram_on_quic_path(
-            conn, mapped, paths[scheduled].payload_limit, datagram))
+            conn, mapped, paths[scheduled].payload_limit, datagram)) {
+      note_queue_block(t, path_cwnd_full(conn, mapped));
       return queued > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_WOULD_BLOCK;
+    }
+    count_publication_symbol(t, s < data_symbols, payload_size);
     transport_conn_path_t *slot =
         transport_conn_slot_for_native(conn, paths[scheduled].physical, mapped);
     if (!slot->state_overridden)
@@ -880,6 +941,7 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
     size_t encoded_size = QLINQ_WIRE_FEC_HEADER_SIZE + payload_size;
     if (!fc->enqueue_payload(t, flow, ptls_iovec_init(packet, encoded_size)))
       break;
+    count_publication_symbol(t, s < data_symbols, payload_size);
     sent++;
   }
   /* drain once after enqueuing all symbols of the object */
@@ -1379,8 +1441,10 @@ static qlinq_send_result_t flush_group(transport_t *t, bool *expired) {
    * larger than the receiver's bounded recovery history. */
   if (track_state->has_objects &&
       track_state->next_object_id % QLINQ_RECOVERY_WINDOW_OBJECTS == 0 &&
-      !flush_recovery_checkpoint(t, track_state))
+      !flush_recovery_checkpoint(t, track_state)) {
+    t->stats.ep.publish_blocked_sent_cache++;
     return QLINQ_SEND_WOULD_BLOCK;
+  }
   moq_object_t obj = {.track_id = group->track_id,
                       .group_id = 0,
                       .object_id = track_state->next_object_id,
@@ -1581,8 +1645,10 @@ static qlinq_send_result_t publish_reliable(transport_t *t,
       frame_len += QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE;
     }
     if (!transport_stream_can_accept_batch(stream, frame_len, &reserved_bytes,
-                                           &reserved_vectors))
+                                           &reserved_vectors)) {
+      t->stats.ep.publish_blocked_stream_sendbuf++;
       return QLINQ_SEND_WOULD_BLOCK;
+    }
   }
   size_t delivered = 0;
   for (size_t i = 0; i < active_count; i++) {
@@ -1596,6 +1662,10 @@ static qlinq_send_result_t publish_reliable(transport_t *t,
             : transport_send_unicast(t, conn, obj->data, obj->size);
     if (!written) /* Allocation failure after preflight remains explicit. */
       return delivered ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
+    t->stats.ep.reliable_payload_bytes_sent += obj->size;
+    t->stats.ep.reliable_framing_bytes_sent +=
+        QLINQ_WIRE_FRAME_HEADER_SIZE +
+        (sub ? QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE : 0U);
     delivered++;
   }
   return eligible == 0 ? QLINQ_SEND_NO_SUBSCRIBERS : QLINQ_SEND_SENT;
@@ -1627,6 +1697,7 @@ static qlinq_send_result_t publish_object(transport_t *t,
       !transport_sent_cache_can_store(&t->sent_cache, obj,
                                       !protect_repair_cache)) {
     t->stats.ep.recovery_cache_backpressure++;
+    t->stats.ep.publish_blocked_sent_cache++;
     return QLINQ_SEND_WOULD_BLOCK;
   }
   /* Stored rates use full-sized symbols even when a small object shrinks its
@@ -1639,8 +1710,10 @@ static qlinq_send_result_t publish_object(transport_t *t,
       continue;
     recipients++;
     size_t limit = transport_connection_datagram_symbol_size(conn);
-    if (limit == 0 && !(grouped && conn->fec_group_delivered))
+    if (limit == 0 && !(grouped && conn->fec_group_delivered)) {
+      note_full_datagram_queues(conn);
       return QLINQ_SEND_WOULD_BLOCK;
+    }
     if (limit != 0 &&
         (estimate_symbol_size == 0 || limit < estimate_symbol_size))
       estimate_symbol_size = limit;

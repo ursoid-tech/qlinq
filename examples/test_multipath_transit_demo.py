@@ -735,6 +735,223 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn(b'forward,reverse CPU indices', result.stderr)
 
+    def test_media_telemetry_and_wire_efficiency_fields(self):
+        self.args.mode = 'datagram'
+        self.args.scenario = 'loss'
+        self.tx[0].update(
+            publish_blocked_path_budget=42,
+            publish_blocked_quic_datagram_queue=7,
+            publish_blocked_cwnd=5,
+            publish_blocked_sent_cache=0,
+            publish_blocked_stream_sendbuf=0,
+            publish_blocked_control_pending=1,
+            quic_cc_limited_entries=3,
+            quic_app_limited_entries=9,
+            proactive_source_symbols_sent=12500,
+            proactive_source_bytes_sent=12500000,
+            proactive_parity_symbols_sent=0,
+            proactive_parity_bytes_sent=0,
+            repair_symbols=0,
+            reactive_repair_bytes_sent=0,
+            datagram_framing_bytes_sent=550000,
+            reliable_payload_bytes_sent=0,
+            reliable_framing_bytes_sent=0,
+            udp_packets_sent=12600,
+            udp_bytes_sent=13150000,
+            lanes=[{'lane': 'datagram', 'max_admit_wait_ms': 4.5}])
+        for idx, row in enumerate(self.rx[:-1]):
+            row['received_on_time'] = row['received'] - idx
+        self.rx[-1].update(
+            received=12000,
+            lanes=[{'lane': 'datagram', 'max_completion_gap_ms': 12.0}])
+        result = self.report(faults=[{'event': 'fault', 'time': 4.1}, {'event': 'restore', 'time': 8.1}])
+        self.assertEqual(result['delivery_requirement'], 'best_effort_fault_loss_reported')
+        self.assertEqual(result['publication_block_reasons']['path_budget'], 42)
+        self.assertEqual(result['quic_cc_transitions']['app_limited_entries'], 9)
+        self.assertEqual(result['wire_breakdown']['proactive_source_bytes'], 12500000)
+        self.assertEqual(result['lanes']['sender'][0]['lane'], 'datagram')
+        self.assertGreater(result['steady_payload_bytes_per_wire_byte'], 0)
+        self.assertLess(result['steady_on_time_bytes_per_wire_byte'],
+                        result['steady_payload_bytes_per_wire_byte'])
+
+    def test_wire_efficiency_uses_matched_steady_interval(self):
+        # Proxy samples include t == warmup (1..10 => 9s) while receiver samples
+        # strictly follow warmup (2..10 => 8s); efficiency must match [2, 10].
+        self.samples = [{'time': t,
+                         'forward': [{'bytes': t * 600000}, {'bytes': t * 1200000}]}
+                        for t in range(1, 11)]
+        for sample in self.samples:
+            sample['sent'] = copy.deepcopy(sample['forward'])
+        for row in self.rx[:-1]:
+            row['received_on_time'] = row['received'] - 50
+        result = self.report()
+        # Payload rate = 1,250,000 B/s, wire rate = 1,800,000 B/s over [2, 10].
+        self.assertAlmostEqual(result['steady_payload_bytes_per_wire_byte'],
+                               1250000 / 1800000, places=9)
+        self.assertAlmostEqual(result['steady_on_time_bytes_per_wire_byte'],
+                               1250000 / 1800000, places=9)
+        # Dropped wire bytes (sent > forward) must still count in wire cost.
+        for sample in self.samples:
+            t = sample['time']
+            sample['sent'] = [{'bytes': t * 750000}, {'bytes': t * 1500000}]
+        lossy = self.report()
+        self.assertAlmostEqual(lossy['steady_payload_bytes_per_wire_byte'],
+                               1250000 / 2250000, places=9)
+        self.assertAlmostEqual(lossy['steady_on_time_bytes_per_wire_byte'],
+                               1250000 / 2250000, places=9)
+
+    def test_wire_efficiency_requires_injection_and_deadline_evidence(self):
+        # Old receiver logs may have payload counts without a deadline outcome.
+        result = self.report()
+        self.assertIn('steady_payload_bytes_per_wire_byte', result)
+        self.assertNotIn('steady_on_time_bytes_per_wire_byte', result)
+        for row in self.rx[:-1]:
+            row['received_late'] = 0
+        self.assertIn('steady_on_time_bytes_per_wire_byte', self.report())
+        # Forwarded bytes exclude drops and cannot replace missing injection data.
+        del self.samples[2]['sent']
+        result = self.report()
+        self.assertNotIn('steady_payload_bytes_per_wire_byte', result)
+        self.assertNotIn('steady_on_time_bytes_per_wire_byte', result)
+
+    def test_scheduled_source_accounting_checks_expiry_in_each_cohort_and_lane(self):
+        self.args.mode = 'reliable'
+        self.tx[0].update(offered=12500, admitted=12498, expired_unadmitted=2,
+                          source_pending_records=0,
+                          source_cohorts=[dict(second=0, offered=12500, admitted=12498,
+                                               received=0, expired=2, late=0)],
+                          lanes=[dict(lane='reliable', offered=12500, admitted=12498,
+                                      pending_records=0, expired_unadmitted=2)])
+        self.rx[-1].update(received=12498, received_late=0, source_cohorts=[
+            dict(second=0, offered=0, admitted=0, received=12498, late=0)])
+        result = self.report()
+        self.assertTrue(result['checks']['scheduled_source_accounting'])
+        self.assertEqual(result['delivery_by_source_second'][0]['expired_unadmitted'], 2)
+        for part, key in ((self.tx[0]['source_cohorts'][0], 'expired'),
+                          (self.tx[0]['lanes'][0], 'expired_unadmitted'),
+                          (self.tx[0], 'source_pending_records')):
+            with self.subTest(key=key):
+                part[key] += 1
+                self.assertFalse(self.report()['passed'])
+                part[key] -= 1
+
+    def test_auto_mode_checks_reliable_and_datagram_lanes_separately(self):
+        self.args.mode = 'auto'
+        self.tx[0]['lanes'] = [
+            {'lane': 'stream', 'offered': 6250, 'admitted': 6250},
+            {'lane': 'datagram', 'offered': 6250, 'admitted': 6250},
+        ]
+        self.rx[-1]['lanes'] = [
+            {'lane': 'stream', 'received': 6250},
+            {'lane': 'datagram', 'received': 6250},
+        ]
+        healthy = self.report()
+        self.assertEqual(healthy['delivery_requirement'],
+                         'auto_reliable_exact_datagram_99_9pct')
+        self.assertTrue(healthy['checks']['reliable_lane_all_admitted_delivered'])
+        self.assertTrue(healthy['checks']['datagram_lane_admitted_delivery_99_9pct'])
+        # Each lane can look healthy while its counters omit most of the run.
+        self.assertTrue(healthy['checks']['auto_lane_accounting'])
+        self.tx[0]['lanes'][1]['admitted'] = 42
+        self.rx[-1]['lanes'][1]['received'] = 42
+        self.assertFalse(self.report()['passed'])
+        self.tx[0]['lanes'][1]['admitted'] = 6250
+        self.rx[-1]['lanes'][1]['received'] = 6250
+        # 1 missing reliable record fails even when overall delivery >= 99.9%.
+        self.rx[-1]['received'] = 12499
+        self.rx[-1]['lanes'][0]['received'] = 6249
+        broken_healthy = self.report()
+        self.assertFalse(broken_healthy['checks']['reliable_lane_all_admitted_delivered'])
+        self.assertFalse(broken_healthy['passed'])
+        # Under loss fault, datagram loss is permitted but reliable lane must stay exact.
+        self.args.scenario = 'loss'
+        faults = [{'event': 'fault', 'time': 4.1}, {'event': 'restore', 'time': 8.1}]
+        self.rx[-1]['received'] = 11900
+        self.rx[-1]['lanes'] = [
+            {'lane': 'stream', 'received': 6250},
+            {'lane': 'datagram', 'received': 5650},
+        ]
+        loss_ok = self.report(faults=faults)
+        self.assertEqual(loss_ok['delivery_requirement'],
+                         'auto_reliable_exact_datagram_best_effort')
+        self.assertTrue(loss_ok['checks']['reliable_lane_all_admitted_delivered'])
+        self.assertTrue(loss_ok['checks']['datagram_lane_active'])
+        self.rx[-1]['lanes'][0]['received'] = 6249
+        loss_broken = self.report(faults=faults)
+        self.assertFalse(loss_broken['checks']['reliable_lane_all_admitted_delivered'])
+        self.assertFalse(loss_broken['passed'])
+
+    def test_new_modes_cc_and_workloads_cli_validation(self):
+        binary = ROOT / 'examples/transit_benchmark'
+        if not binary.exists():
+            self.skipTest('build examples/transit_benchmark for CLI checks')
+        for bad in (['--workload', 'invalid'], ['--producer-queue', '0'],
+                    ['--congestion-control', 'bogus'], ['--mode', 'bogus']):
+            result = subprocess.run([str(binary), *bad], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+
+    def test_benchmark_end_of_run_accounts_all_scheduled_records(self):
+        import time
+        binary = ROOT / 'examples/transit_benchmark'
+        if not binary.exists():
+            self.skipTest('build examples/transit_benchmark for loopback check')
+        with tempfile.TemporaryDirectory() as directory:
+            start_file = Path(directory) / 'start'
+            tx_proc = subprocess.Popen(
+                [str(binary), '--role', 'send', '--bind', '127.0.0.1',
+                 '--mode', 'auto', '--congestion-control', 'bbr',
+                 '--source-policy', 'retry', '--producer-queue', '16',
+                 '--packets-per-service', '2',
+                 '--seconds', '1.005', '--drain', '0.2', '--workload', 'audio',
+                 '--mbps', '800', '--record-bytes', '1000',
+                 '--start-file', str(start_file)],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            rx_proc = subprocess.Popen(
+                [str(binary), '--role', 'receive', '--bind', '127.0.0.2',
+                 '--remote', '127.0.0.1', '--mode', 'auto',
+                 '--seconds', '1.005', '--drain', '0.2', '--workload', 'audio',
+                 '--mbps', '800', '--record-bytes', '1000',
+                 '--start-file', str(start_file)],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                tx_lines, rx_lines = [], []
+                for proc, sink in ((tx_proc, tx_lines), (rx_proc, rx_lines)):
+                    line = proc.stdout.readline()
+                    self.assertTrue(line, proc.stderr.read() if proc.poll() else 'missing ready')
+                    sink.append(json.loads(line))
+                    self.assertEqual(sink[0].get('event'), 'ready')
+                common_start_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC) + 200_000_000
+                pending = start_file.with_suffix('.pending')
+                pending.write_text(f'{common_start_ns}\n')
+                pending.replace(start_file)
+                tx_out, tx_err = tx_proc.communicate(timeout=10)
+                rx_out, rx_err = rx_proc.communicate(timeout=10)
+            finally:
+                for proc in (tx_proc, rx_proc):
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            pipe.close()
+            self.assertEqual(tx_proc.returncode, 0, tx_err)
+            self.assertEqual(rx_proc.returncode, 0, rx_err)
+            tx_events = tx_lines + [json.loads(l) for l in tx_out.splitlines() if l.startswith('{')]
+            tx_sum = next(e for e in reversed(tx_events) if e.get('event') == 'summary')
+            # Only 500 records fit in the final 5 ms of the 20 ms audio burst.
+            self.assertEqual(tx_sum['offered'], 100500)
+            self.assertGreater(tx_sum['expired_unadmitted'], 0)
+            self.assertEqual(tx_sum['source_pending_records'], 0)
+            self.assertEqual(tx_sum['offered'],
+                             tx_sum['admitted'] + tx_sum['expired_unadmitted'])
+            for lane in tx_sum['lanes']:
+                self.assertEqual(lane['pending_records'], 0)
+                self.assertEqual(lane['offered'],
+                                 lane['admitted'] + lane['expired_unadmitted'])
+            for cohort in tx_sum['source_cohorts']:
+                self.assertEqual(cohort['offered'],
+                                 cohort['admitted'] + cohort['expired'])
+
 
 class ReplayTests(unittest.TestCase):
     def fixture(self, directory):

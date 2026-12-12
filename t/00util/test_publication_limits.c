@@ -59,9 +59,20 @@ static void test_send_service_quantum(void) {
            QLINQ_SEND_SENT);
   }
   f.server.transport->limits.max_packets_per_service = 4;
+  transport_stats_t queued, sent;
+  assert(transport_get_stats(f.server.transport, &queued));
+  assert(queued.ep.reliable_payload_bytes_sent == 16 * sizeof(payload));
+  assert(queued.ep.reliable_framing_bytes_sent ==
+         16 * (QLINQ_WIRE_FRAME_HEADER_SIZE +
+               QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE));
   transport_path_stats_t before, after;
   assert(transport_get_path_stats(f.server.transport, 0, &before));
   transport_tick(f.server.transport);
+  assert(transport_get_stats(f.server.transport, &sent));
+  assert(sent.ep.udp_packets_sent > queued.ep.udp_packets_sent);
+  assert(sent.ep.udp_bytes_sent > queued.ep.udp_bytes_sent);
+  assert(sent.ep.udp_packets_sent == sent.udp_packets_sent &&
+         sent.ep.udp_bytes_sent == sent.udp_bytes_sent);
   assert(transport_get_path_stats(f.server.transport, 0, &after));
   fprintf(stderr, "send service generated %llu packets with budget 4\n",
           (unsigned long long)(after.packets_sent - before.packets_sent));
@@ -110,9 +121,14 @@ static void test_queue_boundary(void) {
   fill_queue(conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 2);
   assert(transport_publish_ex(f.server.transport, &object) ==
          QLINQ_SEND_WOULD_BLOCK);
+  assert(f.server.transport->stats.ep.publish_blocked_quic_datagram_queue == 1);
+  assert(f.server.transport->stats.ep.proactive_source_symbols_sent == 0);
   assert(quicly_get_num_datagram_frames_path(conn->quic, 0) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 2);
   fill_queue(conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
+  assert(transport_publish_ex(f.server.transport, &object) ==
+         QLINQ_SEND_WOULD_BLOCK);
+  assert(f.server.transport->stats.ep.publish_blocked_quic_datagram_queue == 2);
   uint8_t ignored = 0xff;
   ptls_iovec_t frame = ptls_iovec_init(&ignored, 1);
   quicly_send_datagram_frames_path(conn->quic, 0, &frame, 1);
@@ -124,9 +140,21 @@ static void test_queue_boundary(void) {
   assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 0);
   fill_queue(conn, QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 3);
   assert(transport_publish_ex(f.server.transport, &object) == QLINQ_SEND_SENT);
+  transport_stats_t stats;
+  assert(transport_get_stats(f.server.transport, &stats));
+  assert(stats.ep.proactive_source_symbols_sent == 2 &&
+         stats.ep.proactive_source_bytes_sent == sizeof(payload));
+  assert(stats.ep.proactive_parity_symbols_sent == 1 &&
+         stats.ep.proactive_parity_bytes_sent > 0);
+  assert(stats.ep.datagram_framing_bytes_sent ==
+         3 * QLINQ_WIRE_FEC_HEADER_SIZE);
   assert(quicly_get_num_datagram_frames_path(conn->quic, 0) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
   fixture_receive(&f, &f.client, 1);
+  assert(transport_get_stats(f.client.transport, &stats));
+  assert(stats.ep.assembler_peak_memory_bytes > 0 &&
+         stats.ep.assembler_peak_memory_bytes >=
+             stats.ep.assembler_memory_bytes);
   assert(f.client.payload_size == sizeof(payload) &&
          memcmp(f.client.payload, payload, sizeof(payload)) == 0);
   fixture_destroy(&f);
@@ -368,6 +396,7 @@ static void test_slow_group_admission(void) {
     assert(!transport_publish_flush_grouped(f.server.transport));
     assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == queued);
     assert(conn->admission_retry_at_ns > transport_get_monotonic_ns());
+    assert(f.server.transport->stats.ep.publish_blocked_path_budget > 0);
     /* Advance the budget clock without sleeping or changing the measured
      * rate. Both groups fit the actual queue once the first debt expires. */
     conn->paths[0].budget.at_ns -= UINT64_C(1000000000);
@@ -377,6 +406,28 @@ static void test_slow_group_admission(void) {
     admission_ceiling = 0;
     fixture_destroy(&f);
   }
+}
+
+static void test_cc_state_entries(void) {
+  transport_fixture_t f;
+  fixture_create(&f, 19951, NULL, NULL);
+  transport_t *t = f.server.transport;
+  assert(quicly_set_cc(f.server.conn->quic, &quicly_cc_type_bbr) == 0);
+  moq_track_id_t track = transport_test_track(MOQ_TRACK_VIDEO, 0, "cc-state");
+  fixture_subscribe(&f, &f.client, track);
+  f.server.conn->cc_state_initialized = false;
+  uint64_t previous = t->stats.ep.quic_app_limited_entries;
+  uint8_t payload[120] = {5};
+  moq_object_t obj = {
+      .track_id = track, .data = payload, .size = sizeof(payload)};
+  for (uint64_t i = 0; i < 12; i++) {
+    obj.object_id = i;
+    assert(transport_publish_ex(t, &obj) == QLINQ_SEND_SENT);
+    fixture_tick(&f);
+  }
+  /* Repeated app-limited sends count a single entry into that state. */
+  assert(t->stats.ep.quic_app_limited_entries == previous + 1);
+  fixture_destroy(&f);
 }
 
 static void test_rateless_queue_boundary(void) {
@@ -683,6 +734,7 @@ static void test_recovery_history_bound(void) {
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_BUFFERED);
   assert(!transport_publish_flush_grouped(t));
   assert(quicly_get_num_datagram_frames_path(f.server.conn->quic, 0) == 0);
+  assert(t->stats.ep.publish_blocked_sent_cache > 0);
   assert(transport_sent_cache_release_through(&t->sent_cache, &track, 0, 31) ==
          32);
   assert(transport_publish_recovery_ready(t, &track));
@@ -898,6 +950,7 @@ int main(void) {
   test_send_service_quantum();
   test_queue_boundary();
   test_slow_group_admission();
+  test_cc_state_entries();
   test_rateless_queue_boundary();
   test_recovery_history_bound();
   test_xfer_recovery_protection();
