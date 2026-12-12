@@ -374,7 +374,7 @@ ifeq ($(UNAME_S),Linux)
 QUICLY_INTEGRATION_TEST = t/00util/test_quicly_integration
 TRANSPORT_TESTS += $(QUICLY_INTEGRATION_TEST)
 t/00util/test_quicly_integration: t/00util/test_quicly_integration.o $(COMMON_OBJS)
-	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=quicly_send,--wrap=quicly_receive,--wrap=quicly_close
+	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=quicly_send,--wrap=quicly_receive,--wrap=quicly_close,--wrap=quicly_bbr_packet_sent
 endif
 
 $(filter-out $(QUICLY_INTEGRATION_TEST) t/00util/test_multipath_failover t/00util/test_multipath_feedback t/00util/test_publication_limits t/00util/test_interleaved_receive,$(TRANSPORT_TESTS)): %: %.o $(COMMON_OBJS)
@@ -499,11 +499,7 @@ t/00util/transport_drive_clock.o: src/common/transport_drive.c Makefile .build-c
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) \
 		-Dclock_gettime=test_clock_gettime -c $< -o $@
 
-t/00util/transport_publish_admission.o: src/common/transport_publish.c Makefile .build-config
-	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) \
-		-Dtransport_path_admission_rate=test_path_admission_rate -c $< -o $@
-
-t/00util/test_publication_limits: t/00util/test_publication_limits.o t/00util/transport_drive_clock.o t/00util/transport_publish_admission.o $(filter-out src/common/transport_drive.o src/common/transport_publish.o,$(COMMON_OBJS))
+t/00util/test_publication_limits: t/00util/test_publication_limits.o t/00util/transport_drive_clock.o $(filter-out src/common/transport_drive.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 # The feedback fixture delegates native operations except during its explicit

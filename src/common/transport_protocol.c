@@ -205,8 +205,11 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
       return false;
     }
     const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
-    if ((!fc || !fc->offer(t, conn, &parsed_track, alias)) &&
-        !already_same_alias)
+    if (fc)
+      (void)fc->offer(t, conn, &parsed_track, alias);
+    /* unicast may send while multicast offer is pending; capture baseline now
+     */
+    if (!already_same_alias)
       transport_publish_checkpoint_member_added(t, conn, &parsed_track, alias);
   } else if (type == QLINQ_WIRE_UNSUBSCRIBE) {
     const track_subscription_t *existing = transport_subscriptions_find_const(
@@ -267,9 +270,9 @@ static void collect_repair_paths(transport_conn_t *conn, size_t packet_len,
                               .p = native->state.p_ewma,
                               .q = native->state.q_ewma};
     plan->capacity[native->quic] =
-        horizon == FP_MAX
-            ? TRANSPORT_REPAIR_MAX_SYMBOLS
-            : transport_publish_path_capacity(conn, native, admission_ns);
+        horizon != FP_MAX && plan->count > 1
+            ? transport_publish_path_capacity(conn, native, admission_ns)
+            : native->available;
   }
 }
 
@@ -347,7 +350,7 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
     plan->queued[path]++;
     transport_conn_path_t *target =
         transport_conn_slot_for_native(conn, plan->native[slot].physical, path);
-    if (horizon != FP_MAX && !target->state_overridden)
+    if (plan->count > 1 && horizon != FP_MAX && !target->state_overridden)
       transport_path_budget_charge(&target->budget);
     queued++;
   }

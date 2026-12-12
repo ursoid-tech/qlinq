@@ -1,5 +1,6 @@
 #include "transport_fixture.h"
 #include "transport_paths.h"
+#include "quicly/cc.h"
 #include <math.h>
 #include <stdio.h>
 
@@ -7,6 +8,23 @@
 static quicly_error_t send_error, receive_error;
 static unsigned close_calls, receive_calls, disconnects;
 static quicly_error_t last_error;
+
+/* observe scheduler reservation before quicly abandons it */
+static transport_conn_t *fail_bbr_commit;
+static int64_t deficit_at_failed_commit;
+
+int __real_quicly_bbr_packet_sent(quicly_cc_t *, quicly_bbr_packet_t *,
+                                  uint16_t, uint32_t, uint64_t, double);
+int __wrap_quicly_bbr_packet_sent(quicly_cc_t *cc, quicly_bbr_packet_t *pkt,
+                                  uint16_t bytes, uint32_t inflight,
+                                  uint64_t pn, double now) {
+  if (fail_bbr_commit) {
+    deficit_at_failed_commit = fail_bbr_commit->dgram_drr_deficit;
+    fail_bbr_commit = NULL;
+    return 0;
+  }
+  return __real_quicly_bbr_packet_sent(cc, pkt, bytes, inflight, pn, now);
+}
 
 quicly_error_t __real_quicly_send(quicly_conn_t *, quicly_address_t *,
                                   quicly_address_t *, struct iovec *, size_t *,
@@ -232,10 +250,156 @@ static void test_stream_reset_and_stop_sending(void) {
   fixture_destroy(&f);
 }
 
+static size_t received_stream, received_datagram;
+static void count_lane(fixture_endpoint_t *ep, const transport_event_t *ev) {
+  (void)ep;
+  if (ev->type == TRANSPORT_EVENT_OBJECT) {
+    if (ev->track_id.flags & MOQ_TRACK_FLAG_RELIABLE)
+      received_stream++;
+    else
+      received_datagram++;
+  }
+}
+
+static void test_mixed_one_packet_turns(void) {
+  transport_fixture_t f;
+  fixture_create(&f, 19949, NULL, NULL);
+  f.server.transport->limits.max_packets_per_service = 1;
+  f.client.on_event = count_lane;
+  moq_track_id_t reliable =
+      transport_test_track(MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "stream");
+  moq_track_id_t datagram = transport_test_track(MOQ_TRACK_DATA, 0, "dgram");
+  fixture_subscribe(&f, &f.client, reliable);
+  fixture_subscribe(&f, &f.client, datagram);
+  uint8_t payload[1100] = {9};
+  moq_object_t obj = {
+      .track_id = datagram, .data = payload, .size = sizeof(payload)};
+  for (size_t i = 0; i < 40; ++i) {
+    obj.object_id = i;
+    assert(transport_publish_ex(f.server.transport, &obj) == QLINQ_SEND_SENT);
+  }
+
+  /* control generated after datagram admission runs ahead of queued data */
+  moq_track_id_t control = transport_test_track(MOQ_TRACK_DATA, 0, "request");
+  assert(transport_subscribe_conn(f.server.transport, f.server.conn, control));
+  quicly_datagram_scheduler_t *sched =
+      f.server.transport->quic_ctx.datagram_scheduler;
+  assert(!sched->can_send(sched, f.server.conn->quic, 0, 1200));
+  FIXTURE_PUMP_UNTIL(&f, f.client.subscriptions == 1, 20);
+  assert(f.client.subscriptions == 1 && received_datagram < 8);
+
+  obj.track_id = reliable;
+  for (size_t i = 0; i < 40; ++i) {
+    obj.object_id = i;
+    assert(transport_publish_ex(f.server.transport, &obj) == QLINQ_SEND_SENT);
+  }
+  size_t dgram_at_start = received_datagram;
+  /* both lanes preloaded; neither can exhaust the first 20 single-pkt turns */
+  for (size_t turn = 0; turn < 20; ++turn)
+    fixture_tick(&f);
+  assert(received_stream >= 4 && received_datagram >= dgram_at_start + 4);
+  FIXTURE_PUMP_UNTIL(&f, received_stream == 40 && received_datagram == 40, 200);
+  assert(received_stream == 40 && received_datagram == 40);
+  fixture_destroy(&f);
+}
+
+/* negative DRR balance cannot stall datagrams when STREAM is MAX_DATA blocked
+ */
+static void test_flow_blocked_stream_yields(void) {
+  transport_fixture_t f = {0};
+  transport_config_t sc =
+      transport_test_loopback_config(true, 19949, fixture_event, &f.server);
+  transport_config_t cc =
+      transport_test_loopback_config(false, 19949, fixture_event, &f.client);
+  f.server.server = true;
+  f.server.transport = transport_create(&sc);
+  assert(f.server.transport);
+  f.server.transport->quic_ctx.transport_params.max_data = 4096;
+  f.server.transport->quic_ctx.transport_params.max_stream_data.uni = 8192;
+  f.client.transport = transport_create(&cc);
+  assert(f.client.transport);
+  FIXTURE_PUMP_UNTIL(&f, f.server.authenticated && f.client.authenticated,
+                     2000);
+  assert(f.server.authenticated && f.client.authenticated);
+  moq_track_id_t track =
+      transport_test_track(MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "blocked");
+  fixture_subscribe(&f, &f.server, track);
+  for (size_t i = 0; i < 10; ++i)
+    fixture_tick(&f);
+  uint8_t payload[1000] = {7};
+  moq_object_t obj = {
+      .track_id = track, .data = payload, .size = sizeof(payload)};
+  for (uint64_t i = 0; i < 8; ++i) {
+    obj.object_id = i;
+    assert(transport_publish_ex(f.client.transport, &obj) == QLINQ_SEND_SENT);
+  }
+  for (size_t i = 0; i < 6; ++i)
+    transport_tick(f.client.transport);
+  transport_conn_t *conn = f.client.conn;
+  assert(quicly_is_blocked(conn->quic));
+  conn->dgram_drr_deficit = -600;
+  assert(transport_queue_datagram(conn, 0, ptls_iovec_init(payload, 64)));
+  quicly_datagram_scheduler_t *sched =
+      f.client.transport->quic_ctx.datagram_scheduler;
+  assert(sched->can_send(sched, conn->quic, 0, 1200));
+  transport_tick(f.client.transport);
+  assert(conn->dgram_stage_count == 0 && conn->dgram_drr_deficit == -600);
+  fixture_destroy(&f);
+}
+
+static void test_abandoned_pull_restores_credit(void) {
+  transport_fixture_t f = {0};
+  transport_config_t sc =
+      transport_test_loopback_config(true, 19946, fixture_event, &f.server);
+  transport_config_t cc =
+      transport_test_loopback_config(false, 19946, fixture_event, &f.client);
+  sc.ep.congestion_control = QLINQ_CC_BBR;
+  fixture_create_configs(&f, &sc, &cc);
+  transport_conn_t *conn = f.server.conn;
+  quicly_stats_t stats;
+  assert(quicly_get_stats(conn->quic, &stats) == 0 &&
+         stats.cc.type == &quicly_cc_type_bbr);
+  moq_track_id_t track =
+      transport_test_track(MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "mixed");
+  fixture_subscribe(&f, &f.client, track);
+  for (size_t i = 0; i < 10; ++i)
+    fixture_tick(&f);
+
+  uint8_t buf[64] = {4};
+  moq_object_t obj = {.track_id = track, .data = buf, .size = sizeof(buf)};
+  assert(transport_publish_ex(f.server.transport, &obj) == QLINQ_SEND_SENT);
+  assert(transport_queue_datagram(conn, 0, ptls_iovec_init(buf, sizeof(buf))));
+  quicly_datagram_scheduler_t *sched =
+      f.server.transport->quic_ctx.datagram_scheduler;
+  size_t length;
+  uint64_t token, retry;
+  int isolate;
+  assert(sched->peek(sched, conn->quic, 0, 1200, &length, &token, &isolate));
+  assert(length == sizeof(buf));
+  int64_t initial = conn->dgram_drr_deficit;
+  fail_bbr_commit = conn;
+  quicly_address_t dest, src;
+  uint8_t packets[2048];
+  struct iovec dgram;
+  size_t count = 1;
+  assert(__real_quicly_send(conn->quic, &dest, &src, &dgram, &count, packets,
+                            sizeof(packets)) ==
+         QUICLY_TRANSPORT_ERROR_INTERNAL);
+  assert(count == 0 && fail_bbr_commit == NULL);
+  assert(deficit_at_failed_commit == initial - (int64_t)sizeof(buf));
+  assert(conn->dgram_drr_deficit == initial);
+  assert(sched->peek(sched, conn->quic, 0, 1200, &length, &retry, &isolate));
+  assert(token == retry && length == sizeof(buf));
+  fixture_destroy(&f);
+}
+
 int main(void) {
   test_native_ecn();
   test_fractional_rtt();
   test_stream_reset_and_stop_sending();
+  test_mixed_one_packet_turns();
+  test_flow_blocked_stream_yields();
+  test_abandoned_pull_restores_credit();
   test_send_error(PTLS_ERROR_NO_MEMORY);
   test_send_error(QUICLY_TRANSPORT_ERROR_INTERNAL);
   test_send_error(QUICLY_ERROR_STATE_EXHAUSTION);

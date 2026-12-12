@@ -102,6 +102,16 @@ static void check_feedback_selection(fixture_endpoint_t *server,
   assert(scheduler->do_send(scheduler, conn->quic, NULL) == 0);
   assert(scheduler_check.attempts == 0);
 
+  /* remaining path must still send ACKs and PTO probes past suspect threshold
+   */
+  conn->scheduler_paths = only_first;
+  scheduler_check.attempts = 0;
+  scheduler_check.sendable = only_first;
+  assert(scheduler->do_send(scheduler, conn->quic, NULL) == 0);
+  assert(scheduler_check.attempts == 1 &&
+         scheduler_check.attempted[0] == paths[0]);
+  conn->scheduler_paths = owned;
+
   /* preserve the existing fallback when health information is unavailable */
   scheduler_check.suspect = (transport_path_mask_t){0};
   scheduler_check.stats_unavailable = owned;

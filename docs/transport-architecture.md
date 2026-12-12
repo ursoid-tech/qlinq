@@ -117,7 +117,9 @@ the scope ID.
   subscription entries. Send and receive directions have independent alias
   namespaces and subscription limits, so unsubscribing from incoming data does
   not stop publication to a peer. Gap and checkpoint state is allocated only
-  for active subscriptions and released on removal or disconnect.
+  for active subscriptions and released on removal or disconnect. Rateless
+  DATA recovery starts at subscription time so it covers unicast records
+  admitted while a Flexicast offer is pending.
 - `transport_fec_state` owns cached FEC instances and copies of rateless DATA
   objects. Cache slots derive from the configured byte and object limits, up
   to 4,096 objects, matching the receiver's 128 recovery windows of 32 objects.
@@ -135,6 +137,11 @@ the scope ID.
 - `transport_egress` copies any QUIC packets not accepted immediately by the
   kernel. Quicly is not asked for another batch unless every possible output
   socket has room for one complete batch.
+- Each connection owns one bounded queue of unsent datagrams. Publication,
+  repair and telemetry copy their payloads into this queue with the selected
+  native path. Quicly pulls payloads as it builds packets. Committing a packet
+  releases its entries. Abandoning a packet makes the same entries available
+  for retry. Entries waiting for a pull or a commit occupy a path queue slot.
 - `transport_wire` owns versioned frame encoding/decoding and grouped-record
   decoding.
 - Path measurements and scheduler state belong to a connection; one client's
@@ -154,11 +161,13 @@ the scope ID.
   plus `ceil(socket_egress_bytes / full_symbol_size)`. The socket backlog is
   shared across peers and is included once for each candidate path's completion
   estimate. Publication also includes outstanding bytes in flight. Kernel and
-  network queues are excluded. Admission normally permits 50 ms of work (8–64
-  symbols); one complete allocation may exceed that allowance after all prior
-  debt drains, within the actual 64-frame path queue. Every transmitted symbol
-  is charged, so subsequent allocations wait for debt repayment. Rateless DATA
-  preflight counts only systematic source symbols, not speculative parity.
+  network queues are excluded. With multiple eligible native paths, each path's
+  admission budget normally permits 50 ms of work (8–64 symbols). One complete
+  allocation may exceed that allowance after prior debt drains, within the
+  64-frame path queue. With one eligible path, publication uses its available
+  queue slots and Quicly controls packet emission through congestion control
+  and pacing. Rateless DATA preflight counts only systematic source symbols,
+  not speculative parity.
   Queue occupancy is not smoothed, so small queues and completed drains take
   effect immediately. Small single-symbol objects do not change the units of
   the stored rate estimate.
@@ -227,12 +236,16 @@ threshold. Admission checks the backlog before each complete frame, so one
 frame may cross the threshold. Control streams are exempt. Zero disables this
 limit by default.
 
-New datagram admission also yields while the connection's control stream has
-unsent control bytes or control bytes pending retransmission. This lets the
-existing datagram queue drain so checkpoints and their acknowledgments can
-progress under continuous publishing. Admission resumes once control is emitted;
-it does not wait for acknowledgment. Application payload on the control stream
-does not extend this control watermark.
+New datagram admission yields while the connection's control stream has unsent
+control bytes or control bytes pending retransmission. Already queued datagrams
+also yield to sendable control, so checkpoints and their acknowledgments can
+progress under continuous publishing. Admission resumes when control bytes
+have been emitted. Application payload on the control stream does not extend
+the control watermark. For mixed application traffic, each
+connection carries a byte deficit across service calls. A datagram write
+consumes credit, packet abandonment returns it, and emitted STREAM bytes
+replenish it. When flow control prevents STREAM progress, the datagram lane
+can use the available packet budget.
 
 Datagram publication checks the smallest negotiated FEC object limit among
 eligible receivers before accepting a record into a group or emitting data.

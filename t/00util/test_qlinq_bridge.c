@@ -1446,7 +1446,7 @@ static void test_partial_downstream_publication(void) {
 
   qlinq_endpoint_config_t rx_ok_cfg = make_ep(false, 19885, "part");
   qlinq_endpoint_config_t rx_stall_cfg = make_ep(false, 19886, "part");
-  (void)open_ctx_sub(ctx, &rx_ok_cfg, &st_cfg, NULL);
+  qlinq_stream_t *healthy = open_ctx_sub(ctx, &rx_ok_cfg, &st_cfg, NULL);
   (void)open_ctx_sub(ctx, &rx_stall_cfg, &st_cfg, NULL);
 
   qlinq_bridge_stats_t bstats = {0};
@@ -1465,31 +1465,26 @@ static void test_partial_downstream_publication(void) {
   }
   assert(bstats.downstream_subscribers == 2 && pstats.subscribers == 1);
 
-  /* blackhole rx_stall so its 64-frame datagram queue saturates */
+  /* each record uses >half of 64 DATAGRAM slots: stalled peer holds record 1 */
   stall_proxy.drop_every_s2c = 1;
-  for (size_t f = 0; f < 96; f++) {
-    uint8_t frame[900];
+  uint8_t frame[48 * 1024], received[sizeof(frame)];
+  for (size_t f = 0; f < 2; f++) {
     memset(frame, (int)(0x20U + f), sizeof(frame));
-    qlinq_record_t rec = {
-        .group_id = f, .sequence = 0, .data = frame, .size = sizeof(frame)};
-    (void)qlinq_stream_send(pub, &rec);
-    (void)qlinq_service(ctx, 1);
-    udp_proxy_pump(&stall_proxy);
-    assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
-    udp_proxy_pump(&stall_proxy);
-  }
+    qlinq_record_t rec = {.group_id = f, .data = frame, .size = sizeof(frame)};
+    assert(qlinq_stream_send(pub, &rec) == QLINQ_SEND_SENT);
 
-  for (int i = 0; i < 100; i++) {
-    (void)qlinq_service(ctx, 2);
-    drain_other_events(ctx);
-    udp_proxy_pump(&stall_proxy);
-    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
-    udp_proxy_pump(&stall_proxy);
-    assert(qlinq_bridge_get_stats(bridge, &bstats));
-    if (bstats.records_partial > 0)
-      break;
+    size_t bytes = 0;
+    for (int i = 0; i < 400 && bytes == 0; i++) {
+      (void)qlinq_service(ctx, 1);
+      (void)drain_rx_records(ctx, healthy, received, sizeof(received), &bytes);
+      udp_proxy_pump(&stall_proxy);
+      assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
+      udp_proxy_pump(&stall_proxy);
+    }
+    assert(bytes == sizeof(frame) && memcmp(frame, received, bytes) == 0);
   }
-  assert(bstats.records_partial > 0);
+  assert(qlinq_bridge_get_stats(bridge, &bstats));
+  assert(bstats.records_forwarded == 2 && bstats.records_partial == 1);
   assert(bstats.records_partial == bstats.downstream.publish_partial);
 
   close(stall_proxy.fd);

@@ -61,6 +61,47 @@ static void drive(transport_t *server, transport_t *a, transport_t *b) {
     transport_tick(b);
 }
 
+static void test_fallback_recovery(transport_t *server,
+                                   flexicast_test_state_t *client) {
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "fallback/recovery"};
+  assert(transport_subscribe(client->transport, track));
+  transport_conn_t *recipient = NULL;
+  for (int i = 0; i < 300; i++) {
+    drive(server, client->transport, NULL);
+    for (size_t c = 0; c < server->conn_count; c++)
+      if (transport_subscriptions_find_const(
+              &server->conns[c]->send_subscriptions, &track))
+        recipient = server->conns[c];
+    if (recipient && transport_is_track_ready(server, &track))
+      break;
+    usleep(5000);
+  }
+  assert(recipient && transport_is_track_ready(server, &track));
+
+  static const uint8_t payload[] = "recover the first fallback record";
+  moq_object_t obj = {
+      .track_id = track, .data = payload, .size = sizeof(payload)};
+  assert(transport_publish_ex(server, &obj) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_flush(server));
+  /* drop first object while its checkpoint is still in flight */
+  assert(quicly_get_num_datagram_frames_path(recipient->quic, 0) > 0);
+  quicly_discard_datagram_frames(recipient->quic, 0);
+  size_t before = client->objects_received;
+  uint64_t repairs =
+      client->transport->stats.ep.repair_whole_object_requests_sent;
+  for (int i = 0; i < 300 && client->objects_received == before; i++) {
+    drive(server, client->transport, NULL);
+    usleep(5000);
+  }
+  assert(client->objects_received == before + 1);
+  assert(client->payload_size == 2 + sizeof(payload));
+  assert(memcmp(client->payload + 2, payload, sizeof(payload)) == 0);
+  assert(client->transport->stats.ep.repair_whole_object_requests_sent >
+         repairs);
+}
+
 static void test_mixed_group_retry(transport_t *server,
                                    const flexicast_test_state_t *shared,
                                    const flexicast_test_state_t *unicast,
@@ -908,6 +949,9 @@ int main(int argc, char **argv) {
             source_stats.flexicast_acks_received);
     goto Fail;
   }
+
+  if (join_fallback)
+    test_fallback_recovery(server, &client_a_state);
 
   if (base) {
     transport_flexicast_flow_t *flow = NULL;
