@@ -154,11 +154,14 @@ static inline void media_rig_step_ms(media_sim_rig_t *rig, unsigned ms) {
 }
 
 static inline media_sim_rig_t *
-media_rig_create(uint16_t port, size_t max_udp_payload, size_t max_assemblers,
-                 bool ordered, bool checkpoint_recovery) {
+media_rig_create_path(uint16_t port, size_t max_udp_payload,
+                      size_t max_assemblers, bool ordered,
+                      bool checkpoint_recovery, uint64_t delay_ns,
+                      uint32_t initial_cwnd_packets) {
   media_sim_rig_t *rig = calloc(1, sizeof(*rig));
   assert(rig != NULL);
   rig->net.now_ns = 1000ULL * MEDIA_MS;
+  rig->net.delay_ns = delay_ns;
   rig->port = port;
   rig->max_fec_record_bytes = 65535U;
   rig->ep[0].server = true;
@@ -169,6 +172,7 @@ media_rig_create(uint16_t port, size_t max_udp_payload, size_t max_assemblers,
     transport_config_t cfg = transport_test_multipath_config(
         i == 0, port, i == 0 ? "127.0.0.1" : "127.0.0.2", NULL,
         i == 0 ? NULL : "127.0.0.1", NULL, media_on_rig_event, &rig->ep[i]);
+    cfg.ep.initial_cwnd_packets = initial_cwnd_packets;
     cfg.drive_host = &rig->hosts[i];
     cfg.ep.limits.max_udp_payload_bytes =
         max_udp_payload ? max_udp_payload : 1472U;
@@ -197,6 +201,22 @@ media_rig_create(uint16_t port, size_t max_udp_payload, size_t max_assemblers,
   assert(rig->ep[0].authenticated && rig->ep[1].authenticated);
   media_rig_step_ms(rig, 50U);
   return rig;
+}
+
+static inline media_sim_rig_t *
+media_rig_create(uint16_t port, size_t max_udp_payload, size_t max_assemblers,
+                 bool ordered, bool checkpoint_recovery) {
+  return media_rig_create_path(port, max_udp_payload, max_assemblers, ordered,
+                               checkpoint_recovery, 0, 0);
+}
+
+static inline void media_set_max_fec_bytes(media_sim_rig_t *rig,
+                                           size_t max_bytes) {
+  rig->max_fec_record_bytes = max_bytes;
+  rig->ep[0].transport->limits.max_fec_record_bytes = max_bytes;
+  rig->ep[1].transport->limits.max_fec_record_bytes = max_bytes;
+  rig->ep[0].conn->negotiated_limits.max_fec_record_bytes = max_bytes;
+  rig->ep[1].conn->negotiated_limits.max_fec_record_bytes = max_bytes;
 }
 
 static inline void media_rig_subscribe_ex(media_sim_rig_t *rig,

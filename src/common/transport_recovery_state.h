@@ -202,11 +202,21 @@ typedef struct {
   size_t partial_cursor;
 } transport_dedup_horizon_t;
 
+/* Stored in hundredths of a wire byte so small blocks retain fractional parity.
+ */
+typedef struct {
+  uint64_t balance;
+  uint64_t last_gid, last_oid;
+  uint8_t last_granted, last_charged;
+  bool valid;
+} transport_parity_credit_t;
+
 typedef struct {
   uint64_t generation;
   transport_object_gap_state_t object_gap;
   transport_checkpoint_ack_state_t checkpoint_ack;
   transport_dedup_horizon_t dedup;
+  transport_parity_credit_t parity_credit;
 } transport_subscription_state_t;
 
 #endif

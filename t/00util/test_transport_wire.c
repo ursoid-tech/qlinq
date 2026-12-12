@@ -355,7 +355,8 @@ int main(void) {
                               .capabilities = QLINQ_WIRE_CAP_RELIABLE |
                                               QLINQ_WIRE_CAP_DATAGRAM |
                                               QLINQ_WIRE_CAP_FEC_RATELESS |
-                                              QLINQ_WIRE_CAP_RATELESS_REPAIR,
+                                              QLINQ_WIRE_CAP_RATELESS_REPAIR |
+                                              QLINQ_WIRE_CAP_TRIMMED_PARITY,
                               .max_reliable_object_size = 1024U * 1024U - 16U,
                               .max_fec_object_size = 1024U * 1024U,
                               .max_subscriptions = 32,
@@ -551,6 +552,28 @@ int main(void) {
             frame_buf[short_size] == 0xcc,
         "write short final source row");
   symbol.symbol_index = 1;
+  CHECK(qlinq_wire_write_fec_symbol(frame_buf, short_size, symbol, row) ==
+                short_size &&
+            frame_buf[5] == (symbol.flags | QLINQ_WIRE_FEC_FLAG_PARITY) &&
+            frame_buf[45] == 11 &&
+            memcmp(frame_buf + QLINQ_WIRE_FEC_HEADER_SIZE, row, 11) == 0 &&
+            frame_buf[short_size] == 0xcc,
+        "write parity with omitted zero suffix");
+  CHECK(qlinq_wire_fec_payload_size(&symbol) == 0,
+        "short parity requires explicit parity flag");
+  symbol.flags |= QLINQ_WIRE_FEC_FLAG_PARITY;
+  symbol.wire_payload_size = QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+  CHECK(qlinq_wire_fec_payload_size(&symbol) == QLINQ_WIRE_SYMBOL_FRAME_SIZE,
+        "minimum short parity length");
+  symbol.wire_payload_size--;
+  CHECK(qlinq_wire_fec_payload_size(&symbol) == 0,
+        "reject parity shorter than the framing prefix");
+  symbol.wire_payload_size = sizeof(row) + 1;
+  CHECK(qlinq_wire_fec_payload_size(&symbol) == 0,
+        "reject parity wider than its symbol");
+  symbol.wire_payload_size = 0;
+  CHECK(qlinq_wire_fec_payload_size(&symbol) == sizeof(row),
+        "implicit full-width parity length");
   CHECK(
       qlinq_wire_write_fec_symbol(frame_buf, sizeof(frame_buf), symbol, row) ==
               QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(row) &&

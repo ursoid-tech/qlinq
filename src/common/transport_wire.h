@@ -85,13 +85,14 @@ typedef enum {
 #define QLINQ_WIRE_CAP_RATELESS_REPAIR 0x00000100U
 #define QLINQ_WIRE_CAP_RECOVERY_RETIREMENT 0x00000200U
 #define QLINQ_WIRE_CAP_BLOCK_FRONTIER 0x00000400U
+#define QLINQ_WIRE_CAP_TRIMMED_PARITY 0x00000800U
 #define QLINQ_WIRE_CAP_KNOWN                                                   \
   (QLINQ_WIRE_CAP_RELIABLE | QLINQ_WIRE_CAP_DATAGRAM |                         \
    QLINQ_WIRE_CAP_FEC_REED_SOLOMON | QLINQ_WIRE_CAP_FEC_RATELESS |             \
    QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION |                  \
    QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM | QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS |   \
    QLINQ_WIRE_CAP_RATELESS_REPAIR | QLINQ_WIRE_CAP_RECOVERY_RETIREMENT |       \
-   QLINQ_WIRE_CAP_BLOCK_FRONTIER)
+   QLINQ_WIRE_CAP_BLOCK_FRONTIER | QLINQ_WIRE_CAP_TRIMMED_PARITY)
 
 typedef enum {
   QLINQ_WIRE_DATAGRAM_FEC = 1,
@@ -306,8 +307,8 @@ qlinq_wire_result_t
 qlinq_wire_encode_fec_header(uint8_t *dst, size_t capacity,
                              const qlinq_wire_fec_header_t *header);
 /* Write one symbol and return the full datagram length, or zero on error.
- * Callers supply the framed source length and whether the block is open.
- * A closed block's geometry determines EOB, parity, and the parity length. */
+ * Callers supply the framed row length (zero for full-width parity) and
+ * whether the block is open. Closed geometry determines EOB and parity. */
 size_t qlinq_wire_write_fec_symbol(uint8_t *dst, size_t capacity,
                                    qlinq_wire_fec_header_t header,
                                    const uint8_t *symbol);

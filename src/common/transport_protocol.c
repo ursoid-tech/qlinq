@@ -28,7 +28,8 @@ static uint32_t local_capabilities(const transport_t *t) {
       QLINQ_WIRE_CAP_FEC_REED_SOLOMON | QLINQ_WIRE_CAP_FEC_RATELESS |
       QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION |
       QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS | QLINQ_WIRE_CAP_RATELESS_REPAIR |
-      QLINQ_WIRE_CAP_RECOVERY_RETIREMENT | QLINQ_WIRE_CAP_BLOCK_FRONTIER;
+      QLINQ_WIRE_CAP_RECOVERY_RETIREMENT | QLINQ_WIRE_CAP_BLOCK_FRONTIER |
+      QLINQ_WIRE_CAP_TRIMMED_PARITY;
   if (t->flexicast_enabled)
     capabilities |= QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM;
   return capabilities;
@@ -314,7 +315,8 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
 static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
                             const sent_object_cache_t *cached,
                             const transport_repair_batch_t *repair,
-                            repair_placement_t *plan, fp_t horizon) {
+                            repair_placement_t *plan, fp_t horizon,
+                            uint16_t parity_len) {
   qlinq_wire_fec_header_t header = {
       .alias = alias,
       .flags = cached->symbol_framed ? QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED : 0,
@@ -337,6 +339,7 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
     const uint8_t *sym_bytes = repair->symbols + i * repair->symbol_size;
     header.path_id = (uint8_t)path;
     header.symbol_index = repair->indices[i];
+    header.wire_payload_size = parity_len;
     if (cached->symbol_framed && header.symbol_index < cached->data_symbols) {
       qlinq_wire_symbol_frame_t sf;
       size_t sf_hdr = 0;
@@ -457,35 +460,26 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
     return true;
   }
   /* charge the request, but avoid encoding when no eligible path can deliver */
-  size_t packet_len = QLINQ_WIRE_FEC_HEADER_SIZE + cached->symbol_size;
+  uint16_t parity_len = 0;
+  if (cached->max_framed_row_len &&
+      transport_can_trim_rs_parity(
+          conn->peer_capabilities, &cached->track_id,
+          transport_sent_recipient_total(cached, conn->id)))
+    parity_len = cached->max_framed_row_len;
+  size_t packet_len = QLINQ_WIRE_FEC_HEADER_SIZE +
+                      (parity_len ? parity_len : cached->symbol_size);
   fp_t horizon = transport_policy_remaining_horizon(cached->expires_at_ms, now);
   repair_placement_t plan;
   collect_repair_paths(conn, packet_len, horizon, &plan);
   bool can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
   bool mtu_systematic_only = false;
-  if (!can_queue && cached->symbol_framed) {
-    uint16_t max_row_len = 0;
-    bool rows_ok = true;
-    for (uint16_t s = 0; s < cached->data_symbols; s++) {
-      qlinq_wire_symbol_frame_t sf;
-      size_t hlen = 0;
-      if (qlinq_wire_decode_symbol_frame(
-              cached->data + (size_t)s * cached->symbol_size,
-              cached->symbol_size, &sf, NULL, &hlen) != QLINQ_WIRE_OK) {
-        rows_ok = false;
-        break;
-      }
-      if (hlen + sf.content_len > max_row_len)
-        max_row_len = (uint16_t)(hlen + sf.content_len);
-    }
-    if (rows_ok && max_row_len > 0 && max_row_len < cached->symbol_size) {
-      collect_repair_paths(conn, QLINQ_WIRE_FEC_HEADER_SIZE + max_row_len,
-                           horizon, &plan);
-      if (select_repair_path(&plan, horizon) != SIZE_MAX) {
-        can_queue = true;
-        mtu_systematic_only = true;
-      }
-    }
+  if (!can_queue && !parity_len && cached->max_framed_row_len > 0 &&
+      cached->max_framed_row_len < cached->symbol_size) {
+    collect_repair_paths(
+        conn, QLINQ_WIRE_FEC_HEADER_SIZE + cached->max_framed_row_len, horizon,
+        &plan);
+    can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
+    mtu_systematic_only = can_queue;
   }
   if (indices_valid && missing_count != 0 && !can_queue) {
     if (rateless && cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS)
@@ -535,8 +529,8 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   if (repair.count > cached->remaining_repair_symbols)
     repair.count = cached->remaining_repair_symbols;
 
-  size_t queued =
-      queue_repairs(conn, nack.alias, cached, &repair, &plan, horizon);
+  size_t queued = queue_repairs(conn, nack.alias, cached, &repair, &plan,
+                                horizon, parity_len);
   if (queued < repair.count)
     t->stats.ep.repair_queue_failures++;
   if (cached->remaining_repair_symbols != UINT32_MAX) {
@@ -2012,6 +2006,12 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       payload.len != QLINQ_WIRE_FEC_HEADER_SIZE + payload_size)
     goto malformed_datagram;
 
+  if (symbol_framed && !open_block && symbol_index >= data_symbols &&
+      payload_size < symbol_size &&
+      !transport_can_trim_rs_parity(tconn->peer_capabilities, &resolved_track,
+                                    total_symbols))
+    goto malformed_datagram;
+
   /* validate systematic symbol framing prefix before mutating state */
   if (symbol_framed && (open_block || symbol_index < data_symbols)) {
     qlinq_wire_symbol_frame_t check_sf;
@@ -2389,7 +2389,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   if (!asm_slot->received_mask[symbol_index]) {
     memcpy(asm_slot->buffers[symbol_index],
            payload.base + QLINQ_WIRE_FEC_HEADER_SIZE, payload_size);
-    /* zero any omitted source tail before FEC decoding */
+    /* Restore omitted zero columns in source and RS parity rows before
+     * decoding. */
     memset(asm_slot->buffers[symbol_index] + payload_size, 0,
            asm_slot->symbol_size - payload_size);
     asm_slot->received_mask[symbol_index] = true;
