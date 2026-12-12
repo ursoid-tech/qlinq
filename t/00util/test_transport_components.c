@@ -4,6 +4,7 @@
 #include "transport_memory.h"
 #include "transport_paths.h"
 #include "transport_policy_scheduler.h"
+#include "transport_recovery.h"
 #include "transport_repair.h"
 #include "transport_subscriptions.h"
 #include "transport_tracks.h"
@@ -409,6 +410,27 @@ static int test_assembler_growth_budget(void) {
   return 0;
 }
 
+static int test_frontier_horizon(void) {
+  transport_dedup_horizon_t horizon = {0};
+  for (uint64_t id = 0; id < 96; id++)
+    CHECK(transport_dedup_remember_frontier(&horizon, 1, id, 3, false),
+          "remember frontier in the active group");
+  CHECK(transport_dedup_remember_frontier(&horizon, 2, 0, 7, false) &&
+            transport_dedup_lookup_frontier(&horizon, 1, 0) == 3 &&
+            transport_dedup_lookup_frontier(&horizon, 2, 0) == 7,
+        "both groups retain their own block geometry beyond 64 frontiers");
+  CHECK(!transport_dedup_remember_frontier(&horizon, 1, 0, 2, false),
+        "conflicting geometry for a live block is rejected");
+  uint64_t wrapped = QLINQ_RECOVERY_HISTORY_OBJECTS + 1U;
+  transport_dedup_observe(&horizon, 1, wrapped);
+  CHECK(transport_dedup_lookup_frontier(&horizon, 1, 1) == 0 &&
+            transport_dedup_lookup_frontier(&horizon, 1, wrapped) == 0 &&
+            transport_dedup_lookup_frontier(&horizon, 1, 2) == 3 &&
+            transport_dedup_lookup_frontier(&horizon, 2, 0) == 7,
+        "only overwritten frontier slots are cleared at the horizon");
+  return 0;
+}
+
 static int test_subscription_state_lifetime(void) {
   transport_subscription_table_t table = {0};
   CHECK(transport_subscriptions_init(&table, 2), "sparse subscription fixture");
@@ -423,16 +445,16 @@ static int test_subscription_state_lifetime(void) {
   CHECK(state != NULL, "active state exists");
   CHECK(transport_subscriptions_next_alias(&table, 8) == 9,
         "active alias is unavailable");
-  state->object_gap.pending_mask = 3;
+  transport_gap_active_slot(&state->object_gap)->pending_mask = 3;
   CHECK(!transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "other", 8) &&
             transport_subscriptions_get_state(&table, 8) == state &&
-            state->object_gap.pending_mask == 3,
+            transport_gap_active_slot(&state->object_gap)->pending_mask == 3,
         "alias collision preserves incumbent recovery state");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
                                     MOQ_TRACK_FLAG_FEC_RATELESS, "one", 9) &&
             !transport_subscriptions_get_state(&table, 8) &&
-            transport_subscriptions_get_state(&table, 9)
-                    ->object_gap.pending_mask == 0,
+            !transport_gap_has_pending(
+                &transport_subscriptions_get_state(&table, 9)->object_gap),
         "alias remap retires obsolete recovery state");
   CHECK(transport_subscriptions_next_alias(&table, 8) == 8 &&
             transport_subscriptions_next_alias(&table, 9) == 10,
@@ -450,8 +472,8 @@ static int test_subscription_state_lifetime(void) {
             transport_subscriptions_allocate_alias(&table, 8) == 10,
         "unsubscribe releases recovery state");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "two", 9) &&
-            transport_subscriptions_get_state(&table, 9)
-                    ->object_gap.pending_mask == 0,
+            !transport_gap_has_pending(
+                &transport_subscriptions_get_state(&table, 9)->object_gap),
         "reused alias starts without obsolete gaps");
   CHECK(transport_subscriptions_init(&table, 1) &&
             !transport_subscriptions_get_state(&table, 9),
@@ -998,6 +1020,7 @@ int main(void) {
   CHECK(test_path_pacing_inputs() == 0, "per-path ACK probing and pacing");
   CHECK(test_path_estimates() == 0,
         "heterogeneous path inputs and allocations");
+  CHECK(test_frontier_horizon() == 0, "frontier geometry across ring wrap");
   CHECK(test_subscription_state_lifetime() == 0,
         "sparse recovery state lifetime");
   CHECK(test_assembler_growth_budget() == 0,

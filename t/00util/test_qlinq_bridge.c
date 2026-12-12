@@ -168,16 +168,11 @@ static void on_raw_rx(void *user_data, const transport_event_t *ev) {
                             .name = "loss/feed"};
     (void)transport_subscribe_conn(rx->tp, ev->conn, track);
   } else if (ev->type == TRANSPORT_EVENT_OBJECT) {
-    qlinq_wire_cursor_t cur = {ev->object.data, ev->object.size};
-    while (cur.remaining != 0) {
-      const uint8_t *rec;
-      size_t sz;
-      assert(qlinq_wire_next_record(&cur, &rec, &sz) && sz > 0);
-      assert(rx->bytes + sz <= sizeof(rx->buf));
-      memcpy(rx->buf + rx->bytes, rec, sz);
-      rx->bytes += sz;
-      rx->records++;
-    }
+    assert(ev->object.size > 0);
+    assert(rx->bytes + ev->object.size <= sizeof(rx->buf));
+    memcpy(rx->buf + rx->bytes, ev->object.data, ev->object.size);
+    rx->bytes += ev->object.size;
+    rx->records++;
   } else if (ev->type == TRANSPORT_EVENT_TRACK_END) {
     rx->track_ends++;
   }
@@ -1033,14 +1028,11 @@ static void test_settled_track_end_across_disconnect(void) {
 
 /* test fixed-rate ordered forwarding advances past wholly lost objects */
 static void test_fixedrate_wholly_lost_progress(void) {
-  udp_proxy_t proxy;
-  udp_proxy_open(&proxy, 19868, 19867);
-
   lossy_src_t lossy_src;
   open_raw_src(&lossy_src, 19867);
 
   qlinq_bridge_config_t bcfg =
-      make_p2p_bridge_cfg(19868, 19869, "fixed", QLINQ_DELIVERY_FIXEDRATE,
+      make_p2p_bridge_cfg(19867, 19869, "fixed", QLINQ_DELIVERY_FIXEDRATE,
                           QLINQ_DELIVERY_RELIABLE, "fixed/feed");
   bcfg.min_downstream_subscribers = 1;
   bcfg.ordered_fec_data = true;
@@ -1063,40 +1055,43 @@ static void test_fixedrate_wholly_lost_progress(void) {
   qlinq_stream_t *sub = open_p2p_rx(
       ctx, 19869, "fixed", QLINQ_DELIVERY_RELIABLE, "fixed/feed", NULL);
 
-  wait_src_sub(&lossy_src, NULL, ctx, bridge, &proxy, 400, 2, 1000);
+  wait_src_sub(&lossy_src, NULL, ctx, bridge, NULL, 400, 2, 1000);
+  transport_conn_t *sender = transport_connection_at(lossy_src.tp, 0);
+  assert(sender);
 
-  /* deterministically drop every 4th source-to-bridge packet */
-  proxy.drop_every_s2c = 4;
+  /* Remove two complete source rows before packetization. The reliable
+   * frontiers still reach the bridge even when they share a send turn. */
   for (size_t r = 0; r < 24; r++) {
     uint8_t msg[64];
     memset(msg, (int)(r + 1U), sizeof(msg));
     moq_object_t obj = {
         .track_id = track, .object_id = r, .data = msg, .size = sizeof(msg)};
-    (void)transport_publish_ex(lossy_src.tp, &obj);
-    (void)transport_publish_flush(lossy_src.tp);
-    transport_tick(lossy_src.tp);
-    udp_proxy_pump(&proxy);
-    assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
-    udp_proxy_pump(&proxy);
+    publish_raw_obj(lossy_src.tp, NULL, bridge, NULL, &obj, true);
+    if (r == 8 || r == 15) {
+      assert(quicly_get_num_datagram_frames_path(sender->quic, 0) == 1);
+      quicly_discard_datagram_frames(sender->quic, 0);
+    }
+    for (unsigned turn = 0;
+         turn < 400 && quicly_get_num_datagram_frames_path(sender->quic, 0);
+         turn++)
+      pump_tp_bridge(lossy_src.tp, bridge, 1, 1);
+    assert(quicly_get_num_datagram_frames_path(sender->quic, 0) == 0);
   }
 
   uint8_t got[24 * 64];
   size_t off = 0, cnt = 0;
   qlinq_bridge_stats_t bstats = {0};
   for (int i = 0; i < 200; i++) {
-    udp_proxy_pump(&proxy);
     transport_tick(lossy_src.tp);
-    udp_proxy_pump(&proxy);
     assert(qlinq_bridge_service(bridge, 5) == QLINQ_STATUS_OK);
     (void)qlinq_service(ctx, 2);
     cnt += drain_rx_records(ctx, sub, got, sizeof(got), &off);
     assert(qlinq_bridge_get_stats(bridge, &bstats));
-    if (bstats.upstream_objects_lost > 0 && cnt >= 16 &&
-        bstats.queued_records == 0 && cnt == bstats.records_received)
+    if (cnt == 22 && bstats.queued_records == 0)
       break;
   }
-  assert(bstats.upstream_objects_lost > 0);
-  assert(cnt >= 16);
+  assert(bstats.upstream_objects_lost == 2);
+  assert(cnt == 22);
   assert(cnt == bstats.records_forwarded);
   /* verify monotonic record ordering across skipped holes */
   uint8_t prev = 0;
@@ -1106,7 +1101,6 @@ static void test_fixedrate_wholly_lost_progress(void) {
     prev = cur;
   }
 
-  close(proxy.fd);
   qlinq_context_destroy(ctx);
   qlinq_bridge_close(bridge);
   transport_destroy(lossy_src.tp);
@@ -1592,7 +1586,7 @@ static void test_one_shot_fencing_and_empty_end(void) {
   transport_destroy(src_state.tp);
 }
 
-/* test fixed-rate startup reordering, recoverable eviction, and outage slide */
+/* Test fixed-rate startup reordering, terminal eviction, and outage slide. */
 static void test_fixedrate_startup_eviction_and_outage(void) {
   lossy_src_t src_state;
   open_raw_src(&src_state, 19894);
@@ -1615,7 +1609,7 @@ static void test_fixedrate_startup_eviction_and_outage(void) {
   wait_src_and_dn_sub(&src_state, ctx, bridge, 300);
 
   /* inject out-of-order mid-stream join datagrams (101 before 100), then LRU
-   * assembler eviction on 102 vs 103 with recovery, then 5000-object outage */
+   * assembler eviction on 102 vs 103, then a 5000-object outage */
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "loss/feed");
   transport_conn_t *sconn = NULL;
@@ -1660,22 +1654,22 @@ static void test_fixedrate_startup_eviction_and_outage(void) {
   }
 
   recv_records_loop(src_state.tp, NULL, ctx, bridge, sub, got, sizeof(got),
-                    &off, &cnt, 4, 100, false, 1000);
-  assert(cnt == 4 && off == 20);
-  assert(got[8] == 0x66 && got[14] == 0x67);
+                    &off, &cnt, 3, 100, false, 1000);
+  assert(cnt == 3 && off == 14);
+  assert(got[8] == 0x67);
   assert(qlinq_bridge_get_stats(bridge, &bstats));
   assert(bstats.upstream.fec_objects_lost >= 1);
-  assert(bstats.upstream_objects_lost == 0);
+  assert(bstats.upstream_objects_lost == 1);
 
   /* reorder window is now empty at next=104; jump 5000 objects to 5104 */
   uint8_t grp5104[6] = {0, 4, 0x99, 9, 8, 7};
   send_single_fec_obj(sconn, alias, 5104, grp5104, sizeof(grp5104));
 
   recv_records_loop(src_state.tp, NULL, ctx, bridge, sub, got, sizeof(got),
-                    &off, &cnt, 5, 100, false, 1000);
-  assert(cnt == 5 && off == 24 && got[20] == 0x99);
+                    &off, &cnt, 4, 100, false, 1000);
+  assert(cnt == 4 && off == 18 && got[14] == 0x99);
   assert(qlinq_bridge_get_stats(bridge, &bstats));
-  assert(bstats.upstream_objects_lost == 5000);
+  assert(bstats.upstream_objects_lost == 5001);
 
   qlinq_context_destroy(ctx);
   qlinq_bridge_close(bridge);
@@ -1822,10 +1816,11 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
          u_stats.ep.repair_requests_sent == 0);
   assert(transport_unsubscribe(u_rx.tp, utrack));
 
-  /* 300 ordinary fixed-rate subscribe/unsubscribe cycles must never exhaust
-   * dynamic aliases 8..255 even without peer control-stream frames */
-  moq_track_id_t ord_track =
-      make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "ordinary/cycle");
+  /* 300 ordinary fixed-rate media subscribe/unsubscribe cycles must never
+   * exhaust dynamic aliases 8..255 even without peer control-stream frames */
+  moq_track_id_t ord_track = {.type = MOQ_TRACK_VIDEO,
+                              .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                              .name = "ordinary/cycle"};
   for (int c = 0; c < 300; c++) {
     assert(transport_subscribe(u_rx.tp, ord_track));
     assert(transport_unsubscribe(u_rx.tp, ord_track));

@@ -37,7 +37,6 @@
 #define QLINQ_STREAM_MULTIPATH_GSO_SEGMENTS 6U
 #define QLINQ_STREAM_GSO_SEGMENTS 32U
 #define QLINQ_PATHFLOW_UPDATE_MS 25U
-#define QLINQ_GROUP_FLUSH_MS 3U
 #define QLINQ_GROUP_FLUSH_RETRY_MS 1U
 
 /* Exact identities share hash buckets; collisions never replace live objects.
@@ -239,6 +238,10 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
   assembler->original_size = 0;
   assembler->received_count = 0;
   assembler->priority = 0;
+  assembler->is_keyframe = false;
+  assembler->k_known = false;
+  assembler->total_known = false;
+  assembler->symbol_framed = false;
   assembler->nack_sent = false;
   assembler->first_symbol_time_ms = 0;
   assembler->last_activity_time_ms = 0;
@@ -1460,6 +1463,7 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   t->flexicast_cc_aggregate_rate_limit = grp->aggregate_rate_bytes_per_second;
   t->flexicast_cc_feedback_timeout_ms = grp->feedback_timeout_ms;
   t->next_conn_id = 1;
+  t->subblock_max_source_symbols = QLINQ_DEFAULT_SUBBLOCK_MAX_SYMBOLS;
 
   t->conns = calloc(t->limits.max_connections, sizeof(*t->conns));
   if (!t->conns)
@@ -1812,6 +1816,10 @@ static void destroy_connection(transport_conn_t *conn) {
   if (conn->receive) {
     for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
+    for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
+      for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
+        free(conn->receive->subblock_frames[i].slices[j]);
+    }
     free(conn->receive);
   }
   destroy_connection_subscriptions(conn);
@@ -1880,6 +1888,7 @@ void transport_destroy(transport_t *t) {
   if (t->pending_group.data) {
     free(t->pending_group.data);
   }
+  free(t->pending_group.raw_data);
   free(t->delivery_buffer);
 
   if (t->verifier_initialized) {
@@ -2399,6 +2408,7 @@ static void service_connections(transport_t *t, uint64_t now) {
           ? 0
           : t->limits.max_packets_per_service / active_count +
                 (t->limits.max_packets_per_service % active_count != 0);
+  transport_publish_service_open_blocks(t);
   for (size_t i = 0; i < active_count; ++i) {
     transport_conn_t *conn = transport_connection_at(t, i);
     if (!conn)
@@ -2585,11 +2595,11 @@ static int64_t group_flush_deadline(const transport_t *t) {
 }
 
 static void flush_group_on_timer(transport_t *t) {
-  int64_t deadline = group_flush_deadline(t);
-  if (deadline == INT64_MAX)
-    return;
   int64_t now = transport_now_ms(t);
-  if (now < deadline || transport_publish_flush_grouped(t))
+  transport_publish_flush_idle_frontiers(t, now);
+  int64_t deadline = group_flush_deadline(t);
+  if (deadline == INT64_MAX || now < deadline ||
+      transport_publish_flush_grouped(t))
     return;
   /* preserve the group's original age and frozen identity after failure;
    * explicit publish/flush/finish calls do not consult this timer deadline */
@@ -2763,12 +2773,24 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
     if (conn->receive->assemblers[i].total_symbols &&
         conn->receive->assemblers[i].track_id == alias)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
+  if (conn->receive) {
+    for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
+      if (conn->receive->subblock_frames[i].active &&
+          conn->receive->subblock_frames[i].alias == alias) {
+        for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
+          free(conn->receive->subblock_frames[i].slices[j]);
+        memset(&conn->receive->subblock_frames[i], 0,
+               sizeof(conn->receive->subblock_frames[i]));
+      }
+    }
+  }
   /* only subscriptions that can elicit peer control frames need alias
-   * retirement; ordinary reliable, datagram, and non-flexicast media/fixedrate
-   * aliases can be reused immediately without exhausting the alias pool */
+   * retirement; ordinary reliable and non-flexicast media aliases can be
+   * reused immediately without exhausting the alias pool */
+  transport_track_profile_t rx_profile =
+      transport_get_receive_track_profile(t, &subscribed_track);
   bool needs_control_retire =
-      transport_get_receive_track_profile(t, &subscribed_track)
-          .checkpoint_recovery ||
+      rx_profile.checkpoint_recovery || rx_profile.grouped_records ||
       (t->flexicast_enabled && !t->is_server &&
        (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM) != 0 &&
        (subscribed_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0);
@@ -3439,7 +3461,21 @@ int64_t transport_get_first_timeout(transport_t *t) {
                               ? t->aggregate_nack_retry_at_ms
                               : INT64_MAX;
   size_t active_conns = transport_connection_count(t);
-  bool needs_measurement_tick = t->pending_group.size != 0;
+  const transport_pending_group_t *group = &t->pending_group;
+  /* The next service turn seals the last row even when the group stays open. */
+  if (group->size != 0 && !group->pending && !group->retiring &&
+      group->sealed_symbols < group->symbol_count)
+    return 0;
+
+  bool needs_measurement_tick = group->size != 0;
+  for (size_t f = 0; f < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; f++) {
+    const transport_fec_track_state_t *track = &t->fec_tracks[f];
+    if (!track->active || track->pending_frontier_count == 0)
+      continue;
+    if (transport_publish_frontier_ready(t, track))
+      return 0;
+    needs_measurement_tick = true;
+  }
   for (size_t p = 0; !needs_measurement_tick && p < t->socket_count; p++) {
     if (t->sockets[p].egress.count != 0)
       needs_measurement_tick = true;
@@ -3504,6 +3540,9 @@ int64_t transport_get_first_timeout(transport_t *t) {
   int64_t group_at = group_flush_deadline(t);
   if (group_at < first_timeout)
     first_timeout = group_at;
+  int64_t frontier_at = transport_publish_idle_frontier_deadline(t);
+  if (frontier_at < first_timeout)
+    first_timeout = frontier_at;
 
   if (!t->is_server && !t->client_conn && t->reconnect_enabled &&
       !t->shutting_down && t->reconnect_at_ms < first_timeout)

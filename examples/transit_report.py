@@ -466,6 +466,7 @@ def analyze(sender, receiver, samples, args, exits, faults=()):
             'datagram_framing_bytes': tx.get('datagram_framing_bytes_sent', 0),
             'reliable_payload_bytes': tx.get('reliable_payload_bytes_sent', 0),
             'reliable_framing_bytes': tx.get('reliable_framing_bytes_sent', 0),
+            'early_records_delivered': rx.get('early_records_delivered', 0),
         }
     extra = dict(efficiency)
     if block_reasons is not None:

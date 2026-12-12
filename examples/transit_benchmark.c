@@ -411,12 +411,14 @@ static void report(const char *event, const char *role,
          ",\"reactive_repair_bytes_sent\":%" PRIu64
          ",\"datagram_framing_bytes_sent\":%" PRIu64
          ",\"reliable_payload_bytes_sent\":%" PRIu64
-         ",\"reliable_framing_bytes_sent\":%" PRIu64,
+         ",\"reliable_framing_bytes_sent\":%" PRIu64
+         ",\"early_records_delivered\":%" PRIu64,
          stats.udp_packets_sent, stats.udp_bytes_sent,
          stats.proactive_source_symbols_sent, stats.proactive_source_bytes_sent,
          stats.proactive_parity_symbols_sent, stats.proactive_parity_bytes_sent,
          stats.reactive_repair_bytes_sent, stats.datagram_framing_bytes_sent,
-         stats.reliable_payload_bytes_sent, stats.reliable_framing_bytes_sent);
+         stats.reliable_payload_bytes_sent, stats.reliable_framing_bytes_sent,
+         stats.early_records_delivered);
   printf(",\"quic_cc_limited_entries\":%" PRIu64
          ",\"quic_app_limited_entries\":%" PRIu64
          ",\"publish_blocked_path_budget\":%" PRIu64

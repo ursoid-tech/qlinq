@@ -1,5 +1,7 @@
 #include "transport_fixture.h"
+#include "transport_publish.h"
 #include "transport_sim_host.h"
+#include "transport_stream.h"
 #include "transport_wire.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,17 +54,8 @@ static void driven_event(void *context, const transport_event_t *event) {
     return;
   }
   if (event->type == TRANSPORT_EVENT_OBJECT) {
-    if (event->track_id.flags &
-        (MOQ_TRACK_FLAG_FEC_ENABLED | MOQ_TRACK_FLAG_FEC_RATELESS)) {
-      qlinq_wire_cursor_t cursor = {event->object.data, event->object.size};
-      const uint8_t *p;
-      size_t size;
-      while (qlinq_wire_next_record(&cursor, &p, &size))
-        verify_record(endpoint, p, size, false);
-      assert(!cursor.remaining);
-    } else
-      verify_record(endpoint, event->object.data, event->object.size,
-                    (event->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) != 0);
+    verify_record(endpoint, event->object.data, event->object.size,
+                  (event->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) != 0);
   }
   fixture_event(&endpoint->base, event);
 }
@@ -238,6 +231,10 @@ static void deadlines_and_paths(void) {
   assert(transport_subscribe(f->client.base.transport, track));
   for (unsigned i = 0; i < 1000 && !f->server.base.subscriptions; i++)
     step(f);
+  /* Leave the external event loop idle before the application publishes. */
+  for (unsigned i = 0; i < 100; i++)
+    step(f);
+  assert(transport_get_first_timeout(t) > transport_now_ms(t));
   uint8_t payload[512];
   for (size_t i = 0; i < sizeof(payload); i++)
     payload[i] = (uint8_t)i;
@@ -245,11 +242,13 @@ static void deadlines_and_paths(void) {
       .track_id = track, .data = payload, .size = sizeof(payload)};
   assert(transport_publish_ex(t, &obj) == QLINQ_SEND_BUFFERED);
   assert(t->pending_group.started_at_ms == f->network.now_ns / 1000000U);
-  int64_t now = transport_now_ms(t), deadline = transport_get_first_timeout(t);
-  assert(deadline <= now + 3);
+  assert(t->pending_group.sealed_symbols == 0);
+  assert(transport_get_first_timeout(t) == 0);
+  assert(transport_drive_tick(t, f->network.now_ns));
+  assert(t->pending_group.open_emitted && t->pending_group.size != 0);
   step(f);
   step(f);
-  assert(t->pending_group.size && !f->client.records);
+  assert(t->pending_group.size && f->client.records == 1);
   step(f);
   assert(!t->pending_group.size);
   for (unsigned i = 0; i < 1000 && !f->client.records; i++)
@@ -304,6 +303,62 @@ static void deadlines_and_paths(void) {
   assert(!transport_drive_receive(client, survivor, invalid, sizeof(invalid),
                                   &first, &second, 0, 0));
   f->client_host.blocked = false;
+  destroy(f);
+  free(f);
+}
+static void blocked_frontier_timeout(void) {
+  driven_fixture_t *f = calloc(1, sizeof(*f));
+  assert(f);
+  create(f, false, true);
+  transport_t *t = f->server.base.transport;
+  transport_conn_t *subscriber = f->server.base.conn;
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "blocked-frontier"};
+  assert(transport_subscribe(f->client.base.transport, track));
+  for (unsigned i = 0; i < 1000 && !f->server.base.subscriptions; i++)
+    step(f);
+  assert(f->server.base.subscriptions == 1);
+
+  driven_endpoint_t other = {0};
+  sim_node_t other_node = {0};
+  transport_drive_host_t host = sim_host(&other_node, &f->network);
+  host.random_bytes = entropy;
+  transport_config_t cfg =
+      transport_test_loopback_config(false, 19928, driven_event, &other);
+  cfg.ep.bind_addresses[0] = "127.0.0.3";
+  cfg.drive_host = &host;
+  other_node.transport = other.base.transport = test_create(&cfg);
+  assert(other_node.transport);
+  for (unsigned i = 0; i < 1000 && !other.base.authenticated; i++)
+    step(f);
+  assert(other.base.authenticated && transport_connection_count(t) == 2);
+  for (unsigned i = 0; i < 100; i++)
+    step(f);
+
+  uint8_t payload[512];
+  for (size_t i = 0; i < sizeof(payload); i++)
+    payload[i] = (uint8_t)i;
+  moq_object_t obj = {
+      .track_id = track, .data = payload, .size = sizeof(payload)};
+  assert(transport_publish_ex(t, &obj) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_flush_grouped(t));
+  assert(t->fec_tracks[0].pending_frontier_count == 1);
+  /* Exhaust only the subscriber's control stream budget. The unrelated
+   * connection has room throughout and must not keep the host awake. */
+  transport_stream_ctx_t *ctx = subscriber->stream->data;
+  size_t retained = ctx->retained_frame_bytes;
+  ctx->retained_frame_bytes = t->limits.max_stream_egress_bytes;
+  for (unsigned i = 0; i < 100; i++)
+    step(f);
+  assert(t->fec_tracks[0].pending_frontier_count == 1);
+  assert(transport_get_first_timeout(t) > transport_now_ms(t));
+  ctx->retained_frame_bytes = retained;
+  assert(transport_get_first_timeout(t) == 0);
+  assert(transport_drive_tick(t, f->network.now_ns));
+  assert(t->fec_tracks[0].pending_frontier_count == 0);
+  transport_destroy(other_node.transport);
+  other_node.transport = NULL;
   destroy(f);
   free(f);
 }
@@ -479,6 +534,7 @@ int main(int argc, char **argv) {
   ownership();
   phase_guards();
   deadlines_and_paths();
+  blocked_frontier_timeout();
   lifecycle();
   simulated_loss_provider();
   transfer(false, MOQ_TRACK_FLAG_RELIABLE, true);

@@ -171,6 +171,25 @@ static int run_delivery_mode(qlinq_delivery_t delivery,
   qlinq_endpoint_stats_t stats;
   if (!qlinq_endpoint_get_stats(client, &stats))
     goto Exit;
+  if (received && finite && !group_delivery) {
+    if (stats.early_records_delivered != 1)
+      goto Exit;
+    for (size_t settle = 0; settle < 200 && (stats.fec_objects_recovered == 0 ||
+                                             stats.assembler_memory_bytes != 0);
+         settle++) {
+      if (qlinq_service(context, 5) < QLINQ_STATUS_OK)
+        goto Exit;
+      qlinq_event_t extra;
+      while (qlinq_next_event(context, &extra)) {
+        bool dup_rec = (extra.type == QLINQ_EVENT_RECORD);
+        qlinq_event_release(&extra);
+        if (dup_rec)
+          goto Exit;
+      }
+      if (!qlinq_endpoint_get_stats(client, &stats))
+        goto Exit;
+    }
+  }
   /* Ordered loopback delivery completes datagram objects using their original
    * symbols; completion alone must not report a successful FEC decode. */
   if (stats.fec_objects_recovered != (delivery != QLINQ_DELIVERY_RELIABLE) ||

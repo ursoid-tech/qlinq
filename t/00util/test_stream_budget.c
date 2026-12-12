@@ -1213,12 +1213,14 @@ static int checkpoint_retires_redundant_recovery(void) {
                                     MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS,
                                     "completion", 7));
   transport_object_gap_state_t *gap = transport_object_gap(conn, 7);
-  gap->group_id = 3;
-  gap->pending_base = 10;
-  gap->pending_mask = 7;
-  gap->last_seen = gap->largest_delivered = 11;
-  gap->seen_initialized = gap->delivered_initialized = true;
-  gap->delivered_mask[0] = 3;
+  transport_group_gap_slot_t *gslot = transport_gap_active_slot(gap);
+  gslot->active = true;
+  gslot->group_id = 3;
+  gslot->pending_base = 10;
+  gslot->pending_mask = 7;
+  gslot->last_seen = gslot->largest_delivered = 11;
+  gslot->seen_initialized = gslot->delivered_initialized = true;
+  gslot->delivered_mask[0] = 3;
   /* Covered, future, other-track and other-group partial objects coexist. */
   for (unsigned i = 0; i < 4; i++) {
     frame_assembler_t *a = &conn->receive->assemblers[i];
@@ -1238,14 +1240,14 @@ static int checkpoint_retires_redundant_recovery(void) {
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT, payload,
                         sizeof(payload)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 1 &&
-        gap->pending_mask == 4);
+        gslot->pending_mask == 4);
   CHECK(conn->receive->assemblers[0].total_symbols == 0 &&
         t->assembler_memory_bytes < memory);
   for (unsigned i = 1; i < 4; i++)
     CHECK(conn->receive->assemblers[i].total_symbols == 2);
   /* A repeated completion also retires stale duplicates behind its watermark.
    */
-  gap->pending_mask = 7;
+  gslot->pending_mask = 7;
   CHECK(transport_grow_assembler(t, &conn->receive->assemblers[0], 2, 32));
   conn->receive->assemblers[0].track_id = 7;
   conn->receive->assemblers[0].group_id = 3;
@@ -1260,7 +1262,7 @@ static int checkpoint_retires_redundant_recovery(void) {
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_END, end_payload,
                         sizeof(end_payload)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 2 &&
-        gap->pending_mask == 4 &&
+        gslot->pending_mask == 4 &&
         conn->receive->assemblers[0].total_symbols == 0);
   /* An incomplete next window retains recovery until the actual data arrives.
    */
@@ -1270,22 +1272,23 @@ static int checkpoint_retires_redundant_recovery(void) {
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT, payload,
                         sizeof(payload)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 2 &&
-        gap->pending_mask == 4);
-  uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
+        gslot->pending_mask == 4);
+  uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 5] = {0};
   qlinq_wire_fec_header_t header = {.alias = 7,
                                     .group_id = 3,
                                     .object_id = 12,
                                     .total_symbols = 1,
                                     .data_symbols = 1,
-                                    .symbol_size = 3,
-                                    .original_size = 3};
+                                    .symbol_size = 5,
+                                    .original_size = 5};
   CHECK(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
         QLINQ_WIRE_OK);
-  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, "abc", 3);
+  const uint8_t framed_abc[5] = {0, 3, 'a', 'b', 'c'};
+  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, framed_abc, sizeof(framed_abc));
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                          ptls_iovec_init(datagram, sizeof(datagram)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 3 &&
-        gap->pending_mask == 0);
+        gslot->pending_mask == 0);
   CHECK(t->stats.ep.fec_objects_recovered == 1);
   for (unsigned i = 1; i < 4; i++)
     CHECK(conn->receive->assemblers[i].total_symbols == 2);
@@ -1384,17 +1387,18 @@ static int checkpoint_ack_pressure(void) {
   CHECK(t->stats.ep.stream_egress_frames > 256 &&
         t->stats.ep.stream_egress_frames <=
             TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
-  uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
+  uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 5] = {0};
   qlinq_wire_fec_header_t header = {.alias = 7,
                                     .group_id = 3,
                                     .object_id = 0,
                                     .total_symbols = 1,
                                     .data_symbols = 1,
-                                    .symbol_size = 3,
-                                    .original_size = 3};
+                                    .symbol_size = 5,
+                                    .original_size = 5};
   CHECK(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
         QLINQ_WIRE_OK);
-  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, "abc", 3);
+  const uint8_t framed_abc[5] = {0, 3, 'a', 'b', 'c'};
+  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, framed_abc, sizeof(framed_abc));
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
                          ptls_iovec_init(datagram, sizeof(datagram)));
   CHECK(quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING);

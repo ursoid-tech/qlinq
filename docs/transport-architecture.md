@@ -248,15 +248,20 @@ replenish it. When flow control prevents STREAM progress, the datagram lane
 can use the available packet budget.
 
 Datagram publication checks the smallest negotiated FEC object limit among
-eligible receivers before accepting a record into a group or emitting data.
-Grouped records include their two-byte length prefixes in this limit. Short
-objects use smaller FEC symbols instead of padding every symbol to the maximum
-UDP payload. Source symbols omit their implicit zero tail on the wire while
-keeping capacity-sized codec and repair-cache strides. Receivers reconstruct
-those zeros before decoding. Ordinary QUIC batches permit mixed UDP lengths,
-so compact source payloads are not expanded by GSO padding. Received objects
-preserve the subscribed track flags; applications recognize grouped FEC data
-when either FEC flag is present.
+eligible receivers before accepting a record. On a unicast path, grouped DATA
+can send systematic rows while the coding block is still open. A service turn
+seals the current row, so a short record can reach its receiver before the
+group flush timer expires. Records submitted together may share a row.
+Larger records span MTU-sized rows and deliver when all fragments are available.
+Receivers restore the implicit zero tail before decoding parity and suppress
+repeat delivery when the rest of a block arrives. The endpoint counter
+`early_records_delivered` counts records emitted before block completion.
+
+The sender announces the final source-symbol count in a closing row or a
+reliable block frontier. Indexed group state lets the receiver finish an older
+group after a newer one starts. Ordered streams hold later records behind
+missing rows. Retirement and checkpoint acknowledgments advance the recovery
+window for the group named on the wire.
 
 Finite rateless publishers call `transport_finish_track` after their final
 application record. Publication assigns internal FEC object IDs, emits a
