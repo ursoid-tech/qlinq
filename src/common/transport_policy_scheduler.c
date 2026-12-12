@@ -229,7 +229,7 @@ estimate_block_arrival_us(const path_state_t *states, const size_t *capacities,
     }
   }
   for (size_t i = 0; i < num_paths; i++) {
-    path_t cur;
+    path_t cur = {0};
     cur.b = states[i].b_ewma > 0 ? states[i].b_ewma : defaults.b;
     cur.l = states[i].initialized ? states[i].l_ewma : defaults.l;
     cur.p = states[i].initialized ? states[i].p_ewma : defaults.p;

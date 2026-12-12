@@ -2018,7 +2018,6 @@ static const qlinq_fc_ops_t fc_ops = {
     .datagram_size = fc_datagram_size,
     .member_loss_fp = fc_member_loss_fp,
     .reserve_queue_slots = tf_reserve_queue_slots,
-    .enqueue_payload = tf_enqueue_payload,
     .enqueue_payload_deadline = tf_enqueue_payload_deadline,
     .drain_paced_payloads = tf_drain_paced_payloads,
     .tick = transport_flexicast_tick,

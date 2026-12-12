@@ -3722,9 +3722,11 @@ static size_t coalesced_record_growth(const transport_pending_group_t *group,
   return row->len + extra <= limit ? extra : 0;
 }
 
-static bool pack_record_into_group_rows(
-    transport_pending_group_t *group, const uint8_t *rec_data, size_t rec_size,
-    uint64_t rec_expires_ns, bool rec_explicit_unlimited, bool allow_coalesce) {
+static bool
+pack_record_into_group_rows(transport_pending_group_t *group, uint8_t raw_index,
+                            const uint8_t *rec_data, size_t rec_size,
+                            uint64_t rec_expires_ns,
+                            bool rec_explicit_unlimited, bool allow_coalesce) {
   if (group->row_stride <= QLINQ_WIRE_SYMBOL_FRAME_SIZE || rec_size == 0)
     return false;
   size_t max_payload = group->row_stride - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
@@ -3765,8 +3767,6 @@ static bool pack_record_into_group_rows(
     (void)qlinq_wire_encode_symbol_frame(row, group->row_stride, &sf,
                                          &hdr_written);
     r->len = (uint16_t)(QLINQ_WIRE_SYMBOL_FRAME_SIZE + total_content);
-    r->subrecord_expires_ns[subs] = rec_expires_ns;
-    r->subrecord_explicit_unlimited[subs] = rec_explicit_unlimited;
     if (rec_expires_ns == 0) {
       r->has_unlimited = true;
       if (rec_explicit_unlimited)
@@ -3820,13 +3820,10 @@ static bool pack_record_into_group_rows(
     memset(r, 0, sizeof(*r));
     r->len = (uint16_t)(hdr_written + chunk);
     r->subrecords = frags == 1U ? 1U : 0U;
+    r->first_record = raw_index;
     r->expires_ns = rec_expires_ns;
     r->has_unlimited = (rec_expires_ns == 0);
     r->explicit_unlimited = rec_explicit_unlimited;
-    if (frags == 1U) {
-      r->subrecord_expires_ns[0] = rec_expires_ns;
-      r->subrecord_explicit_unlimited[0] = rec_explicit_unlimited;
-    }
     group->size += hdr_written + chunk;
     offset += chunk;
   }
@@ -3865,12 +3862,14 @@ static void stamp_pending_group_row(transport_pending_group_t *group,
   if (sf.kind == QLINQ_WIRE_SYM_MULTI_RECORD) {
     size_t off = hdr_len;
     for (uint8_t idx = 0; idx < r->subrecords; idx++) {
-      if (off + QLINQ_WIRE_SUBRECORD_HEADER_SIZE > r->len)
+      if (off + QLINQ_WIRE_SUBRECORD_HEADER_SIZE > r->len ||
+          (size_t)r->first_record + idx >= QLINQ_MAX_PENDING_GROUP_RECORDS)
         break;
+      const transport_pending_raw_record_t *raw =
+          &group->raw_records[r->first_record + idx];
       uint16_t rlen = (uint16_t)(((uint16_t)row[off] << 8) | row[off + 1U]);
       uint64_t sub_budget = compute_origin_budget_us(
-          group->origin_time_ns, r->subrecord_expires_ns[idx],
-          r->subrecord_explicit_unlimited[idx]);
+          group->origin_time_ns, raw->expires_ns, raw->explicit_unlimited);
       qlinq_wire_write_subrecord_header(row + off, rlen, sub_budget);
       off += QLINQ_WIRE_SUBRECORD_HEADER_SIZE + rlen;
     }
@@ -3919,9 +3918,9 @@ static bool repack_pending_group_rows(transport_pending_group_t *group,
   memset(group->rows, 0, sizeof(group->rows));
   for (uint32_t r = 0; r < saved_records; r++) {
     const transport_pending_raw_record_t *rec = &group->raw_records[r];
-    if (!pack_record_into_group_rows(group, group->raw_data + rec->offset,
-                                     rec->length, rec->expires_ns,
-                                     rec->explicit_unlimited, true))
+    if (!pack_record_into_group_rows(
+            group, (uint8_t)r, group->raw_data + rec->offset, rec->length,
+            rec->expires_ns, rec->explicit_unlimited, true))
       return false;
   }
   group->sealed_symbols = group->symbol_count;
@@ -4857,7 +4856,8 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
       group->max_expires_ns = rec_expires_ns;
   }
 
-  if (!pack_record_into_group_rows(group, obj->data, obj->size, rec_expires_ns,
+  if (!pack_record_into_group_rows(group, (uint8_t)group->record_count,
+                                   obj->data, obj->size, rec_expires_ns,
                                    rec_exp_unlim, true)) {
     if (group->record_count == 0)
       reset_pending_group(group);

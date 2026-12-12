@@ -418,6 +418,29 @@ int main(void) {
   override.max_initial_extra_percent = 0;
   assert(qlinq_repair_policy_resolve(&p, &override, &e, NULL, 0));
   assert(e.max_extra_percent == 25 && e.max_initial_extra_percent == 0);
+
+  /* single-row FEC fast path must leave unused paths with zero symbol counts */
+  {
+    transport_track_profile_t fec_profile = {.fec_enabled = true};
+    path_state_t states[2] = {
+        {.b_ewma = FP_FROM_INT(100),
+         .l_ewma = FP_FROM_FLOAT(0.010f),
+         .p_ewma = FP_FROM_FLOAT(0.01f),
+         .initialized = 1},
+        {.b_ewma = FP_FROM_INT(100),
+         .l_ewma = FP_FROM_FLOAT(0.080f),
+         .p_ewma = FP_FROM_FLOAT(0.01f),
+         .initialized = 1},
+    };
+    size_t caps[2] = {8, 8};
+    size_t rr = 0;
+    transport_schedule_t sched;
+    memset(&sched, 0xA5, sizeof(sched));
+    assert(transport_policy_build_schedule_ex(&fec_profile, states, caps, 2, 1,
+                                              8, 1, FP_MAX, NULL, &rr, &sched));
+    assert(sched.paths[0].x == 1 && sched.paths[0].m == 1);
+    assert(sched.paths[1].x == 0 && sched.paths[1].m == 0);
+  }
   puts("===REPAIR POLICY OK===");
   return 0;
 }

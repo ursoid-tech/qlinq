@@ -206,24 +206,8 @@ media_sim_send(void *context, const transport_drive_path_t *path,
           0x7f000003U)
     rig->net.delay_ns = rig->second_path_delay_ns;
 
-  /* align skewed receiver clock temporarily for sim_send reentrancy check */
-  if (!is_fwd && rig->rx_clock_skew_ns != 0) {
-    uint64_t saved_now = rig->net.now_ns;
-    size_t prev_seq = rig->net.sequence;
-    rig->net.now_ns = media_rig_node_time_ns(rig, 1);
-    ssize_t rc = sim_send(context, path, source, destination, len, ifindex, ecn,
-                          gso, datagrams, count);
-    rig->net.now_ns = saved_now;
-    for (size_t i = 0; i < SIM_PACKETS; i++) {
-      if (rig->net.packets[i].active &&
-          rig->net.packets[i].sequence > prev_seq) {
-        rig->net.packets[i].due_ns =
-            (uint64_t)((int64_t)rig->net.packets[i].due_ns -
-                       rig->rx_clock_skew_ns);
-      }
-    }
-    return rc;
-  }
+  if (!is_fwd)
+    rig->nodes[1].clock_offset_ns = rig->rx_clock_skew_ns;
 
   ssize_t rc = sim_send(context, path, source, destination, len, ifindex, ecn,
                         gso, datagrams, count);
@@ -240,52 +224,8 @@ media_sim_send(void *context, const transport_drive_path_t *path,
 
 static inline void media_rig_advance_ns(media_sim_rig_t *rig,
                                         uint64_t delta_ns) {
-  if (rig->rx_clock_skew_ns == 0) {
-    sim_advance(&rig->net, delta_ns);
-    return;
-  }
-  sim_network_t *net = &rig->net;
-  net->now_ns += delta_ns;
-  for (size_t n = 0; n < net->nodes_count; n++) {
-    if (net->nodes[n]->transport) {
-      assert(transport_drive_time(net->nodes[n]->transport,
-                                  media_rig_node_time_ns(rig, n)));
-    }
-  }
-  for (size_t serviced = 0; serviced < SIM_PACKETS; serviced++) {
-    size_t slot = SIM_PACKETS;
-    uint64_t order = net->reorder ? 0 : UINT64_MAX;
-    for (size_t i = 0; i < SIM_PACKETS; i++) {
-      if (net->packets[i].active && net->packets[i].due_ns <= net->now_ns) {
-        uint64_t seq = net->packets[i].sequence;
-        if ((net->reorder && seq > order) || (!net->reorder && seq < order)) {
-          slot = i;
-          order = seq;
-        }
-      }
-    }
-    if (slot == SIM_PACKETS)
-      break;
-    sim_packet_t *p = &net->packets[slot];
-    bool accepted =
-        p->target->transport &&
-        transport_drive_receive(p->target->transport, p->path_id, p->data,
-                                p->size, &p->source, &p->destination,
-                                p->interface_index, p->ecn);
-    if (accepted)
-      net->delivered++;
-    else
-      net->dropped++;
-    net->count--;
-    net->bytes -= p->size;
-    memset(p, 0, sizeof(*p));
-  }
-  for (size_t n = 0; n < net->nodes_count; n++) {
-    if (net->nodes[n]->transport) {
-      assert(transport_drive_tick(net->nodes[n]->transport,
-                                  media_rig_node_time_ns(rig, n)));
-    }
-  }
+  rig->nodes[1].clock_offset_ns = rig->rx_clock_skew_ns;
+  sim_advance(&rig->net, delta_ns);
 }
 
 static inline void media_rig_step_ms_track(media_sim_rig_t *rig, unsigned ms,
@@ -313,6 +253,7 @@ media_rig_create_opts(const media_sim_opts_t *opts) {
   rig->fwd_delay_ns = opts->fwd_delay_ns;
   rig->rev_delay_ns = opts->rev_delay_ns;
   rig->rx_clock_skew_ns = opts->rx_clock_skew_ns;
+  rig->nodes[1].clock_offset_ns = opts->rx_clock_skew_ns;
   rig->second_path_delay_ns = opts->second_path_delay_ns;
   rig->port = opts->port;
   rig->max_fec_record_bytes = 65535U;
@@ -322,7 +263,6 @@ media_rig_create_opts(const media_sim_opts_t *opts) {
   rig->hosts[1] = sim_host(&rig->nodes[1], &rig->net);
   rig->hosts[0].send = media_sim_send;
   rig->hosts[1].send = media_sim_send;
-  rig->hosts[1].initial_time_ns = media_rig_node_time_ns(rig, 1);
 
   for (size_t i = 0; i < 2; i++) {
     transport_config_t cfg = transport_test_multipath_config(

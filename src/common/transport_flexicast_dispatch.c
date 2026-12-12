@@ -616,14 +616,12 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
   if (queued->packet_ready && queued->packet_epoch != flow->key_epoch) {
     queued->packet_ready = false;
     queued->packet_size = 0;
-    queued->next_member = 0;
     /* keep interrupted replicated packet replicated across key rotation */
     queued->replicated = true;
   } else if (queued->packet_ready && fc_now_ns > queued->packet_stamped_ns) {
     abandon_unsent_flexicast_members(flow, queued);
     queued->packet_ready = false;
     queued->packet_size = 0;
-    queued->next_member = 0;
   }
   if (!queued->packet_ready) {
     size_t size = pacing_cost(flow, queued->size);
@@ -718,20 +716,12 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
   if (fanout == 0)
     fanout = 1U;
   bool any_blocked = false;
-  size_t first_blocked = SIZE_MAX;
-  queued->next_member = 0;
-  while (queued->next_member < flow->member_count) {
-    transport_flexicast_member_t *member = &flow->members[queued->next_member];
-    if (!entry_needed_by_listener(t, flow, member, queued)) {
-      queued->next_member++;
+  for (size_t i = 0; i < flow->member_count; i++) {
+    transport_flexicast_member_t *member = &flow->members[i];
+    if (!entry_needed_by_listener(t, flow, member, queued))
       continue;
-    }
     if (now < member->dispatch_retry_at_ms) {
-      if (!any_blocked) {
-        any_blocked = true;
-        first_blocked = queued->next_member;
-      }
-      queued->next_member++;
+      any_blocked = true;
       continue;
     }
     quicly_path_stats_t stats;
@@ -745,11 +735,7 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
                            false, flow_ecn_mark(t, member->conn), queued);
     if (result == 0) {
       member->dispatch_retry_at_ms = now + 10;
-      if (!any_blocked) {
-        any_blocked = true;
-        first_blocked = queued->next_member;
-      }
-      queued->next_member++;
+      any_blocked = true;
       continue;
     }
     member->dispatch_retry_at_ms = 0;
@@ -761,18 +747,14 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
       t->stats.flexicast_pacing_dropped++;
     }
     fc_tag_set(member->resolved_queue_tags, queued->queue_tag);
-    queued->next_member++;
   }
-  if (any_blocked) {
-    queued->next_member = first_blocked;
+  if (any_blocked)
     return FLEXICAST_DISPATCH_BLOCKED;
-  }
   /* rescan once in case member removal swapped a survivor into an earlier slot
    */
   for (size_t i = 0; i < flow->member_count; i++) {
     transport_flexicast_member_t *member = &flow->members[i];
     if (entry_needed_by_listener(t, flow, member, queued)) {
-      queued->next_member = i;
       member->dispatch_retry_at_ms = now + 10;
       return FLEXICAST_DISPATCH_BLOCKED;
     }
@@ -793,12 +775,6 @@ bool transport_flexicast_can_queue(const transport_t *t,
       bytes > t->limits.max_egress_bytes_per_socket - flow->data_queue.bytes)
     return false;
   return true;
-}
-
-bool tf_enqueue_payload(transport_t *t, transport_flexicast_flow_t *flow,
-                        ptls_iovec_t payload) {
-  return tf_enqueue_payload_deadline(t, flow, payload,
-                                     (transport_deadline_meta_t){0}, 0);
 }
 
 bool tf_enqueue_payload_deadline(transport_t *t,

@@ -37,7 +37,14 @@ struct sim_node {
   size_t path_count, opens, closes, sends, max_accept, drop_next;
   bool blocked, hard_error;
   uint64_t drop_until_ns;
+  int64_t clock_offset_ns;
 };
+static inline uint64_t sim_node_time_ns(const sim_node_t *node) {
+  return node->clock_offset_ns != 0
+             ? (uint64_t)((int64_t)node->network->now_ns +
+                          node->clock_offset_ns)
+             : node->network->now_ns;
+}
 /* scheduling randomness is independent of TLS randomness */
 static inline uint32_t sim_random(sim_network_t *net) {
   uint32_t x = net->rng ? net->rng : 0x6d2b79f5U;
@@ -103,7 +110,7 @@ sim_send(void *context, const transport_drive_path_t *path,
   assert(source->sa_family == path->local.ss_family);
   /* host callback cannot recursively mutate its own protocol owner */
   if (node->transport)
-    assert(!transport_drive_time(node->transport, net->now_ns));
+    assert(!transport_drive_time(node->transport, sim_node_time_ns(node)));
   if (node->hard_error)
     return -1;
   if (node->blocked)
@@ -187,7 +194,7 @@ static inline transport_drive_host_t sim_host(sim_node_t *node,
   assert(net->nodes_count < SIM_NODES);
   net->nodes[net->nodes_count++] = node;
   return (transport_drive_host_t){.context = node,
-                                  .initial_time_ns = net->now_ns,
+                                  .initial_time_ns = sim_node_time_ns(node),
                                   .open = sim_open,
                                   .close = sim_close,
                                   .send = sim_send,
@@ -198,7 +205,8 @@ static inline void sim_advance(sim_network_t *net, uint64_t delta) {
   net->now_ns += delta;
   for (size_t n = 0; n < net->nodes_count; n++)
     if (net->nodes[n]->transport)
-      assert(transport_drive_time(net->nodes[n]->transport, net->now_ns));
+      assert(transport_drive_time(net->nodes[n]->transport,
+                                  sim_node_time_ns(net->nodes[n])));
   /* bounded input service; reorder eligible packets without changing contents
    */
   for (size_t serviced = 0; serviced < SIM_PACKETS; serviced++) {
@@ -230,7 +238,8 @@ static inline void sim_advance(sim_network_t *net, uint64_t delta) {
   }
   for (size_t n = 0; n < net->nodes_count; n++)
     if (net->nodes[n]->transport)
-      assert(transport_drive_tick(net->nodes[n]->transport, net->now_ns));
+      assert(transport_drive_tick(net->nodes[n]->transport,
+                                  sim_node_time_ns(net->nodes[n])));
 }
 static inline void sim_advance_ms(sim_network_t *net, unsigned ms) {
   for (unsigned i = 0; i < ms; i++)

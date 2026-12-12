@@ -173,12 +173,11 @@ typedef struct {
 typedef struct {
   uint16_t len;
   uint8_t subrecords;
+  uint8_t first_record;
   bool has_unlimited;
   bool explicit_unlimited;
   bool stamped;
   uint64_t expires_ns;
-  uint64_t subrecord_expires_ns[QLINQ_MAX_COALESCED_SUBRECORDS];
-  bool subrecord_explicit_unlimited[QLINQ_MAX_COALESCED_SUBRECORDS];
 } transport_pending_group_row_t;
 
 typedef struct {

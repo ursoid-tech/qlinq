@@ -79,7 +79,6 @@ typedef struct transport_flexicast_queued_payload_t {
   uint64_t packet_stamped_ns;
   transport_deadline_meta_t deadline;
   uint64_t min_transit_us;
-  size_t next_member;
   uint8_t queue_tag;
   bool packet_ready;
   bool replicated;
@@ -245,8 +244,6 @@ void tf_queue_dispose(transport_flexicast_queue_t *queue);
 bool tf_reserve_queue_slots(transport_flexicast_flow_t *flow, size_t count,
                             size_t slot_bytes);
 bool tf_rotate_source_flow(transport_t *t, transport_flexicast_flow_t *flow);
-bool tf_enqueue_payload(transport_t *, transport_flexicast_flow_t *,
-                        ptls_iovec_t);
 bool tf_enqueue_payload_deadline(transport_t *, transport_flexicast_flow_t *,
                                  ptls_iovec_t,
                                  transport_deadline_meta_t deadline,
@@ -306,8 +303,6 @@ typedef struct {
                             uint32_t member_id);
   bool (*reserve_queue_slots)(transport_flexicast_flow_t *flow, size_t count,
                               size_t slot_bytes);
-  bool (*enqueue_payload)(transport_t *t, transport_flexicast_flow_t *flow,
-                          ptls_iovec_t payload);
   bool (*enqueue_payload_deadline)(transport_t *t,
                                    transport_flexicast_flow_t *flow,
                                    ptls_iovec_t payload,
