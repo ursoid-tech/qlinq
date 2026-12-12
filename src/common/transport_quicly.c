@@ -3303,6 +3303,32 @@ static void observe_quic_cc_state(transport_conn_t *conn,
     conn->transport->stats.ep.quic_app_limited_entries++;
 }
 
+static struct sockaddr *begin_active_rx(const transport_t *t,
+                                        transport_conn_t *conn, size_t fd_idx,
+                                        struct sockaddr *dest,
+                                        const struct sockaddr *peer) {
+  if (!t->is_server &&
+      transport_address_is_wildcard(
+          (const struct sockaddr *)&t->sockets[fd_idx].local_addr) &&
+      transport_path_find_by_addresses(
+          conn->quic, (const struct sockaddr *)&t->sockets[fd_idx].local_addr,
+          peer) != SIZE_MAX)
+    dest = (struct sockaddr *)&t->sockets[fd_idx].local_addr;
+  conn->active_rx_valid = true;
+  conn->active_rx_quic_path =
+      transport_path_find_by_addresses(conn->quic, dest, peer);
+  conn->active_rx_local = dest;
+  conn->active_rx_remote = peer;
+  return dest;
+}
+
+static void end_active_rx(transport_conn_t *conn) {
+  conn->active_rx_valid = false;
+  conn->active_rx_quic_path = SIZE_MAX;
+  conn->active_rx_local = NULL;
+  conn->active_rx_remote = NULL;
+}
+
 void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
                               size_t len, struct sockaddr_storage *source,
                               const struct sockaddr_storage *destination,
@@ -3336,26 +3362,12 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
     if (flexicast_source && flexicast_payload.base &&
         !(flexicast_source->authenticated &&
           transport_simulated_loss(t, t->simulated_loss_rate))) {
-      struct sockaddr *fc_dest = (struct sockaddr *)&effective_dest;
-      if (!t->is_server &&
-          transport_address_is_wildcard(
-              (const struct sockaddr *)&t->sockets[fd_idx].local_addr) &&
-          transport_path_find_by_addresses(
-              flexicast_source->quic,
-              (const struct sockaddr *)&t->sockets[fd_idx].local_addr,
-              psa) != SIZE_MAX)
-        fc_dest = (struct sockaddr *)&t->sockets[fd_idx].local_addr;
-      flexicast_source->active_rx_valid = true;
-      flexicast_source->active_rx_quic_path = transport_path_find_by_addresses(
-          flexicast_source->quic, fc_dest, psa);
-      flexicast_source->active_rx_local = fc_dest;
-      flexicast_source->active_rx_remote = psa;
+      struct sockaddr *fc_dest = begin_active_rx(
+          t, flexicast_source, fd_idx, (struct sockaddr *)&effective_dest, psa);
+      (void)fc_dest;
       transport_protocol_receive_datagram(flexicast_source, flexicast_payload,
                                           false);
-      flexicast_source->active_rx_valid = false;
-      flexicast_source->active_rx_quic_path = SIZE_MAX;
-      flexicast_source->active_rx_local = NULL;
-      flexicast_source->active_rx_remote = NULL;
+      end_active_rx(flexicast_source);
     }
     return;
   }
@@ -3452,26 +3464,11 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
 
     if (target) {
       /* keep wildcard client tuple stable when path uses unbound source IP */
-      struct sockaddr *receive_dest = (struct sockaddr *)&effective_dest;
-      if (!t->is_server &&
-          transport_address_is_wildcard(
-              (const struct sockaddr *)&t->sockets[fd_idx].local_addr) &&
-          transport_path_find_by_addresses(
-              target->quic,
-              (const struct sockaddr *)&t->sockets[fd_idx].local_addr,
-              psa) != SIZE_MAX)
-        receive_dest = (struct sockaddr *)&t->sockets[fd_idx].local_addr;
-      target->active_rx_valid = true;
-      target->active_rx_quic_path =
-          transport_path_find_by_addresses(target->quic, receive_dest, psa);
-      target->active_rx_local = receive_dest;
-      target->active_rx_remote = psa;
+      struct sockaddr *receive_dest = begin_active_rx(
+          t, target, fd_idx, (struct sockaddr *)&effective_dest, psa);
       quicly_error_t ret =
           quicly_receive(target->quic, receive_dest, psa, &decoded);
-      target->active_rx_valid = false;
-      target->active_rx_quic_path = SIZE_MAX;
-      target->active_rx_local = NULL;
-      target->active_rx_remote = NULL;
+      end_active_rx(target);
       if (target->scheduler_retry_pending &&
           target->scheduler_retry_at_ms == INT64_MAX) {
         target->scheduler_retry_pending = false;

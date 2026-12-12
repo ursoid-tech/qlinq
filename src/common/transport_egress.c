@@ -74,6 +74,7 @@ static bool queue_remaining(transport_egress_t *egress, int path_token,
     return false;
   }
 
+  uint64_t prev_earliest = egress->earliest_cutoff_ns;
   size_t queued = 0;
   for (size_t i = first; i < count; i++) {
     uint8_t *copy = malloc(datagrams[i].iov_len);
@@ -86,6 +87,7 @@ static bool queue_remaining(transport_egress_t *egress, int path_token,
         egress->count--;
         queued--;
       }
+      egress->earliest_cutoff_ns = prev_earliest;
       egress->packets_dropped += count - first;
       emit_outcomes(egress, path_token, datagrams, meta, first, count, false);
       return false;
@@ -98,8 +100,7 @@ static bool queue_remaining(transport_egress_t *egress, int path_token,
     packet->ecn = ecn;
     packet->meta = meta ? meta[i] : (transport_egress_meta_t){0};
     if (packet->meta.fec_size) {
-      /* The original ciphertext was never accepted by the host. Retain only
-       * the smaller plaintext record. Its retry must use a fresh QUIC packet.
+      /* original ciphertext was not accepted; retain plaintext for fresh retry
        */
       memcpy(copy, packet->meta.fec_data, packet->meta.fec_size);
       packet->meta.fec_data = copy;

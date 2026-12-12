@@ -46,8 +46,8 @@ typedef struct transport_drive_host {
   /* optional TLS wall clock and entropy callbacks */
   uint64_t (*wall_time_ms)(void *context);
   void (*random_bytes)(void *buffer, size_t size);
-  /* Optional readiness hint after would-block, before re-protecting timed FEC.
-   * A host without a hint retries once per service turn. */
+  /* optional readiness hint after would-block, before re-protecting timed FEC;
+   * a host without a hint retries once per service turn */
   bool (*writable)(void *context, const transport_drive_path_t *path);
 } transport_drive_host_t;
 

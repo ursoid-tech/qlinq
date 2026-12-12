@@ -288,6 +288,13 @@ evaluate_gate2_reactive_viable(const transport_track_profile_t *profile,
          has_repair_budget && regime->remaining_budget_us > rt_needed_us;
 }
 
+static bool
+policy_has_explicit_initial_floor(const transport_track_profile_t *profile) {
+  return profile->policy.enabled &&
+         (profile->policy.present & QLINQ_REPAIR_MIN_INITIAL) != 0 &&
+         profile->policy.min_initial_parity_symbols > 0;
+}
+
 bool transport_policy_proactive_suppressed(
     const transport_track_profile_t *profile, const path_state_t *states,
     const size_t *capacities, size_t num_paths, size_t data_symbols,
@@ -297,11 +304,7 @@ bool transport_policy_proactive_suppressed(
       data_symbols > max_total_symbols ||
       max_total_symbols > QLINQ_REPAIR_MAX_SYMBOLS)
     return false;
-  bool explicit_floor =
-      profile->policy.enabled &&
-      (profile->policy.present & QLINQ_REPAIR_MIN_INITIAL) != 0 &&
-      profile->policy.min_initial_parity_symbols > 0;
-  if (explicit_floor)
+  if (policy_has_explicit_initial_floor(profile))
     return false;
   uint64_t min_owd_us = estimate_block_arrival_us(states, capacities, num_paths,
                                                   data_symbols, NULL);
@@ -336,11 +339,7 @@ bool transport_policy_build_schedule_ex(
     bool reactive_viable = evaluate_gate2_reactive_viable(
         profile, min_owd_us, data_symbols, max_total_symbols, regime);
     if (reactive_viable) {
-      bool explicit_floor =
-          profile->policy.enabled &&
-          (profile->policy.present & QLINQ_REPAIR_MIN_INITIAL) != 0 &&
-          profile->policy.min_initial_parity_symbols > 0;
-      if (!explicit_floor) {
+      if (!policy_has_explicit_initial_floor(profile)) {
         suppress_proactive = true;
         effective_proactive = false;
       }

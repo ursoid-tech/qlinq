@@ -1049,7 +1049,7 @@ static void test_dmtp_staging_edf_and_public_api(void) {
   }
   assert(conn->dgram_stage_count == 3U);
 
-  tx->drive_now_ns = rig->net.now_ns += 8ULL * MEDIA_MS;
+  dl_advance_time_pair(rig, 8ULL * MEDIA_MS);
   uint64_t exp_b = dl_tx_wire_expired_count(rig->ep[0].transport);
   transport_flush_staged_datagrams(tx, conn);
   assert(conn->dgram_stage_count == 2U &&
@@ -1809,8 +1809,8 @@ static void test_repro10_frontier_coalescing_preserves_finite_cutoff(void) {
   media_pub_deadline(tx, track, 0, 0, blk1, sizeof(blk1),
                      QLINQ_DEADLINE_INHERIT, 0);
   assert(transport_publish_flush(tx));
-  /* The unlimited sibling's frontier can overtake its source. Check the
-   * exact request for the dropped finite object throughout its ACK window. */
+  /* the unlimited sibling's frontier can overtake its source; check the
+   * exact request for the dropped finite object throughout its ACK window */
   uint8_t alias = 0, expired_nack[20];
   size_t size = 0;
   transport_conn_t *receiver = rig->ep[1].conn;
@@ -2774,8 +2774,8 @@ static void test_review7_mixed_push_and_pulled_fec_packet_isolation(void) {
   media_rig_destroy(rig);
 }
 
-/* A retained finite row must never migrate to a new incarnation of the same
- * physical socket when backpressure clears. */
+/* a retained finite row must never migrate to a new incarnation of the same
+ * physical socket when backpressure clears */
 static void test_retained_deadline_socket_incarnation(void) {
   moq_track_id_t track;
   media_sim_rig_t *rig = dl_setup_track(

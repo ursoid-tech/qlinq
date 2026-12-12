@@ -512,7 +512,9 @@ static uint64_t flexicast_member_min_transit_us(
   uint64_t owd_us;
   transport_conn_path_latency_us(t, member->conn, socket, native, &stats,
                                  &owd_us, NULL, NULL);
-  return owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US;
+  return owd_us > UINT64_MAX - QLINQ_DEADLINE_DECODE_MARGIN_US
+             ? UINT64_MAX
+             : owd_us + QLINQ_DEADLINE_DECODE_MARGIN_US;
 }
 
 static bool
@@ -591,22 +593,25 @@ static void expire_unsent_flexicast_members(
 
 static flexicast_dispatch_result_t
 dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
-                 transport_flexicast_queued_payload_t *queued,
-                 bool app_limited) {
+                 transport_flexicast_queued_payload_t *queued, bool app_limited,
+                 bool already_expired) {
   if (flow->listening_count == 0)
     return FLEXICAST_DISPATCH_BLOCKED;
   int64_t now = transport_now_ms(t);
   if (now < flow->dispatch_retry_at_ms)
     return FLEXICAST_DISPATCH_BLOCKED;
   uint64_t fc_now_ns = transport_now_ns(t);
-  bool any_remaining = false;
-  bool any_runnable = false;
-  expire_unsent_flexicast_members(t, flow, queued, fc_now_ns, &any_remaining,
-                                  &any_runnable, now);
-  if (!any_remaining)
-    return queued->counted ? FLEXICAST_DISPATCH_OK : FLEXICAST_DISPATCH_FAILED;
-  if (!any_runnable)
-    return FLEXICAST_DISPATCH_BLOCKED;
+  if (!already_expired) {
+    bool any_remaining = false;
+    bool any_runnable = false;
+    expire_unsent_flexicast_members(t, flow, queued, fc_now_ns, &any_remaining,
+                                    &any_runnable, now);
+    if (!any_remaining)
+      return queued->counted ? FLEXICAST_DISPATCH_OK
+                             : FLEXICAST_DISPATCH_FAILED;
+    if (!any_runnable)
+      return FLEXICAST_DISPATCH_BLOCKED;
+  }
 
   if (queued->packet_ready && queued->packet_epoch != flow->key_epoch) {
     queued->packet_ready = false;
@@ -819,7 +824,8 @@ bool tf_enqueue_payload_deadline(transport_t *t,
   if (cost > pacing_available(t, flow))
     return true;
   transport_flexicast_queued_payload_t *queued = queue_front(&flow->data_queue);
-  flexicast_dispatch_result_t result = dispatch_payload(t, flow, queued, true);
+  flexicast_dispatch_result_t result =
+      dispatch_payload(t, flow, queued, true, false);
   if (result == FLEXICAST_DISPATCH_BLOCKED)
     return true;
   queue_pop(flow);
@@ -865,8 +871,8 @@ void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow) {
       idx++;
       continue;
     }
-    flexicast_dispatch_result_t result =
-        dispatch_payload(t, flow, queued, idx + 1U >= flow->data_queue.count);
+    flexicast_dispatch_result_t result = dispatch_payload(
+        t, flow, queued, idx + 1U >= flow->data_queue.count, true);
     if (result == FLEXICAST_DISPATCH_BLOCKED) {
       if (now_ms < flow->dispatch_retry_at_ms)
         break;

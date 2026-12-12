@@ -34,6 +34,9 @@ static inline uint64_t fp_to_us(fp_t v) {
 }
 
 static inline fp_t fp_from_us(uint64_t us) {
+  uint64_t max_us = (uint64_t)FP_SAFE_WHOLE * UINT64_C(1000000);
+  if (us >= max_us)
+    return FP_FROM_INT(FP_SAFE_WHOLE);
   return (fp_t)(((fp_wide_t)us * FP_ONE) / UINT64_C(1000000));
 }
 
@@ -222,12 +225,6 @@ uint64_t transport_rx_owd_deduct_us(int64_t *min_delta_ns, bool *initialized,
                                     uint64_t recv_time_ns, uint64_t rtt_min_us,
                                     uint8_t owd_deduction_mode,
                                     uint64_t *out_relative_owd_us);
-uint64_t transport_rx_owd_filter_deduct_us(transport_owd_min_filter_t *filter,
-                                           uint64_t send_time_ns,
-                                           uint64_t recv_time_ns,
-                                           uint64_t rtt_min_us,
-                                           uint8_t owd_deduction_mode,
-                                           uint64_t *out_relative_owd_us);
 uint64_t transport_rx_owd_filter_deduct_ex_us(
     transport_owd_min_filter_t *filter, uint64_t send_time_ns,
     uint64_t recv_time_ns, uint64_t rtt_min_us, uint64_t rtt_inflation_ns,

@@ -85,5 +85,7 @@ bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
                                   bool whole_object);
 void transport_recovery_tick(transport_t *t, int64_t now_ms);
 int64_t transport_recovery_deadline(const transport_conn_t *conn);
+bool transport_recovery_deadline_rem_us_viable(const transport_conn_t *conn,
+                                               uint64_t rem_us);
 
 #endif

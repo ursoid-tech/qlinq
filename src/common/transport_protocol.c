@@ -731,13 +731,13 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   bool can_queue =
       horizon > 0 && select_repair_path(&plan, horizon) != SIZE_MAX;
   bool mtu_systematic_only = false;
+  size_t check_packet_len = packet_len;
   if (!can_queue && horizon > 0 && !parity_len &&
       cached->max_framed_row_len > 0 &&
       cached->max_framed_row_len < cached->symbol_size) {
-    collect_repair_paths(conn, &cached->route_policy,
-                         QLINQ_WIRE_FEC_HEADER_SIZE +
-                             cached->max_framed_row_len,
-                         horizon, &plan);
+    check_packet_len = QLINQ_WIRE_FEC_HEADER_SIZE + cached->max_framed_row_len;
+    collect_repair_paths(conn, &cached->route_policy, check_packet_len, horizon,
+                         &plan);
     can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
     mtu_systematic_only = can_queue;
   }
@@ -750,8 +750,8 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
       bool deadline_blocked = horizon <= 0;
       if (!deadline_blocked) {
         repair_placement_t unb_plan;
-        collect_repair_paths(conn, &cached->route_policy, packet_len, FP_MAX,
-                             &unb_plan);
+        collect_repair_paths(conn, &cached->route_policy, check_packet_len,
+                             FP_MAX, &unb_plan);
         deadline_blocked = select_repair_path(&unb_plan, FP_MAX) != SIZE_MAX;
       }
       if (deadline_blocked)
@@ -1904,7 +1904,7 @@ static bool scan_and_deliver_framed_symbols(
       }
       if (sub_count == 0)
         return false;
-      /* The application can reenter receive and recycle the assembler. */
+      /* the application can reenter receive and recycle the assembler */
       uint8_t multi_copy[QLINQ_FEC_MAX_SYMBOL_SIZE];
       memcpy(multi_copy, content, sf.content_len);
       asm_slot->delivered_mask[s] = true;
@@ -2218,8 +2218,8 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
 
   uint64_t f_now_ns = transport_now_ns(t);
   size_t f_rx_path = conn_rx_ingress_quic_path(conn);
-  uint64_t f_rtt_min_us = 0, f_srtt_us = 0;
-  conn_rx_rtt_metrics_us(conn, f_rx_path, &f_rtt_min_us, &f_srtt_us);
+  uint64_t f_rtt_min_us = 0;
+  conn_rx_rtt_metrics_us(conn, f_rx_path, &f_rtt_min_us, NULL);
   uint8_t f_owd_mode =
       profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
   uint64_t f_owd_us = 0;
@@ -2330,10 +2330,6 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
       transport_recovery_observe_frontier(&sub_state->object_gap, f_now_ms,
                                           frontier.group_id, frontier.object_id,
                                           asm_slot != NULL);
-      if (f_has_dl_info)
-        transport_recovery_note_object_deadline(sub_state, frontier.group_id,
-                                                frontier.object_id, f_unlimited,
-                                                f_expires_ns);
       transport_recovery_sync_gap_deadlines(sub_state);
       transport_recovery_refill_frontier_gaps(conn, frontier.alias, f_now_ms);
     } else if (!asm_slot) {
@@ -2343,7 +2339,7 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
           uint64_t rem_us = f_now_ns < f_expires_ns
                                 ? (f_expires_ns - f_now_ns) / UINT64_C(1000)
                                 : 0U;
-          if (rem_us <= f_srtt_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
+          if (!transport_recovery_deadline_rem_us_viable(conn, rem_us)) {
             allow_frontier_nack = false;
             t->stats.ep.nacks_suppressed_by_deadline++;
           }
@@ -2353,7 +2349,8 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
         uint64_t owd_us = f_owd_mode != 0 ? f_rtt_min_us : (f_rtt_min_us / 2U);
         uint64_t age_us =
             (uint64_t)profile.policy.max_object_age_ms * UINT64_C(1000);
-        if (age_us <= owd_us + f_srtt_us + QLINQ_DEADLINE_DECODE_MARGIN_US) {
+        uint64_t rem_us = age_us > owd_us ? age_us - owd_us : 0U;
+        if (!transport_recovery_deadline_rem_us_viable(conn, rem_us)) {
           allow_frontier_nack = false;
           t->stats.ep.nacks_suppressed_by_deadline++;
         }

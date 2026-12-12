@@ -422,25 +422,35 @@ static bool demote_head_to_staged(qlinq_reorder_t *r, int64_t now_ms) {
   return true;
 }
 
+static size_t event_object_size(const transport_event_t *ev) {
+  return ev->type == TRANSPORT_EVENT_OBJECT_EXPIRED ? 0 : ev->object.size;
+}
+
 static bool emit_or_expire_record(qlinq_reorder_t *r, uint64_t group_id,
                                   uint64_t object_id, const uint8_t *data,
                                   size_t size, bool keyframe, uint8_t priority,
                                   bool has_playout_deadline,
                                   uint64_t playout_expires_ns,
                                   bool expired_placeholder) {
-  if (expired_placeholder)
-    return true;
-  if (has_playout_deadline && r->last_transport &&
-      transport_now_ns(r->last_transport) >= playout_expires_ns) {
-    ((transport_t *)r->last_transport)->stats.ep.records_expired_at_playout++;
+  if (expired_placeholder) {
     if (r->expired)
       r->expired(r->emit_ctx, group_id, object_id);
     return true;
   }
+  if (has_playout_deadline && r->last_transport &&
+      transport_now_ns(r->last_transport) >= playout_expires_ns) {
+    r->last_transport->stats.ep.records_expired_at_playout++;
+    if (r->expired)
+      r->expired(r->emit_ctx, group_id, object_id);
+    return true;
+  }
+  bool previous_has_deadline = r->emitting_has_playout_deadline;
   uint64_t previous_expiry = r->emitting_expires_ns;
+  r->emitting_has_playout_deadline = has_playout_deadline;
   r->emitting_expires_ns = has_playout_deadline ? playout_expires_ns : 0;
   bool ok =
       r->emit(r->emit_ctx, group_id, object_id, data, size, keyframe, priority);
+  r->emitting_has_playout_deadline = previous_has_deadline;
   r->emitting_expires_ns = previous_expiry;
   return ok;
 }
@@ -722,8 +732,7 @@ static qlinq_reorder_result_t buffer_group_record(qlinq_reorder_t *r,
   uint16_t sym_idx = symbol_framed ? ev->block_symbol_index : 0U;
   uint16_t sym_span = symbol_framed ? ev->block_symbol_span : 1U;
   uint16_t data_syms = symbol_framed ? ev->block_data_symbols : 1U;
-  size_t obj_size =
-      ev->type == TRANSPORT_EVENT_OBJECT_EXPIRED ? 0 : ev->object.size;
+  size_t obj_size = event_object_size(ev);
   size_t charge = obj_size <= SIZE_MAX - 2U ? obj_size + 2U : SIZE_MAX;
 
   uint64_t distance = ev->object.object_id - g->next_object_id;
@@ -959,7 +968,7 @@ bool qlinq_reorder_sync_baseline(qlinq_reorder_t *r, transport_conn_t *conn,
   qlinq_reorder_group_t *head = qlinq_reorder_head(r);
   if (!head || !head->slots || !conn || !track)
     return true;
-  const transport_t *t = conn->transport;
+  transport_t *t = conn->transport;
   if (t)
     r->last_transport = t;
   if (!r->checkpoint_recovery)
@@ -1069,7 +1078,7 @@ int64_t qlinq_reorder_deadline_ms(const qlinq_reorder_t *r,
   return head_dl < staged_dl ? head_dl : staged_dl;
 }
 
-bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, const transport_t *t,
+bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, transport_t *t,
                                      transport_conn_t *conn,
                                      const moq_track_id_t *track,
                                      int64_t now_ms, bool force_step) {
@@ -1210,8 +1219,7 @@ static bool try_emit_head_direct(qlinq_reorder_t *r, const transport_t *t,
     release_group_slot(r, head, entry);
     advance_object(head);
   }
-  size_t obj_size =
-      ev->type == TRANSPORT_EVENT_OBJECT_EXPIRED ? 0 : ev->object.size;
+  size_t obj_size = event_object_size(ev);
   if (!emit_or_expire_record(r, ev->object.group_id, ev->object.object_id,
                              ev->object.data, obj_size, ev->object.is_keyframe,
                              ev->object.priority, ev->has_playout_deadline,
@@ -1241,10 +1249,9 @@ typedef struct {
 } reorder_target_t;
 
 static qlinq_reorder_result_t
-resolve_event_group(qlinq_reorder_t *r, const transport_t *t,
-                    transport_conn_t *conn, const moq_track_id_t *track,
-                    const transport_event_t *ev, bool is_loss,
-                    reorder_target_t *target) {
+resolve_event_group(qlinq_reorder_t *r, transport_t *t, transport_conn_t *conn,
+                    const moq_track_id_t *track, const transport_event_t *ev,
+                    bool is_loss, reorder_target_t *target) {
   if (t)
     r->last_transport = t;
   if (!qlinq_reorder_sync_baseline(r, conn, track))
@@ -1309,8 +1316,7 @@ resolve_event_group(qlinq_reorder_t *r, const transport_t *t,
   return QLINQ_REORDER_OK;
 }
 
-qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
-                                             const transport_t *t,
+qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r, transport_t *t,
                                              transport_conn_t *conn,
                                              const moq_track_id_t *track,
                                              const transport_event_t *ev) {
@@ -1343,8 +1349,7 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
   qlinq_reorder_result_t direct_res = QLINQ_REORDER_OK;
   if (try_emit_head_direct(r, t, conn, track, ev, now_ms, &direct_res))
     return direct_res;
-  size_t obj_size =
-      ev->type == TRANSPORT_EVENT_OBJECT_EXPIRED ? 0 : ev->object.size;
+  size_t obj_size = event_object_size(ev);
   size_t charge = obj_size <= SIZE_MAX - 2U ? obj_size + 2U : SIZE_MAX;
 
   /* bound pressure eviction at incoming object_id so it never steps past it */
@@ -1409,7 +1414,7 @@ static void retire_group_object(qlinq_reorder_t *r, qlinq_reorder_group_t *g,
   }
 }
 
-bool qlinq_reorder_object_lost(qlinq_reorder_t *r, const transport_t *t,
+bool qlinq_reorder_object_lost(qlinq_reorder_t *r, transport_t *t,
                                transport_conn_t *conn,
                                const moq_track_id_t *track,
                                const transport_event_t *ev) {

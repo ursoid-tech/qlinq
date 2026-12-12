@@ -24,6 +24,21 @@
 #define QLINQ_WIRE_BUDGET_MAX_FINITE UINT64_C(0xFFFFFFFFFFFD)
 #define QLINQ_WIRE_BUDGET_EXPLICIT_NONE UINT64_C(0xFFFFFFFFFFFE)
 #define QLINQ_WIRE_BUDGET_EXPIRED UINT64_C(0xFFFFFFFFFFFF)
+
+static inline uint64_t
+qlinq_wire_budget_from_deadline(uint64_t ref_ns, uint64_t expires_at_ns,
+                                bool explicit_unlimited) {
+  if (expires_at_ns == 0)
+    return explicit_unlimited ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
+                              : QLINQ_WIRE_BUDGET_NONE;
+  if (ref_ns >= expires_at_ns)
+    return QLINQ_WIRE_BUDGET_EXPIRED;
+  uint64_t rem_us = (expires_at_ns - ref_ns) / UINT64_C(1000);
+  if (rem_us == 0)
+    return 1U;
+  return rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE ? QLINQ_WIRE_BUDGET_MAX_FINITE
+                                               : rem_us;
+}
 #define QLINQ_WIRE_MAX_TRACK_NAME 63U
 #define QLINQ_WIRE_MAX_NACK_SYMBOLS 1024U
 #define QLINQ_WIRE_NACK_WHOLE_OBJECT 0x01U
@@ -163,7 +178,7 @@ typedef struct {
   uint8_t kind;
   bool subblock;
   uint16_t content_len;
-  /* budget from block origin_time_ns in us (0 = none, UINT64_MAX = expired) */
+  /* budget from block origin_time_ns in us (QLINQ_WIRE_BUDGET_* sentinels) */
   uint64_t budget_delta_us;
   uint64_t frame_id;
   uint8_t subblock_index;
@@ -325,9 +340,6 @@ size_t qlinq_wire_write_fec_symbol(uint8_t *dst, size_t capacity,
 qlinq_wire_result_t
 qlinq_wire_decode_fec_header(const uint8_t *src, size_t len,
                              qlinq_wire_fec_header_t *header);
-qlinq_wire_result_t qlinq_wire_restamp_fec_header(uint8_t *packet, size_t len,
-                                                  uint64_t send_time_ns,
-                                                  uint64_t remaining_budget_us);
 
 qlinq_wire_result_t qlinq_wire_decode_datagram_type(const uint8_t *src,
                                                     size_t len, uint8_t *type);

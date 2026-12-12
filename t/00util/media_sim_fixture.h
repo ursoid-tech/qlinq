@@ -195,7 +195,7 @@ media_sim_send(void *context, const transport_drive_path_t *path,
                                              offsetof(media_sim_rig_t, net));
   bool is_fwd = (node == &rig->nodes[0]);
   if (rig->fwd_delay_ns != 0 || rig->rev_delay_ns != 0 ||
-      rig->extra_fwd_queue_ns != 0) {
+      rig->extra_fwd_queue_ns != 0 || rig->second_path_delay_ns != 0) {
     rig->net.delay_ns = is_fwd ? (rig->fwd_delay_ns + rig->extra_fwd_queue_ns)
                                : rig->rev_delay_ns;
   }
@@ -491,8 +491,10 @@ static inline void media_assert_delivered(const media_sim_rig_t *rig,
                                           size_t expected_len) {
   assert(rig && idx < rig->delivered_count);
   assert(rig->delivered_sizes[idx] == expected_len);
-  if (expected_len > 0U)
+  if (expected_len > 0U) {
+    assert(idx < MEDIA_COPY_RECORDS);
     assert(memcmp(rig->delivered_copy[idx], expected, expected_len) == 0);
+  }
 }
 
 static inline void media_rig_destroy(media_sim_rig_t *rig) {
@@ -620,10 +622,17 @@ media_filter_observe_staged(media_sim_rig_t *rig,
 
 #if QUICLY_HAVE_FLEXICAST
 /* explicit 3-node flexicast / native-multicast simulation fixture */
+typedef struct media_fc3_rig media_fc3_rig_t;
 typedef struct {
+  media_fc3_rig_t *rig;
+  size_t idx;
+} media_fc3_ep_ctx_t;
+
+struct media_fc3_rig {
   sim_network_t net;
   sim_node_t nodes[3];
   fixture_endpoint_t ep[3];
+  media_fc3_ep_ctx_t ep_ctx[3];
   transport_drive_host_t hosts[3];
   bool block_member_a;
   bool block_member_b;
@@ -636,25 +645,15 @@ typedef struct {
   uint64_t b_oids[16];
   size_t b_sizes[16];
   uint8_t b_tags[16];
-} media_fc3_rig_t;
+};
 
 static inline void media_on_fc3_event(void *user_data,
                                       const transport_event_t *ev) {
-  fixture_endpoint_t *ep = user_data;
-  media_fc3_rig_t *rig = NULL;
-  if (ep->server) {
-    rig = (media_fc3_rig_t *)((uint8_t *)ep - offsetof(media_fc3_rig_t, ep[0]));
-  } else {
-    media_fc3_rig_t *cand1 =
-        (media_fc3_rig_t *)((uint8_t *)ep - offsetof(media_fc3_rig_t, ep[1]));
-    if (cand1->nodes[1].transport == ep->transport)
-      rig = cand1;
-    else
-      rig =
-          (media_fc3_rig_t *)((uint8_t *)ep - offsetof(media_fc3_rig_t, ep[2]));
-  }
+  media_fc3_ep_ctx_t *ctx = user_data;
+  media_fc3_rig_t *rig = ctx->rig;
+  fixture_endpoint_t *ep = &rig->ep[ctx->idx];
   if (!ep->server && ev->type == TRANSPORT_EVENT_OBJECT) {
-    if (ep == &rig->ep[1]) {
+    if (ctx->idx == 1U) {
       if (rig->delivered_a < 16U) {
         rig->a_oids[rig->delivered_a] = ev->object.object_id;
         rig->a_sizes[rig->delivered_a] = ev->object.size;
@@ -662,7 +661,7 @@ static inline void media_on_fc3_event(void *user_data,
             (ev->object.data && ev->object.size > 0) ? ev->object.data[0] : 0U;
       }
       rig->delivered_a++;
-    } else if (ep == &rig->ep[2]) {
+    } else if (ctx->idx == 2U) {
       if (rig->delivered_b < 16U) {
         rig->b_oids[rig->delivered_b] = ev->object.object_id;
         rig->b_sizes[rig->delivered_b] = ev->object.size;
@@ -764,9 +763,10 @@ media_fc3_create(uint16_t port, uint64_t delay_ns, bool native_multicast,
   rig->hosts[0].send = media_fc3_srv_send;
 
   for (size_t i = 0; i < 3; i++) {
+    rig->ep_ctx[i] = (media_fc3_ep_ctx_t){.rig = rig, .idx = i};
     transport_config_t cfg = transport_test_multipath_config(
         i == 0, port, ips[i], NULL, i == 0 ? NULL : "127.0.0.1", NULL,
-        media_on_fc3_event, &rig->ep[i]);
+        media_on_fc3_event, &rig->ep_ctx[i]);
     cfg.drive_host = &rig->hosts[i];
     cfg.ep.group_delivery.enabled = true;
     if (native_multicast) {
@@ -842,9 +842,12 @@ static inline void media_on_added_client(void *context,
       (media_sim_rig_t *)((uint8_t *)ep - offsetof(media_sim_rig_t, ep[2]));
   if (ev->type == TRANSPORT_EVENT_OBJECT) {
     free(rig->client2_last_copy);
-    rig->client2_last_copy = malloc(ev->object.size);
-    assert(rig->client2_last_copy != NULL);
-    memcpy(rig->client2_last_copy, ev->object.data, ev->object.size);
+    rig->client2_last_copy = NULL;
+    if (ev->object.size > 0U) {
+      rig->client2_last_copy = malloc(ev->object.size);
+      assert(rig->client2_last_copy != NULL);
+      memcpy(rig->client2_last_copy, ev->object.data, ev->object.size);
+    }
     rig->client2_last_size = ev->object.size;
     ep->objects++;
     return;

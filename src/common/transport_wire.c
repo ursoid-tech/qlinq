@@ -5,6 +5,7 @@
 
 #define QLINQ_WIRE_MAGIC_0 0x51U
 #define QLINQ_WIRE_MAGIC_1 0x4cU
+
 static void write_u16(uint8_t *dst, uint16_t value) {
   dst[0] = (uint8_t)(value >> 8);
   dst[1] = (uint8_t)value;
@@ -611,28 +612,6 @@ qlinq_wire_decode_fec_header(const uint8_t *src, size_t len,
   return QLINQ_WIRE_OK;
 }
 
-qlinq_wire_result_t
-qlinq_wire_restamp_fec_header(uint8_t *packet, size_t len,
-                              uint64_t send_time_ns,
-                              uint64_t remaining_budget_us) {
-  qlinq_wire_result_t result = check_fec_packet(packet, len);
-  if (result != QLINQ_WIRE_OK)
-    return result;
-  uint64_t old_send_ns = read_u64(packet + 36);
-  uint64_t old_elapsed_ns = 0;
-  if (!decode_origin_elapsed_u32(read_u32(packet + 54), &old_elapsed_ns))
-    old_elapsed_ns = 0;
-  uint64_t origin_ns = (old_send_ns != 0 && old_send_ns >= old_elapsed_ns)
-                           ? old_send_ns - old_elapsed_ns
-                           : send_time_ns;
-  uint64_t write_budget =
-      (remaining_budget_us == QLINQ_WIRE_BUDGET_NONE &&
-       read_budget_u48(packet + 48) == QLINQ_WIRE_BUDGET_EXPLICIT_NONE)
-          ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
-          : remaining_budget_us;
-  return write_fec_stamp(packet, origin_ns, send_time_ns, write_budget);
-}
-
 qlinq_wire_result_t qlinq_wire_stamp_fec_deadline(uint8_t *packet, size_t len,
                                                   uint64_t origin_time_ns,
                                                   uint64_t expires_at_ns,
@@ -644,18 +623,8 @@ qlinq_wire_result_t qlinq_wire_stamp_fec_deadline(uint8_t *packet, size_t len,
   uint64_t eff_origin_ns =
       (origin_time_ns != 0 && origin_time_ns <= send_time_ns) ? origin_time_ns
                                                               : send_time_ns;
-  uint64_t write_budget = QLINQ_WIRE_BUDGET_NONE;
-  if (expires_at_ns != 0) {
-    uint64_t rem_us = expires_at_ns > send_time_ns
-                          ? (expires_at_ns - send_time_ns) / UINT64_C(1000)
-                          : 0U;
-    write_budget = expires_at_ns <= send_time_ns ? QLINQ_WIRE_BUDGET_EXPIRED
-                   : rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE
-                       ? QLINQ_WIRE_BUDGET_MAX_FINITE
-                       : (rem_us == 0 ? 1U : rem_us);
-  } else if (explicit_unlimited) {
-    write_budget = QLINQ_WIRE_BUDGET_EXPLICIT_NONE;
-  }
+  uint64_t write_budget = qlinq_wire_budget_from_deadline(
+      send_time_ns, expires_at_ns, explicit_unlimited);
   return write_fec_stamp(packet, eff_origin_ns, send_time_ns, write_budget);
 }
 

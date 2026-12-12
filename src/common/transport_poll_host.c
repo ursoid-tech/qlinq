@@ -462,6 +462,7 @@ static void assert_socket_alignment(const transport_t *t,
   (void)host;
 #endif
 }
+
 static bool host_writable(void *context, const transport_drive_path_t *path) {
   const transport_poll_host_t *host = context;
   for (size_t i = 0; i < host->socket_count; i++) {

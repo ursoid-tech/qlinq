@@ -437,7 +437,7 @@ static int borrowed_callback_bridge(void) {
   endpoint.streams = &stream;
   endpoint.peers = &peer;
   CHECK(deliver_record(&endpoint, connection, &track, &object, payload,
-                       sizeof(payload), 0));
+                       sizeof(payload), false, 0));
   CHECK(audit.valid && audit.calls == 1 && endpoint.records_received == 1 &&
         stream.records_received == 1 && endpoint.record_events_queued == 0 &&
         endpoint.record_payload_bytes_copied == 0 &&
@@ -501,7 +501,7 @@ static int record_expiry_events(void) {
   qlinq_event_release(&event);
   CHECK(!qlinq_next_event(context, &event));
 
-  /* An in-order record can expire while owned by the public event queue. */
+  /* an in-order record can expire while owned by the public event queue */
   source.type = TRANSPORT_EVENT_OBJECT;
   source.object.object_id = 1;
   source.object.data = payload;
@@ -517,7 +517,7 @@ static int record_expiry_events(void) {
         event.record.sequence == 1 && !event.record.data && !event.record.size);
   qlinq_event_release(&event);
 
-  /* Record 3 waits behind record 2, then expires as the reorder buffer drains.
+  /* record 3 waits behind record 2, then expires as the reorder buffer drains
    */
   source.object.object_id = 3;
   source.playout_expires_ns = 300;

@@ -84,7 +84,8 @@ typedef struct qlinq_reorder {
   bool flush_on_group_change;
   qlinq_reorder_emit_fn emit;
   void (*expired)(void *ctx, uint64_t group_id, uint64_t object_id);
-  const transport_t *last_transport;
+  transport_t *last_transport;
+  bool emitting_has_playout_deadline;
   uint64_t emitting_expires_ns;
   void *emit_ctx;
   uint64_t *objects_lost;
@@ -126,20 +127,19 @@ int64_t qlinq_reorder_deadline_ms(const qlinq_reorder_t *r,
                                   const transport_t *t, transport_conn_t *conn,
                                   const moq_track_id_t *track);
 
-bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, const transport_t *t,
+bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, transport_t *t,
                                      transport_conn_t *conn,
                                      const moq_track_id_t *track,
                                      int64_t now_ms, bool force_step);
 
 bool qlinq_reorder_flush(qlinq_reorder_t *r);
 
-qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r,
-                                             const transport_t *t,
+qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r, transport_t *t,
                                              transport_conn_t *conn,
                                              const moq_track_id_t *track,
                                              const transport_event_t *ev);
 
-bool qlinq_reorder_object_lost(qlinq_reorder_t *r, const transport_t *t,
+bool qlinq_reorder_object_lost(qlinq_reorder_t *r, transport_t *t,
                                transport_conn_t *conn,
                                const moq_track_id_t *track,
                                const transport_event_t *ev);

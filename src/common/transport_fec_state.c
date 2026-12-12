@@ -569,14 +569,6 @@ void transport_fec_cache_destroy(transport_fec_cache_t *cache) {
 uint64_t transport_fec_wire_budget_us(uint64_t expires_at_ns,
                                       bool explicit_unlimited,
                                       uint64_t now_ns) {
-  if (expires_at_ns == 0)
-    return explicit_unlimited ? QLINQ_WIRE_BUDGET_EXPLICIT_NONE
-                              : QLINQ_WIRE_BUDGET_NONE;
-  if (now_ns >= expires_at_ns)
-    return 1U;
-  uint64_t rem_us = (expires_at_ns - now_ns) / UINT64_C(1000);
-  if (rem_us == 0)
-    return 1U;
-  return rem_us > QLINQ_WIRE_BUDGET_MAX_FINITE ? QLINQ_WIRE_BUDGET_MAX_FINITE
-                                               : rem_us;
+  return qlinq_wire_budget_from_deadline(now_ns, expires_at_ns,
+                                         explicit_unlimited);
 }
