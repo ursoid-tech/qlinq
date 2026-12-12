@@ -281,6 +281,37 @@ static void tail(uint8_t flags, bool loss, bool ipv6, unsigned delay_ms) {
   }
   destroy(f);
 }
+/* sole path past failover PTO threshold must keep probing and recover */
+static void sole_path_pto_recovery(void) {
+  latency_fixture_t *f = create(MOQ_TRACK_FLAG_FEC_RATELESS, false, false);
+  f->net.delay_ns = 15 * MS;
+  for (unsigned i = 0; i < 16; i++) {
+    assert(send_record(f, i, 96));
+    flush(f);
+    advance(f, 10);
+  }
+  advance(f, 100);
+  assert(f->endpoint[f->receiver].received == 16);
+
+  uint64_t until = f->net.now_ns + 2000 * MS;
+  f->host[0].drop_until_ns = f->host[1].drop_until_ns = until;
+  assert(send_record(f, 16, 96));
+  flush(f);
+  quicly_path_stats_t stats;
+  do {
+    progress(f, until);
+    assert(quicly_get_path_stats(f->endpoint[f->sender].base.conn->quic, 0,
+                                 &stats) == 0);
+  } while (stats.pto_count < TRANSPORT_PATH_FAILOVER_PTO_THRESHOLD &&
+           f->net.now_ns < until);
+  assert(stats.pto_count >= TRANSPORT_PATH_FAILOVER_PTO_THRESHOLD);
+  assert(!f->seen[16]);
+  f->host[0].drop_until_ns = f->host[1].drop_until_ns = 0;
+  await_records(f, 17, f->net.now_ns + 3000 * MS);
+  assert(f->seen[16] && f->endpoint[f->receiver].received == 17);
+  destroy(f);
+}
+
 static void burst(uint8_t flags, uint32_t seed, bool ipv6) {
   latency_fixture_t *f = create(flags, ipv6, false);
   f->net.delay_ns = 5 * MS;
@@ -724,6 +755,7 @@ int main(void) {
   tail(MOQ_TRACK_FLAG_FEC_RATELESS, true, false, 5);
   tail(MOQ_TRACK_FLAG_RELIABLE, true, false, 25);
   tail(MOQ_TRACK_FLAG_FEC_RATELESS, true, false, 25);
+  sole_path_pto_recovery();
   blocked_output();
   fixed_repair();
   reconnect();

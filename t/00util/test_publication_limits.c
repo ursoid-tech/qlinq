@@ -6,14 +6,6 @@
 #include <stdlib.h>
 
 static uint64_t group_timer_now;
-static fp_t admission_ceiling;
-
-/* isolate whole-group debt check from native capacity estimation */
-fp_t test_path_admission_rate(fp_t estimate, fp_t ceiling) {
-  if (admission_ceiling > 0 && ceiling > admission_ceiling)
-    ceiling = admission_ceiling;
-  return transport_path_admission_rate(estimate, ceiling);
-}
 
 /* stale ewma must not starve native cwnd with available capacity */
 static void test_native_window_admission(void) {
@@ -38,7 +30,7 @@ static void test_native_window_admission(void) {
   assert(transport_publish_ex(f.server.transport, &object) ==
          QLINQ_SEND_BUFFERED);
   assert(transport_publish_flush_grouped(f.server.transport));
-  assert(conn->paths[0].budget.rate > FP_FROM_INT(10));
+  assert(conn->paths[0].budget.rate == 0);
   fixture_receive(&f, &f.client, 1);
   fixture_destroy(&f);
 }
@@ -355,8 +347,7 @@ static void test_partial_group_retry(void) {
   fixture_destroy(&f);
 }
 
-/* A complete group may exceed the rate's 50 ms burst, but subsequent groups
- * must repay that allocation before sending another burst. */
+/* single path admits whole groups until its bounded queue is full */
 static void test_slow_group_admission(void) {
   const uint8_t modes[] = {MOQ_TRACK_FLAG_FEC_ENABLED,
                            MOQ_TRACK_FLAG_FEC_RATELESS};
@@ -377,7 +368,11 @@ static void test_slow_group_admission(void) {
                                  (uint64_t)transport_get_time_ms());
     conn->paths[0].state.initialized = true;
     conn->paths[0].state.b_ewma = FP_FROM_INT(100);
-    admission_ceiling = FP_FROM_INT(100);
+    /* old debt cannot throttle the only available QUIC path */
+    conn->paths[0].budget =
+        (transport_path_budget_t){.rate = FP_FROM_INT(100),
+                                  .debt = FP_FROM_INT(64),
+                                  .at_ns = transport_get_monotonic_ns()};
     uint8_t payload[8000] = {42};
     moq_object_t object = {
         .track_id = track, .data = payload, .size = sizeof(payload)};
@@ -388,31 +383,38 @@ static void test_slow_group_admission(void) {
            QLINQ_SEND_SENT);
     size_t queued = quicly_get_num_datagram_frames_path(conn->quic, 0);
     assert(queued >= 27 && queued <= QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
-    assert(conn->paths[0].budget.debt == FP_FROM_INT(queued));
+    assert(conn->paths[0].budget.debt == FP_FROM_INT(64));
+    assert(transport_is_track_ready(f.server.transport, &track));
+    for (size_t i = 0; i < 4; i++)
+      assert(transport_publish_ex(f.server.transport, &object) ==
+             (i < 3 ? QLINQ_SEND_BUFFERED : QLINQ_SEND_SENT));
+    assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 2 * queued);
     for (size_t i = 0; i < 4; i++)
       assert(transport_publish_ex(f.server.transport, &object) ==
              QLINQ_SEND_BUFFERED);
-    assert(f.server.transport->pending_group.size == 32008);
     assert(!transport_publish_flush_grouped(f.server.transport));
-    assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == queued);
-    assert(conn->admission_retry_at_ns > transport_get_monotonic_ns());
-    assert(f.server.transport->stats.ep.publish_blocked_path_budget > 0);
-    /* Advance the budget clock without sleeping or changing the measured
-     * rate. Both groups fit the actual queue once the first debt expires. */
-    conn->paths[0].budget.at_ns -= UINT64_C(1000000000);
-    assert(transport_publish_flush_grouped(f.server.transport));
+    assert(f.server.transport->pending_group.size == 32008);
     assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 2 * queued);
-    assert(f.server.transport->pending_group.size == 0);
-    admission_ceiling = 0;
+    assert(conn->admission_retry_at_ns == 0);
+    assert(f.server.transport->stats.ep.publish_blocked_path_budget == 0);
+    assert(f.server.transport->stats.ep.publish_blocked_quic_datagram_queue >
+           0);
     fixture_destroy(&f);
   }
 }
 
 static void test_cc_state_entries(void) {
-  transport_fixture_t f;
-  fixture_create(&f, 19951, NULL, NULL);
+  transport_fixture_t f = {0};
+  transport_config_t server =
+      transport_test_loopback_config(true, 19951, fixture_event, &f.server);
+  transport_config_t client =
+      transport_test_loopback_config(false, 19951, fixture_event, &f.client);
+  server.ep.congestion_control = QLINQ_CC_BBR;
+  fixture_create_configs(&f, &server, &client);
   transport_t *t = f.server.transport;
-  assert(quicly_set_cc(f.server.conn->quic, &quicly_cc_type_bbr) == 0);
+  quicly_stats_t stats;
+  assert(quicly_get_stats(f.server.conn->quic, &stats) == 0 &&
+         stats.cc.type == &quicly_cc_type_bbr);
   moq_track_id_t track = transport_test_track(MOQ_TRACK_VIDEO, 0, "cc-state");
   fixture_subscribe(&f, &f.client, track);
   f.server.conn->cc_state_initialized = false;

@@ -304,6 +304,76 @@ static void differing_path_mtu(void) {
   destroy(f);
 }
 
+/* staged bytes stay owned until quicly commits the packet or drops the path */
+static void pull_queue_ownership(void) {
+  mtu_fixture_t *f = create(2, 1280, 1280);
+  step(f, 500);
+  transport_t *t = f->endpoints[0].base.transport;
+  transport_conn_t *conn = f->endpoints[0].base.conn;
+  quicly_conn_t *quic = conn->quic;
+  quicly_datagram_scheduler_t *scheduler = t->quic_ctx.datagram_scheduler;
+  size_t a = native_path(f, 0), b = native_path(f, 1);
+  assert(scheduler && a != SIZE_MAX && b != SIZE_MAX && a != b);
+  quicly_discard_datagram_frames(quic, a);
+  quicly_discard_datagram_frames(quic, b);
+  uint8_t payload[] = {1, 2, 3};
+  ptls_iovec_t frame = ptls_iovec_init(payload, sizeof(payload));
+  assert(transport_queue_datagram(conn, a, frame));
+  payload[0] = 4;
+  assert(transport_queue_datagram(conn, b, frame));
+  payload[0] = 5;
+  assert(transport_queue_datagram(conn, a, frame));
+  assert(scheduler->count_path(scheduler, quic, a) == 2);
+  assert(scheduler->count_path(scheduler, quic, b) == 1);
+
+  size_t len;
+  int isolate;
+  uint64_t first, second, retry;
+  uint8_t dst[sizeof(payload)];
+  assert(scheduler->peek(scheduler, quic, a, sizeof(dst), &len, &first,
+                         &isolate) &&
+         len == sizeof(dst) && !isolate);
+  assert(scheduler->write(scheduler, quic, a, first, dst, len) == 0);
+  assert(dst[0] == 1 && dst[1] == 2 && dst[2] == 3);
+  assert(scheduler->peek(scheduler, quic, a, sizeof(dst), &len, &second,
+                         &isolate) &&
+         second != first);
+  assert(scheduler->write(scheduler, quic, a, second, dst, len) == 0);
+  assert(dst[0] == 5);
+  assert(!scheduler->peek(scheduler, quic, a, sizeof(dst), &len, &retry,
+                          &isolate));
+  quicly_datagram_packetized_t records[] = {
+      {.token = first, .payload_len = sizeof(dst)},
+      {.token = second, .payload_len = sizeof(dst)}};
+  scheduler->abandon(scheduler, quic, a, records, 2);
+  assert(scheduler->peek(scheduler, quic, a, sizeof(dst), &len, &retry,
+                         &isolate) &&
+         retry == first);
+  assert(scheduler->write(scheduler, quic, a, retry, dst, len) == 0);
+  scheduler->commit(scheduler, quic, a, records, 1);
+  assert(scheduler->count_path(scheduler, quic, a) == 1);
+  assert(scheduler->peek(scheduler, quic, a, sizeof(dst), &len, &retry,
+                         &isolate) &&
+         retry == second);
+  quicly_discard_datagram_frames(quic, a);
+  assert(scheduler->count_path(scheduler, quic, a) == 0);
+  assert(!scheduler->can_send(scheduler, quic, a, sizeof(dst)));
+  assert(transport_queue_datagram(conn, a, ptls_iovec_init(NULL, 0)));
+  assert(scheduler->peek(scheduler, quic, a, sizeof(dst), &len, &retry,
+                         &isolate) &&
+         len == 0);
+  assert(scheduler->write(scheduler, quic, a, retry, dst, 0) == 0);
+  quicly_datagram_packetized_t empty = {.token = retry};
+  scheduler->commit(scheduler, quic, a, &empty, 1);
+  assert(scheduler->count_path(scheduler, quic, a) == 0);
+  assert(
+      scheduler->peek(scheduler, quic, b, sizeof(dst), &len, &retry, &isolate));
+  assert(scheduler->write(scheduler, quic, b, retry, dst, len) == 0);
+  assert(dst[0] == 4);
+  /* leave outstanding write on path b for connection teardown */
+  destroy(f);
+}
+
 static void admission_limits(void) {
   mtu_fixture_t *f = create(1, 1280, 0);
   moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
@@ -694,6 +764,7 @@ static void variable_udp_batches(void) {
 }
 
 int main(void) {
+  pull_queue_ownership();
   implicit_source_tails();
   implicit_tail_recovery();
   variable_udp_batches();

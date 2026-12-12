@@ -34,6 +34,8 @@ typedef struct {
 #define QLINQ_FEC_NACK_DELAY_MS 25
 #define QLINQ_FEC_COMPLETION_RETRY_MS 500
 #define QLINQ_CONNECTION_CACHE_SLOTS 256U
+#define QLINQ_MIXED_DRR_QUANTUM_BYTES 1500
+#define QLINQ_MIXED_DRR_MAX_DEFICIT_BYTES (2 * QLINQ_MIXED_DRR_QUANTUM_BYTES)
 /* Explicit native queue policy; read actual capacity through Quicly's API. */
 #define QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY 64U
 #define QLINQ_COMPLETED_OBJECTS (2U * TRANSPORT_HARD_MAX_ASSEMBLERS)
@@ -261,6 +263,16 @@ struct transport_t {
   bool flexicast_interface_set;
 };
 
+/* entries stay owned by qlinq until quicly commits the packet */
+typedef struct {
+  uint64_t token;
+  uint8_t *data;
+  size_t quic_path;
+  uint16_t len;
+  bool in_flight_pkt;
+  int64_t drr_charge;
+} transport_staged_dgram_t;
+
 struct transport_conn_t {
   transport_t *transport;
   quicly_conn_t *quic;
@@ -307,6 +319,13 @@ struct transport_conn_t {
   transport_repair_limiter_t nack_request_limiter;
   bool cc_state_initialized;
   bool was_cc_limited;
+  /* positive bytes let DATAGRAM run alongside a writable STREAM */
+  int64_t dgram_drr_deficit;
+  transport_staged_dgram_t *dgram_stage;
+  size_t dgram_stage_head;
+  size_t dgram_stage_count;
+  uint16_t dgram_stage_path_counts[TRANSPORT_MAX_QUIC_PATHS];
+  uint64_t next_dgram_token;
 };
 
 _Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,

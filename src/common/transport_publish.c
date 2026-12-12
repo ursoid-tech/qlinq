@@ -146,6 +146,7 @@ typedef struct {
   size_t path_count;
   transport_schedule_t schedule;
   size_t symbol_size, estimate_symbol_size, data_symbols, total_symbols;
+  bool multipath_budget;
 } publication_plan_t;
 
 typedef struct {
@@ -160,6 +161,7 @@ static size_t collect_publication_paths(
     size_t payload_bytes, uint64_t admission_now,
     transport_publication_path_t paths[TRANSPORT_MAX_SEND_PATHS]) {
   size_t active_paths = 0;
+  bool use_probe_cap = t->socket_count > 1 || quicly_is_multipath(conn->quic);
   transport_path_mask_t native_seen = {0};
   uint64_t measure_now = transport_now_ms(t);
   struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
@@ -219,18 +221,14 @@ static size_t collect_publication_paths(
       candidate->sample.q = in_flight > FP_SAFE_WHOLE - candidate->sample.q
                                 ? FP_SAFE_WHOLE
                                 : candidate->sample.q + in_flight;
-      if (!path->state_overridden) {
+      if (use_probe_cap && !path->state_overridden) {
         fp_t cap =
             transport_path_probe_cap(measured ? &path->measurement : NULL,
                                      &stats, estimate_symbol_size, measure_now);
         if (candidate->sample.b > cap)
           candidate->sample.b = cap;
-        /* use current estimate rather than lagging ewma for admission rate */
-        fp_t rate = candidate->sample.b;
-        if (rate > cap)
-          rate = cap;
-        /* supply admission headroom up to capacity ceiling so cwnd can grow */
-        rate = transport_path_admission_rate(rate, cap);
+        /* use current estimate with headroom for multipath admission */
+        fp_t rate = transport_path_admission_rate(candidate->sample.b, cap);
         size_t reserved =
             transport_path_budget_update(&path->budget, rate, admission_now);
         if (reserved > candidate->sample.q)
@@ -457,6 +455,8 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     return QLINQ_SEND_WOULD_BLOCK;
   }
 
+  /* single native path: let QUIC handle pacing */
+  plan->multipath_budget = active_paths > 1;
   bool use_fec = profile->fec_enabled || profile->fec_rateless;
   const sent_object_cache_t *retained =
       (profile->reactive_repair || profile->checkpoint_recovery)
@@ -475,7 +475,9 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       states[i] = paths[i].state;
       states[i].l_ewma = publication_deadline_latency(conn, &paths[i], horizon);
       capacities[i] =
-          transport_publish_path_capacity(conn, &paths[i], admission_now);
+          plan->multipath_budget
+              ? transport_publish_path_capacity(conn, &paths[i], admission_now)
+              : paths[i].available;
     }
     size_t next_rr = conn->round_robin_path;
     if (!transport_policy_build_schedule(
@@ -728,7 +730,7 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     count_publication_symbol(t, s < data_symbols, payload_size);
     transport_conn_path_t *slot =
         transport_conn_slot_for_native(conn, paths[scheduled].physical, mapped);
-    if (!slot->state_overridden)
+    if (plan->multipath_budget && !slot->state_overridden)
       transport_path_budget_charge(&slot->budget);
     queued++;
   }

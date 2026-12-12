@@ -63,9 +63,42 @@ static void check_constrained_multipath(void) {
                                     .reactive_repair = true};
   assert(transport_set_track_repair_policy(t, &track, &reactive));
 
-  /* leave 2 datagram slots on each path so a 3-symbol object must split */
+  uint8_t payload[2000];
+  memset(payload, 0x3c, sizeof(payload));
+  moq_object_t object = {.track_id = track,
+                         .group_id = 1,
+                         .object_id = 0,
+                         .data = payload,
+                         .size = sizeof(payload)};
+  /* debt on both paths must still block multipath placement */
+  for (size_t i = 0; i < path_count; i++) {
+    transport_conn_path_t *slot =
+        transport_conn_slot_for_native(conn, paths[i].physical, paths[i].quic);
+    slot->budget = (transport_path_budget_t){.debt = FP_FROM_INT(4096),
+                                             .rate = FP_ONE,
+                                             .at_ns = transport_now_ns(t)};
+  }
+  uint64_t blocks = t->stats.ep.publish_blocked_path_budget;
+  assert(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
+  assert(t->stats.ep.publish_blocked_path_budget > blocks);
+  assert(conn->admission_retry_at_ns != 0);
+  assert(!transport_is_track_ready(t, &track));
+  /* one eligible path left: prior multipath retry must not suppress writable */
   uint8_t ignored = 0xff;
   ptls_iovec_t frame = ptls_iovec_init(&ignored, 1);
+  while (quicly_get_num_datagram_frames_path(conn->quic, paths[1].quic) <
+         QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY)
+    assert(transport_queue_datagram(conn, paths[1].quic, frame));
+  assert(transport_is_track_ready(t, &track));
+  quicly_discard_datagram_frames(conn->quic, paths[1].quic);
+  for (size_t i = 0; i < path_count; i++) {
+    assert(quicly_get_num_datagram_frames_path(conn->quic, paths[i].quic) == 0);
+    transport_conn_path_t *slot =
+        transport_conn_slot_for_native(conn, paths[i].physical, paths[i].quic);
+    slot->budget = (transport_path_budget_t){0};
+  }
+
+  /* leave 2 datagram slots on each path so a 3-symbol object must split */
   for (size_t p = 0; p < 2; p++) {
     while (quicly_get_num_datagram_frames_path(conn->quic, paths[p].quic) <
            QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 2U)
@@ -74,13 +107,6 @@ static void check_constrained_multipath(void) {
   assert(transport_mock_path_state(t, 0, 100000, 10, 0));
   assert(transport_mock_path_state(t, 1, 20000, 10, 0));
 
-  uint8_t payload[2000];
-  memset(payload, 0x3c, sizeof(payload));
-  moq_object_t object = {.track_id = track,
-                         .group_id = 1,
-                         .object_id = 0,
-                         .data = payload,
-                         .size = sizeof(payload)};
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_SENT);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0].quic) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
