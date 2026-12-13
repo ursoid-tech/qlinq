@@ -375,7 +375,7 @@ static void test_cache_and_dscp_transitions(void) {
          d0.from_cache);
 
   /* Advance past TTL (1000 ms) -> expires and reclassifies */
-  d0 = tun_policy_classify_packet(&p, &cache, pkt, len, 2000);
+  d0 = tun_policy_classify_packet(&p, &cache, pkt, len, 2000000);
   assert(d0.action == TUN_POLICY_ACTION_PASS && d0.class_index == 1 &&
          !d0.from_cache);
   assert(cache.expirations >= 1);
@@ -387,7 +387,7 @@ static void test_cache_and_dscp_transitions(void) {
     len = build_ipv4_packet(pkt, 5, dscp, 17, 0, "10.20.0.1", "10.20.0.2", port,
                             7000, 16);
     tun_policy_decision_t d =
-        tun_policy_classify_packet(&p, &cache, pkt, len, 100 + port);
+        tun_policy_classify_packet(&p, &cache, pkt, len, 2000000U + port);
     assert(d.class_index == (dscp == 46 ? 0 : 1));
   }
   assert(cache.collisions > 0);
@@ -396,22 +396,22 @@ static void test_cache_and_dscp_transitions(void) {
   /* Generation bump and UINT32_MAX wrap */
   len = build_ipv4_packet(pkt, 5, 46, 17, 0, "10.30.0.1", "10.30.0.2", 8000,
                           8000, 16);
-  d46 = tun_policy_classify_packet(&p, &cache, pkt, len, 3000);
+  d46 = tun_policy_classify_packet(&p, &cache, pkt, len, 3000000U);
   assert(!d46.from_cache);
-  d46 = tun_policy_classify_packet(&p, &cache, pkt, len, 3001);
+  d46 = tun_policy_classify_packet(&p, &cache, pkt, len, 3001000U);
   assert(d46.from_cache);
 
   tun_policy_bump_generation(&p, &cache);
   assert(p.generation == 2U);
-  d46 = tun_policy_classify_packet(&p, &cache, pkt, len, 3002);
+  d46 = tun_policy_classify_packet(&p, &cache, pkt, len, 3002000U);
   assert(!d46.from_cache);
 
   p.generation = UINT32_MAX;
-  d46 = tun_policy_classify_packet(&p, &cache, pkt, len, 3003);
+  d46 = tun_policy_classify_packet(&p, &cache, pkt, len, 3003000U);
   assert(!d46.from_cache);
   tun_policy_bump_generation(&p, &cache);
   assert(p.generation == 1U);
-  d46 = tun_policy_classify_packet(&p, &cache, pkt, len, 3004);
+  d46 = tun_policy_classify_packet(&p, &cache, pkt, len, 3004000U);
   assert(!d46.from_cache);
 }
 
@@ -434,6 +434,232 @@ static void test_cached_port_validity_and_direction(void) {
   flow.dst_ip[3] = 1;
   d = tun_policy_classify_info(&p, &cache, &flow, 4);
   assert(!d.from_cache && d.class_index == 0);
+}
+
+static void test_media_policy_and_signals(void) {
+  tun_policy_t policy;
+  tun_policy_init(&policy);
+  tun_policy_cache_t cache;
+  tun_policy_cache_init(&cache, 0);
+  uint8_t pkt[1600];
+  size_t len = build_ipv4_packet(pkt, 6, 46, 17, 0, "10.0.0.1", "10.0.0.2",
+                                 5000, 6000, 160);
+  tun_policy_decision_t d =
+      tun_policy_classify_packet(&policy, &cache, pkt, len, 0);
+  assert(d.media_class == TUN_MEDIA_NONE && d.priority == 1 &&
+         !tun_media_budget_us(d.media_class) && !d.route_policy.enabled &&
+         !cache.hits && !cache.misses);
+  policy.media_detection = true;
+  tun_policy_packet_info_t info;
+  assert(tun_policy_extract_packet(pkt, len, &info) == TUN_POLICY_PARSE_OK);
+  assert(info.sport == 5000 && info.dport == 6000 &&
+         info.udp_payload_len == 160);
+  d = tun_policy_classify_packet(&policy, NULL, pkt, len, 0);
+  assert(d.media_class == TUN_MEDIA_VOICE && d.priority == 2 &&
+         tun_media_budget_us(d.media_class) == 40000 &&
+         !d.route_policy.enabled);
+  uint8_t ext[8] = {17};
+  len = build_ipv6_packet(pkt, 36, 60, "fd00::1", "fd00::2", ext, sizeof(ext),
+                          17, true, 5000, 6000, 1000);
+  assert(tun_policy_extract_packet(pkt, len, &info) == TUN_POLICY_PARSE_OK);
+  assert(info.sport == 5000 && info.dport == 6000 &&
+         info.udp_payload_len == 1000);
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, 0);
+  assert(d.media_class == TUN_MEDIA_VIDEO && d.priority == 1 &&
+         tun_media_budget_us(d.media_class) == 100000);
+
+  /* On a classification-only tunnel, unrelated protocols and IP fragments
+   * still pass. An EF mark cannot make TCP or an IP fragment urgent. */
+  len = build_ipv4_packet(pkt, 5, 46, 6, 0, "10.0.0.1", "10.0.0.2", 5000, 6000,
+                          128);
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, 0);
+  assert(d.media_class == TUN_MEDIA_BULK && d.priority == 1 &&
+         !tun_media_budget_us(d.media_class));
+  len = build_ipv6_packet(pkt, 46, 50, "fd00::1", "fd00::2", NULL, 0, 50, false,
+                          0, 0, 32);
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, 0);
+  assert(d.action == TUN_POLICY_ACTION_PASS && d.media_class == TUN_MEDIA_NONE);
+  for (size_t i = 0; i < 2; i++) {
+    len = build_ipv4_packet(pkt, 5, 46, 17, i ? 2 : 0x2000, "10.0.0.1",
+                            "10.0.0.2", 5000, 6000, 160);
+    d = tun_policy_classify_packet(&policy, &cache, pkt, len, 0);
+    assert(d.action == TUN_POLICY_ACTION_PASS &&
+           d.media_class == TUN_MEDIA_NONE);
+  }
+
+  setup_sample_policy(&policy);
+  policy.media_detection = true;
+  tun_policy_cache_clear(&cache);
+  len = build_ipv4_packet(pkt, 5, 46, 17, 0, "10.0.0.1", "192.0.2.55", 5000,
+                          6000, 160);
+  for (size_t i = 0; i < 2; i++) {
+    d = tun_policy_classify_packet(&policy, &cache, pkt, len, i);
+    assert(d.from_cache == (i != 0) && d.matched_rule_pref == 100 &&
+           d.route_policy.allowed_uplinks == 1 &&
+           d.media_class == TUN_MEDIA_NONE);
+  }
+  pkt[1] = 0;
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, 0);
+  assert(d.action == TUN_POLICY_ACTION_DROP && d.media_class == TUN_MEDIA_NONE);
+  policy.classes[1].allowed_uplinks = 2;
+  len = build_ipv4_packet(pkt, 5, 34, 17, 0, "10.0.0.1", "10.0.0.2", 5000, 6000,
+                          1000);
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, 0);
+  assert(d.route_policy.enabled && d.route_policy.allowed_uplinks == 2 &&
+         d.route_policy.tag == 2 && d.media_class == TUN_MEDIA_VIDEO);
+  policy.classes[1].allowed_uplinks = 0;
+  tun_policy_bump_generation(&policy, &cache);
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, 1);
+  assert(d.route_policy.enabled && d.route_policy.allowed_uplinks == 0 &&
+         d.media_class == TUN_MEDIA_VIDEO);
+}
+
+static void test_media_cadence_and_cache(void) {
+  tun_policy_t policy;
+  tun_policy_init(&policy);
+  policy.media_detection = true;
+  tun_policy_cache_t cache;
+  tun_policy_cache_init(&cache, 200);
+  uint8_t pkt[1600];
+  size_t len = build_ipv4_packet(pkt, 5, 0, 17, 0, "10.0.0.1", "10.0.0.2", 5000,
+                                 6000, 160);
+  tun_policy_decision_t d;
+  for (unsigned n = 0; n < 4; n++) {
+    d = tun_policy_classify_packet(&policy, &cache, pkt, len, n * 20000);
+    assert(d.from_cache == (n != 0) &&
+           d.media_class == (n == 3 ? TUN_MEDIA_VOICE : TUN_MEDIA_BULK));
+  }
+  /* A single changed interval leaves the established voice class intact. */
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, 145000);
+  assert(d.media_class == TUN_MEDIA_VOICE);
+  for (unsigned n = 1; n <= 2; n++)
+    d = tun_policy_classify_packet(&policy, &cache, pkt, len,
+                                   145000 + n * 85000);
+  assert(d.media_class == TUN_MEDIA_INTERACTIVE && d.priority == 1 &&
+         tun_media_budget_us(d.media_class) == 30000);
+  tun_policy_bump_generation(&policy, &cache);
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, 315001);
+  assert(!d.from_cache && d.media_class == TUN_MEDIA_BULK);
+
+  /* neither an irregular sequence of small packets nor the reverse tuple
+   * should acquire a voice classification from the previous flow */
+  uint64_t now = 315001;
+  for (unsigned n = 0; n < 10; n++) {
+    now += n % 2U ? 38000 : 11000;
+    d = tun_policy_classify_packet(&policy, &cache, pkt, len, now);
+    assert(d.media_class == TUN_MEDIA_BULK);
+  }
+  for (unsigned n = 0; n < 10; n++) {
+    now += 20000;
+    d = tun_policy_classify_packet(&policy, &cache, pkt, len, now);
+  }
+  assert(d.media_class == TUN_MEDIA_VOICE);
+  len = build_ipv4_packet(pkt, 5, 0, 17, 0, "10.0.0.2", "10.0.0.1", 6000, 5000,
+                          160);
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, now);
+  assert(!d.from_cache && d.media_class == TUN_MEDIA_BULK);
+  len = build_ipv4_packet(pkt, 5, 0, 17, 0, "10.0.0.1", "10.0.0.2", 5000, 6000,
+                          160);
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, now + 200001U);
+  assert(!d.from_cache && cache.expirations && d.media_class == TUN_MEDIA_BULK);
+
+  len = build_ipv4_packet(pkt, 5, 0, 17, 0, "10.0.0.1", "10.0.0.2", 5000, 6000,
+                          1100);
+  tun_policy_cache_clear(&cache);
+  for (unsigned frame = 0; frame < 4; frame++) {
+    for (unsigned row = 0; row < 3; row++) {
+      now = frame * 20000U + row * 900U;
+      d = tun_policy_classify_packet(&policy, &cache, pkt, len, now);
+    }
+  }
+  assert(d.media_class == TUN_MEDIA_VIDEO);
+  /* three packets per frame established the size baseline; only the part of
+   * this burst beyond 3x that baseline gets high priority */
+  for (unsigned row = 0; row < 12; row++) {
+    now = 80000U + row * 900U;
+    d = tun_policy_classify_packet(&policy, &cache, pkt, len, now);
+    assert(d.media_class == TUN_MEDIA_VIDEO);
+    assert(d.priority == (row < 9 ? 1 : 2));
+  }
+  now = 110000;
+  d = tun_policy_classify_packet(&policy, &cache, pkt, len, now);
+  assert(d.media_class == TUN_MEDIA_VIDEO && d.priority == 1);
+  for (unsigned n = 0; n < 50; n++)
+    d = tun_policy_classify_packet(&policy, &cache, pkt, len, ++now);
+  assert(d.media_class == TUN_MEDIA_BULK);
+
+  /* video frames ending with a small remainder packet still classify as video
+   */
+  uint8_t tail_pkt[512];
+  size_t tail_len = build_ipv4_packet(tail_pkt, 5, 0, 17, 0, "10.0.0.1",
+                                      "10.0.0.2", 5000, 6000, 300);
+  tun_policy_cache_clear(&cache);
+  for (unsigned frame = 0; frame < 4; frame++) {
+    for (unsigned row = 0; row < 3; row++) {
+      now = frame * 20000U + row * 900U;
+      d = tun_policy_classify_packet(&policy, &cache, pkt, len, now);
+    }
+    now = frame * 20000U + 2700U;
+    d = tun_policy_classify_packet(&policy, &cache, tail_pkt, tail_len, now);
+  }
+  assert(d.media_class == TUN_MEDIA_VIDEO);
+}
+
+static void test_rtp_hint(void) {
+  tun_policy_t policy;
+  tun_policy_init(&policy);
+  policy.media_detection = true;
+  tun_policy_cache_t cache;
+  tun_policy_cache_init(&cache, 0);
+  uint8_t pkt[256];
+  size_t len = build_ipv4_packet(pkt, 5, 0, 17, 0, "10.0.0.1", "10.0.0.2", 5000,
+                                 6000, 160);
+  uint8_t *rtp = pkt + 28;
+  rtp[0] = 0x80;
+  rtp[1] = 8;
+  rtp[11] = 1;
+  tun_policy_decision_t d;
+  for (unsigned n = 0; n <= 5; n++) {
+    /* one plausible header repeated with no sequence progression */
+    d = tun_policy_classify_packet(&policy, &cache, pkt, len, n * 2000);
+    assert(d.media_class == TUN_MEDIA_BULK);
+  }
+  for (unsigned n = 1; n <= 3; n++) {
+    rtp[3] = (uint8_t)n;
+    d = tun_policy_classify_packet(&policy, &cache, pkt, len, 10000 + n * 2000);
+  }
+  assert(d.media_class == TUN_MEDIA_VOICE);
+
+  /* IP packet can contain padding beyond the declared UDP payload;
+   * neither padding nor a truncated CSRC/extension list supplies a hint */
+  tun_policy_packet_info_t info;
+  pkt[25] = 18; /* UDP length 18, including its header */
+  assert(tun_policy_extract_packet(pkt, len, &info) == TUN_POLICY_PARSE_OK);
+  assert(info.udp_payload_len == 10 && info.rtp_ssrc == 0);
+  pkt[25] = 24;
+  rtp[0] = 0x8f;
+  assert(tun_policy_extract_packet(pkt, len, &info) == TUN_POLICY_PARSE_OK);
+  assert(info.rtp_ssrc == 0);
+  rtp[0] = 0x90;
+  rtp[14] = 0xff;
+  assert(tun_policy_extract_packet(pkt, len, &info) == TUN_POLICY_PARSE_OK);
+  assert(info.rtp_ssrc == 0);
+
+  /* STUN, DTLS and QUIC framing alone gives no evidence of media kind */
+  const uint8_t prefixes[][8] = {{0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42},
+                                 {22, 0xfe, 0xfd},
+                                 {0xc0, 0, 0, 0, 1},
+                                 {0x40}};
+  pkt[25] = 168;
+  for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+    tun_policy_cache_clear(&cache);
+    memset(rtp, 0, sizeof(pkt) - 28);
+    memcpy(rtp, prefixes[i], sizeof(prefixes[i]));
+    for (unsigned n = 0; n < 5; n++) {
+      d = tun_policy_classify_packet(&policy, &cache, pkt, len, n * 1000U);
+      assert(d.media_class == TUN_MEDIA_BULK && d.priority == 1);
+    }
+  }
 }
 
 static void test_invalid_configs(void) {
@@ -493,6 +719,9 @@ int main(void) {
   test_classification_and_fragments();
   test_cache_and_dscp_transitions();
   test_cached_port_validity_and_direction();
+  test_media_policy_and_signals();
+  test_media_cadence_and_cache();
+  test_rtp_hint();
   test_invalid_configs();
   puts("===TUN POLICY OK===");
   return 0;

@@ -35,13 +35,13 @@
 typedef struct {
   uint8_t bytes[PACKET_CAPACITY];
   size_t size;
-  uint64_t queued_ms;
+  uint64_t queued_us;
 } packet_t;
 
 typedef struct {
   bool listen;
   bool mock;
-  bool tx_gso, rx_gro;
+  bool tx_gso, rx_gro, media_detection;
   bool insecure;
   const char *bind;
   const char *interface_name;
@@ -85,6 +85,12 @@ static uint64_t monotonic_ms(void) {
   return (uint64_t)qlinq_monotonic_ms();
 }
 
+static uint64_t monotonic_us(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000U + (uint64_t)ts.tv_nsec / 1000U;
+}
+
 static void usage(FILE *out, const char *program) {
   fprintf(
       out,
@@ -101,6 +107,7 @@ static void usage(FILE *out, const char *program) {
       "  --stats-ms N            Emit JSON health snapshots periodically\n"
       "  --path-probe-ms N       Idle path probe interval (default: 0/off)\n"
       "  --queue-ms N            Local queue age limit (default: 100 ms)\n"
+      "  --media-detect          Classify inner traffic for media delivery\n"
       "  --track NAME            Packet stream (default: tund/tun0)\n"
       "  --mode MODE             fixedrate/fec (default), rateless, reliable, "
       "datagram\n"
@@ -138,7 +145,9 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       usage(stdout, argv[0]);
       exit(0);
     }
-    if (strcmp(arg, "--rx-gro") == 0) {
+    if (strcmp(arg, "--media-detect") == 0) {
+      options->media_detection = true;
+    } else if (strcmp(arg, "--rx-gro") == 0) {
       options->rx_gro = true;
     } else if (strcmp(arg, "--tx-gso") == 0) {
       options->tx_gso = true;
@@ -548,14 +557,14 @@ static void make_mock_packet(packet_t *packet, uint64_t sequence) {
 
 typedef struct {
   tun_segment_t plan;
-  uint64_t queued_ms, read_calls, frames, gso_reads, gso_packets, checksums,
+  uint64_t queued_us, read_calls, frames, gso_reads, gso_packets, checksums,
       dropped;
   bool vnet, offload;
 } tunnel_transmitter_t;
 
 static void expire_transmit(tunnel_transmitter_t *tx, uint64_t now,
                             uint64_t max_age) {
-  if (tx->plan.pending && now - tx->queued_ms >= max_age)
+  if (tx->plan.pending && now - tx->queued_us >= max_age)
     tx->dropped += tun_segment_cancel(&tx->plan);
 }
 
@@ -578,7 +587,7 @@ static ssize_t read_transmit(tunnel_transmitter_t *tx, int fd, uint8_t *frame,
     }
     if (n > 0)
       tx->frames++;
-    packet->queued_ms = now;
+    packet->queued_us = now;
     return n;
   }
   if (!tx->plan.pending) {
@@ -598,7 +607,7 @@ static ssize_t read_transmit(tunnel_transmitter_t *tx, int fd, uint8_t *frame,
       errno = EBADMSG;
       return -1;
     }
-    tx->queued_ms = now;
+    tx->queued_us = now;
     if (tx->plan.segmented)
       tx->gso_reads++;
   }
@@ -615,7 +624,7 @@ static ssize_t read_transmit(tunnel_transmitter_t *tx, int fd, uint8_t *frame,
     tx->gso_packets++;
   if (tx->plan.partial)
     tx->checksums++;
-  packet->queued_ms = tx->queued_ms;
+  packet->queued_us = tx->queued_us;
   return (ssize_t)output->packet.size;
 }
 
@@ -714,13 +723,14 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
          route_policy->generation, stats.configured_uplink_mask,
          stats.active_uplink_mask);
   tj_quote(stdout, route_policy->scheduler);
-  printf(",\"policy_enabled\":%s,"
+  printf(",\"media_detection\":%s,\"policy_enabled\":%s,"
          "\"policy_malformed_drops\":%llu,"
          "\"policy_fragment_drops\":%llu,"
          "\"policy_rule_drops\":%llu,"
          "\"policy_no_allowed_path_drops\":%llu,"
          "\"policy_queue_age_drops\":%llu,"
          "\"classes\":[",
+         route_policy->media_detection ? "true" : "false",
          route_policy->enabled ? "true" : "false",
          (unsigned long long)policy_stats->malformed_drops,
          (unsigned long long)policy_stats->fragment_drops,
@@ -783,10 +793,13 @@ typedef struct {
   tun_policy_decision_t decision;
 } tun_deferred_t;
 
+#define TUN_HOLD_SLOTS (TUN_POLICY_MAX_CLASSES + TUN_MEDIA_BULK)
+
 typedef struct {
   uint64_t sent, bytes, partial, dropped;
   tun_policy_stats_t policy;
-  tun_deferred_t held[TUN_POLICY_MAX_CLASSES];
+  tun_deferred_t held[TUN_HOLD_SLOTS];
+  bool reliable;
 } tunnel_output_t;
 
 typedef enum {
@@ -803,9 +816,29 @@ static tun_policy_class_stats_t *tun_class_stats(tunnel_output_t *out,
   return &out->policy.classes[class_index];
 }
 
-static tun_send_result_t publish_tun_packet(
-    tunnel_output_t *out, qlinq_stream_t *publisher, uint32_t active_uplinks,
-    const tun_policy_decision_t *decision, const uint8_t *data, size_t size) {
+static uint64_t packet_age_limit_us(const tun_policy_decision_t *decision,
+                                    uint64_t max_age_us) {
+  uint32_t budget_us = tun_media_budget_us(decision->media_class);
+  return budget_us && budget_us < max_age_us ? budget_us : max_age_us;
+}
+
+static void drop_aged_packet(tunnel_output_t *out,
+                             const tun_policy_decision_t *decision) {
+  tun_policy_class_stats_t *cls = tun_class_stats(out, decision->class_index);
+  if (cls || decision->media_class != TUN_MEDIA_NONE)
+    out->policy.queue_age_drops++;
+  if (cls) {
+    cls->dropped_queue_age++;
+    cls->dropped_packets++;
+  }
+  out->dropped++;
+}
+
+static tun_send_result_t
+publish_tun_packet(tunnel_output_t *out, qlinq_stream_t *publisher,
+                   uint32_t active_uplinks,
+                   const tun_policy_decision_t *decision, const uint8_t *data,
+                   size_t size, uint64_t age_us) {
   tun_policy_class_stats_t *cls = tun_class_stats(out, decision->class_index);
   if (decision->route_policy.enabled &&
       !(decision->route_policy.allowed_uplinks & active_uplinks)) {
@@ -817,13 +850,29 @@ static tun_send_result_t publish_tun_packet(
     out->dropped++;
     return TUN_SEND_DONE;
   }
-  if (!qlinq_stream_is_writable(publisher))
+  uint32_t budget_us = tun_media_budget_us(decision->media_class);
+  if (budget_us && age_us >= budget_us) {
+    drop_aged_packet(out, decision);
+    return TUN_SEND_DONE;
+  }
+  /* generic readiness query cannot see record-specific queue priority */
+  if ((decision->media_class == TUN_MEDIA_NONE || out->reliable) &&
+      !qlinq_stream_is_writable(publisher))
     return TUN_SEND_BLOCKED;
   qlinq_record_t record = {.data = data,
                            .size = size,
                            .sequence = out->sent + 1,
                            .priority = decision->priority,
                            .route_policy = decision->route_policy};
+  if (!out->reliable) {
+    record.fec_bucket_class = decision->media_class;
+    record.flush_fec_block = decision->media_class == TUN_MEDIA_VOICE ||
+                             decision->media_class == TUN_MEDIA_INTERACTIVE;
+    if (budget_us) {
+      record.deadline_mode = QLINQ_DEADLINE_FINITE;
+      record.deadline_budget_us = budget_us - age_us;
+    }
+  }
   qlinq_send_result_t result = qlinq_stream_send(publisher, &record);
   switch (result) {
   case QLINQ_SEND_WOULD_BLOCK:
@@ -857,45 +906,49 @@ static tun_send_result_t
 submit_tun_packet(tunnel_output_t *out, qlinq_stream_t *publisher,
                   uint32_t active_uplinks,
                   const tun_policy_decision_t *decision, const uint8_t *data,
-                  size_t size, uint64_t queued_ms) {
+                  size_t size, uint64_t queued_us, uint64_t now_us) {
   tun_policy_class_stats_t *cls = tun_class_stats(out, decision->class_index);
   tun_deferred_t *slot = cls ? &out->held[decision->class_index] : NULL;
+  if (!out->reliable && decision->media_class != TUN_MEDIA_NONE)
+    slot = &out->held[TUN_POLICY_MAX_CLASSES + decision->media_class - 1U];
   if (slot && slot->packet.size) {
-    cls->dropped_queue_full++;
-    cls->dropped_packets++;
+    if (cls) {
+      cls->dropped_queue_full++;
+      cls->dropped_packets++;
+    }
     out->dropped++;
     return TUN_SEND_DONE;
   }
-  tun_send_result_t result =
-      publish_tun_packet(out, publisher, active_uplinks, decision, data, size);
+  tun_send_result_t result = publish_tun_packet(
+      out, publisher, active_uplinks, decision, data, size, now_us - queued_us);
   if (result != TUN_SEND_BLOCKED || !slot)
     return result;
   if (size > sizeof(slot->packet.bytes))
     return TUN_SEND_ERROR;
   memcpy(slot->packet.bytes, data, size);
   slot->packet.size = size;
-  slot->packet.queued_ms = queued_ms;
+  slot->packet.queued_us = queued_us;
   slot->decision = *decision;
-  cls->deferred_packets++;
+  if (cls)
+    cls->deferred_packets++;
   return TUN_SEND_DONE;
 }
 
 static bool retry_tun_classes(tunnel_output_t *out, qlinq_stream_t *publisher,
-                              uint32_t active_uplinks, size_t class_count,
+                              uint32_t active_uplinks, size_t slot_count,
                               uint64_t now, uint64_t max_age) {
-  for (size_t i = 0; i < class_count; i++) {
+  for (size_t i = 0; i < slot_count; i++) {
     tun_deferred_t *slot = &out->held[i];
     packet_t *p = &slot->packet;
     if (!p->size)
       continue;
-    if (now - p->queued_ms >= max_age) {
-      out->policy.queue_age_drops++;
-      out->policy.classes[i].dropped_queue_age++;
-      out->policy.classes[i].dropped_packets++;
-      out->dropped++;
+    uint64_t age_us = now - p->queued_us;
+    if (age_us >= packet_age_limit_us(&slot->decision, max_age)) {
+      drop_aged_packet(out, &slot->decision);
     } else {
-      tun_send_result_t result = publish_tun_packet(
-          out, publisher, active_uplinks, &slot->decision, p->bytes, p->size);
+      tun_send_result_t result =
+          publish_tun_packet(out, publisher, active_uplinks, &slot->decision,
+                             p->bytes, p->size, age_us);
       if (result == TUN_SEND_BLOCKED)
         continue;
       if (result == TUN_SEND_ERROR)
@@ -906,11 +959,14 @@ static bool retry_tun_classes(tunnel_output_t *out, qlinq_stream_t *publisher,
   return true;
 }
 
-static void cancel_tun_classes(tunnel_output_t *out, size_t class_count) {
-  for (size_t i = 0; i < class_count; i++) {
+static void cancel_tun_classes(tunnel_output_t *out, size_t slot_count) {
+  for (size_t i = 0; i < slot_count; i++) {
     if (out->held[i].packet.size) {
+      tun_policy_class_stats_t *cls =
+          tun_class_stats(out, out->held[i].decision.class_index);
       out->held[i].packet.size = 0;
-      out->policy.classes[i].dropped_packets++;
+      if (cls)
+        cls->dropped_packets++;
       out->dropped++;
     }
   }
@@ -1090,12 +1146,24 @@ static int run_tunnel(const options_t *options) {
   fprintf(stderr, "qlinq-tun: tls-group-policy=%s\n",
           qlinq_tls_group_policy_name(options->tls_group_policy));
   tun_policy_t default_policy;
-  tun_policy_init(&default_policy);
-  const tun_policy_t *route_policy =
-      options->policy ? options->policy : &default_policy;
+  const tun_policy_t *route_policy = options->policy;
+  if (!route_policy) {
+    tun_policy_init(&default_policy);
+    default_policy.media_detection = options->media_detection;
+    route_policy = &default_policy;
+  } else if (options->media_detection && !route_policy->media_detection) {
+    default_policy = *route_policy;
+    default_policy.media_detection = true;
+    route_policy = &default_policy;
+  }
   tun_policy_cache_t policy_cache;
   tun_policy_cache_init(&policy_cache, TUN_POLICY_CACHE_DEFAULT_TTL_MS);
-  tunnel_output_t output = {0};
+  tunnel_output_t output = {.reliable =
+                                options->delivery == QLINQ_DELIVERY_RELIABLE};
+  size_t slot_count = route_policy->media_detection && !output.reliable
+                          ? TUN_HOLD_SLOTS
+                          : route_policy->class_count;
+  uint64_t max_age_us = options->queue_ms * 1000U;
   packet_t pending = {0};
   tun_policy_decision_t pending_decision = {0};
   /* pending_output borrows the current input or segment buffer. */
@@ -1111,20 +1179,22 @@ static int run_tunnel(const options_t *options) {
   while (!stopping &&
          (!options->run_ms || monotonic_ms() - started < options->run_ms)) {
     short ready_events = 0;
-    uint64_t turn_now = monotonic_ms();
-    expire_transmit(&tx, turn_now, options->queue_ms);
+    uint64_t turn_now = monotonic_us();
+    expire_transmit(&tx, turn_now, max_age_us);
     int timeout_ms = receive_poll_timeout(&receiver, options->mock ? 10 : 50,
                                           monotonic_ms());
     /* handle disconnect events before closing or flushing the receive batch */
     if (!pending.size && tx.plan.pending)
       timeout_ms = 0; /* buffered segments need service without fd readiness */
-    for (size_t i = 0; i <= route_policy->class_count; i++) {
-      const packet_t *p =
-          i == route_policy->class_count ? &pending : &output.held[i].packet;
+    for (size_t i = 0; i <= slot_count; i++) {
+      const packet_t *p = i == slot_count ? &pending : &output.held[i].packet;
       if (!p->size)
         continue;
-      uint64_t age = turn_now - p->queued_ms;
-      uint64_t left = age < options->queue_ms ? options->queue_ms - age : 0;
+      const tun_policy_decision_t *d =
+          i == slot_count ? &pending_decision : &output.held[i].decision;
+      uint64_t limit = packet_age_limit_us(d, max_age_us);
+      uint64_t age = turn_now - p->queued_us;
+      uint64_t left = age < limit ? (limit - age + 999U) / 1000U : 0;
       if (left < (uint64_t)timeout_ms)
         timeout_ms = (int)left;
     }
@@ -1161,7 +1231,7 @@ static int run_tunnel(const options_t *options) {
         if (pending.size)
           output.dropped++;
         pending.size = 0;
-        cancel_tun_classes(&output, route_policy->class_count);
+        cancel_tun_classes(&output, slot_count);
         tx.dropped += tun_segment_cancel(&tx.plan);
         tun_rx_batch_cancel(&queue);
         state = options->listen ? "listening" : "reconnecting";
@@ -1171,7 +1241,7 @@ static int run_tunnel(const options_t *options) {
           if (pending.size)
             output.dropped++;
           pending.size = 0;
-          cancel_tun_classes(&output, route_policy->class_count);
+          cancel_tun_classes(&output, slot_count);
           tx.dropped += tun_segment_cancel(&tx.plan);
           tun_rx_batch_cancel(&queue);
           state = "error";
@@ -1207,10 +1277,6 @@ static int run_tunnel(const options_t *options) {
                   &tx, &receiver, route_policy, &output.policy);
       last_stats = now_ms;
     }
-    if (pending.size && now_ms - pending.queued_ms >= options->queue_ms) {
-      pending.size = 0;
-      output.dropped++;
-    }
     if ((requested_events & POLLOUT) != 0 && status == QLINQ_STATUS_OK &&
         (ready_events & (POLLOUT | POLLERR | POLLHUP)) == 0)
       receiver.write_blocked = true;
@@ -1219,30 +1285,34 @@ static int run_tunnel(const options_t *options) {
       break;
     }
     uint32_t active_uplinks = 0;
-    if (route_policy->enabled && strcmp(state, "connected") == 0) {
+    if (slot_count && strcmp(state, "connected") == 0) {
       qlinq_endpoint_stats_t stats;
-      if (!qlinq_endpoint_get_stats(endpoint, &stats) ||
-          !retry_tun_classes(&output, publisher, stats.active_uplink_mask,
-                             route_policy->class_count, now_ms,
-                             options->queue_ms)) {
+      if (route_policy->enabled) {
+        if (!qlinq_endpoint_get_stats(endpoint, &stats)) {
+          result = 1;
+          break;
+        }
+        active_uplinks = stats.active_uplink_mask;
+      }
+      if (!retry_tun_classes(&output, publisher, active_uplinks, slot_count,
+                             monotonic_us(), max_age_us)) {
         result = 1;
         break;
       }
-      active_uplinks = stats.active_uplink_mask;
     }
     bool can_read_tun = options->mock || (requested_events & POLLIN) == 0 ||
                         status != QLINQ_STATUS_OK ||
                         (ready_events & (POLLIN | POLLERR | POLLHUP)) != 0;
     for (size_t batch = 0; batch < 64; batch++) {
-      uint64_t packet_now = monotonic_ms();
-      expire_transmit(&tx, packet_now, options->queue_ms);
+      uint64_t packet_now = monotonic_us();
+      expire_transmit(&tx, packet_now, max_age_us);
       if (pending.size == 0) {
         if (options->mock) {
           uint64_t now = packet_now;
-          if (now - last_mock < 100)
+          if (now - last_mock < 100000U)
             break;
           make_mock_packet(&pending, output.sent + 1);
-          pending.queued_ms = now;
+          pending.queued_us = now;
           last_mock = now;
         } else {
           if (!tx.plan.pending && !can_read_tun)
@@ -1281,8 +1351,9 @@ static int run_tunnel(const options_t *options) {
             continue;
           }
         }
-        pending_decision = tun_policy_classify_view(
-            route_policy, &policy_cache, &pending_output.packet, packet_now);
+        pending_decision =
+            tun_policy_classify_view(route_policy, &policy_cache,
+                                     &pending_output.packet, pending.queued_us);
         if (pending_decision.action == TUN_POLICY_ACTION_DROP) {
           if (pending_decision.drop_reason == TUN_POLICY_DROP_MALFORMED ||
               pending_decision.drop_reason == TUN_POLICY_DROP_UNSUPPORTED_EXT)
@@ -1305,14 +1376,11 @@ static int run_tunnel(const options_t *options) {
           pending_decision.class_index < 0
               ? NULL
               : &output.policy.classes[pending_decision.class_index];
-      if (monotonic_ms() - pending.queued_ms >= options->queue_ms) {
-        if (cls) {
-          output.policy.queue_age_drops++;
-          cls->dropped_queue_age++;
-          cls->dropped_packets++;
-        }
+      uint64_t send_now = monotonic_us();
+      if (send_now - pending.queued_us >=
+          packet_age_limit_us(&pending_decision, max_age_us)) {
+        drop_aged_packet(&output, &pending_decision);
         pending.size = 0;
-        output.dropped++;
         continue;
       }
       if (strcmp(state, "connected") != 0) {
@@ -1326,10 +1394,10 @@ static int run_tunnel(const options_t *options) {
           break;
         continue;
       }
-      tun_send_result_t send_result =
-          submit_tun_packet(&output, publisher, active_uplinks,
-                            &pending_decision, pending_output.packet.data,
-                            pending_output.packet.size, pending.queued_ms);
+      tun_send_result_t send_result = submit_tun_packet(
+          &output, publisher, active_uplinks, &pending_decision,
+          pending_output.packet.data, pending_output.packet.size,
+          pending.queued_us, send_now);
       if (send_result == TUN_SEND_BLOCKED)
         break; /* The legacy unclassified packet remains in the input buffer. */
       if (send_result == TUN_SEND_ERROR) {
@@ -1353,7 +1421,7 @@ static int run_tunnel(const options_t *options) {
     output.dropped++;
     pending.size = 0;
   }
-  cancel_tun_classes(&output, route_policy->class_count);
+  cancel_tun_classes(&output, slot_count);
   tx.dropped += tun_segment_cancel(&tx.plan);
   receiver.stopped = true;
   tun_rx_batch_cancel(&queue);

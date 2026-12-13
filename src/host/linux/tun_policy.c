@@ -402,7 +402,34 @@ static uint16_t read_be16(const uint8_t *bytes) {
   return (uint16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
 }
 
+/* static RTP payload types have assigned media kinds; dynamic types (including
+ * WebRTC) need flow timing or DSCP because their mapping is negotiated */
+static void extract_rtp_hint(const uint8_t *p, size_t len,
+                             tun_policy_packet_info_t *out) {
+  if (len < 12 || (p[0] >> 6) != 2 || (p[1] >= 192 && p[1] <= 223))
+    return;
+  size_t header = 12U + 4U * (p[0] & 15U);
+  if (p[0] & 0x10U) {
+    if (header + 4U > len)
+      return;
+    header += 4U + 4U * read_be16(p + header + 2U);
+  }
+  if (header >= len ||
+      ((p[0] & 0x20U) && (p[len - 1] == 0 || p[len - 1] >= len - header)))
+    return;
+  unsigned type = p[1] & 0x7fU;
+  if (type == 0 || (type >= 3 && type <= 18))
+    out->rtp_class = TUN_MEDIA_VOICE;
+  else if (type == 25 || type == 26 || type == 28 || (type >= 31 && type <= 34))
+    out->rtp_class = TUN_MEDIA_VIDEO;
+  else
+    return;
+  out->rtp_ssrc = ((uint32_t)read_be16(p + 8U) << 16) | read_be16(p + 10U);
+  out->rtp_sequence = read_be16(p + 2U);
+}
+
 static tun_policy_parse_status_t extract_l4(const uint8_t *l4, size_t size,
+                                            bool media,
                                             tun_policy_packet_info_t *out) {
   if (!out->first_fragment)
     return TUN_POLICY_PARSE_OK;
@@ -428,6 +455,10 @@ static tun_policy_parse_status_t extract_l4(const uint8_t *l4, size_t size,
     size_t udp_len = read_be16(l4 + 4);
     if (udp_len < 8 || udp_len > size)
       return TUN_POLICY_PARSE_MALFORMED;
+    if (media) {
+      out->udp_payload_len = (uint16_t)(udp_len - 8U);
+      extract_rtp_hint(l4 + 8, out->udp_payload_len, out);
+    }
   }
   out->port_valid = true;
   out->sport = read_be16(l4);
@@ -436,6 +467,7 @@ static tun_policy_parse_status_t extract_l4(const uint8_t *l4, size_t size,
 }
 
 static tun_policy_parse_status_t extract_view(const tun_packet_view_t *ip,
+                                              bool media,
                                               tun_policy_packet_info_t *out) {
   memset(out, 0, sizeof(*out));
   if (!ip || !ip->data || ip->header_size > ip->size ||
@@ -490,7 +522,7 @@ static tun_policy_parse_status_t extract_view(const tun_packet_view_t *ip,
       }
     }
   }
-  return extract_l4(bytes + offset, size - offset, out);
+  return extract_l4(bytes + offset, size - offset, media, out);
 }
 
 tun_policy_parse_status_t
@@ -503,7 +535,7 @@ tun_policy_extract_packet(const void *data, size_t size,
     memset(out, 0, sizeof(*out));
     return TUN_POLICY_PARSE_MALFORMED;
   }
-  return extract_view(&ip, out);
+  return extract_view(&ip, true, out);
 }
 
 static uint32_t hash_cache_key(const tun_policy_cache_key_t *key) {
@@ -572,15 +604,146 @@ static const tun_policy_decision_t malformed = {
     .drop_reason = TUN_POLICY_DROP_MALFORMED,
     .class_index = -1};
 
+static tun_policy_decision_t
+classify_static(const tun_policy_t *policy,
+                const tun_policy_packet_info_t *info) {
+  if (!policy->enabled)
+    return unclassified;
+  for (size_t i = 0; i < policy->rule_count; i++) {
+    const tun_policy_rule_t *rule = &policy->rules[i];
+    if (!rule_matches(rule, info))
+      continue;
+    if (rule->action == TUN_POLICY_ACTION_PASS && rule->class_index >= 0)
+      return make_class_decision(policy, rule->class_index, rule->pref);
+    return (tun_policy_decision_t){.action = TUN_POLICY_ACTION_DROP,
+                                   .drop_reason = TUN_POLICY_DROP_RULE,
+                                   .class_index = -1,
+                                   .matched_rule_pref = rule->pref};
+  }
+  if (policy->default_action == TUN_POLICY_ACTION_PASS &&
+      policy->default_class_index >= 0)
+    return make_class_decision(policy, policy->default_class_index, 0);
+  return (tun_policy_decision_t){.action = TUN_POLICY_ACTION_DROP,
+                                 .drop_reason = TUN_POLICY_DROP_DEFAULT,
+                                 .class_index = -1};
+}
+
+#define TUN_MEDIA_VIDEO_MIN_BYTES 600U
+#define TUN_MEDIA_VIDEO_MAX_BYTES 1400U
+#define TUN_MEDIA_MAX_BURST_PACKETS 40U
+
+static bool is_video_size(uint16_t size) {
+  return size >= TUN_MEDIA_VIDEO_MIN_BYTES && size <= TUN_MEDIA_VIDEO_MAX_BYTES;
+}
+
+/* a 14-36 ms gap after a 2-40 packet burst marks the next frame;
+ * boost only after accumulated bytes exceed 3x the recent mean */
+static bool observe_burst(tun_media_flow_t *flow, uint64_t gap_us,
+                          uint16_t size, bool *spike) {
+  bool frame_start = false;
+  if (flow->burst_packets && gap_us < 3000) {
+    if (flow->burst_packets < UINT8_MAX)
+      flow->burst_packets++;
+    if (size > flow->burst_peak)
+      flow->burst_peak = size;
+  } else {
+    frame_start = gap_us >= 14000 && gap_us <= 36000 &&
+                  flow->burst_packets >= 2 &&
+                  flow->burst_packets <= TUN_MEDIA_MAX_BURST_PACKETS &&
+                  is_video_size(flow->burst_peak);
+    if (frame_start) {
+      flow->burst_ewma_bytes =
+          flow->baseline_frames
+              ? (3U * flow->burst_ewma_bytes + flow->burst_bytes) / 4U
+              : flow->burst_bytes;
+      if (flow->baseline_frames < 3)
+        flow->baseline_frames++;
+    } else {
+      flow->baseline_frames = 0;
+    }
+    flow->burst_bytes = 0;
+    flow->burst_packets = 1;
+    flow->burst_peak = size;
+  }
+  if (flow->burst_packets <= TUN_MEDIA_MAX_BURST_PACKETS) {
+    flow->burst_bytes += size;
+    *spike = flow->baseline_frames >= 3 &&
+             flow->burst_bytes > 3U * flow->burst_ewma_bytes;
+  }
+  return frame_start;
+}
+
+/* one vote per periodic packet or video frame boundary; packets inside a
+ * plausible video burst preserve the previous vote until the next gap */
+static tun_media_class_t observe_media(tun_media_flow_t *flow,
+                                       const tun_policy_packet_info_t *info,
+                                       uint64_t gap_us, bool *burst_spike) {
+  if (info->proto != 17 || !info->port_valid)
+    return TUN_MEDIA_BULK;
+  if (info->dscp == 40 || info->dscp == 46) /* CS5, EF */
+    return TUN_MEDIA_VOICE;
+  /* CS4, AF41, AF42, AF43 */
+  bool marked_video = info->dscp == 32 || info->dscp == 34 ||
+                      info->dscp == 36 || info->dscp == 38;
+  if (!flow)
+    return marked_video ? TUN_MEDIA_VIDEO : TUN_MEDIA_BULK;
+  uint16_t size = info->udp_payload_len;
+  bool first = flow->detected == TUN_MEDIA_NONE || gap_us >= 1000000U;
+  if (first)
+    *flow = (tun_media_flow_t){.detected = TUN_MEDIA_BULK, .size_ewma = size};
+  bool video_size = is_video_size(size);
+  bool rtp = info->rtp_ssrc && info->rtp_ssrc == flow->rtp_ssrc &&
+             info->rtp_sequence == (uint16_t)(flow->rtp_sequence + 1U);
+  flow->rtp_ssrc = info->rtp_ssrc;
+  flow->rtp_sequence = info->rtp_sequence;
+  flow->size_ewma = (uint16_t)((3U * flow->size_ewma + size) / 4U);
+  bool frame_start = observe_burst(flow, gap_us, size, burst_spike);
+  bool burst_video = is_video_size(flow->burst_peak);
+  *burst_spike &= burst_video;
+  if (marked_video)
+    return TUN_MEDIA_VIDEO;
+  if (first)
+    return TUN_MEDIA_BULK;
+  uint32_t interval = flow->iat_ewma_us ? flow->iat_ewma_us : (uint32_t)gap_us;
+  bool steady_voice = gap_us >= 10000 && gap_us <= 40000 &&
+                      gap_us >= interval - interval / 4U &&
+                      gap_us <= interval + interval / 4U;
+  flow->iat_ewma_us = (3U * interval + (uint32_t)gap_us) / 4U;
+  tun_media_class_t candidate = TUN_MEDIA_BULK;
+  if (size > 0 && size <= 320 && flow->size_ewma <= 320 &&
+      ((rtp && info->rtp_class == TUN_MEDIA_VOICE) || steady_voice))
+    candidate = TUN_MEDIA_VOICE;
+  else if (video_size &&
+           (frame_start || (rtp && info->rtp_class == TUN_MEDIA_VIDEO)))
+    candidate = TUN_MEDIA_VIDEO;
+  else if (burst_video && flow->burst_packets > 1 &&
+           flow->burst_packets <= TUN_MEDIA_MAX_BURST_PACKETS)
+    return flow->detected;
+  else if (size > 0 && size <= 250 && flow->size_ewma <= 250 && gap_us > 40000)
+    candidate = TUN_MEDIA_INTERACTIVE;
+
+  if (candidate != flow->candidate) {
+    flow->candidate = candidate;
+    flow->streak = 0;
+  }
+  if (flow->streak < 3)
+    flow->streak++;
+  if (flow->streak >= 3)
+    flow->detected = candidate;
+  return flow->detected;
+}
+
 tun_policy_decision_t
 tun_policy_classify_info(const tun_policy_t *policy, tun_policy_cache_t *cache,
                          const tun_policy_packet_info_t *info,
-                         uint64_t now_ms) {
-  if (!policy || !policy->enabled)
+                         uint64_t now_us) {
+  if (!policy || (!policy->enabled && !policy->media_detection))
     return unclassified;
   if (!info)
     return malformed;
   if (info->is_fragment) {
+    if (!policy->enabled)
+      return unclassified;
     if (policy->fragment_action == TUN_POLICY_ACTION_PASS &&
         policy->fragment_class_index >= 0)
       return make_class_decision(policy, policy->fragment_class_index, 0);
@@ -588,114 +751,84 @@ tun_policy_classify_info(const tun_policy_t *policy, tun_policy_cache_t *cache,
                                    .drop_reason = TUN_POLICY_DROP_FRAGMENT,
                                    .class_index = -1};
   }
-  tun_policy_cache_key_t key = {0};
-  key.family = info->family;
-  key.proto = info->proto;
-  key.dscp = info->dscp;
-  key.flags =
-      (uint8_t)((info->port_valid ? 1U : 0U) | (info->is_fragment ? 2U : 0U));
-  key.sport = info->port_valid ? info->sport : 0;
-  key.dport = info->port_valid ? info->dport : 0;
-  memcpy(key.src_ip, info->src_ip, sizeof(key.src_ip));
-  memcpy(key.dst_ip, info->dst_ip, sizeof(key.dst_ip));
-  key.policy_generation = policy->generation;
 
-  uint32_t set_idx = 0;
+  tun_policy_cache_entry_t *slot = NULL;
   if (cache) {
-    set_idx = hash_cache_key(&key) % TUN_POLICY_CACHE_SETS;
+    tun_policy_cache_key_t key = {.family = info->family,
+                                  .proto = info->proto,
+                                  .dscp = info->dscp,
+                                  .flags = info->port_valid,
+                                  .sport = info->port_valid ? info->sport : 0,
+                                  .dport = info->port_valid ? info->dport : 0,
+                                  .policy_generation = policy->generation};
+    memcpy(key.src_ip, info->src_ip, sizeof(key.src_ip));
+    memcpy(key.dst_ip, info->dst_ip, sizeof(key.dst_ip));
+    uint32_t set = hash_cache_key(&key) % TUN_POLICY_CACHE_SETS;
+    tun_policy_cache_entry_t *replace = &cache->entries[set][0];
     for (size_t w = 0; w < TUN_POLICY_CACHE_WAYS; w++) {
-      tun_policy_cache_entry_t *e = &cache->entries[set_idx][w];
-      if (!e->valid)
-        continue;
-      if (cache->ttl_ms > 0 && now_ms > e->last_hit_ms &&
-          now_ms - e->last_hit_ms > cache->ttl_ms) {
+      tun_policy_cache_entry_t *e = &cache->entries[set][w];
+      if (e->valid && cache->ttl_ms && now_us > e->last_hit_us &&
+          (now_us - e->last_hit_us - 1U) / 1000U >= cache->ttl_ms) {
         e->valid = false;
         cache->expirations++;
-        continue;
       }
-      if (memcmp(&e->key, &key, sizeof(key)) == 0) {
-        e->last_hit_ms = now_ms;
-        e->lru_clock = ++cache->clock;
-        cache->hits++;
-        tun_policy_decision_t hit = e->decision;
-        hit.from_cache = true;
-        return hit;
-      }
-      cache->collisions++;
-    }
-    cache->misses++;
-  }
-
-  tun_policy_decision_t decision = {0};
-  {
-    bool matched = false;
-    for (size_t i = 0; i < policy->rule_count; i++) {
-      const tun_policy_rule_t *r = &policy->rules[i];
-      if (rule_matches(r, info)) {
-        matched = true;
-        if (r->action == TUN_POLICY_ACTION_PASS && r->class_index >= 0) {
-          decision = make_class_decision(policy, r->class_index, r->pref);
-        } else {
-          decision =
-              (tun_policy_decision_t){.action = TUN_POLICY_ACTION_DROP,
-                                      .drop_reason = TUN_POLICY_DROP_RULE,
-                                      .class_index = -1,
-                                      .matched_rule_pref = r->pref};
+      if (e->valid) {
+        if (memcmp(&e->key, &key, sizeof(key)) == 0) {
+          slot = e;
+          cache->hits++;
+          break;
         }
-        break;
+        cache->collisions++;
       }
+      if (replace->valid && (!e->valid || e->lru_clock < replace->lru_clock))
+        replace = e;
     }
-    if (!matched) {
-      if (policy->default_action == TUN_POLICY_ACTION_PASS &&
-          policy->default_class_index >= 0) {
-        decision = make_class_decision(policy, policy->default_class_index, 0);
-      } else {
-        decision =
-            (tun_policy_decision_t){.action = TUN_POLICY_ACTION_DROP,
-                                    .drop_reason = TUN_POLICY_DROP_DEFAULT,
-                                    .class_index = -1};
-      }
+    if (!slot) {
+      cache->misses++;
+      cache->evictions += replace->valid;
+      slot = replace;
+      *slot = (tun_policy_cache_entry_t){
+          .valid = true, .key = key, .decision = classify_static(policy, info)};
     }
   }
-
-  if (cache) {
-    size_t target_way = 0;
-    bool found_free = false;
-    uint64_t oldest_clock = UINT64_MAX;
-    for (size_t w = 0; w < TUN_POLICY_CACHE_WAYS; w++) {
-      tun_policy_cache_entry_t *e = &cache->entries[set_idx][w];
-      if (!e->valid) {
-        target_way = w;
-        found_free = true;
-        break;
-      }
-      if (e->lru_clock < oldest_clock) {
-        oldest_clock = e->lru_clock;
-        target_way = w;
-      }
-    }
-    if (!found_free)
-      cache->evictions++;
-    tun_policy_cache_entry_t *slot = &cache->entries[set_idx][target_way];
-    slot->valid = true;
-    slot->key = key;
-    slot->decision = decision;
-    slot->last_hit_ms = now_ms;
+  tun_policy_decision_t decision =
+      slot ? slot->decision : classify_static(policy, info);
+  if (slot) {
+    decision.from_cache = slot->lru_clock != 0;
     slot->lru_clock = ++cache->clock;
   }
+  if (policy->media_detection && decision.action == TUN_POLICY_ACTION_PASS &&
+      !decision.matched_rule_pref) {
+    uint64_t gap = slot && now_us >= slot->last_hit_us
+                       ? now_us - slot->last_hit_us
+                       : UINT64_MAX;
+    bool spike = false;
+    tun_media_class_t media =
+        observe_media(slot ? &slot->media : NULL, info, gap, &spike);
+    decision.media_class = media;
+    bool high_priority =
+        media == TUN_MEDIA_VOICE || (media == TUN_MEDIA_VIDEO && spike);
+    decision.priority = high_priority ? 2 : 1;
+  }
+  if (slot)
+    slot->last_hit_us = now_us;
   return decision;
 }
 
 tun_policy_decision_t tun_policy_classify_view(const tun_policy_t *policy,
                                                tun_policy_cache_t *cache,
                                                const tun_packet_view_t *ip,
-                                               uint64_t now_ms) {
+                                               uint64_t now_us) {
   /* ordinary TUN path validates the IP envelope; unclassified profiles carry
    * any supported IP packet */
-  if (!policy || !policy->enabled)
+  if (!policy || (!policy->enabled && !policy->media_detection))
     return unclassified;
   tun_policy_packet_info_t info;
-  tun_policy_parse_status_t st = extract_view(ip, &info);
+  tun_policy_parse_status_t st =
+      extract_view(ip, policy->media_detection, &info);
+  /* detection alone does not filter an unrecognized inner transport */
+  if (st != TUN_POLICY_PARSE_OK && !policy->enabled)
+    return unclassified;
   if (st == TUN_POLICY_PARSE_MALFORMED)
     return malformed;
   if (st == TUN_POLICY_PARSE_UNSUPPORTED_EXT) {
@@ -704,17 +837,17 @@ tun_policy_decision_t tun_policy_classify_view(const tun_policy_t *policy,
                                        TUN_POLICY_DROP_UNSUPPORTED_EXT,
                                    .class_index = -1};
   }
-  return tun_policy_classify_info(policy, cache, &info, now_ms);
+  return tun_policy_classify_info(policy, cache, &info, now_us);
 }
 
 tun_policy_decision_t tun_policy_classify_packet(const tun_policy_t *policy,
                                                  tun_policy_cache_t *cache,
                                                  const void *data, size_t size,
-                                                 uint64_t now_ms) {
-  if (!policy || !policy->enabled)
+                                                 uint64_t now_us) {
+  if (!policy || (!policy->enabled && !policy->media_detection))
     return unclassified;
   tun_packet_view_t ip;
   if (!tun_packet_parse(data, size, size, &ip))
     return malformed;
-  return tun_policy_classify_view(policy, cache, &ip, now_ms);
+  return tun_policy_classify_view(policy, cache, &ip, now_us);
 }

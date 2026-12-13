@@ -12,6 +12,8 @@ qlinq_send_result_t __real_qlinq_stream_send(qlinq_stream_t *stream,
                                              const qlinq_record_t *record);
 static bool wired_blocked;
 static size_t policy_sends;
+static bool capture_media;
+static qlinq_record_t media_record;
 
 bool __wrap_qlinq_stream_is_writable(qlinq_stream_t *stream) {
   return stream ? __real_qlinq_stream_is_writable(stream) : true;
@@ -23,6 +25,10 @@ qlinq_send_result_t __wrap_qlinq_stream_send(qlinq_stream_t *stream,
     return __real_qlinq_stream_send(stream, record);
   if (record->route_policy.tag == 1 && wired_blocked)
     return QLINQ_SEND_WOULD_BLOCK;
+  if (capture_media) {
+    media_record = *record;
+    return QLINQ_SEND_SENT;
+  }
   assert(record->route_policy.enabled && record->size == 1);
   uint8_t payload = *(const uint8_t *)record->data;
   if (policy_sends == 0) {
@@ -46,13 +52,13 @@ static void classified_transmit_backpressure(void) {
       .class_index = 1, .priority = 9, .route_policy = {true, 2, 2}};
   uint8_t packet = 11;
   wired_blocked = true;
-  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 10) ==
+  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 10, 10) ==
          TUN_SEND_DONE);
   packet = 33;
-  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 11) ==
+  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 11, 11) ==
          TUN_SEND_DONE);
   packet = 22;
-  assert(submit_tun_packet(&out, NULL, 3, &other, &packet, 1, 12) ==
+  assert(submit_tun_packet(&out, NULL, 3, &other, &packet, 1, 12, 12) ==
          TUN_SEND_DONE);
   assert(out.sent == 1 && out.policy.classes[0].dropped_queue_full == 1);
   /* Reuse the ingress buffer and decision before the first class can send. */
@@ -65,11 +71,11 @@ static void classified_transmit_backpressure(void) {
   assert(out.sent == 2 && out.policy.classes[0].sent_packets == 1);
 
   wired_blocked = true;
-  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 20) ==
+  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 20, 20) ==
          TUN_SEND_DONE);
   assert(retry_tun_classes(&out, NULL, 3, 2, 120, 100));
   assert(out.policy.classes[0].dropped_queue_age == 1);
-  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 121) ==
+  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 121, 121) ==
          TUN_SEND_DONE);
   assert(retry_tun_classes(&out, NULL, 2, 2, 122, 100));
   assert(out.policy.classes[0].dropped_no_allowed_path == 1);
@@ -78,12 +84,72 @@ static void classified_transmit_backpressure(void) {
   assert(out.sent == 2 && out.dropped == 3);
 
   wired_blocked = true;
-  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 124) ==
+  assert(submit_tun_packet(&out, NULL, 3, &wired, &packet, 1, 124, 124) ==
          TUN_SEND_DONE);
   cancel_tun_classes(&out, 2);
   wired_blocked = false;
   assert(retry_tun_classes(&out, NULL, 3, 2, 125, 100));
   assert(out.sent == 2 && out.dropped == 4);
+}
+
+/* A classified UDP packet can wait in the TUN worker before the transport
+ * accepts it. Its original arrival bounds the budget across every retry. */
+static void detected_packet_deadline(void) {
+  tun_policy_t policy;
+  tun_policy_init(&policy);
+  policy.enabled = policy.media_detection = true;
+  policy.class_count = 1;
+  strcpy(policy.default_class, "wired");
+  strcpy(policy.classes[0].name, "wired");
+  policy.classes[0].has_allowed_uplinks = true;
+  policy.classes[0].uplink_name_count = 1;
+  strcpy(policy.classes[0].uplink_names[0], "eth0");
+  const char uplinks[][16] = {"eth0", "eth1"};
+  char error[128];
+  assert(tun_policy_resolve(&policy, uplinks, 2, error, sizeof(error)));
+  tun_policy_cache_t cache;
+  tun_policy_cache_init(&cache, TUN_POLICY_CACHE_DEFAULT_TTL_MS);
+  uint8_t packet[64] = {0x45,        46U << 2,    0,           64,
+                        [8] = 64,    [9] = 17,    [12] = 10,   [15] = 1,
+                        [16] = 10,   [19] = 2,    [20] = 0x12, [21] = 0x34,
+                        [22] = 0x45, [23] = 0x67, [25] = 44};
+  uint64_t arrival = 1000000;
+  tun_policy_decision_t d = tun_policy_classify_packet(&policy, &cache, packet,
+                                                       sizeof(packet), arrival);
+  assert(d.media_class == TUN_MEDIA_VOICE &&
+         d.route_policy.allowed_uplinks == 1);
+  tunnel_output_t out = {0};
+  capture_media = wired_blocked = true;
+  assert(submit_tun_packet(&out, NULL, 3, &d, packet, sizeof(packet), arrival,
+                           arrival + 7000) == TUN_SEND_DONE);
+  assert(out.sent == 0);
+  wired_blocked = false;
+  assert(retry_tun_classes(&out, NULL, 3, TUN_HOLD_SLOTS, arrival + 12000,
+                           100000));
+  assert(out.sent == 1 && media_record.priority == 2 &&
+         media_record.deadline_mode == QLINQ_DEADLINE_FINITE &&
+         media_record.deadline_budget_us == 28000 &&
+         media_record.fec_bucket_class == TUN_MEDIA_VOICE &&
+         media_record.flush_fec_block && media_record.route_policy.enabled &&
+         media_record.route_policy.allowed_uplinks == 1);
+  wired_blocked = true;
+  assert(submit_tun_packet(&out, NULL, 3, &d, packet, sizeof(packet), arrival,
+                           arrival) == TUN_SEND_DONE);
+  wired_blocked = false;
+  assert(retry_tun_classes(&out, NULL, 3, TUN_HOLD_SLOTS, arrival + 40000,
+                           100000));
+  assert(out.dropped == 1 && out.sent == 1);
+  assert(submit_tun_packet(&out, NULL, 2, &d, packet, sizeof(packet), arrival,
+                           arrival) == TUN_SEND_DONE);
+  assert(out.dropped == 2 && out.policy.no_allowed_path_drops == 1);
+  out.reliable = true;
+  memset(&media_record, 0, sizeof(media_record));
+  assert(submit_tun_packet(&out, NULL, 3, &d, packet, sizeof(packet), arrival,
+                           arrival) == TUN_SEND_DONE);
+  assert(out.sent == 2 &&
+         media_record.deadline_mode == QLINQ_DEADLINE_INHERIT &&
+         media_record.route_policy.allowed_uplinks == 1);
+  capture_media = false;
 }
 
 ssize_t __wrap_tun_write(int fd, const void *data, size_t size) {
@@ -330,6 +396,20 @@ static void receive_coalescing(void) {
   assert(receive_packet(&rx, &final));
   assert(!queue.count && accepted_coalesce == 1 && rx.aggregates == aggregates);
   assert(end_receive_batch(&rx, monotonic_ms()));
+
+  /* A voice datagram flushes the pending TCP prefix in this service turn. */
+  accepted_coalesce = 0;
+  fixture_packet(coalesce_records[0], 4, 101, 5000, 100, 0x10, false);
+  uint8_t udp[64] = {0x45, 46U << 2, 0, 64, [8] = 64, [9] = 17, [25] = 44};
+  memcpy(coalesce_records[1], udp, sizeof(udp));
+  coalesce_expected_sizes[1] = sizeof(udp);
+  begin_receive_batch(&rx);
+  assert(receive_packet(&rx, &e));
+  assert(queue.count == 1 && accepted_coalesce == 0);
+  qlinq_event_t voice = {.record = {.data = udp, .size = sizeof(udp)}};
+  assert(receive_packet(&rx, &voice));
+  assert(!queue.count && accepted_coalesce == 2 && rx.aggregates == aggregates);
+  assert(end_receive_batch(&rx, monotonic_ms()));
   checking_coalesce = false;
 }
 
@@ -373,7 +453,7 @@ static void transmit_lifetimes(void) {
                                 .max_packet_size = PACKET_CAPACITY};
   assert(read_transmit(&tx, 7, frame, &packet, &output, &config, 100) == 56);
   assert(input_reads == 1 && output.packet.data == packet.bytes);
-  assert(tun_segment_remaining(&tx.plan) == 3 && packet.queued_ms == 100);
+  assert(tun_segment_remaining(&tx.plan) == 3 && packet.queued_us == 100);
   memcpy(saved, packet.bytes, sizeof(saved));
   /* blocked publication keeps its own bounded record while pending */
   expire_transmit(&tx, 109, 10);
@@ -383,7 +463,7 @@ static void transmit_lifetimes(void) {
   assert(!tx.plan.pending && tx.dropped == 3);
   assert(!memcmp(saved, output.packet.data, sizeof(saved)));
   assert(read_transmit(&tx, 7, frame, &packet, &output, &config, 111) == 56);
-  assert(input_reads == 2 && packet.queued_ms == 111);
+  assert(input_reads == 2 && packet.queued_us == 111);
   tx.dropped += tun_segment_cancel(&tx.plan);
   assert(tx.dropped ==
          6); /* disconnect discards the whole unmaterialized tail */
@@ -399,7 +479,7 @@ static void transmit_lifetimes(void) {
   memset(frame, 0xa5, sizeof(frame));
   assert(read_transmit(&tx, 7, frame, &packet, &output, &config, 114) == 104);
   assert(input_reads == 5 && !tx.plan.pending && tx.frames == 1);
-  assert(packet.queued_ms == 114 && packet.bytes[0] == 0x45 &&
+  assert(packet.queued_us == 114 && packet.bytes[0] == 0x45 &&
          frame[0] == 0xa5);
   tun_packet_input_t ordinary = {
       .data = packet.bytes, .size = 104, .origin = TUN_PACKET_FROM_DEVICE};
@@ -494,6 +574,7 @@ static void pressure_transport(bool coalesce) {
 
 int main(void) {
   classified_transmit_backpressure();
+  detected_packet_deadline();
   tun_rx_batch_t queue;
   tun_rx_limits_t limits = {.packets = TUN_RX_BATCH_CAPACITY,
                             .bytes = TUN_RX_BATCH_CAPACITY * 1400,

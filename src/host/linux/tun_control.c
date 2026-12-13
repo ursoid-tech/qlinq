@@ -21,27 +21,29 @@ static void stop_handler(int number) {
 }
 
 static void help(void) {
-  puts("Usage: qlinq-tun [--config-dir DIR] COMMAND NAME [options]\n"
-       "  init NAME --listen IPV4[:PORT] --uplink IFACE [--uplink IFACE ...]\n"
-       "  init NAME --invite FILE --uplink IFACE [--uplink IFACE ...]\n"
-       "    [--interface NAME] [--local-ip IP] [--peer-ip IP]\n"
-       "    [--tls-group-policy classical|prefer-hybrid|require-hybrid]\n"
-       "    [--run-as USER] [--route CIDR ...]\n"
-       "  pair NAME PEER.json       Trust the client's public identity\n"
-       "  up NAME [--mock] [--tx-gso] [--rx-gro]          Start in the "
-       "background\n"
-       "  run NAME [--mock] [--tx-gso] [--rx-gro]         Run in foreground "
-       "(for systemd)\n"
-       "  down NAME                 Stop the tunnel\n"
-       "  status NAME [--json]      Show live health\n"
-       "  metrics NAME [--output /PATH/FILE.prom] [--interval SECONDS]\n"
-       "                            Export Prometheus text (interval requires "
-       "output)\n"
-       "  diag NAME [--json] [--mock] Check configuration and prerequisites\n"
-       "  diagnose NAME             Print a redacted JSON diagnostic report\n"
-       "Default config directory: /etc/qlinq/tunnels\n"
-       "Advanced transport flags remain supported: qlinq-tun --peer ... or "
-       "--listen ...");
+  puts(
+      "Usage: qlinq-tun [--config-dir DIR] COMMAND NAME [options]\n"
+      "  init NAME --listen IPV4[:PORT] --uplink IFACE [--uplink IFACE ...]\n"
+      "  init NAME --invite FILE --uplink IFACE [--uplink IFACE ...]\n"
+      "    [--interface NAME] [--local-ip IP] [--peer-ip IP]\n"
+      "    [--tls-group-policy classical|prefer-hybrid|require-hybrid]\n"
+      "    [--run-as USER] [--route CIDR ...] [--media-detect]\n"
+      "  pair NAME PEER.json       Trust the client's public identity\n"
+      "  up NAME [--mock] [--tx-gso] [--rx-gro] [--media-detect]  Start in the "
+      "background\n"
+      "  run NAME [--mock] [--tx-gso] [--rx-gro] [--media-detect] Run in "
+      "foreground "
+      "(for systemd)\n"
+      "  down NAME                 Stop the tunnel\n"
+      "  status NAME [--json]      Show live health\n"
+      "  metrics NAME [--output /PATH/FILE.prom] [--interval SECONDS]\n"
+      "                            Export Prometheus text (interval requires "
+      "output)\n"
+      "  diag NAME [--json] [--mock] Check configuration and prerequisites\n"
+      "  diagnose NAME             Print a redacted JSON diagnostic report\n"
+      "Default config directory: /etc/qlinq/tunnels\n"
+      "Advanced transport flags remain supported: qlinq-tun --peer ... or "
+      "--listen ...");
 }
 
 static bool parse(int argc, char **argv, tc_args *a) {
@@ -77,6 +79,10 @@ static bool parse(int argc, char **argv, tc_args *a) {
   }
   for (; i < argc; i++) {
     const char *option = argv[i];
+    if (!strcmp(option, "--media-detect") && (init || runtime)) {
+      a->media_detection = true;
+      continue;
+    }
     if (!strcmp(option, "--rx-gro") && runtime) {
       a->rx_gro = true;
       continue;
@@ -736,6 +742,7 @@ int tun_control_main(int argc, char **argv) {
   tc_config config;
   if (!tc_load(dir, &config))
     return 1;
+  config.policy.media_detection |= a.media_detection;
   if (!strcmp(a.action, "run"))
     return serve(&a, dir, &config);
   char *reply = calloc(TJ_MAX_BYTES + 1, 1);

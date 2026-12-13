@@ -111,6 +111,7 @@ Important fields:
 | `mtu` | Inner IP MTU, 1280–2000, default 1400; configure the same value on both peers |
 | `routes` | Explicit remote IPv4 subnets, e.g. `["192.168.50.0/24"]` |
 | `queue_ms` | Maximum age of packets in the helper's userspace queues, default 100 ms |
+| `media_detection` | Enable automatic delivery profiles for outgoing inner packets, default `false` |
 | `run_as` | Unprivileged transport user, default `qlinq` |
 | `tls_group_policy` | TLS key-exchange policy: `classical` (default), `prefer-hybrid`, or `require-hybrid` |
 
@@ -177,6 +178,37 @@ the slot is occupied. Other classes can continue sending.
 admission, transport sends and drops. The send count measures inner packets
 accepted by the transport. Per-path counters measure outer traffic, including
 QUIC control packets.
+
+### Detect media in tunnel traffic
+
+Set `"media_detection": true` in the sender's profile or pass
+`--media-detect` to `qlinq-tun`. Each end can enable detection independently.
+The sender tracks packet sizes and arrival times in the existing bounded flow
+cache. It uses DSCP and evidence from unfragmented UDP flows to choose a
+delivery profile. An explicit forwarding rule keeps its configured priority.
+Default-class traffic keeps its configured uplinks even when detection changes
+its delivery profile. Drop rules and fragment handling take precedence.
+
+| Detected traffic | Delivery budget | FEC grouping |
+| --- | --- | --- |
+| Voice | 40 ms | Close the block after each packet |
+| Interactive | 30 ms | Close the block after each packet |
+| Video | 100 ms | Group video packets together |
+| Bulk, including TCP | Inherit the track policy | Group bulk packets together |
+
+UDP marked EF or CS5 gets the voice profile immediately. CS4 and AF41–AF43
+select video. For unmarked UDP, the sender looks for repeated small packets
+at voice cadence, frame-sized bursts, or small sporadic packets. Consistent
+RTP headers with a recognized payload type can corroborate voice or video.
+The sender raises priority within a video burst once it exceeds three times
+the recent average frame size.
+
+The budget starts when the TUN worker reads the packet. Time spent waiting to
+send consumes that budget. Reliable mode enforces the budget in the local
+queue and preserves ordered delivery once the transport accepts the packet.
+In FEC modes, distinct media classes and distinct route policies use separate
+blocks on the same tunnel track. The peer receives ordinary inner IP packets
+on wire v2.
 
 ## Service and diagnostics
 
