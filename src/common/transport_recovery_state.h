@@ -234,11 +234,23 @@ typedef struct {
 } transport_parity_credit_t;
 
 typedef struct {
+  bool active;
+  bool has_deadline_info;
+  bool deadline_unlimited;
+  uint64_t group_id;
+  uint64_t object_id;
+  uint64_t expires_at_ns;
+  int64_t detected_at_ms;
+} transport_pending_frontier_nack_t;
+
+typedef struct {
   uint64_t generation;
   transport_object_gap_state_t object_gap;
   transport_checkpoint_ack_state_t checkpoint_ack;
   transport_dedup_horizon_t dedup;
   transport_parity_credit_t parity_credit;
+  transport_pending_frontier_nack_t
+      pending_frontier_nacks[QLINQ_RECOVERY_WINDOW_OBJECTS];
 } transport_subscription_state_t;
 
 #endif

@@ -1644,6 +1644,78 @@ void transport_recovery_observe_frontier(transport_object_gap_state_t *gap,
                           has_active_assembler);
 }
 
+void transport_recovery_defer_frontier_nack(
+    transport_subscription_state_t *sub_state, int64_t now_ms,
+    uint64_t group_id, uint64_t object_id, bool has_dl_info, bool unlimited,
+    uint64_t expires_ns) {
+  if (!sub_state)
+    return;
+  size_t pick = 0;
+  bool found_free = false;
+  for (size_t i = 0; i < QLINQ_RECOVERY_WINDOW_OBJECTS; i++) {
+    transport_pending_frontier_nack_t *s =
+        &sub_state->pending_frontier_nacks[i];
+    if (s->active && s->group_id == group_id && s->object_id == object_id) {
+      if (has_dl_info && !s->has_deadline_info) {
+        s->has_deadline_info = true;
+        s->deadline_unlimited = unlimited;
+        s->expires_at_ns = unlimited ? 0U : expires_ns;
+      }
+      return;
+    }
+    if (!s->active) {
+      if (!found_free) {
+        pick = i;
+        found_free = true;
+      }
+    } else if (!found_free &&
+               s->detected_at_ms <
+                   sub_state->pending_frontier_nacks[pick].detected_at_ms) {
+      pick = i;
+    }
+  }
+  transport_pending_frontier_nack_t *dst =
+      &sub_state->pending_frontier_nacks[pick];
+  dst->active = true;
+  dst->has_deadline_info = has_dl_info;
+  dst->deadline_unlimited = unlimited;
+  dst->group_id = group_id;
+  dst->object_id = object_id;
+  dst->expires_at_ns = unlimited ? 0U : expires_ns;
+  dst->detected_at_ms = now_ms;
+}
+
+void transport_recovery_cancel_frontier_nack(
+    transport_subscription_state_t *sub_state, uint64_t group_id,
+    uint64_t object_id) {
+  if (!sub_state)
+    return;
+  for (size_t i = 0; i < QLINQ_RECOVERY_WINDOW_OBJECTS; i++) {
+    transport_pending_frontier_nack_t *s =
+        &sub_state->pending_frontier_nacks[i];
+    if (s->active && s->group_id == group_id && s->object_id == object_id) {
+      s->active = false;
+      return;
+    }
+  }
+}
+
+static bool
+pending_frontier_nack_viable(const transport_conn_t *conn,
+                             const transport_track_profile_t *profile,
+                             const transport_pending_frontier_nack_t *slot,
+                             int64_t now_ms, uint64_t now_ns) {
+  if (slot->has_deadline_info) {
+    if (slot->deadline_unlimited)
+      return true;
+    if (now_ns >= slot->expires_at_ns)
+      return false;
+    return transport_recovery_deadline_rem_us_viable(
+        conn, (slot->expires_at_ns - now_ns) / UINT64_C(1000));
+  }
+  return whole_object_nack_viable(conn, profile, slot->detected_at_ms, now_ms);
+}
+
 static void
 refill_single_frontier_gap_slot(transport_conn_t *conn, uint8_t alias,
                                 transport_subscription_state_t *sub_state,
@@ -2426,8 +2498,52 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
       /* object gaps and checkpoint windows exist only for rateless data */
       transport_track_profile_t profile =
           transport_get_receive_track_profile(t, &sub->track_id);
-      if (!sub->active || !profile.checkpoint_recovery)
+      if (!sub->active)
         continue;
+      if (!profile.checkpoint_recovery) {
+        if (!profile.reactive_repair)
+          continue;
+        transport_subscription_state_t *f_sub =
+            transport_subscriptions_get_state(&conn->receive_subscriptions,
+                                              sub->alias);
+        if (!f_sub)
+          continue;
+        int64_t f_delay = fast_gap_nack_delay_ms(conn);
+        for (size_t fi = 0;
+             fi < QLINQ_RECOVERY_WINDOW_OBJECTS && object_nack_budget > 0;
+             fi++) {
+          transport_pending_frontier_nack_t *fs =
+              &f_sub->pending_frontier_nacks[fi];
+          if (!fs->active)
+            continue;
+          if (transport_dedup_should_drop(&f_sub->dedup, fs->group_id,
+                                          fs->object_id) ||
+              transport_find_assembler(conn, sub->alias, fs->group_id,
+                                       fs->object_id) != NULL) {
+            fs->active = false;
+            continue;
+          }
+          if (now_nack_ms - fs->detected_at_ms < f_delay)
+            continue;
+          if (!pending_frontier_nack_viable(conn, &profile, fs, now_nack_ms,
+                                            now_ns)) {
+            t->stats.ep.nacks_suppressed_by_deadline++;
+            fs->active = false;
+            continue;
+          }
+          aggregate_wait = transport_repair_limiter_wait_ms(
+              &t->aggregate_nack_limiter, agg_nack_limit, now_nack_ms);
+          if (aggregate_wait != 0)
+            goto aggregate_nack_exhausted;
+          if (transport_recovery_send_nack(conn, sub->alias, fs->group_id,
+                                           fs->object_id, NULL, 0, true)) {
+            fs->active = false;
+            object_nack_budget--;
+            t->recovery_conn_cursor = (c + 1U) % active_conns;
+          }
+        }
+        continue;
+      }
       uint8_t alias = sub->alias;
       uint64_t generation =
           transport_subscriptions_get_state(&conn->receive_subscriptions, alias)
@@ -2754,8 +2870,29 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
       continue;
     transport_track_profile_t profile =
         transport_get_receive_track_profile(t, &sub->track_id);
-    if (!profile.checkpoint_recovery)
+    if (!profile.checkpoint_recovery) {
+      if (!profile.reactive_repair)
+        continue;
+      const transport_subscription_state_t *f_sub =
+          transport_subscriptions_get_state(
+              (transport_subscription_table_t *)&conn->receive_subscriptions,
+              sub->alias);
+      if (!f_sub)
+        continue;
+      int64_t f_delay = fast_gap_nack_delay_ms(conn);
+      for (size_t fi = 0; fi < QLINQ_RECOVERY_WINDOW_OBJECTS; fi++) {
+        const transport_pending_frontier_nack_t *fs =
+            &f_sub->pending_frontier_nacks[fi];
+        if (!fs->active)
+          continue;
+        int64_t due = clamp_nack_due(
+            conn, now, add_clamped_ms(fs->detected_at_ms, f_delay),
+            nack_stream_ready);
+        if (due < first_timeout)
+          first_timeout = due;
+      }
       continue;
+    }
     const transport_object_gap_state_t *gap =
         transport_object_gap((transport_conn_t *)conn, sub->alias);
     if (!gap)
