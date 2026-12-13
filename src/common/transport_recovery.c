@@ -9,6 +9,7 @@
 #include <string.h>
 
 #define RECOVERY_CONTROL_RETRY_MS 25
+#define QLINQ_HARQ_SACK_THRESHOLD 2U
 
 static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
                                      uint64_t *out_srtt_us,
@@ -1936,9 +1937,10 @@ bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
   if (!transport_get_receive_track_profile(conn->transport, &track_id)
            .reactive_repair)
     return false;
-  bool rateless =
+  bool rateless_capable =
       transport_get_effective_repair_mode(conn->transport, conn, &track_id) ==
       QLINQ_REPAIR_RATELESS;
+  bool rateless = rateless_capable && (whole_object || missing == NULL);
   if (rateless ? (!whole_object && (count == 0 || missing != NULL))
                : (!whole_object && (count == 0 || missing == NULL)))
     return false;
@@ -2728,12 +2730,40 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
         uint16_t effective_k = asm_slot->k_known ? asm_slot->data_symbols
                                                  : asm_slot->total_symbols;
         if (repair_mode == QLINQ_REPAIR_RATELESS) {
-          if (asm_slot->received_count >= effective_k)
+          if (asm_slot->received_count >= effective_k) {
             missing_count = 0;
-          else
-            missing_count = (uint16_t)(effective_k - asm_slot->received_count);
-          if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
-            missing_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
+          } else {
+            /* harq SACK fast-path: retransmit small systematic drops directly
+             * when no parity is on hand to avoid rateless decode overhead */
+            uint16_t rx_sys = 0;
+            uint16_t miss_sys = 0;
+            if (t->repair_mode == QLINQ_REPAIR_AUTO && asm_slot->k_known) {
+              for (uint16_t s = 0; s < effective_k; s++) {
+                if (asm_slot->received_mask[s]) {
+                  rx_sys++;
+                } else {
+                  if (miss_sys < QLINQ_HARQ_SACK_THRESHOLD)
+                    asm_slot->missing_indices[miss_sys] = s;
+                  miss_sys++;
+                }
+              }
+            }
+            uint16_t rx_repairs =
+                asm_slot->received_count > rx_sys
+                    ? (uint16_t)(asm_slot->received_count - rx_sys)
+                    : 0U;
+            if (t->repair_mode == QLINQ_REPAIR_AUTO && asm_slot->k_known &&
+                miss_sys > 0U && miss_sys <= QLINQ_HARQ_SACK_THRESHOLD &&
+                rx_repairs == 0U) {
+              missing_count = miss_sys;
+              missing = asm_slot->missing_indices;
+            } else {
+              missing_count =
+                  (uint16_t)(effective_k - asm_slot->received_count);
+              if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
+                missing_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
+            }
+          }
         } else {
           uint16_t scan_bound =
               asm_slot->total_known ? asm_slot->total_symbols : effective_k;
