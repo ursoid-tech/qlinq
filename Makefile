@@ -375,6 +375,7 @@ TRANSPORT_TESTS = t/00util/test_transport_bind \
 	t/00util/test_path_probe \
 	t/00util/test_datagram_mtu \
 	t/00util/test_media_deadlines \
+	t/00util/test_media_scheduling \
 	t/00util/test_multipath_publication \
 	t/00util/test_multipath_nack \
 	t/00util/test_operational \
@@ -486,6 +487,7 @@ CHECK_BINARIES = $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) t/00util/test_t
 	t/00util/test_publication_deadlines \
 	t/00util/test_datagram_mtu \
 	t/00util/test_media_deadlines \
+	t/00util/test_media_scheduling \
 	t/00util/test_path_probe \
 	t/00util/test_crypto_backend \
 	t/00util/test_qlinq_policy \
