@@ -158,14 +158,36 @@ the scope ID.
   native path. Quicly pulls payloads as it builds packets. Committing a packet
   releases its entries. Abandoning a packet makes the same entries available
   for retry. Entries waiting for a pull or a commit occupy a path queue slot.
+- On a given path, urgent repairs precede keyframes and audio, followed by
+  standard records and disposable deltas. Within a class, finite records with
+  earlier deadlines take precedence. Waiting lower classes get a turn after four
+  urgent repairs or eight other high-priority sends. Higher classes may reclaim
+  queue slots occupied by evictable media. ACKed repairs and repairs whose
+  subscription alias has been reused are discarded before emission.
 - A unicast publisher can attach an allowed-uplink mask and a scheduler tag to
   a stream or record. FEC groups and cached repairs keep the policy chosen at
   admission. Reliable byte ranges keep their stream's policy through ACK or
   retransmission. An enabled empty mask permits no payload.
+- Each connection schedules up to `max_active_paths` native paths (four by
+  default). Selection starts from the work's allowed uplinks. If the global
+  active set contains no permitted path, a healthy permitted standby can carry
+  the work. A standby normally needs two consecutive samples showing a 20%
+  improvement to displace an active path. A suspect active path can be replaced
+  immediately. Standby probes use paired jitter of up to 20%.
+- Shared-bottleneck detection uses correlated delay and congestion signals.
+  Repeated detections extend the cooldown for that path pair. Independent
+  pairs retain their own history. The built-in FEC scheduler pins small blocks
+  (at most four source symbols), interactive tracks, and checkpointed DATA
+  tracks to the viable path with the earliest estimated finish. Larger blocks
+  on other tracks can stripe across
+  viable paths according to goodput and the remaining deadline.
 - Applications install `qlinq_scheduler_ops_t` on the endpoint to select
   datagram allocations or reliable work. The transport checks proposals against
   the current paths, per-path capacity and the socket queue shared by sibling
-  paths. A deferred reliable stream can be woken with
+  paths. Version 2 of the callback API reports one-way delay, standby and
+  shared-bottleneck cooldown per path. Datagram callbacks also receive the
+  source block size, importance class and remaining budget in microseconds
+  (zero means unlimited). A deferred reliable stream can be woken with
   `qlinq_endpoint_wake_scheduler()` on the owner thread.
 - A custom initial FEC planner sees a grouped block at closure, when the full
   source and parity counts are known. The built-in planner sends sealed
@@ -190,8 +212,9 @@ the scope ID.
   asymmetric ACK routes and bursts need not split flight equally. Quicly still
   enforces the full congestion window.
   At publication, uninitialized paths are sampled immediately and unsent queue
-  inputs are refreshed even between ticks: the path's QUIC DATAGRAM frame count
-  plus `ceil(socket_egress_bytes / full_symbol_size)`. The socket backlog is
+  inputs are refreshed even between ticks. They include the datagrams queued
+  ahead of the incoming importance class plus
+  `ceil(socket_egress_bytes / full_symbol_size)`. The socket backlog is
   shared across peers and is included once for each candidate path's completion
   estimate. Publication also includes outstanding bytes in flight. Kernel and
   network queues are excluded. With multiple eligible native paths, each path's

@@ -12,23 +12,7 @@
 static void inject_nack(quicly_stream_t *stream, uint8_t alias,
                         uint64_t group_id, uint64_t object_id,
                         const uint16_t *missing, uint16_t count) {
-  uint8_t nack[64], frame[128];
-  size_t nack_len = 0;
-  assert(qlinq_wire_encode_nack(nack, sizeof(nack), alias, 0, group_id,
-                                object_id, missing, count,
-                                &nack_len) == QLINQ_WIRE_OK);
-  assert(qlinq_wire_encode_frame_header(
-             frame, sizeof(frame), QLINQ_WIRE_NACK, nack_len,
-             TRANSPORT_WIRE_MAX_STREAM_PAYLOAD) == QLINQ_WIRE_OK);
-  memcpy(frame + QLINQ_WIRE_FRAME_HEADER_SIZE, nack, nack_len);
-  size_t size = QLINQ_WIRE_FRAME_HEADER_SIZE + nack_len;
-  size_t offset = transport_stream_ingress_get(stream).len;
-  size_t received = size;
-  uint64_t absolute_offset = stream->recvstate.data_off + offset;
-  assert(quicly_recvstate_update(&stream->recvstate, &absolute_offset,
-                                 &received, 0, UINT64_MAX) == 0 &&
-         received == size);
-  stream->callbacks->on_receive(stream, offset, frame, size);
+  fixture_inject_nack(stream, alias, 0, group_id, object_id, missing, count);
 }
 
 static void check_constrained_multipath(void) {
@@ -565,7 +549,8 @@ static void check_striped_local_sockets(const char *client_bind,
   for (size_t i = 0; i < 3; i++)
     before[i] = quicly_get_num_datagram_frames_path(f.client.conn->quic,
                                                     collected[i].quic);
-  uint8_t payload[3600];
+  /* Use more than four source symbols to exercise striping. */
+  uint8_t payload[7200];
   memset(payload, 0x4b, sizeof(payload));
   moq_object_t obj = {.track_id = track,
                       .group_id = 1,
@@ -881,7 +866,8 @@ int main(void) {
         quicly_get_num_datagram_frames_path(sconn->quic, spaths[0]);
     size_t q1_before =
         quicly_get_num_datagram_frames_path(sconn->quic, spaths[1]);
-    uint8_t spayload[2000];
+    /* Use a block above the small-block pinning threshold. */
+    uint8_t spayload[7200];
     memset(spayload, 0x5a, sizeof(spayload));
     moq_object_t sobj = {.track_id = strack,
                          .group_id = 1,

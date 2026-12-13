@@ -2,6 +2,8 @@
 #define TEST_TRANSPORT_FIXTURE_H
 
 #include "transport_internal.h"
+#include "transport_stream.h"
+#include "transport_wire.h"
 #include <assert.h>
 #include <poll.h>
 #include <string.h>
@@ -124,7 +126,7 @@ struct fixture_endpoint {
   const char *auth_token;
   size_t subscriptions, objects, lost, track_ends, disconnected, total_bytes;
   moq_track_id_t last_track;
-  uint8_t payload[4096];
+  uint8_t payload[8192];
   size_t payload_size;
   uint64_t disconnect_error;
   bool disconnect_remote;
@@ -274,6 +276,30 @@ static inline void fixture_receive(transport_fixture_t *fixture,
   for (size_t i = 0; i < 2000 && receiver->objects < expected; i++)
     fixture_tick(fixture);
   assert(receiver->objects == expected);
+}
+
+static inline void fixture_inject_nack(quicly_stream_t *stream, uint8_t alias,
+                                       uint8_t flags, uint64_t group_id,
+                                       uint64_t object_id,
+                                       const uint16_t *missing,
+                                       uint16_t count) {
+  uint8_t frame[128];
+  size_t nack_len = 0;
+  assert(qlinq_wire_encode_nack(frame + QLINQ_WIRE_FRAME_HEADER_SIZE,
+                                sizeof(frame) - QLINQ_WIRE_FRAME_HEADER_SIZE,
+                                alias, flags, group_id, object_id, missing,
+                                count, &nack_len) == QLINQ_WIRE_OK);
+  assert(qlinq_wire_encode_frame_header(
+             frame, sizeof(frame), QLINQ_WIRE_NACK, nack_len,
+             TRANSPORT_WIRE_MAX_STREAM_PAYLOAD) == QLINQ_WIRE_OK);
+  size_t total_len = QLINQ_WIRE_FRAME_HEADER_SIZE + nack_len;
+  size_t offset = transport_stream_ingress_get(stream).len;
+  size_t received = total_len;
+  uint64_t abs_off = stream->recvstate.data_off + offset;
+  assert(quicly_recvstate_update(&stream->recvstate, &abs_off, &received, 0,
+                                 UINT64_MAX) == 0 &&
+         received == total_len);
+  stream->callbacks->on_receive(stream, offset, frame, total_len);
 }
 
 static inline void fixture_destroy(transport_fixture_t *fixture) {

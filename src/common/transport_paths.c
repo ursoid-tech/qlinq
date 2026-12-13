@@ -715,17 +715,19 @@ static uint16_t sockaddr_port(const struct sockaddr *sa) {
   return 0;
 }
 
-size_t
-transport_path_socket_for_source(const struct sockaddr_storage *local_addrs,
-                                 size_t num_local_addrs,
-                                 const struct sockaddr *source) {
+size_t transport_path_socket_for_source_strided(const void *local_addrs,
+                                                size_t num_local_addrs,
+                                                size_t local_stride,
+                                                const struct sockaddr *source) {
   if (!local_addrs || !source ||
       (source->sa_family != AF_INET && source->sa_family != AF_INET6))
     return SIZE_MAX;
   uint16_t source_port = sockaddr_port(source);
   size_t wildcard = SIZE_MAX;
   for (size_t i = 0; i < num_local_addrs; i++) {
-    const struct sockaddr *local = (const struct sockaddr *)&local_addrs[i];
+    const struct sockaddr *local =
+        (const struct sockaddr *)((const uint8_t *)local_addrs +
+                                  i * local_stride);
     if (local->sa_family != source->sa_family)
       continue;
     uint16_t local_port = sockaddr_port(local);
@@ -737,6 +739,14 @@ transport_path_socket_for_source(const struct sockaddr_storage *local_addrs,
       wildcard = i;
   }
   return wildcard;
+}
+
+size_t
+transport_path_socket_for_source(const struct sockaddr_storage *local_addrs,
+                                 size_t num_local_addrs,
+                                 const struct sockaddr *source) {
+  return transport_path_socket_for_source_strided(local_addrs, num_local_addrs,
+                                                  sizeof(*local_addrs), source);
 }
 
 size_t transport_path_select_peer_egress(
@@ -765,4 +775,108 @@ size_t transport_path_select_peer_egress(
     }
   }
   return selected_socket;
+}
+
+uint32_t transport_jitter_interval_ms(uint32_t base_ms, uint32_t rand_u32,
+                                      bool *antithetic_pending,
+                                      uint32_t *antithetic_next_ms) {
+  if (base_ms == 0)
+    return 0;
+  uint64_t base64 = base_ms;
+  uint64_t span = base64 / 5U;
+  if (span == 0)
+    return base_ms;
+  if (antithetic_pending && antithetic_next_ms) {
+    if (*antithetic_pending) {
+      *antithetic_pending = false;
+      return *antithetic_next_ms;
+    }
+    uint64_t delta = (uint64_t)(rand_u32 & UINT32_C(0x7fffffff)) % (span + 1U);
+    bool add_first = (rand_u32 & UINT32_C(0x80000000)) != 0;
+    uint64_t first64 = add_first ? (base64 + delta) : (base64 - delta);
+    uint64_t second64 = add_first ? (base64 - delta) : (base64 + delta);
+    if (first64 > UINT32_MAX)
+      first64 = UINT32_MAX;
+    if (second64 > UINT32_MAX)
+      second64 = UINT32_MAX;
+    if (first64 == 0)
+      first64 = 1U;
+    if (second64 == 0)
+      second64 = 1U;
+    *antithetic_pending = true;
+    *antithetic_next_ms = (uint32_t)second64;
+    return (uint32_t)first64;
+  }
+  uint64_t val64 = (base64 - span) + ((uint64_t)rand_u32 % (2U * span + 1U));
+  if (val64 > UINT32_MAX)
+    val64 = UINT32_MAX;
+  if (val64 == 0)
+    val64 = 1U;
+  return (uint32_t)val64;
+}
+
+static bool sockaddr_share_subnet_prefix(const struct sockaddr *a,
+                                         const struct sockaddr *b) {
+  if (!a || !b || a->sa_family != b->sa_family ||
+      transport_address_is_wildcard(a) || transport_address_is_wildcard(b) ||
+      transport_address_equal(a, b))
+    return false;
+  if (a->sa_family == AF_INET) {
+    uint32_t ip_a = ntohl(((const struct sockaddr_in *)a)->sin_addr.s_addr);
+    uint32_t ip_b = ntohl(((const struct sockaddr_in *)b)->sin_addr.s_addr);
+    return (ip_a & UINT32_C(0xffffff00)) == (ip_b & UINT32_C(0xffffff00));
+  }
+  if (a->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *v6_a = (const struct sockaddr_in6 *)a;
+    const struct sockaddr_in6 *v6_b = (const struct sockaddr_in6 *)b;
+    if (IN6_IS_ADDR_V4MAPPED(&v6_a->sin6_addr) ||
+        IN6_IS_ADDR_V4MAPPED(&v6_b->sin6_addr)) {
+      if (!IN6_IS_ADDR_V4MAPPED(&v6_a->sin6_addr) ||
+          !IN6_IS_ADDR_V4MAPPED(&v6_b->sin6_addr))
+        return false;
+      return memcmp(v6_a->sin6_addr.s6_addr + 12U,
+                    v6_b->sin6_addr.s6_addr + 12U, 3U) == 0;
+    }
+    if ((IN6_IS_ADDR_LINKLOCAL(&v6_a->sin6_addr) ||
+         IN6_IS_ADDR_LINKLOCAL(&v6_b->sin6_addr)) &&
+        v6_a->sin6_scope_id != v6_b->sin6_scope_id)
+      return false;
+    return memcmp(v6_a->sin6_addr.s6_addr, v6_b->sin6_addr.s6_addr, 6U) == 0;
+  }
+  return false;
+}
+
+bool transport_paths_share_topology_hint(
+    const struct sockaddr *local_a, uint32_t ifindex_a, const char *ifname_a,
+    const struct sockaddr *remote_a, const struct sockaddr *local_b,
+    uint32_t ifindex_b, const char *ifname_b, const struct sockaddr *remote_b) {
+  if (!local_a || !remote_a || !local_b || !remote_b)
+    return false;
+  if (transport_endpoint_equal(local_a, local_b) &&
+      transport_endpoint_equal(remote_a, remote_b))
+    return false;
+  bool distinct_local = !transport_endpoint_equal(local_a, local_b);
+  if (distinct_local && ifindex_a != 0 && ifindex_a == ifindex_b)
+    return true;
+  if (distinct_local && ifname_a && ifname_b && ifname_a[0] != '\0' &&
+      strcmp(ifname_a, ifname_b) == 0)
+    return true;
+  if (sockaddr_share_subnet_prefix(local_a, local_b) ||
+      sockaddr_share_subnet_prefix(remote_a, remote_b))
+    return true;
+  return false;
+}
+
+fp_t transport_path_intrinsic_cost(const path_state_t *state) {
+  if (!state || !state->initialized || state->b_ewma <= 0 ||
+      state->p_ewma >= FP_ONE)
+    return FP_MAX;
+  fp_t success = FP_ONE - state->p_ewma;
+  if (success <= 0)
+    return FP_MAX;
+  fp_t tx_one = FP_DIV(FP_ONE, state->b_ewma);
+  fp_t base_l = state->l_ewma > 0 ? state->l_ewma : 0;
+  if (base_l >= FP_MAX - tx_one)
+    return FP_MAX;
+  return FP_DIV(FP_ADD(base_l, tx_one), success);
 }
