@@ -149,6 +149,7 @@ with_fixture('identity and validation', sub {
         { routes  => ['10.90.0.0/16', '10.90.1.0/24'] },
         { uplinks => [ $config->{interface} ] },
         { schema  => 999 },
+        { media_detection => 'true' },
     ) {
         my %changed = (%$config, %$bad);
         write_raw($config_path, encode_json(\%changed));
@@ -160,7 +161,7 @@ with_fixture('identity and validation', sub {
 
 with_fixture('lifecycle, reconnect, and redaction', sub {
     my ($dir, $call, $status_of, $wait_connected) = @_;
-    $call->(0, 'up', 'server', '--mock', '--tx-gso', '--rx-gro');
+    $call->(0, 'up', 'server', '--mock', '--tx-gso', '--rx-gro', '--media-detect');
     $call->(0, 'up', 'client', '--mock');
     for my $name ('server', 'client') {
         my $snap = $wait_connected->($name);
@@ -172,6 +173,8 @@ with_fixture('lifecycle, reconnect, and redaction', sub {
         cmp_ok($snap->{paths}[0]{incarnation}, '>', 0, "$name path has an incarnation");
         ok(!$snap->{rx_gro_active}, "$name rx_gro_active false in mock mode");
         ok(!$snap->{tx_gso_active}, "$name tx_gso_active false in mock mode");
+        is($snap->{media_detection} ? 1 : 0, $name eq 'server' ? 1 : 0,
+           "$name reports its own media detection setting");
     }
     my (undef, $already_out) = $call->(0, 'up', 'server', '--mock');
     like($already_out, qr/already/, 'up on running tunnel is idempotent');
@@ -185,7 +188,8 @@ with_fixture('lifecycle, reconnect, and redaction', sub {
     $call->(0, 'down', 'server');
     is($status_of->('server')->{state}, 'stopped', 'server transitions to stopped');
     $call->(0, 'up', 'server', '--mock');
-    $wait_connected->('server');
+    ok(!$wait_connected->('server')->{media_detection},
+       'restarting without the override restores the saved media detection setting');
     $wait_connected->('client');
 
     for my $name ('server', 'client') {

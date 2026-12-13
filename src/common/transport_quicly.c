@@ -5435,8 +5435,7 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
       const transport_pending_group_t *group = &t->pending_groups[b];
       if (group->size == 0 || group->symbol_size == 0)
         continue;
-      if (!qlinq_route_policy_equal(&group->route_policy,
-                                    &profile.route_policy))
+      if (!transport_group_matches_bucket(group, &profile.route_policy, 0))
         continue;
       transport_track_profile_t group_profile =
           transport_get_track_profile(t, &group->track_id);

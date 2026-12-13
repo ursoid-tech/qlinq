@@ -23,6 +23,28 @@ typedef enum {
   TUN_POLICY_PARSE_UNSUPPORTED_EXT
 } tun_policy_parse_status_t;
 
+typedef enum {
+  TUN_MEDIA_NONE = 0, /* static or unclassified delivery */
+  TUN_MEDIA_VOICE,
+  TUN_MEDIA_VIDEO,
+  TUN_MEDIA_INTERACTIVE,
+  TUN_MEDIA_BULK
+} tun_media_class_t;
+
+/* a zero budget inherits the track's delivery deadline */
+static inline uint32_t tun_media_budget_us(tun_media_class_t media) {
+  switch (media) {
+  case TUN_MEDIA_VOICE:
+    return 40000;
+  case TUN_MEDIA_VIDEO:
+    return 100000;
+  case TUN_MEDIA_INTERACTIVE:
+    return 30000;
+  default:
+    return 0;
+  }
+}
+
 typedef struct {
   uint8_t family;
   uint8_t proto;
@@ -34,6 +56,10 @@ typedef struct {
   uint16_t dport;
   uint8_t src_ip[16];
   uint8_t dst_ip[16];
+  uint16_t udp_payload_len;
+  uint16_t rtp_sequence;
+  uint32_t rtp_ssrc;
+  uint8_t rtp_class;
 } tun_policy_packet_info_t;
 
 typedef enum {
@@ -91,6 +117,7 @@ typedef struct {
 
 typedef struct {
   bool enabled;
+  bool media_detection;
   char scheduler[TUN_POLICY_NAME_MAX];
   char default_class[TUN_POLICY_NAME_MAX];
   bool has_fragment_class;
@@ -111,6 +138,7 @@ typedef struct {
   tun_policy_drop_reason_t drop_reason;
   int class_index;
   uint8_t priority;
+  tun_media_class_t media_class;
   qlinq_route_policy_t route_policy;
   uint32_t matched_rule_pref;
   bool from_cache;
@@ -129,10 +157,23 @@ typedef struct {
 } tun_policy_cache_key_t;
 
 typedef struct {
+  uint32_t iat_ewma_us;
+  uint32_t rtp_ssrc;
+  uint32_t burst_bytes, burst_ewma_bytes;
+  uint16_t rtp_sequence;
+  uint16_t size_ewma;
+  uint16_t burst_peak;
+  uint8_t burst_packets;
+  uint8_t baseline_frames;
+  uint8_t detected, candidate, streak;
+} tun_media_flow_t;
+
+typedef struct {
   bool valid;
   tun_policy_cache_key_t key;
   tun_policy_decision_t decision;
-  uint64_t last_hit_ms;
+  tun_media_flow_t media;
+  uint64_t last_hit_us;
   uint64_t lru_clock;
 } tun_policy_cache_entry_t;
 
@@ -187,7 +228,7 @@ tun_policy_extract_packet(const void *data, size_t size,
                           tun_policy_packet_info_t *out);
 tun_policy_decision_t
 tun_policy_classify_info(const tun_policy_t *policy, tun_policy_cache_t *cache,
-                         const tun_policy_packet_info_t *info, uint64_t now_ms);
+                         const tun_policy_packet_info_t *info, uint64_t now_us);
 /* return the stream or record route for a resolved class */
 qlinq_route_policy_t tun_policy_class_route(const tun_policy_t *policy,
                                             int class_index);
@@ -196,10 +237,10 @@ qlinq_route_policy_t tun_policy_class_route(const tun_policy_t *policy,
 tun_policy_decision_t tun_policy_classify_view(const tun_policy_t *policy,
                                                tun_policy_cache_t *cache,
                                                const tun_packet_view_t *packet,
-                                               uint64_t now_ms);
+                                               uint64_t now_us);
 tun_policy_decision_t tun_policy_classify_packet(const tun_policy_t *policy,
                                                  tun_policy_cache_t *cache,
                                                  const void *data, size_t size,
-                                                 uint64_t now_ms);
+                                                 uint64_t now_us);
 
 #endif

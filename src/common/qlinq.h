@@ -521,6 +521,9 @@ typedef struct {
   qlinq_route_policy_t route_policy;
   uint8_t deadline_mode;       /* qlinq_deadline_mode_t, defaults to INHERIT */
   uint64_t deadline_budget_us; /* relative lifetime for FINITE */
+  /* local to grouped FEC sends; equal classes may share a block */
+  uint8_t fec_bucket_class;
+  bool flush_fec_block; /* close this class's block after this record */
 } qlinq_record_t;
 
 typedef enum {

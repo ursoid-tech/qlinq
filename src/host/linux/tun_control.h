@@ -24,7 +24,7 @@ typedef struct {
   const char *tls_group_policy;
   const char *uplinks[4], *routes[16];
   unsigned uplink_count, route_count, metrics_interval;
-  bool mock, json, tx_gso, rx_gro;
+  bool mock, json, tx_gso, rx_gro, media_detection;
 } tc_args;
 
 typedef struct {

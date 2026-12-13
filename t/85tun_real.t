@@ -4,6 +4,7 @@ use warnings;
 use Cwd qw(getcwd);
 use Digest::SHA qw(sha256_hex);
 use File::Temp qw(tempdir);
+use IO::Select;
 use IO::Socket::IP;
 use IPC::Open3 qw(open3);
 use JSON::PP qw(decode_json encode_json);
@@ -27,6 +28,7 @@ if (!grep { $_ eq '--isolated' } @ARGV) {
 my $ROOT        = getcwd();
 my $CLI         = "$ROOT/qlinq-tun";
 my $LEGACY_PEER = $ENV{QLINQ_TUN_LEGACY_PEER} // $CLI;
+my $audit_pbr    = $LEGACY_PEER eq $CLI;
 my %FLAGS       = map { $_ => 1 } @ARGV;
 
 sub run_checked {
@@ -37,13 +39,63 @@ sub run_checked {
     close $null_in;
     binmode $out;
     binmode $err;
-    my $stdout = do { local $/; <$out> // '' };
-    my $stderr = do { local $/; <$err> // '' };
+    my ($stdout, $stderr) = ('', '');
+    my $sel = IO::Select->new($out, $err);
+    while (my @ready = $sel->can_read()) {
+        for my $fh (@ready) {
+            my $n = sysread($fh, my $buf, 4096);
+            if (!$n) {
+                $sel->remove($fh);
+                next;
+            }
+            if ($fh == $out) {
+                $stdout .= $buf;
+            } else {
+                $stderr .= $buf;
+            }
+        }
+    }
     waitpid($pid, 0);
     if ($? != 0) {
         die "command failed (@cmd): $stdout\n$stderr\n";
     }
     return $stdout;
+}
+
+# The sender identifies each probe's FEC block from its inner payload. The
+# receiver reports every authenticated row, including parity and repairs.
+sub check_probe_rows {
+    my ($dir) = @_;
+    my (%blocks, %seen, @wrong);
+    my $parity = 0;
+    for my $peer (qw(client server)) {
+        open my $log, '<', "$dir/$peer/run/tunnel.log" or die "open $peer log: $!";
+        while (<$log>) {
+            if ($peer eq 'client' && /^pbr-expect ([0-9a-f]+ \d+ \d+ \d+) ([BC]) ([A-Z])$/i) {
+                my $block = ($blocks{$1} //= { uplink => $2, phases => {} });
+                push @wrong, "block $1 mixes primary and secondary probes" if $block->{uplink} ne $2;
+                $block->{phases}{$3} = 1;
+            } elsif ($peer eq 'server' && /^pbr-row ([0-9a-f]+ \d+ \d+ \d+) (\S+) (\d+) ([01])$/i) {
+                my ($id, $src, $symbol, $is_parity) = ($1, $2, $3, $4);
+                my $block = $blocks{$id} or next;
+                my $right = $block->{uplink} eq 'B' ? '172.30.77.2' : '172.31.77.2';
+                push @wrong, "block $id symbol $symbol came from $src (expected $right)"
+                    if $src ne $right;
+                if ($is_parity) {
+                    $parity++;
+                } else {
+                    $seen{$_}++ for keys %{$block->{phases}};
+                }
+            }
+        }
+    }
+    is_deeply(\@wrong, [], 'all observed probe rows arrived on their permitted uplink');
+    for my $phase ([A => 'first primary probe'], [B => 'first secondary probe'],
+                   [C => 'repeat primary probe'], [E => 'secondary during primary loss'],
+                   [R => 'restored primary'], [S => 'secondary during primary recovery']) {
+        ok($seen{$phase->[0]}, "received a source row for $phase->[1]");
+    }
+    ok($parity, 'observed parity for the routed probe blocks');
 }
 
 sub spawn_tcp_sender {
@@ -104,12 +156,17 @@ if ($peer_pid == 0) {
 
 my @daemons;
 my $ok = eval {
+    my $ns_ready = 0;
     for (1 .. 100) {
         my $peer_ns = readlink("/proc/$peer_pid/ns/net") // '';
         my $self_ns = readlink('/proc/self/ns/net') // '';
-        last if $peer_ns ne '' && $peer_ns ne $self_ns;
+        if ($peer_ns ne '' && $peer_ns ne $self_ns) {
+            $ns_ready = 1;
+            last;
+        }
         sleep(0.02);
     }
+    die "peer network namespace did not start\n" unless $ns_ready;
     my @ns = ('nsenter', '-t', $peer_pid, '-n');
 
     # Keep the next-hop MAC stable when the second bridge port is attached.
@@ -137,7 +194,8 @@ my $ok = eval {
                 if $FLAGS{'--rx-gro-both'} || ($FLAGS{'--rx-gro'} && !$is_client);
         }
         my @prefix = $is_client ? @ns : ();
-        my $bin    = $is_client ? $LEGACY_PEER : $CLI;
+        my $bin = $audit_pbr ? "$ROOT/t/00util/tun_pbr_observer"
+                             : $is_client ? $LEGACY_PEER : $CLI;
         return run_checked(@prefix, $bin, '--config-dir', $dir, @args);
     };
 
@@ -172,11 +230,12 @@ my $ok = eval {
            '--route', '10.99.0.0/24');
     $cli->(0, 'pair', 'server', "$dir/client/peer.json");
 
-    if ($LEGACY_PEER eq $CLI) {
+    if ($audit_pbr) {
         my $path = "$dir/client/config.json";
         open my $in, '<', $path or die "open $path: $!";
         my $cfg = decode_json(do { local $/; <$in> });
         close $in;
+        $cfg->{media_detection} = JSON::PP::true;
         $cfg->{classes} = [
             {name => 'primary', allowed_uplinks => ['veth_b']},
             {name => 'secondary', allowed_uplinks => ['veth_c']},
@@ -200,6 +259,8 @@ my $ok = eval {
         my $server_st = $wait_connected->('server', 0);
         my $client_st = $wait_connected->('client', 1);
         pass('mTLS server and client connected');
+        ok($client_st->{media_detection}, 'client enabled automatic media detection')
+            if $audit_pbr;
 
         if ($FLAGS{'--tx-gso'} || $FLAGS{'--tx-gso-both'}) {
             ok($server_st->{tx_gso_active}, 'server enabled tx_gso');
@@ -226,7 +287,7 @@ my $ok = eval {
         push @daemons, spawn_tcp_sender('fd88::1', 18090, $payload);
         push @daemons, spawn_udp_echo('fd88::1', 18091);
         push @daemons, spawn_udp_echo('10.88.0.1', 18089);
-        push @daemons, spawn_udp_echo('10.88.0.1', 18094) if $LEGACY_PEER eq $CLI;
+        push @daemons, spawn_udp_echo('10.88.0.1', 18094) if $audit_pbr;
         sleep(0.15);
 
         my $tcp_fetch = 'use IO::Socket::IP; use Digest::SHA qw(sha256_hex); '
@@ -237,20 +298,19 @@ my $ok = eval {
         my $got6 = run_checked(@ns, $^X, '-e', $tcp_fetch, 'fd88::1', '18090');
         is($got6, $expect_sha, 'IPv6 TCP 256 KiB transfer SHA-256 matches');
 
-        my $udp6_probe = 'use IO::Socket::IP; '
-                       . 'my $s = IO::Socket::IP->new(PeerHost => "fd88::1", PeerPort => 18091, Proto => "udp") or die $!; '
-                       . 'for my $i (0..19) { my $d = chr($i) x ($i % 2 ? 511 : 1352); $s->send($d) or die $!; '
-                       . 'vec(my $r = "", fileno($s), 1) = 1; select($r, undef, undef, 3) or die "timeout"; '
-                       . '$s->recv(my $in, 2048); die "mismatch" if $in ne $d; }';
-        run_checked(@ns, $^X, '-e', $udp6_probe);
+        my $udp_probe = 'use IO::Socket::IP; use Socket qw(IPPROTO_IP IP_TOS); '
+                      . 'my ($host, $port, $count, $tos_at) = @ARGV; '
+                      . 'my $s = IO::Socket::IP->new(PeerHost => $host, PeerPort => $port, Proto => "udp") or die $!; '
+                      . 'for my $i (0 .. $count - 1) { '
+                      . 'if ($tos_at >= 0 && $i == $tos_at) { setsockopt($s, IPPROTO_IP, IP_TOS, pack("i", 46 << 2)) or die $!; } '
+                      . 'my $len = $tos_at >= 0 ? ($i < $tos_at ? 512 : 160) : ($i % 2 ? 511 : 1352); '
+                      . 'my $d = chr($i) x $len; $s->send($d) or die $!; '
+                      . 'vec(my $r = "", fileno($s), 1) = 1; select($r, undef, undef, 3) or die "timeout"; '
+                      . '$s->recv(my $in, 2048); die "mismatch" if $in ne $d; }';
+        run_checked(@ns, $^X, '-e', $udp_probe, 'fd88::1', '18091', '20', '-1');
         pass('IPv6 UDP datagram boundaries preserved');
 
-        my $udp4_probe = 'use IO::Socket::IP; '
-                       . 'my $s = IO::Socket::IP->new(PeerHost => "10.88.0.1", PeerPort => 18089, Proto => "udp") or die $!; '
-                       . 'for my $i (0..29) { my $d = chr($i) x 512; $s->send($d) or die $!; '
-                       . 'vec(my $r = "", fileno($s), 1) = 1; select($r, undef, undef, 3) or die "timeout"; '
-                       . '$s->recv(my $in, 2048); die "mismatch" if $in ne $d; }';
-        run_checked(@ns, $^X, '-e', $udp4_probe);
+        run_checked(@ns, $^X, '-e', $udp_probe, '10.88.0.1', '18089', '30', '15');
         pass('IPv4 UDP datagram boundaries preserved');
 
         $cli->(0, 'down', 'server');
@@ -282,37 +342,46 @@ my $ok = eval {
         }
         is($active_paths, 2, 'hot-added secondary uplink validated');
 
-        my ($counts, $probe);
-        if ($LEGACY_PEER eq $CLI) {
-            my @ports = qw(veth_a veth_d);
-            for my $dev (@ports) {
-                # Count only the probe-sized outer packets at the receiving
-                # interfaces. QUIC ACKs are smaller and padded probes larger.
+        my ($probe, $check_ingress);
+        if ($audit_pbr) {
+            # Each bridge port must see only its configured client source. The
+            # receiver's authenticated rows can then be attributed to the port.
+            my @ports = (['veth_a', '172.30.77.2'], ['veth_d', '172.31.77.2']);
+            for my $port (@ports) {
+                my ($dev, $src) = @$port;
                 run_checked('tc', 'qdisc', 'add', 'dev', $dev, 'clsact');
-                run_checked('tc', 'filter', 'add', 'dev', $dev, 'ingress', 'protocol', 'ip',
-                            'u32', 'match', 'ip', 'protocol', 17, '0xff',
-                            'match', 'ip', 'dport', 19888, '0xffff',
-                            'match', 'u16', '0x0200', '0xfe00', 'at', 2, 'action', 'pass');
+                for my $pref (1, 2) {
+                    run_checked('tc', 'filter', 'add', 'dev', $dev, 'ingress', 'pref', $pref,
+                                'protocol', 'ip', 'u32', 'match', 'ip', 'protocol', 17, '0xff',
+                                'match', 'ip', 'dport', 19888, '0xffff',
+                                ($pref == 1 ? ('match', 'ip', 'src', "$src/32") : ()),
+                                'action', 'pass');
+                }
             }
-            $counts = sub {
-                return map {
+            $check_ingress = sub {
+                for my $port (@ports) {
+                    my ($dev, $src) = @$port;
                     my $filters = decode_json(run_checked('tc', '-j', '-s', 'filter', 'show',
-                                                        'dev', $_, 'ingress'));
-                    my ($filter) = grep { $_->{options}{actions} } @$filters;
-                    $filter->{options}{actions}[0]{stats}{packets} // die "missing tc count on $_";
-                } @ports;
+                                                          'dev', $dev, 'ingress'));
+                    my %hits = map { $_->{pref} => $_->{options}{actions}[0]{stats}{packets} }
+                               grep { $_->{options}{actions} } @$filters;
+                    defined $hits{1} && defined $hits{2} or die "missing tc counters on $dev";
+                    cmp_ok($hits{1}, '>', 0, "$dev observed traffic from $src");
+                    is($hits{2}, 0, "$dev received no tunnel packets with another source");
+                }
             };
             # Reuse the same inner five-tuple while changing DSCP so an overly
             # coarse classification cache also fails this test.
             $probe = q{
                 use IO::Socket::IP;
                 use Socket qw(IPPROTO_IP IP_TOS);
-                my ($dscp, $expect) = @ARGV;
+                my ($dscp, $expect, $phase, $count) = @ARGV;
                 my $s = IO::Socket::IP->new(LocalPort => 18095, PeerHost => '10.88.0.1',
                                             PeerPort => 18094, Proto => 'udp') or die $!;
                 setsockopt($s, IPPROTO_IP, IP_TOS, pack('i', $dscp << 2)) or die $!;
-                for my $i (1 .. ($expect ? 6 : 1)) {
-                    my $payload = chr($dscp + $i) x 680;
+                my $prefix = ($dscp ? 'PBR_PROBE_VETH_B' : 'PBR_PROBE_VETH_C') . $phase;
+                for my $i (1 .. ($count // ($expect ? 6 : 1))) {
+                    my $payload = $prefix . chr($dscp + $i) x (680 - length $prefix);
                     $s->send($payload) == length($payload) or die $!;
                     vec(my $read = '', fileno($s), 1) = 1;
                     my $ready = select($read, undef, undef, $expect ? 3 : 1);
@@ -323,16 +392,8 @@ my $ok = eval {
                     die "wrong echo for DSCP $dscp" unless $data eq $payload;
                 }
             };
-            for my $case ([46, 0], [0, 1], [46, 0]) {
-                my ($dscp, $allowed) = @$case;
-                my @before = $counts->();
-                run_checked(@ns, $^X, '-e', $probe, $dscp, 1);
-                my @after = $counts->();
-                for my $p (0, 1) {
-                    my $seen = $after[$p] - $before[$p];
-                    cmp_ok($seen, $p == $allowed ? '>' : '==', 0,
-                           "DSCP $dscp probe packets on $ports[$p]: $seen");
-                }
+            for my $case ([46, 'A'], [0, 'B'], [46, 'C']) {
+                run_checked(@ns, $^X, '-e', $probe, $case->[0], 1, $case->[1]);
             }
             run_checked(@ns, $^X, '-MIO::Socket::IP', '-e',
                 q{for (18096,18097) { my $s = IO::Socket::IP->new(PeerHost => '10.88.0.1',
@@ -350,11 +411,8 @@ my $ok = eval {
         run_checked(@ns, 'tc', 'qdisc', 'add', 'dev', 'veth_b', 'root', 'netem', 'loss', '100%');
         my $failover_ok = eval {
             if ($probe) {
-                my @before_loss = $counts->();
-                run_checked(@ns, $^X, '-e', $probe, 46, 0);
-                my @after_loss = $counts->();
-                is($after_loss[1] - $before_loss[1], 0, 'blackholed class emits no probe packets on secondary');
-                run_checked(@ns, $^X, '-e', $probe, 0, 1);
+                run_checked(@ns, $^X, '-e', $probe, 46, 0, 'D');
+                run_checked(@ns, $^X, '-e', $probe, 0, 1, 'E');
                 pass('only the class pinned to the blackholed uplink loses delivery');
             }
             run_checked(@ns, 'ping', '-c', '8', '-W', '2', '10.88.0.1');
@@ -368,16 +426,16 @@ my $ok = eval {
         die $failover_err unless $failover_ok;
 
         if ($probe) {
-            my @before_return = $counts->();
+            # Exercise both classes in the recovery window. One secondary echo
+            # is legitimate even while the primary class resumes delivery.
+            run_checked(@ns, $^X, '-e', $probe, 0, 1, 'S', 1);
             my $restored;
             for (1 .. 5) {
-                $restored = eval { run_checked(@ns, $^X, '-e', $probe, 46, 1); 1 };
+                $restored = eval { run_checked(@ns, $^X, '-e', $probe, 46, 1, 'R'); 1 };
                 last if $restored;
             }
             ok($restored, 'primary class resumes delivery after its uplink returns') or diag($@);
-            my @after_return = $counts->();
-            cmp_ok($after_return[0] - $before_return[0], '>', 0, 'restored primary carries class packets');
-            is($after_return[1] - $before_return[1], 0, 'restored class remains off secondary');
+            $check_ingress->();
         }
 
         run_checked('ip', 'link', 'del', 'veth_d');
@@ -393,6 +451,7 @@ my $ok = eval {
     eval { $cli->(0, 'down', 'server'); };
     eval { $cli->(1, 'down', 'client'); };
     die $inner_err unless $inner_ok;
+    check_probe_rows($dir) if $audit_pbr;
 
     my $links_a = decode_json(run_checked('ip', '-j', 'link'));
     my $links_b = decode_json(run_checked(@ns, 'ip', '-j', 'link'));

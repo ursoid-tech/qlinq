@@ -54,6 +54,8 @@ typedef struct {
   qlinq_route_policy_t route_policy;
   uint8_t deadline_mode;       /* qlinq_deadline_mode_t, defaults to INHERIT */
   uint64_t deadline_budget_us; /* relative lifetime for FINITE */
+  uint8_t fec_bucket_class;
+  bool flush_fec_block;
 } moq_object_t;
 
 typedef enum {

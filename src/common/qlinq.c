@@ -1425,7 +1425,9 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                          .priority = record->priority,
                          .route_policy = record->route_policy,
                          .deadline_mode = record->deadline_mode,
-                         .deadline_budget_us = record->deadline_budget_us};
+                         .deadline_budget_us = record->deadline_budget_us,
+                         .fec_bucket_class = record->fec_bucket_class,
+                         .flush_fec_block = record->flush_fec_block};
   stream->endpoint->service_pending = true;
   qlinq_send_result_t result =
       transport_publish_ex(stream->endpoint->transport, &object);

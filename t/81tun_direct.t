@@ -12,6 +12,7 @@ my @cases = (['fixedrate', 0], ['rateless', 0], ['reliable', 0],
 
 for my $index (0 .. $#cases) {
     my ($mode, $verified, $cc) = @{$cases[$index]};
+    my $media = $verified || defined $cc;
     my $label = $verified ? "$mode verified" : $mode;
     $label .= " $cc" if defined $cc;
     my $port = 19940 + $index;
@@ -35,14 +36,12 @@ for my $index (0 .. $#cases) {
         die "exec server: $!";
     }
     select undef, undef, undef, 0.2;
-    my $client_security = $verified
-        ? '--cert t/assets/verified.crt --key t/assets/verified.key ' .
-          '--ca t/assets/verified.crt'
-        : '--insecure-no-verify';
+    my $client_security = join(' ', @security);
     my ($stderr, $stdout) = run_prog(
         "./qlinq-tun --peer 127.0.0.1:$port --bind 127.0.0.1 " .
         "--auth-token direct-test $client_security " .
         "--track tun-direct-test --mode $mode --mock --run-ms 3500" .
+        ($media ? " --media-detect --stats-ms 1000" : "") .
         (defined $cc ? " --cc $cc" : ""));
     my $waited = waitpid($server_pid, 0);
     is($waited, $server_pid, "$label listener exited");
@@ -55,6 +54,8 @@ for my $index (0 .. $#cases) {
          "$label client exchanged packets") or diag($stderr);
     like($server_output, qr/direct TUN summary: sent=[1-9]\d* received=[1-9]\d*/,
          "$label listener exchanged packets");
+    like($stdout, qr/"media_detection":true/, "$label client enabled media detection")
+        if $media;
 }
 
 done_testing();

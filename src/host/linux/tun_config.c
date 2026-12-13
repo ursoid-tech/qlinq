@@ -385,15 +385,16 @@ bool tc_decode(const tj_doc *d, const tj_node *obj, tc_config *c) {
   unsigned fields = count_object_fields(d, obj);
   uint64_t v;
   const tj_node *policy = tj_get(d, obj, "tls_group_policy");
+  const tj_node *media = tj_get(d, obj, "media_detection");
   const tj_node *sched_node = tj_get(d, obj, "scheduler");
   const tj_node *def_class_node = tj_get(d, obj, "default_class");
   const tj_node *frag_class_node = tj_get(d, obj, "fragment_class");
   const tj_node *classes_node = tj_get(d, obj, "classes");
   const tj_node *rules_node = tj_get(d, obj, "rules");
-  unsigned expected_fields = 15U + (policy ? 1U : 0U) + (sched_node ? 1U : 0U) +
-                             (def_class_node ? 1U : 0U) +
-                             (frag_class_node ? 1U : 0U) +
-                             (classes_node ? 1U : 0U) + (rules_node ? 1U : 0U);
+  unsigned expected_fields =
+      15U + (policy ? 1U : 0U) + (sched_node ? 1U : 0U) +
+      (def_class_node ? 1U : 0U) + (frag_class_node ? 1U : 0U) +
+      (classes_node ? 1U : 0U) + (rules_node ? 1U : 0U) + (media ? 1U : 0U);
   if (fields != expected_fields || !tj_u64(tj_get(d, obj, "schema"), &v) ||
       v != 1)
     return tc_error("unsupported or incomplete profile schema");
@@ -441,6 +442,12 @@ bool tc_decode(const tj_doc *d, const tj_node *obj, tc_config *c) {
   if (!decode_policy(d, sched_node, def_class_node, frag_class_node,
                      classes_node, rules_node, &c->policy))
     return false;
+  if (media) {
+    if (media->type != TJ_LITERAL ||
+        (strcmp(media->text, "true") && strcmp(media->text, "false")))
+      return tc_error("media_detection must be a boolean");
+    c->policy.media_detection = !strcmp(media->text, "true");
+  }
   return tc_validate(c);
 }
 
@@ -488,6 +495,8 @@ void tc_write(FILE *f, const tc_config *c, bool redacted) {
   FIELD(mode);
   fputs(",\"tls_group_policy\":", f);
   tj_quote(f, qlinq_tls_group_policy_name(c->tls_group_policy));
+  if (c->policy.media_detection)
+    fputs(",\"media_detection\":true", f);
   if (!redacted) {
     FIELD(id);
     FIELD(run_as);
@@ -800,6 +809,7 @@ int tc_init(const tc_args *a, const char *dir) {
   if (!copy_string(c.run_as, sizeof(c.run_as), a->run_as))
     goto invalid;
   tun_policy_init(&c.policy);
+  c.policy.media_detection = a->media_detection;
   c.uplink_count = a->uplink_count;
   c.route_count = a->route_count;
   for (unsigned i = 0; i < c.uplink_count; i++)
