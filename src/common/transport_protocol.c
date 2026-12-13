@@ -2341,34 +2341,17 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
       transport_recovery_sync_gap_deadlines(sub_state);
       transport_recovery_refill_frontier_gaps(conn, frontier.alias, f_now_ms);
     } else if (!asm_slot) {
-      bool allow_frontier_nack = true;
-      if (f_has_dl_info) {
-        if (!f_unlimited) {
-          uint64_t rem_us = f_now_ns < f_expires_ns
-                                ? (f_expires_ns - f_now_ns) / UINT64_C(1000)
-                                : 0U;
-          if (!transport_recovery_deadline_rem_us_viable(conn, rem_us)) {
-            allow_frontier_nack = false;
-            t->stats.ep.nacks_suppressed_by_deadline++;
-          }
-        }
-      } else if (profile.policy.enabled &&
-                 profile.policy.max_object_age_ms != 0) {
-        uint64_t owd_us = f_owd_mode != 0 ? f_rtt_min_us : (f_rtt_min_us / 2U);
-        uint64_t age_us =
-            (uint64_t)profile.policy.max_object_age_ms * UINT64_C(1000);
-        uint64_t rem_us = age_us > owd_us ? age_us - owd_us : 0U;
-        if (!transport_recovery_deadline_rem_us_viable(conn, rem_us)) {
-          allow_frontier_nack = false;
-          t->stats.ep.nacks_suppressed_by_deadline++;
-        }
-      }
-      if (allow_frontier_nack) {
-        (void)transport_recovery_send_nack(conn, frontier.alias,
-                                           frontier.group_id,
-                                           frontier.object_id, NULL, 0, true);
-      }
+      /* defer whole-object NACK so in-flight datagrams can arrive first */
+      transport_recovery_defer_frontier_nack(
+          sub_state, transport_now_ms(t), frontier.group_id, frontier.object_id,
+          f_has_dl_info, f_unlimited, f_expires_ns);
+    } else {
+      transport_recovery_cancel_frontier_nack(sub_state, frontier.group_id,
+                                              frontier.object_id);
     }
+  } else if (terminal_now) {
+    transport_recovery_cancel_frontier_nack(sub_state, frontier.group_id,
+                                            frontier.object_id);
   }
   return true;
 }
@@ -2723,6 +2706,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   }
 
   transport_dedup_observe(&subscription_state->dedup, group_id, object_id);
+  transport_recovery_cancel_frontier_nack(subscription_state, group_id,
+                                          object_id);
   if (rateless_data) {
     transport_recovery_observe_at(object_state, transport_now_ms(t), group_id,
                                   object_id);

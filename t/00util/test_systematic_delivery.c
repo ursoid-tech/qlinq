@@ -905,6 +905,83 @@ static void test_prearrival_block_frontier(void) {
   media_rig_destroy(rig);
 }
 
+/* pre-arrival BLOCK_FRONTIER on reactive fixed-rate defers whole-object NACK */
+static void test_prearrival_frontier_defers_fixedrate_nack(void) {
+  moq_track_id_t track;
+  uint8_t alias = 0;
+  media_sim_rig_t *rig =
+      sd_setup_track(19695, 1426, 0, false, false, true, MOQ_TRACK_DATA,
+                     "sd-prearrival-fixed-nack", &track, &alias);
+
+  /* part 1: frontier arrives just before datagrams -> zero spurious NACKs */
+  media_hold_dgrams_filter_t hctx = {.active = true,
+                                     .match_group = true,
+                                     .match_oid = true,
+                                     .target_gid = 0U,
+                                     .target_oid = 0U};
+  rig->filter_ctx = &hctx;
+  rig->filter = media_filter_hold_dgrams;
+
+  transport_stats_t st0, st1;
+  assert(transport_get_stats(rig->ep[1].transport, &st0));
+
+  uint8_t rec0[1100];
+  media_fill_pattern(rec0, sizeof(rec0), 1301U);
+  assert(media_pub_ex(rig->ep[0].transport, track, 0, 0, rec0, sizeof(rec0)) ==
+         QLINQ_SEND_BUFFERED);
+  assert(transport_publish_flush(rig->ep[0].transport));
+
+  /* step until the frontier arrives on the control stream while datagrams are
+   * held */
+  for (unsigned step = 0; step < 20U; step++) {
+    media_rig_step_ms_track(rig, 1, &track);
+    assert(transport_get_stats(rig->ep[1].transport, &st1));
+    if (hctx.held_count >= 1U &&
+        st1.ep.stream_frames_received > st0.ep.stream_frames_received)
+      break;
+  }
+  assert(hctx.held_count >= 1U);
+  assert(transport_find_assembler(rig->ep[1].conn, alias, 0U, 0U) == NULL);
+  assert(st1.ep.stream_frames_received > st0.ep.stream_frames_received);
+  assert(st1.ep.repair_requests_sent == st0.ep.repair_requests_sent);
+
+  rig->filter = NULL;
+  media_replay_held_dgrams(rig->ep[1].conn, &hctx);
+  assert(rig->delivered_count == 1U);
+  media_assert_delivered(rig, 0, rec0, sizeof(rec0));
+  media_rig_step_ms_track(rig, 10, &track);
+  assert(transport_get_stats(rig->ep[1].transport, &st1));
+  assert(st1.ep.repair_requests_sent == st0.ep.repair_requests_sent);
+
+  /* part 2: all datagrams of block 1 dropped -> deferred NACK recovers it */
+  media_hold_dgrams_filter_t drop1 = {.active = true,
+                                      .match_group = true,
+                                      .match_oid = true,
+                                      .target_gid = 0U,
+                                      .target_oid = 1U};
+  rig->filter_ctx = &drop1;
+  rig->filter = media_filter_hold_dgrams;
+
+  uint8_t rec1[1100];
+  media_fill_pattern(rec1, sizeof(rec1), 1302U);
+  assert(media_pub_ex(rig->ep[0].transport, track, 0, 1, rec1, sizeof(rec1)) ==
+         QLINQ_SEND_BUFFERED);
+  assert(transport_publish_flush(rig->ep[0].transport));
+  for (unsigned step = 0; step < 20U && drop1.held_count == 0U; step++)
+    media_rig_step_ms_track(rig, 1, &track);
+  assert(drop1.held_count >= 1U);
+
+  /* allow repairs to flow; deferred frontier NACK must fire and recover rec1 */
+  rig->filter = NULL;
+  media_rig_step_ms_track(rig, 30, &track);
+  assert(rig->delivered_count == 2U);
+  media_assert_delivered(rig, 1, rec1, sizeof(rec1));
+  assert(transport_get_stats(rig->ep[1].transport, &st1));
+  assert(st1.ep.repair_requests_sent > st0.ep.repair_requests_sent);
+
+  media_rig_destroy(rig);
+}
+
 /* 14. unsubscribe retires grouped aliases against in-flight BLOCK_FRONTIER */
 static void test_unsubscribe_inflight_frontier_isolation(void) {
   moq_track_id_t track;
@@ -1655,6 +1732,7 @@ int main(void) {
   test_partial_dedup_ring_wrap_at_most_once();
   test_resume_partially_sent_video_frame();
   test_prearrival_block_frontier();
+  test_prearrival_frontier_defers_fixedrate_nack();
   test_unsubscribe_inflight_frontier_isolation();
   test_publisher_return_to_previous_group_no_oid_reuse();
   test_timer_first_idle_block_frontier();

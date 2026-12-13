@@ -83,6 +83,13 @@ bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
                                   uint64_t group_id, uint64_t object_id,
                                   const uint16_t *missing, uint16_t count,
                                   bool whole_object);
+void transport_recovery_defer_frontier_nack(
+    transport_subscription_state_t *sub_state, int64_t now_ms,
+    uint64_t group_id, uint64_t object_id, bool has_dl_info, bool unlimited,
+    uint64_t expires_ns);
+void transport_recovery_cancel_frontier_nack(
+    transport_subscription_state_t *sub_state, uint64_t group_id,
+    uint64_t object_id);
 void transport_recovery_tick(transport_t *t, int64_t now_ms);
 int64_t transport_recovery_deadline(const transport_conn_t *conn);
 bool transport_recovery_deadline_rem_us_viable(const transport_conn_t *conn,
