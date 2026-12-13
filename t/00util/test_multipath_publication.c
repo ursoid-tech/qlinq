@@ -15,6 +15,106 @@ static void inject_nack(quicly_stream_t *stream, uint8_t alias,
   fixture_inject_nack(stream, alias, 0, group_id, object_id, missing, count);
 }
 
+static uint64_t record_clock_ns;
+static uint64_t record_clock_step_ns = 1000;
+
+static uint64_t advancing_record_clock(void *unused) {
+  (void)unused;
+  return record_clock_ns += record_clock_step_ns;
+}
+
+static void check_media_buckets(transport_fixture_t *f, moq_track_id_t track,
+                                qlinq_route_policy_t route, size_t path) {
+  transport_t *t = f->server.transport;
+  transport_conn_t *conn = f->server.conn;
+  uint8_t payload[64] = {0};
+  moq_object_t record = {.track_id = track,
+                         .group_id = 2,
+                         .data = payload,
+                         .size = sizeof(payload),
+                         .priority = 1};
+  /* equal routes and priorities can still carry independent delivery classes;
+   * returning to a class appends to its existing open block */
+  for (uint8_t i = 0; i < 4; ++i) {
+    record.fec_bucket_class = i % 3;
+    assert(transport_publish_ex(t, &record) == QLINQ_SEND_BUFFERED);
+  }
+
+  /* same class on a constrained route flushes immediately */
+  record.route_policy = route;
+  record.fec_bucket_class = 1;
+  record.flush_fec_block = true;
+  record.deadline_mode = QLINQ_DEADLINE_FINITE;
+  record.deadline_budget_us = 100000;
+  assert(transport_publish_ex(t, &record) == QLINQ_SEND_SENT);
+  bool saw_source = false;
+  for (size_t i = 0; i < conn->dgram_stage_count; i++) {
+    const transport_staged_dgram_t *d =
+        &conn->dgram_stage[(conn->dgram_stage_head + i) %
+                           QLINQ_DGRAM_STAGE_CAPACITY];
+    qlinq_wire_fec_header_t h;
+    if (qlinq_wire_decode_fec_header(d->data, d->len, &h) != QLINQ_WIRE_OK ||
+        h.group_id != record.group_id)
+      continue;
+    assert(d->quic_path == path && d->deadline.expires_at_ns != 0);
+    assert(qlinq_route_policy_equal(&d->meta.route_policy, &route));
+    assert(h.data_symbols == 1);
+    saw_source |= h.symbol_index == 0;
+  }
+  assert(saw_source);
+  size_t records[3] = {0};
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b) {
+    const transport_pending_group_t *group = &t->pending_groups[b];
+    if (!group->size)
+      continue;
+    assert(!group->route_policy.enabled && group->fec_bucket_class < 3);
+    assert(records[group->fec_bucket_class] == 0);
+    records[group->fec_bucket_class] = group->record_count;
+  }
+  assert(records[0] == 2 && records[1] == 1 && records[2] == 1);
+
+  /* expiry during a flush retires the admitted record (immediate or grouped) */
+  uint64_t (*saved_clock)(void *) = t->drive_host.monotonic_ns;
+  record_clock_ns = transport_now_ns(t);
+  record_clock_step_ns = 1000;
+  t->drive_host.monotonic_ns = advancing_record_clock;
+  record.deadline_budget_us = 1;
+  uint64_t expired = t->stats.ep.publish_expired_before_wire;
+  assert(transport_publish_ex(t, &record) == QLINQ_SEND_PARTIAL);
+  assert(t->stats.ep.publish_expired_before_wire == expired + 1);
+  record.flush_fec_block = false;
+  record.fec_bucket_class = 2;
+  record_clock_step_ns = 0;
+  record.deadline_budget_us = 1000;
+  for (size_t n = 0; n + 1 < QLINQ_MAX_PENDING_GROUP_RECORDS; n++)
+    assert(transport_publish_ex(t, &record) == QLINQ_SEND_BUFFERED);
+  record_clock_step_ns = 300000;
+  record.deadline_budget_us = 1;
+  assert(transport_publish_ex(t, &record) == QLINQ_SEND_PARTIAL);
+  assert(t->stats.ep.publish_expired_before_wire ==
+         expired + 1 + QLINQ_MAX_PENDING_GROUP_RECORDS);
+  record.fec_bucket_class = 1;
+  record.flush_fec_block = true;
+  t->drive_host.monotonic_ns = saved_clock;
+
+  /* an immediate block on a denied route stays sealed across admission
+   * retries; a second packet cannot join it or spill onto a different route */
+  record.route_policy.allowed_uplinks = 0;
+  record.deadline_budget_us = 100000;
+  assert(transport_publish_ex(t, &record) == QLINQ_SEND_BUFFERED);
+  assert(transport_publish_ex(t, &record) == QLINQ_SEND_WOULD_BLOCK);
+  size_t blocked_count = 0;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    const transport_pending_group_t *group = &t->pending_groups[b];
+    if (group->size && group->pending &&
+        qlinq_route_policy_equal(&group->route_policy, &record.route_policy)) {
+      assert(group->record_count == 1 && group->symbol_count == 1);
+      blocked_count++;
+    }
+  }
+  assert(blocked_count == 1);
+}
+
 static void check_constrained_multipath(void) {
   transport_fixture_t f = {0};
   fixture_create_multipath(&f, 19877, "127.84.3.1", "127.84.4.1", "127.84.3.2",
@@ -314,6 +414,9 @@ static void check_constrained_multipath(void) {
   for (size_t i = 0; i < 40; i++)
     fixture_tick(&f);
   assert(transport_publish_flush_grouped(t));
+  for (size_t i = 0; i < 40; i++)
+    fixture_tick(&f);
+  check_media_buckets(&f, gtrack, pol_u1, paths[1].quic);
   fixture_destroy(&f);
 }
 

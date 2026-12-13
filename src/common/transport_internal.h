@@ -234,6 +234,7 @@ typedef struct {
   uint64_t flush_retry_cache_releases;
   moq_track_id_t track_id;
   qlinq_route_policy_t route_policy;
+  uint8_t fec_bucket_class;
   uint64_t object_id;
   bool object_id_assigned;
   uint32_t record_count;
@@ -244,6 +245,14 @@ typedef struct {
   bool pending;  /* Attempted bytes and identity stay fixed until completion. */
   bool retiring; /* Deadline expiry remains terminal across control retries. */
 } transport_pending_group_t;
+
+static inline bool
+transport_group_matches_bucket(const transport_pending_group_t *group,
+                               const qlinq_route_policy_t *policy,
+                               uint8_t fec_bucket_class) {
+  return group->fec_bucket_class == fec_bucket_class &&
+         qlinq_route_policy_equal(&group->route_policy, policy);
+}
 
 typedef struct {
   moq_track_id_t track_id;

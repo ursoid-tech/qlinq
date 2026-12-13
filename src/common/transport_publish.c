@@ -2861,14 +2861,15 @@ bool transport_publish_recovery_ready(transport_t *t,
   for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b) {
     const transport_pending_group_t *g = &t->pending_groups[b];
     if (g->size && transport_track_id_equal(&g->track_id, track_id) &&
-        qlinq_route_policy_equal(&g->route_policy, &profile.route_policy)) {
+        transport_group_matches_bucket(g, &profile.route_policy, 0)) {
       group = g;
       break;
     }
   }
   if (!group && !profile.route_policy.enabled && !profile.route_policy.tag &&
-      t->pending_groups[0].size && !t->pending_groups[0].route_policy.enabled &&
-      !t->pending_groups[0].route_policy.tag)
+      t->pending_groups[0].size &&
+      transport_group_matches_bucket(&t->pending_groups[0],
+                                     &profile.route_policy, 0))
     group = &t->pending_groups[0];
   const moq_track_id_t *pending_track = group ? &group->track_id : track_id;
   const transport_fec_track_state_t *ts =
@@ -4890,35 +4891,35 @@ static bool record_fits_fec_limit(size_t rec_size, size_t fec_limit) {
 static qlinq_send_result_t select_group_bucket(transport_t *t,
                                                const moq_object_t *obj,
                                                size_t *out_bucket) {
-  if (!obj->route_policy.enabled && obj->route_policy.tag == 0 &&
-      (t->pending_groups[0].size == 0 ||
-       (!t->pending_groups[0].route_policy.enabled &&
-        t->pending_groups[0].route_policy.tag == 0))) {
+  bool default_bucket = !obj->route_policy.enabled &&
+                        obj->route_policy.tag == 0 &&
+                        obj->fec_bucket_class == 0;
+  if (default_bucket && (t->pending_groups[0].size == 0 ||
+                         transport_group_matches_bucket(
+                             &t->pending_groups[0], &obj->route_policy, 0))) {
     *out_bucket = 0;
     return QLINQ_SEND_SENT;
   }
+  size_t matching = SIZE_MAX;
   for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
     const transport_pending_group_t *g = &t->pending_groups[b];
-    if (g->size > 0 &&
-        qlinq_route_policy_equal(&g->route_policy, &obj->route_policy) &&
-        transport_track_id_equal(&g->track_id, &obj->track_id) &&
+    if (!g->size || !transport_group_matches_bucket(g, &obj->route_policy,
+                                                    obj->fec_bucket_class))
+      continue;
+    if (transport_track_id_equal(&g->track_id, &obj->track_id) &&
         g->priority == obj->priority) {
-      *out_bucket = b;
-      return QLINQ_SEND_SENT;
+      matching = b;
+      break;
     }
+    if (matching == SIZE_MAX)
+      matching = b;
   }
-  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
-    const transport_pending_group_t *g = &t->pending_groups[b];
-    if (g->size > 0 &&
-        qlinq_route_policy_equal(&g->route_policy, &obj->route_policy)) {
-      *out_bucket = b;
-      return QLINQ_SEND_SENT;
-    }
+  if (matching != SIZE_MAX) {
+    *out_bucket = matching;
+    return QLINQ_SEND_SENT;
   }
   for (size_t i = 0; i < TRANSPORT_MAX_GROUP_BUCKETS; i++) {
-    size_t b = (obj->route_policy.enabled || obj->route_policy.tag != 0)
-                   ? (i + 1U) % TRANSPORT_MAX_GROUP_BUCKETS
-                   : i;
+    size_t b = default_bucket ? i : (i + 1U) % TRANSPORT_MAX_GROUP_BUCKETS;
     if (t->pending_groups[b].size == 0) {
       *out_bucket = b;
       return QLINQ_SEND_SENT;
@@ -5004,7 +5005,8 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
         pending_group_expired(t, group - t->pending_groups) ||
         !transport_track_id_equal(&group->track_id, &obj->track_id) ||
         group->group_id != obj->group_id || group->priority != obj->priority ||
-        !qlinq_route_policy_equal(&group->route_policy, &obj->route_policy) ||
+        !transport_group_matches_bucket(group, &obj->route_policy,
+                                        obj->fec_bucket_class) ||
         group->record_count >= QLINQ_MAX_PENDING_GROUP_RECORDS ||
         group->symbol_count + frags > window_limit ||
         framed_add > group_limit || group->size > group_limit - framed_add;
@@ -5044,6 +5046,7 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
     group->priority = obj->priority;
     group->is_keyframe = obj->is_keyframe;
     group->route_policy = obj->route_policy;
+    group->fec_bucket_class = obj->fec_bucket_class;
     group->object_id = 0;
     group->object_id_assigned = false;
     group->symbol_size = 0;
@@ -5100,12 +5103,19 @@ static qlinq_send_result_t group_record(transport_t *t, const moq_object_t *obj,
   }
   group->record_count++;
 
-  if (group->record_count >= QLINQ_MAX_PENDING_GROUP_RECORDS ||
+  if (obj->flush_fec_block ||
+      group->record_count >= QLINQ_MAX_PENDING_GROUP_RECORDS ||
       group->size >= group_limit || group->symbol_count >= 32U) {
     bool expired;
     qlinq_send_result_t result = flush_group(t, group, &expired, false, false);
-    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL)
+    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL) {
+      if (obj->flush_fec_block)
+        group->pending = true;
       return QLINQ_SEND_BUFFERED;
+    }
+    /* an expired block's object id is retired; the caller must not retry it */
+    if (result == QLINQ_SEND_SENT && expired)
+      return QLINQ_SEND_PARTIAL;
     return result == QLINQ_SEND_SENT && !expired ? QLINQ_SEND_SENT
                                                  : QLINQ_SEND_FAILED;
   }
