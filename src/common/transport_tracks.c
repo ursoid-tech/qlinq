@@ -72,6 +72,8 @@ transport_track_profile_resolve(const moq_track_id_t *track,
             : 0U;
     profile.policy.owd_deduction_mode =
         (present & QLINQ_REPAIR_OWD_MODE) ? policy->owd_deduction_mode : 0U;
+    profile.policy.rack_repair =
+        (present & QLINQ_REPAIR_RACK) ? policy->rack_repair : false;
   }
   return profile;
 }

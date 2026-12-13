@@ -72,6 +72,7 @@ bool qlinq_repair_policy_resolve(const qlinq_repair_policy_t *endpoint,
     OVERLAY(QLINQ_REPAIR_MIN_INITIAL, min_initial_parity_symbols);
     OVERLAY(QLINQ_REPAIR_MAX_INITIAL_EXTRA, max_initial_extra_percent);
     OVERLAY(QLINQ_REPAIR_OWD_MODE, owd_deduction_mode);
+    OVERLAY(QLINQ_REPAIR_RACK, rack_repair);
 #undef OVERLAY
     merged.present |= p->present;
   }
@@ -95,6 +96,7 @@ bool qlinq_repair_policy_resolve(const qlinq_repair_policy_t *endpoint,
     result.max_initial_extra_percent =
         (uint32_t)merged.max_initial_extra_percent;
     result.owd_deduction_mode = merged.owd_deduction_mode;
+    result.rack_repair = merged.rack_repair;
   }
   *effective = result;
   if (error && capacity)

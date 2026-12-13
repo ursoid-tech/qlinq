@@ -631,6 +631,31 @@ static size_t queue_repairs_external(transport_conn_t *conn, uint8_t alias,
                        out_plan.repair_symbols_by_path);
 }
 
+static uint64_t conn_repair_dedup_window_ns(const transport_conn_t *conn) {
+  uint64_t best_us = 0;
+  if (conn && conn->quic) {
+    for (size_t p = 0; p < TRANSPORT_MAX_QUIC_PATHS; p++) {
+      quicly_path_stats_t stats;
+      if (!quicly_is_path_available(conn->quic, p) ||
+          quicly_get_path_stats(conn->quic, p, &stats) != 0 ||
+          transport_path_is_suspect(&stats))
+        continue;
+      uint32_t rtt_ms = transport_path_rtt_ms(&stats);
+      if (rtt_ms > 0) {
+        uint64_t us = (uint64_t)rtt_ms * UINT64_C(1000);
+        if (best_us == 0 || us < best_us)
+          best_us = us;
+      }
+    }
+  }
+  uint64_t ns = best_us ? best_us * UINT64_C(1000) : UINT64_C(25000000);
+  if (ns < UINT64_C(5000000))
+    ns = UINT64_C(5000000);
+  if (ns > UINT64_C(500000000))
+    ns = UINT64_C(500000000);
+  return ns;
+}
+
 static bool receive_nack(transport_t *t, transport_conn_t *conn,
                          ptls_iovec_t input) {
   qlinq_wire_nack_t nack;
@@ -709,6 +734,26 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
           transport_repair_normalize_indices(missing, missing_count);
   }
   bool whole_object = (nack.flags & QLINQ_WIRE_NACK_WHOLE_OBJECT) != 0;
+  uint64_t dedup_ns = conn_repair_dedup_window_ns(conn);
+  transport_sent_recipient_t *rec =
+      transport_sent_recipient_find(cached, conn->id);
+  if (!rateless && !whole_object && indices_valid && rec &&
+      rec->rack_repaired_mask != 0 && now_ns >= rec->last_rack_repair_ns) {
+    if (now_ns - rec->last_rack_repair_ns >= dedup_ns) {
+      rec->rack_repaired_mask = 0;
+    } else {
+      size_t kept = 0;
+      for (size_t i = 0; i < missing_count; i++) {
+        if (missing[i] < 64U &&
+            (rec->rack_repaired_mask & (UINT64_C(1) << missing[i])) != 0)
+          continue;
+        missing[kept++] = missing[i];
+      }
+      missing_count = kept;
+      if (missing_count == 0)
+        return true;
+    }
+  }
   if (rateless && whole_object) {
     missing_count = cached->data_symbols;
     if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
@@ -836,11 +881,153 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
     if (!committed)
       t->stats.ep.protocol_errors++;
   }
+  if (queued != 0 && !rateless && rec) {
+    if (rec->last_nack_repair_ns != 0 && now_ns >= rec->last_nack_repair_ns &&
+        now_ns - rec->last_nack_repair_ns >= dedup_ns)
+      rec->nack_repaired_mask = 0;
+    rec->last_nack_repair_ns = now_ns;
+    for (size_t i = 0; i < queued && i < repair.count; i++) {
+      if (repair.indices[i] < 64U)
+        rec->nack_repaired_mask |= UINT64_C(1) << repair.indices[i];
+    }
+  }
   t->stats.ep.repair_symbols_sent += queued;
   if (rateless)
     t->stats.ep.repair_rateless_symbols_sent += queued;
   transport_repair_batch_destroy(&repair);
   return true;
+}
+
+void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
+                                     uint64_t sub_generation, uint64_t group_id,
+                                     uint64_t object_id, uint16_t symbol_index,
+                                     bool is_parity) {
+  if (!conn || !conn->transport || !conn->quic || !conn->authenticated ||
+      quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+    return;
+  transport_t *t = conn->transport;
+  moq_track_id_t track;
+  if (transport_subscriptions_find_by_alias(&conn->send_subscriptions, alias,
+                                            &track) != 0)
+    return;
+  const transport_subscription_state_t *sub =
+      transport_subscriptions_get_state(&conn->send_subscriptions, alias);
+  if (!sub || sub->generation != sub_generation)
+    return;
+  transport_track_profile_t profile = transport_get_track_profile(t, &track);
+  if (!profile.reactive_repair || !profile.policy.rack_repair ||
+      (!profile.fec_enabled && !profile.fec_rateless))
+    return;
+  sent_object_cache_t *cached =
+      transport_sent_cache_find(&t->sent_cache, &track, group_id, object_id);
+  if (!cached || cached->remaining_repair_symbols == 0)
+    return;
+  transport_sent_recipient_t *rec =
+      transport_sent_recipient_find(cached, conn->id);
+  if (!rec)
+    return;
+  /* suppress RACK retransmit while proactive parity still covers block loss */
+  size_t rec_total = transport_sent_recipient_total(cached, conn->id);
+  uint16_t proactive_m = rec_total > cached->data_symbols
+                             ? (uint16_t)(rec_total - cached->data_symbols)
+                             : 0U;
+  if (rec->rack_losses < UINT16_MAX)
+    rec->rack_losses++;
+  if (rec->rack_losses <= proactive_m) {
+    if (!is_parity && symbol_index < cached->data_symbols && symbol_index < 64U)
+      rec->rack_suppressed_mask |= UINT64_C(1) << symbol_index;
+    return;
+  }
+  if (is_parity || symbol_index >= cached->data_symbols) {
+    /* parity loss pushed block past proactive coverage: repair a suppressed
+     * source symbol if one was recorded */
+    if (rec->rack_suppressed_mask == 0)
+      return;
+    uint16_t suppressed = (uint16_t)__builtin_ctzll(rec->rack_suppressed_mask);
+    rec->rack_suppressed_mask &= rec->rack_suppressed_mask - 1U;
+    if (suppressed >= cached->data_symbols)
+      return;
+    symbol_index = suppressed;
+  } else if (symbol_index < 64U) {
+    rec->rack_suppressed_mask &= ~(UINT64_C(1) << symbol_index);
+  }
+  uint64_t now_ns = transport_now_ns(t);
+  uint64_t dedup_ns = conn_repair_dedup_window_ns(conn);
+  if (rec->nack_repaired_mask != 0 && now_ns >= rec->last_nack_repair_ns) {
+    if (now_ns - rec->last_nack_repair_ns >= dedup_ns)
+      rec->nack_repaired_mask = 0;
+    else if (symbol_index < 64U &&
+             (rec->nack_repaired_mask & (UINT64_C(1) << symbol_index)) != 0)
+      return;
+  }
+  uint64_t cached_exp_ns = transport_sent_cache_expires_ns(cached);
+  if (cached_exp_ns != 0 && now_ns >= cached_exp_ns) {
+    t->stats.ep.repairs_suppressed_by_deadline++;
+    return;
+  }
+  fp_t horizon = transport_policy_remaining_horizon_ns(
+      cached_exp_ns, now_ns, QLINQ_DEADLINE_DECODE_MARGIN_US);
+  if (horizon <= 0) {
+    t->stats.ep.repairs_suppressed_by_deadline++;
+    return;
+  }
+
+  transport_repair_batch_t repair;
+  if (!transport_repair_build_for_recipient(&t->fec_cache, cached, conn->id,
+                                            false, &symbol_index, 1U, &repair))
+    return;
+  uint16_t parity_len = 0;
+  if (cached->max_framed_row_len &&
+      transport_can_trim_rs_parity(conn->peer_capabilities, &cached->track_id,
+                                   rec_total))
+    parity_len = cached->max_framed_row_len;
+  size_t row_len = cached->symbol_size;
+  if (cached->symbol_framed) {
+    qlinq_wire_symbol_frame_t sf;
+    size_t sf_hdr = 0;
+    if (qlinq_wire_decode_symbol_frame(repair.symbols, repair.symbol_size, &sf,
+                                       NULL, &sf_hdr) == QLINQ_WIRE_OK)
+      row_len = sf_hdr + sf.content_len;
+  } else {
+    size_t sym_offset = (size_t)symbol_index * cached->symbol_size;
+    if (cached->size > sym_offset &&
+        cached->size - sym_offset < cached->symbol_size)
+      row_len = cached->size - sym_offset;
+  }
+  size_t packet_len = QLINQ_WIRE_FEC_HEADER_SIZE + row_len;
+  repair_placement_t plan;
+  collect_repair_paths(conn, &cached->route_policy, packet_len, horizon, &plan);
+  if (select_repair_path(&plan, horizon) == SIZE_MAX) {
+    transport_repair_batch_destroy(&repair);
+    return;
+  }
+  plan.parity_len = parity_len;
+  bool external_sched =
+      t->has_scheduler_ops && t->scheduler_ops.plan_datagram &&
+      (t->scheduler_ops.capabilities & QLINQ_SCHEDULER_CAP_REPAIR);
+  size_t queued =
+      external_sched
+          ? queue_repairs_external(conn, alias, &track, &profile, false, cached,
+                                   &repair, &plan, horizon)
+          : queue_repairs(conn, alias, cached, &repair, &plan, horizon,
+                          t->has_scheduler_ops ? transport_next_work_id(t) : 0,
+                          NULL);
+  if (cached->remaining_repair_symbols != UINT32_MAX) {
+    cached->remaining_repair_symbols =
+        queued < cached->remaining_repair_symbols
+            ? cached->remaining_repair_symbols - (uint32_t)queued
+            : 0U;
+  }
+  if (queued != 0) {
+    if (rec->last_rack_repair_ns != 0 && now_ns >= rec->last_rack_repair_ns &&
+        now_ns - rec->last_rack_repair_ns >= dedup_ns)
+      rec->rack_repaired_mask = 0;
+    rec->last_rack_repair_ns = now_ns;
+    if (symbol_index < 64U)
+      rec->rack_repaired_mask |= UINT64_C(1) << symbol_index;
+  }
+  t->stats.ep.repair_symbols_sent += queued;
+  transport_repair_batch_destroy(&repair);
 }
 
 static bool receive_control_frame(transport_t *t, transport_conn_t *conn,

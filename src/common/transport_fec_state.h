@@ -25,6 +25,12 @@ bool transport_can_trim_rs_parity(uint32_t peer_capabilities,
 typedef struct {
   uint32_t connection_id;
   uint16_t total_symbols;
+  uint16_t rack_losses;
+  uint64_t last_rack_repair_ns;
+  uint64_t last_nack_repair_ns;
+  uint64_t rack_repaired_mask;
+  uint64_t nack_repaired_mask;
+  uint64_t rack_suppressed_mask;
 } transport_sent_recipient_t;
 
 typedef struct {
@@ -78,6 +84,9 @@ bool transport_sent_recipient_reserve(sent_object_cache_t *object,
 bool transport_sent_recipient_store(sent_object_cache_t *object,
                                     uint32_t connection_id,
                                     uint16_t total_symbols);
+transport_sent_recipient_t *
+transport_sent_recipient_find(sent_object_cache_t *object,
+                              uint32_t connection_id);
 
 bool transport_sent_cache_init(transport_sent_cache_t *cache,
                                size_t max_payload_bytes,

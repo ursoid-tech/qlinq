@@ -61,9 +61,21 @@ bool transport_sent_recipient_store(sent_object_cache_t *object,
     return existing == total_symbols;
   if (!transport_sent_recipient_reserve(object, object->recipient_count + 1U))
     return false;
-  object->recipients[object->recipient_count++] =
-      (transport_sent_recipient_t){connection_id, total_symbols};
+  object->recipients[object->recipient_count++] = (transport_sent_recipient_t){
+      .connection_id = connection_id, .total_symbols = total_symbols};
   return true;
+}
+
+transport_sent_recipient_t *
+transport_sent_recipient_find(sent_object_cache_t *object,
+                              uint32_t connection_id) {
+  if (!object || connection_id == 0)
+    return NULL;
+  for (size_t i = 0; i < object->recipient_count; i++) {
+    if (object->recipients[i].connection_id == connection_id)
+      return &object->recipients[i];
+  }
+  return NULL;
 }
 
 static size_t cache_capacity(const transport_sent_cache_t *cache) {

@@ -154,6 +154,7 @@ typedef struct {
   size_t probe_cursor;
   uint32_t minimum_rtt;
   fp_t recent_loss;
+  double loss_ewma;
   bool initialized, busy, loss_sampled;
 } transport_path_measurement_t;
 
@@ -171,6 +172,7 @@ bool transport_path_measure_on_path(transport_path_measurement_t *measurement,
  * stale, or clean-RTT sample deliberately leaves that estimate alone. */
 fp_t transport_path_recent_loss(
     const transport_path_measurement_t *measurement);
+fp_t transport_path_ewma_loss(const transport_path_measurement_t *measurement);
 fp_t transport_path_probe_cap(const transport_path_measurement_t *measurement,
                               const quicly_path_stats_t *stats,
                               size_t symbol_size, uint64_t now_ms);

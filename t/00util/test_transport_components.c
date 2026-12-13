@@ -595,6 +595,19 @@ static int test_path_pacing_inputs(void) {
   CHECK(transport_path_measure(&measurement, &stats, 0, 0, 2300) &&
             !measurement.loss_sampled,
         "loss counter reset starts fresh measurement");
+  CHECK(transport_path_ewma_loss(&measurement) == 0,
+        "unsampled EWMA loss starts at zero");
+  stats.sent += 100;
+  stats.lost += 10;
+  transport_path_measure(&measurement, &stats, 0, 0, 2400);
+  CHECK(transport_path_ewma_loss(&measurement) > 0,
+        "EWMA loss rises immediately on first loss window");
+  for (uint64_t t_ms = 2500; t_ms <= 12500; t_ms += 100) {
+    stats.sent += 100;
+    transport_path_measure(&measurement, &stats, 0, 0, t_ms);
+  }
+  CHECK(transport_path_ewma_loss(&measurement) == 0,
+        "EWMA loss snaps back to zero after sustained clean windows");
 
   transport_path_budget_t budget = {0};
   CHECK(transport_path_admission_rate(FP_FROM_INT(100), FP_FROM_INT(200)) ==
