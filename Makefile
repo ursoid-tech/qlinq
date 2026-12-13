@@ -243,7 +243,9 @@ TUN_WORKER_OBJS = src/host/linux/tun_config.o src/host/linux/tun_json.o \
 	src/host/linux/tun_device.o src/host/linux/tun_policy.o src/host/linux/tun_packet.o src/host/linux/tun_segment.o \
 	src/host/linux/tun_coalesce.o src/host/linux/tun_receive_batch.o
 
-qlinq-tun: src/host/linux/tun_metrics.o src/host/linux/tun_control.o src/host/linux/tun_direct.o $(TUN_WORKER_OBJS) libqlinq_unicast.a
+TUN_CLI_OBJS = src/host/linux/tun_metrics.o src/host/linux/tun_control.o src/host/linux/tun_direct.o $(TUN_WORKER_OBJS)
+
+qlinq-tun: $(TUN_CLI_OBJS) libqlinq_unicast.a
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 PREFIX ?= /usr/local
@@ -269,6 +271,10 @@ t/00util/test_tun_coalesce: t/00util/test_tun_coalesce.o src/host/linux/tun_coal
 
 ifeq ($(UNAME_S),Linux)
 TUN_VNET_TEST = t/00util/test_tun_vnet
+TUN_PBR_OBSERVER = t/00util/tun_pbr_observer
+$(TUN_PBR_OBSERVER): t/00util/tun_pbr_observer.o $(TUN_CLI_OBJS) libqlinq_unicast.a
+	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=quicly_receive,--wrap=transport_queue_datagram_on_quic_path_deadline
+
 t/00util/test_tun_vnet: t/00util/test_tun_vnet.o src/host/linux/tun_device.o
 	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=open,--wrap=close,--wrap=ioctl,--wrap=readv,--wrap=writev
 endif
@@ -322,7 +328,7 @@ t/00util/test_tun_names: t/00util/test_tun_names.o
 t/00util/test_tun_json: t/00util/test_tun_json.o src/host/linux/tun_json.o src/common/cli_parse.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-check-tun-real: qlinq-tun
+check-tun-real: qlinq-tun $(TUN_PBR_OBSERVER)
 	QLINQ_REQUIRE_REAL_TUN=1 prove -I. -v t/85tun_real.t
 
 package-tun: qlinq-tun
@@ -484,6 +490,7 @@ t/00util/test_publication_deadlines: t/00util/test_publication_deadlines.o $(ENG
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 CHECK_BINARIES = $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) t/00util/test_tls_groups t/00util/test_recovery_latency t/00util/test_transport_engine t/00util/test_transport_drive $(QUICLY_INTEGRATION_TEST) t/00util/test_repair_policy t/00util/test_xfer_file t/00util/test_xfer_protocol t/00util/test_fec t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_policy t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST) \
+	$(TUN_PBR_OBSERVER) \
 	t/00util/test_publication_deadlines \
 	t/00util/test_datagram_mtu \
 	t/00util/test_media_deadlines \

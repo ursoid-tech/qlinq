@@ -73,6 +73,7 @@ t/assets/
 /t/00util/test_tun_segment
 /t/00util/test_tun_tx_kernel
 /t/00util/test_tun_vnet
+/t/00util/tun_pbr_observer
 /t/00util/test_udp_gro
 /t/00util/test_udp_gso_prefix
 /t/00util/test_udp_receive
