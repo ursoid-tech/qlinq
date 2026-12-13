@@ -207,7 +207,8 @@ static bool test_live_path_inputs(transport_fixture_t *f, moq_track_id_t track,
        i++)
     tick_qlog(t, f->client.transport, log_fd, 500);
   ok &= f->client.objects == received_before + 3;
-  /* preferred path with one slot left must spill other symbols to alternates */
+  /* a striped block fills the last preferred-path slot and spills the
+   * remaining symbols to alternate paths */
   if (ok) {
     for (size_t i = 0; i < t->socket_count; i++)
       ok &= transport_mock_path_state(t, i, i == 0 ? 10000 : 1000,
@@ -219,9 +220,9 @@ static bool test_live_path_inputs(transport_fixture_t *f, moq_track_id_t track,
     while (ok && quicly_get_num_datagram_frames_path(conn->quic, primary) <
                      QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 1U)
       ok &= transport_queue_datagram(conn, primary, frame);
-    uint8_t small_payload[2000] = {19};
-    object.data = small_payload;
-    object.size = sizeof(small_payload);
+    uint8_t striped_payload[7200] = {19};
+    object.data = striped_payload;
+    object.size = sizeof(striped_payload);
     ok &= transport_publish_ex(t, &object) == QLINQ_SEND_SENT;
     ok &= quicly_get_num_datagram_frames_path(conn->quic, primary) ==
           QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY;

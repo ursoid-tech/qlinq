@@ -3,6 +3,8 @@
 #include "qlinq_fixture.h"
 #include "transport_internal.h"
 #include "transport_recovery.h"
+#include "transport_stream.h"
+#include "transport_publish.h"
 #include "quicly/defaults.h"
 #include <assert.h>
 #include <stdio.h>
@@ -221,6 +223,8 @@ typedef struct {
   uint8_t preferred_uplink;
   bool defer_reliable;
   bool force_bad_datagram;
+  uint64_t split_work_id;
+  uint8_t source_uplink, parity_uplink;
   uint32_t retry_after_ms;
   size_t datagram_calls;
   size_t repair_calls;
@@ -230,6 +234,9 @@ typedef struct {
   uint32_t last_outcome_uplinks;
   uint64_t last_outcome_tag;
   bool reentrant_rejected;
+  bool used_standby_datagram;
+  bool used_standby_reliable;
+  uint64_t last_budget_us;
 } custom_sched_t;
 
 static qlinq_scheduler_result_t
@@ -241,7 +248,17 @@ custom_plan_dgram_cb(void *user_data, qlinq_endpoint_t *ep,
   st->reentrant_rejected &=
       qlinq_service(st->ctx, 0) == QLINQ_STATUS_STATE &&
       qlinq_context_last_status(st->ctx) == QLINQ_STATUS_INVALID;
+  assert(in->block_k > 0);
+  st->last_budget_us = in->remaining_budget_us;
+  for (size_t i = 0; i < in->path_count; i++) {
+    const qlinq_scheduler_path_t *path = &in->paths[i];
+    assert(path->owd_us > 0);
+    if (in->route_policy.enabled &&
+        !(in->route_policy.allowed_uplinks & (UINT32_C(1) << path->uplink_id)))
+      assert(!path->policy_allowed && path->capacity == 0);
+  }
   if (in->reason == QLINQ_SCHEDULER_REASON_REPAIR) {
+    assert(in->importance_class == QLINQ_IMPORTANCE_URGENT_REPAIR);
     st->repair_calls++;
     for (size_t i = 0; i < in->path_count; i++) {
       if (in->paths[i].policy_allowed &&
@@ -260,10 +277,29 @@ custom_plan_dgram_cb(void *user_data, qlinq_endpoint_t *ep,
     }
     return QLINQ_SCHEDULER_DEFER;
   }
+  assert(in->block_k == in->data_symbols);
+  if (in->keyframe)
+    assert(in->importance_class == QLINQ_IMPORTANCE_KEYFRAME_AUDIO);
   st->datagram_calls++;
   if (st->force_bad_datagram) {
     /* incomplete initial coverage must fail validation */
     plan->source_symbols[0] = 0;
+    return QLINQ_SCHEDULER_COMMIT;
+  }
+  if (in->delivery == QLINQ_DELIVERY_FIXEDRATE) {
+    /* Put parity on an earlier path than the sources. Total rows per path
+     * alone cannot identify which FEC symbols belong on each uplink. */
+    assert(in->path_count >= 2 && in->default_parity_symbols == 1);
+    size_t source = 1;
+    while (source < in->path_count &&
+           in->paths[source].uplink_id == in->paths[0].uplink_id)
+      ++source;
+    assert(source < in->path_count);
+    plan->source_symbols[source] = in->data_symbols;
+    plan->parity_symbols = plan->parity_symbols_by_path[0] = 1;
+    st->split_work_id = in->work_id;
+    st->source_uplink = in->paths[source].uplink_id;
+    st->parity_uplink = in->paths[0].uplink_id;
     return QLINQ_SCHEDULER_COMMIT;
   }
   size_t chosen = SIZE_MAX;
@@ -284,6 +320,7 @@ custom_plan_dgram_cb(void *user_data, qlinq_endpoint_t *ep,
   }
   if (chosen == SIZE_MAX)
     return QLINQ_SCHEDULER_DEFER;
+  st->used_standby_datagram |= in->paths[chosen].standby;
   plan->source_symbols[chosen] = in->data_symbols;
   plan->parity_symbols = in->default_parity_symbols;
   plan->parity_symbols_by_path[chosen] = in->default_parity_symbols;
@@ -318,6 +355,8 @@ custom_select_rel_cb(void *user_data, qlinq_endpoint_t *ep,
         break;
       }
     }
+    assert(in->paths[chosen].owd_us > 0);
+    st->used_standby_reliable |= in->paths[chosen].standby;
     plan->work_id = in->work[w].work_id;
     plan->path_token = in->paths[chosen].path_token;
     plan->topology_generation = in->topology_generation;
@@ -341,6 +380,67 @@ static void custom_destroy_cb(void *user_data, qlinq_endpoint_t *ep) {
   st->destroy_calls++;
 }
 
+static const transport_staged_dgram_t *
+staged_dgram_at(const transport_conn_t *conn, size_t idx) {
+  return &conn->dgram_stage[(conn->dgram_stage_head + idx) %
+                            QLINQ_DGRAM_STAGE_CAPACITY];
+}
+
+static uint8_t first_mask_uplink(transport_t *tx, transport_conn_t *conn,
+                                 const transport_path_mask_t *mask) {
+  size_t path = transport_path_mask_next(mask, 0);
+  size_t physical = 0;
+  assert(path != SIZE_MAX && transport_conn_resolve_quic_path(
+                                 tx, conn, path, true, NULL, &physical));
+  return tx->sockets[physical].uplink_id;
+}
+
+/* leave control pending while the only allowed application uplink is standby;
+ * service one packet at a time to observe the mixed batch */
+static void test_mixed_control_standby(qlinq_context_t *ctx, transport_t *tx,
+                                       qlinq_stream_t *pub_a,
+                                       qlinq_stream_t *pub_b,
+                                       custom_sched_t *outcomes) {
+  transport_conn_t *conn = tx->conns[0];
+  uint32_t uplink_mask =
+      UINT32_C(1) << first_mask_uplink(tx, conn, &conn->standby_path_mask);
+  outcomes->last_outcome_uplinks = 0;
+  outcomes->last_outcome_tag = 0;
+  qlinq_stream_t *pub =
+      pub_a->route_policy.allowed_uplinks == uplink_mask ? pub_a : pub_b;
+  assert(pub->route_policy.allowed_uplinks == uplink_mask);
+  const track_subscription_t *sub = transport_subscriptions_find_const(
+      &conn->send_subscriptions, &pub->track);
+  assert(sub && sub->stream);
+  const transport_stream_ctx_t *app = sub->stream->data;
+  size_t emitted = app->emitted_bytes;
+  size_t packet_budget = tx->limits.max_packets_per_service;
+  qlinq_scheduler_ops_t saved_ops = tx->scheduler_ops;
+  tx->scheduler_ops.select_reliable = NULL;
+  tx->scheduler_ops.capabilities &= ~QLINQ_SCHEDULER_CAP_RELIABLE;
+  tx->limits.max_packets_per_service = 1;
+
+  qlinq_record_t rec = {.group_id = 3,
+                        .sequence = 1,
+                        .data = (const uint8_t *)"standby",
+                        .size = 7};
+  assert(qlinq_stream_send(pub, &rec) == QLINQ_SEND_SENT);
+  for (size_t i = 0; i < 200; i++)
+    assert(transport_stream_write_track_frame(
+        conn->stream, QLINQ_WIRE_KEYFRAME_REQUEST, sub->alias, &pub->track));
+  assert(transport_stream_control_pending(conn->stream));
+  for (size_t i = 0; i < 100 && app->emitted_bytes == emitted &&
+                     transport_stream_control_pending(conn->stream);
+       i++)
+    assert(qlinq_test_service_drain(ctx, 1) == QLINQ_STATUS_OK);
+  assert(app->emitted_bytes > emitted &&
+         transport_stream_control_pending(conn->stream));
+  assert(outcomes->last_outcome_uplinks == uplink_mask);
+  assert(outcomes->last_outcome_tag == pub->route_policy.tag);
+  tx->limits.max_packets_per_service = packet_budget;
+  tx->scheduler_ops = saved_ops;
+}
+
 static void test_scheduler_contract_and_enforcement(void) {
   qlinq_context_t *sctx = qlinq_context_create(NULL);
   assert(sctx);
@@ -359,9 +459,13 @@ static void test_scheduler_contract_and_enforcement(void) {
       .on_destroy = custom_destroy_cb};
   assert(transport_scheduler_ops_valid(&valid_ops));
 
+  assert(transport_scheduler_budget_us(0, 9000) == 0);
+  assert(transport_scheduler_budget_us(9001, 9000) == 1);
+  assert(transport_scheduler_budget_us(752999, 9000) == 743);
+
   /* verify registration validation */
   qlinq_scheduler_ops_t bad_ops = valid_ops;
-  bad_ops.version = 99;
+  bad_ops.version = 1;
   assert(!transport_scheduler_ops_valid(&bad_ops));
   bad_ops = valid_ops;
   bad_ops.struct_size = sizeof(qlinq_scheduler_ops_t) - 1;
@@ -414,6 +518,12 @@ static void test_scheduler_contract_and_enforcement(void) {
                                            .path_tokens = {0x101, 0},
                                            .topology_generation = 7};
   assert(transport_scheduler_validate_datagram_plan(&valid_ops, &vin, &vplan));
+  vplan.parity_symbols = vplan.parity_symbols_by_path[0] = 0;
+  assert(!transport_scheduler_validate_datagram_plan(&valid_ops, &vin, &vplan));
+  vin.remaining_budget_us = 731;
+  assert(transport_scheduler_validate_datagram_plan(&valid_ops, &vin, &vplan));
+  vin.remaining_budget_us = 0;
+  vplan.parity_symbols = vplan.parity_symbols_by_path[0] = 1;
   /* stale token */
   vplan.path_tokens[0] = 0x999;
   assert(!transport_scheduler_validate_datagram_plan(&valid_ops, &vin, &vplan));
@@ -478,6 +588,9 @@ static void test_scheduler_contract_and_enforcement(void) {
                    .allow_insecure_peer = true},
       .scheduler_ops = &valid_ops,
       .scheduler_user_data = &sched_state};
+  qlinq_endpoint_config_t bad_limit = srv_cfg;
+  bad_limit.max_active_paths = TRANSPORT_MAX_SEND_PATHS + 1;
+  assert(!transport_endpoint_config_valid(&bad_limit, false));
   qlinq_endpoint_t *srv = qlinq_listen(sctx, &srv_cfg);
   assert(srv);
   /* manual distinct uplink IDs on loopback sockets to test uplink steering */
@@ -516,7 +629,14 @@ static void test_scheduler_contract_and_enforcement(void) {
   assert(pub_dgram && sub_dgram && pub_rel_a && sub_rel_a && pub_rel_b &&
          sub_rel_b);
 
+  qlinq_stream_config_t coded_cfg = {.name = "split-rows",
+                                     .content_type = QLINQ_CONTENT_VIDEO,
+                                     .delivery = QLINQ_DELIVERY_FIXEDRATE};
+  qlinq_stream_t *coded = qlinq_publish(srv, &coded_cfg);
+  assert(coded && qlinq_subscribe(cli, &coded_cfg));
+
   size_t joined = 0;
+  size_t validated_paths = 0;
   for (int i = 0; i < 2000; i++) {
     assert(qlinq_service(sctx, 1) == QLINQ_STATUS_OK);
     qlinq_event_t ev;
@@ -526,11 +646,40 @@ static void test_scheduler_contract_and_enforcement(void) {
       qlinq_event_release(&ev);
     }
     qlinq_peer_info_t pinfo = {0};
-    if (joined >= 3 && qlinq_endpoint_get_peer(cli, 1, &pinfo) &&
-        pinfo.paths_validated >= 2)
+    if (cli->peers && qlinq_endpoint_get_peer(cli, cli->peers->id, &pinfo))
+      validated_paths = pinfo.paths_validated;
+    if (joined >= 4 && validated_paths >= 1)
       break;
   }
-  assert(joined >= 3);
+  assert(joined >= 4 && validated_paths >= 1);
+
+  uint8_t coded_payload[1800] = {0};
+  qlinq_record_t coded_record = {.group_id = 1,
+                                 .sequence = 1,
+                                 .keyframe = true,
+                                 .data = coded_payload,
+                                 .size = sizeof(coded_payload)};
+  assert(qlinq_stream_send(coded, &coded_record) == QLINQ_SEND_SENT);
+  transport_conn_t *sender = transport_connection_at(srv->transport, 0);
+  size_t sources = 0, parity = 0;
+  assert(sched_state.split_work_id);
+  for (size_t i = 0; i < sender->dgram_stage_count; ++i) {
+    const transport_staged_dgram_t *row = staged_dgram_at(sender, i);
+    if (row->meta.work_id != sched_state.split_work_id)
+      continue;
+    qlinq_wire_fec_header_t header;
+    assert(qlinq_wire_decode_fec_header(row->data, row->len, &header) ==
+           QLINQ_WIRE_OK);
+    bool is_parity = header.symbol_index >= header.data_symbols;
+    assert(row->deadline.is_parity == is_parity);
+    assert(row->meta.uplink_id ==
+           (is_parity ? sched_state.parity_uplink : sched_state.source_uplink));
+    if (is_parity)
+      ++parity;
+    else
+      ++sources;
+  }
+  assert(sources == 2 && parity == 1);
 
   /* 1. Custom scheduler steers datagram to preferred_uplink = 1 */
   uint8_t payload[256];
@@ -540,6 +689,7 @@ static void test_scheduler_contract_and_enforcement(void) {
   sched_state.preferred_uplink = 1;
   assert(qlinq_stream_send(pub_dgram, &rec) == QLINQ_SEND_SENT);
   assert(sched_state.datagram_calls >= 1);
+  assert(sched_state.last_budget_us == 0);
   assert(sched_state.last_outcome_uplinks == (1U << 1));
   assert(sched_state.reentrant_rejected);
 
@@ -618,6 +768,25 @@ static void test_scheduler_contract_and_enforcement(void) {
                           .route_policy = pol_a};
   assert(qlinq_stream_send(pub_rel_a, &rec_a) == QLINQ_SEND_INVALID);
 
+  /* Limit the connection to one active path. Both singleton route masks
+   * must still send, including the one that permits only a standby uplink. */
+  transport_t *tx = srv->transport;
+  tx->max_active_paths = 1;
+  assert(tx->conn_count == 1);
+  transport_sched_refresh_paths(tx, tx->conns[0], transport_now_ms(tx), true);
+  for (size_t uplink = 0; uplink < 2; ++uplink) {
+    rec.sequence++;
+    rec.route_policy = uplink == 0 ? pol_a : pol_b;
+    rec.deadline_mode = QLINQ_DEADLINE_FINITE;
+    rec.deadline_budget_us = 50321;
+    rec.keyframe = true;
+    assert(qlinq_stream_send(pub_dgram, &rec) == QLINQ_SEND_SENT);
+    assert(sched_state.last_outcome_uplinks == (UINT32_C(1) << uplink));
+    assert(sched_state.last_budget_us > 0 &&
+           sched_state.last_budget_us <= 50321);
+  }
+  assert(sched_state.used_standby_datagram);
+
   assert(qlinq_stream_set_route_policy(pub_rel_a, &pol_a) == QLINQ_STATUS_OK);
   assert(qlinq_stream_set_route_policy(pub_rel_b, &pol_b) == QLINQ_STATUS_OK);
 
@@ -661,6 +830,38 @@ static void test_scheduler_contract_and_enforcement(void) {
     }
   }
   assert(got_a && got_b);
+  assert(sched_state.used_standby_reliable);
+
+  /* the built-in planner must also reach an exclusively permitted standby;
+   * check the staged row's native path before servicing either endpoint */
+  tx->scheduler_ops.capabilities = QLINQ_SCHEDULER_CAP_RELIABLE;
+  transport_conn_t *conn = tx->conns[0];
+  uint8_t standby_uplink =
+      first_mask_uplink(tx, conn, &conn->standby_path_mask);
+  rec.route_policy = (qlinq_route_policy_t){
+      .enabled = true,
+      .allowed_uplinks = UINT32_C(1) << standby_uplink,
+      .tag = 331,
+  };
+  rec.sequence++;
+  assert(qlinq_stream_send(pub_dgram, &rec) == QLINQ_SEND_SENT);
+  size_t staged = 0;
+  for (size_t i = 0; i < conn->dgram_stage_count; ++i) {
+    const transport_staged_dgram_t *row = staged_dgram_at(conn, i);
+    if (row->meta.route_policy.tag == rec.route_policy.tag) {
+      assert(row->meta.uplink_id == standby_uplink);
+      assert(
+          transport_path_mask_test(&conn->standby_path_mask, row->quic_path));
+      staged++;
+    }
+  }
+  assert(staged > 0);
+  rec.route_policy.allowed_uplinks = 0;
+  rec.sequence++;
+  assert(qlinq_stream_send(pub_dgram, &rec) == QLINQ_SEND_WOULD_BLOCK);
+  tx->scheduler_ops.capabilities = valid_ops.capabilities;
+
+  test_mixed_control_standby(sctx, tx, pub_rel_a, pub_rel_b, &sched_state);
 
   qlinq_context_destroy(sctx);
   assert(sched_state.destroy_calls == 1);

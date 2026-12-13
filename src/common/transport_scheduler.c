@@ -19,52 +19,79 @@ uint64_t transport_scheduler_path_token(size_t physical_slot,
          (uint64_t)native_path_id;
 }
 
-qlinq_scheduler_path_t transport_scheduler_datagram_path(
-    transport_conn_t *conn, const transport_publication_path_t *path,
-    const qlinq_route_policy_t *route, size_t capacity, fp_t rate, fp_t latency,
-    fp_t loss, size_t queue) {
-  const transport_local_path_t *socket =
-      &conn->transport->sockets[path->physical];
-  quicly_path_stats_t stats = {0};
-  (void)quicly_get_path_stats(conn->quic, path->quic, &stats);
-  uint64_t base_token =
-      transport_scheduler_path_token(path->physical, path->quic);
-  size_t egress_pkts_avail =
-      socket->egress.capacity > socket->egress.count
-          ? socket->egress.capacity - socket->egress.count
-          : 0;
-  size_t egress_bytes_avail =
-      socket->egress.max_bytes > socket->egress.bytes
-          ? socket->egress.max_bytes - socket->egress.bytes
-          : 0;
+static qlinq_scheduler_path_t
+scheduler_path_snapshot(transport_conn_t *conn, size_t physical, size_t native,
+                        const quicly_path_stats_t *stats,
+                        const path_t *sample) {
+  const transport_local_path_t *socket = &conn->transport->sockets[physical];
+  uint64_t token = transport_scheduler_path_token(physical, native);
   qlinq_scheduler_path_t view = {
-      .path_token = base_token ? (base_token | (socket->incarnation << 32)) : 0,
+      .path_token = token ? (token | (socket->incarnation << 32)) : 0,
       .uplink_id = socket->uplink_id,
       .active = true,
       .egress_confined = socket->egress_confined,
-      .policy_allowed = qlinq_route_policy_allows_uplink(
-          route, socket->uplink_id, socket->egress_confined),
-      .suspect = transport_path_is_suspect(&stats),
-      .peer_backup = stats.peer_is_backup,
-      .rate_known = path->rate_known,
       .incarnation = socket->incarnation,
-      .datagram_payload_limit = path->payload_limit,
-      .queue_available = path->available,
-      .capacity = capacity,
       .queued_datagrams =
-          quicly_get_num_datagram_frames_path(conn->quic, path->quic),
+          quicly_get_num_datagram_frames_path(conn->quic, native),
       .queued_egress_bytes = socket->egress.bytes,
-      .egress_packets_available = egress_pkts_avail,
-      .egress_bytes_available = egress_bytes_avail,
-      .smoothed_rtt_ms = transport_path_rtt_ms(&stats),
-      .cwnd_bytes = stats.cwnd,
-      .bytes_in_flight = stats.bytes_in_flight,
-      .delivery_rate_pps = FP_TO_FLOAT(rate),
-      .latency_ms = FP_TO_FLOAT(latency) * 1000.0,
-      .loss_rate = FP_TO_FLOAT(loss),
-      .queue_symbols = queue};
+      .egress_packets_available =
+          socket->egress.capacity > socket->egress.count
+              ? socket->egress.capacity - socket->egress.count
+              : 0,
+      .egress_bytes_available =
+          socket->egress.max_bytes > socket->egress.bytes
+              ? socket->egress.max_bytes - socket->egress.bytes
+              : 0,
+      .smoothed_rtt_ms = transport_path_rtt_ms(stats),
+      .cwnd_bytes = stats->cwnd,
+      .bytes_in_flight = stats->bytes_in_flight,
+      .delivery_rate_pps = FP_TO_FLOAT(sample->b),
+      .latency_ms = FP_TO_FLOAT(sample->l) * 1000.0,
+      .loss_rate = FP_TO_FLOAT(sample->p),
+      .queue_symbols = sample->q,
+      .standby = transport_path_mask_test(&conn->standby_path_mask, native),
+      .suspect = transport_path_is_suspect(stats),
+      .peer_backup = stats->peer_is_backup,
+      .sbd_cooled = transport_sched_path_is_sbd_cooled(
+          conn, native, (uint64_t)transport_now_ms(conn->transport))};
+  transport_conn_path_latency_us(conn->transport, conn, physical, native, stats,
+                                 &view.owd_us, NULL, NULL);
   snprintf(view.interface_name, sizeof(view.interface_name), "%s",
            socket->interface_name);
+  return view;
+}
+
+qlinq_scheduler_path_t transport_scheduler_reliable_path(transport_conn_t *conn,
+                                                         size_t physical,
+                                                         size_t native,
+                                                         const path_t *sample) {
+  quicly_path_stats_t stats = {0};
+  (void)quicly_get_path_stats(conn->quic, native, &stats);
+  qlinq_scheduler_path_t view =
+      scheduler_path_snapshot(conn, physical, native, &stats, sample);
+  size_t limit = quicly_get_max_datagram_frames_path(conn->quic, native);
+  view.queue_available =
+      limit > view.queued_datagrams ? limit - view.queued_datagrams : 0;
+  view.capacity = view.queue_available;
+  view.datagram_payload_limit =
+      quicly_get_datagram_payload_limit(conn->quic, native);
+  view.policy_allowed = true; /* each reliable work item carries its own mask */
+  return view;
+}
+
+qlinq_scheduler_path_t transport_scheduler_datagram_path(
+    transport_conn_t *conn, const transport_publication_path_t *path,
+    const qlinq_route_policy_t *route, size_t capacity, const path_t *sample) {
+  quicly_path_stats_t stats = {0};
+  (void)quicly_get_path_stats(conn->quic, path->quic, &stats);
+  qlinq_scheduler_path_t view =
+      scheduler_path_snapshot(conn, path->physical, path->quic, &stats, sample);
+  view.policy_allowed = qlinq_route_policy_allows_uplink(route, view.uplink_id,
+                                                         view.egress_confined);
+  view.rate_known = path->rate_known;
+  view.datagram_payload_limit = path->payload_limit;
+  view.queue_available = path->available;
+  view.capacity = capacity;
   return view;
 }
 
@@ -228,7 +255,7 @@ bool transport_scheduler_validate_datagram_plan(
     return false;
   if (total_parity > input->max_parity_symbols)
     return false;
-  if (input->remaining_budget_ms == 0 &&
+  if (input->remaining_budget_us == 0 &&
       total_parity < input->min_parity_symbols)
     return false;
   if (total_source > SIZE_MAX - total_parity)

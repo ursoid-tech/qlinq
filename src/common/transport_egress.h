@@ -19,6 +19,9 @@ typedef struct {
   bool has_finite_record;
   bool explicit_unlimited;
   bool is_repair;
+  uint8_t importance_class;
+  bool is_parity;
+  bool evictable;
 } transport_deadline_meta_t;
 
 typedef struct {

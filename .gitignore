@@ -105,3 +105,4 @@ crash-*
 __pycache__/
 *.py[cod]
 /t/00util/test_media_deadlines
+/t/00util/test_media_scheduling

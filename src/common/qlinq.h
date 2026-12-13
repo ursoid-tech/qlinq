@@ -35,7 +35,7 @@ extern "C" {
 #define QLINQ_MAX_REPAIR_BATCH_SYMBOLS 64U
 #define QLINQ_STREAM_NAME_CAPACITY 64U
 #define QLINQ_MAX_INITIAL_CWND_PACKETS 65535U
-#define QLINQ_SCHEDULER_OPS_VERSION 1U
+#define QLINQ_SCHEDULER_OPS_VERSION 2U
 
 typedef struct qlinq_context qlinq_context_t;
 typedef struct qlinq_endpoint qlinq_endpoint_t;
@@ -280,6 +280,13 @@ typedef enum {
   QLINQ_SCHEDULER_OUTCOME_CANCELED = 2
 } qlinq_scheduler_outcome_kind_t;
 
+typedef enum {
+  QLINQ_IMPORTANCE_DISPOSABLE_DELTA = 0,
+  QLINQ_IMPORTANCE_STANDARD,
+  QLINQ_IMPORTANCE_KEYFRAME_AUDIO,
+  QLINQ_IMPORTANCE_URGENT_REPAIR
+} qlinq_importance_class_t;
+
 typedef struct {
   uint64_t path_token;
   uint8_t uplink_id;
@@ -307,6 +314,10 @@ typedef struct {
   double loss_rate;
   size_t queue_symbols;
   char interface_name[64];
+  /* Estimated one-way delay and current connection-wide scheduler state. */
+  uint64_t owd_us;
+  bool standby;
+  bool sbd_cooled;
 } qlinq_scheduler_path_t;
 
 typedef struct {
@@ -331,7 +342,10 @@ typedef struct {
   uint8_t priority;
   bool keyframe;
   bool rateless_repair;
-  uint32_t remaining_budget_ms;
+  /* Remaining delivery budget in microseconds. Zero means unlimited. */
+  uint64_t remaining_budget_us;
+  size_t block_k;
+  qlinq_importance_class_t importance_class;
   qlinq_route_policy_t route_policy;
   qlinq_effective_repair_policy_t repair_policy;
   const qlinq_scheduler_path_t *paths;
@@ -413,8 +427,8 @@ typedef struct {
   size_t remote_address_count;
   uint16_t port;
   uint64_t idle_timeout_ms;
-  /* Probe idle usable QUIC paths after this interval; zero disables. Native
-   * traffic and PTO recovery suppress extra probes. */
+  /* Idle active-path probe interval. Zero disables active-path probes.
+   * Standby paths use a jittered recovery probe interval. */
   uint32_t path_probe_interval_ms;
   /* Incomplete FEC object idle timeout; zero selects 2,000 ms. Increase for
    * slow TDMA links so repair traffic can arrive before assembly expires. */
@@ -463,6 +477,8 @@ typedef struct {
   qlinq_route_policy_t route_policy;
   const qlinq_scheduler_ops_t *scheduler_ops;
   void *scheduler_user_data;
+  /* Maximum concurrently scheduled native paths. Zero selects four. */
+  uint8_t max_active_paths;
 } qlinq_endpoint_config_t;
 
 typedef struct {
@@ -720,6 +736,12 @@ typedef struct {
   uint64_t nacks_suppressed_by_deadline;
   uint64_t repairs_suppressed_by_deadline;
   uint64_t obsolete_repairs_dropped;
+  uint64_t dgrams_preempted_by_importance;
+  uint64_t multipath_pinned_blocks;
+  uint64_t multipath_striped_blocks;
+  uint64_t sbd_demotions;
+  uint64_t active_path_promotions;
+  uint64_t hysteresis_suppressed_switches;
 } qlinq_endpoint_stats_t;
 
 typedef struct {

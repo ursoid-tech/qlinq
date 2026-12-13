@@ -214,21 +214,7 @@ static void receive_object(mtu_fixture_t *f, size_t expected,
 
 static void inject_nack(quicly_stream_t *stream, uint8_t alias, uint64_t group,
                         uint64_t object, uint16_t missing) {
-  uint8_t nack[64], frame[128];
-  size_t nack_len;
-  assert(qlinq_wire_encode_nack(nack, sizeof(nack), alias, 0, group, object,
-                                &missing, 1, &nack_len) == QLINQ_WIRE_OK);
-  assert(qlinq_wire_encode_frame_header(
-             frame, sizeof(frame), QLINQ_WIRE_NACK, nack_len,
-             TRANSPORT_WIRE_MAX_STREAM_PAYLOAD) == QLINQ_WIRE_OK);
-  memcpy(frame + QLINQ_WIRE_FRAME_HEADER_SIZE, nack, nack_len);
-  size_t received = QLINQ_WIRE_FRAME_HEADER_SIZE + nack_len;
-  size_t offset = transport_stream_ingress_get(stream).len;
-  uint64_t absolute_offset = stream->recvstate.data_off + offset;
-  assert(quicly_recvstate_update(&stream->recvstate, &absolute_offset,
-                                 &received, 0, UINT64_MAX) == 0);
-  assert(received == QLINQ_WIRE_FRAME_HEADER_SIZE + nack_len);
-  stream->callbacks->on_receive(stream, offset, frame, received);
+  fixture_inject_nack(stream, alias, 0, group, object, &missing, 1);
 }
 
 /* Synthetic cached publications must retain the recipient's original geometry

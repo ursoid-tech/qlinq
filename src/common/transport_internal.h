@@ -27,8 +27,37 @@ typedef struct {
   uint64_t bytes_acked;
   int64_t next_at_ms;
   uint32_t path_id;
+  uint32_t scheduled_interval_ms;
+  uint32_t antithetic_next_ms;
+  bool antithetic_pending;
   bool active;
 } transport_probe_state_t;
+
+typedef struct {
+  quicly_address_t local, remote;
+  uint32_t path_id;
+  uint32_t prev_cwnd;
+  uint64_t prev_sent;
+  uint64_t prev_acked;
+  uint64_t sbd_prev_acked;
+  uint64_t sbd_prev_owd_seq;
+  uint64_t prev_lost;
+  uint64_t probe_rtt_us;
+  uint64_t probe_rtt_at_ns;
+  uint64_t last_owd_spike_ms;
+  uint64_t last_cong_drop_ms;
+  uint64_t sbd_cooldown_until_ms;
+  uint64_t hysteresis_last_suppressed_ms;
+  uint8_t sbd_leader;
+  uint8_t hysteresis_win_streak;
+  bool initialized;
+} transport_sched_path_t;
+
+#define QLINQ_STANDBY_PROBE_INTERVAL_MS 200U
+#define QLINQ_SBD_BASE_COOLDOWN_MS 500U
+#define QLINQ_SBD_MAX_COOLDOWN_MS 2000U
+#define QLINQ_SBD_SCORE_THRESHOLD 4U
+#define QLINQ_HYSTERESIS_WINDOW_STREAK 2U
 
 #define QLINQ_FEC_ASSEMBLER_TIMEOUT_MS 2000
 #define QLINQ_FEC_ASSEMBLER_MAX_AGE_FACTOR 4U
@@ -277,6 +306,7 @@ typedef struct {
   bool owd_initialized;
   size_t telemetry_path;
   fp_t latest_owd_fp;
+  uint64_t owd_sample_seq;
   uint64_t last_telemetry_s_ns;
   uint64_t next_telemetry_pong_ns;
   uint64_t true_rtt_us;
@@ -399,6 +429,8 @@ struct transport_t {
 
   uint64_t last_pathflow_update;
   uint32_t path_probe_interval_ms;
+  uint8_t max_active_paths;
+  bool sbd_disabled;
   transport_conn_t **conns;
   size_t conn_count;
   uint32_t next_conn_id;
@@ -484,16 +516,25 @@ typedef struct {
   bool active;
 } transport_queued_datagram_meta_t;
 
+typedef enum {
+  TRANSPORT_DGRAM_DISPOSABLE_DELTA = QLINQ_IMPORTANCE_DISPOSABLE_DELTA,
+  TRANSPORT_DGRAM_STANDARD = QLINQ_IMPORTANCE_STANDARD,
+  TRANSPORT_DGRAM_KEYFRAME_AUDIO = QLINQ_IMPORTANCE_KEYFRAME_AUDIO,
+  TRANSPORT_DGRAM_URGENT_REPAIR = QLINQ_IMPORTANCE_URGENT_REPAIR,
+  TRANSPORT_DGRAM_CRITICAL_CONTROL,
+} transport_dgram_class_t;
+
 /* entries stay owned by qlinq until quicly commits the packet */
 typedef struct {
   transport_queued_datagram_meta_t meta;
+  transport_deadline_meta_t deadline;
   uint64_t token;
   uint8_t *data;
   size_t quic_path;
-  uint16_t len;
-  bool in_flight_pkt;
   int64_t drr_charge;
-  transport_deadline_meta_t deadline;
+  uint16_t len;
+  uint8_t imp_streak, edf_streak; /* next on peek, previous while in flight */
+  bool in_flight_pkt;
   bool is_fec;
 } transport_staged_dgram_t;
 
@@ -507,6 +548,16 @@ typedef struct {
   uint64_t true_rtt_acked;
   uint64_t true_rtt_base_srtt_us;
 } transport_rx_path_telemetry_t;
+
+typedef struct {
+  uint64_t last_ms;
+  uint64_t consumed_low_ms, consumed_high_ms;
+  uint8_t score;
+  uint8_t demote_streak;
+} transport_sbd_pair_t;
+
+#define TRANSPORT_SBD_PAIR_COUNT                                               \
+  (TRANSPORT_MAX_SEND_PATHS * (TRANSPORT_MAX_SEND_PATHS - 1) / 2)
 
 struct transport_conn_t {
   transport_t *transport;
@@ -526,6 +577,8 @@ struct transport_conn_t {
   bool tls_deferred;
   quicly_stream_t *tls_deferred_head;
   size_t tls_deferred_bytes;
+  bool has_pinned_open_paths[TRANSPORT_MAX_GROUP_BUCKETS];
+  uint8_t pinned_open_quic_paths[TRANSPORT_MAX_GROUP_BUCKETS];
   union {
     bool fec_group_delivered; /* peer accepted current grouped object */
     bool fec_groups_delivered[TRANSPORT_MAX_GROUP_BUCKETS];
@@ -554,6 +607,13 @@ struct transport_conn_t {
   transport_receive_state_t *receive;
   transport_conn_path_t paths[TRANSPORT_MAX_PATHS];
   transport_conn_path_t native_paths[TRANSPORT_MAX_SEND_PATHS];
+  transport_path_mask_t active_path_mask;
+  transport_path_mask_t standby_path_mask;
+  bool active_set_initialized;
+  uint8_t standby_probe_cursor;
+  transport_sched_path_t sched_paths[TRANSPORT_MAX_SEND_PATHS];
+  transport_sbd_pair_t
+      sbd_pairs[TRANSPORT_SBD_PAIR_COUNT ? TRANSPORT_SBD_PAIR_COUNT : 1];
   transport_probe_state_t path_probes[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t admission_retry_at_ns;
   uint64_t abandoned_interface_generation;
@@ -588,11 +648,21 @@ struct transport_conn_t {
   size_t dgram_stage_count;
   size_t dgram_finite_count;
   uint16_t dgram_stage_path_counts[TRANSPORT_MAX_QUIC_PATHS];
+  uint8_t dgram_stage_imp_streak[TRANSPORT_MAX_QUIC_PATHS];
+  uint8_t dgram_stage_edf_streak[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t next_dgram_token;
 };
 
 _Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,
                "scheduler socket index must fit uint8_t");
+
+/* each distinct pair appears once, grouped by its higher native path index */
+static inline transport_sbd_pair_t *transport_sbd_pair(transport_conn_t *conn,
+                                                       size_t a, size_t b) {
+  size_t high = a > b ? a : b;
+  size_t low = a < b ? a : b;
+  return &conn->sbd_pairs[high * (high - 1) / 2 + low];
+}
 
 static inline size_t
 transport_conn_slot_owner(const transport_conn_path_t *slot) {
@@ -601,6 +671,45 @@ transport_conn_slot_owner(const transport_conn_path_t *slot) {
   if (slot->owd_initialized)
     return slot->telemetry_path;
   return SIZE_MAX;
+}
+
+static inline size_t transport_socket_for_source(const transport_t *t,
+                                                 const struct sockaddr *src) {
+  return (!t || t->socket_count == 0)
+             ? SIZE_MAX
+             : transport_path_socket_for_source_strided(
+                   &t->sockets[0].local_addr, t->socket_count,
+                   sizeof(t->sockets[0]), src);
+}
+
+static inline bool transport_conn_resolve_quic_path(
+    const transport_t *t, const transport_conn_t *conn, size_t quic_path,
+    bool require_healthy, quicly_path_stats_t *out_stats,
+    size_t *out_physical) {
+  if (!t || !conn || !conn->quic)
+    return false;
+  if (require_healthy && !quicly_is_path_available(conn->quic, quic_path))
+    return false;
+  quicly_path_stats_t stats;
+  if (quicly_get_path_stats(conn->quic, quic_path, &stats) != 0 ||
+      stats.abandoned || (require_healthy && transport_path_is_suspect(&stats)))
+    return false;
+  size_t phys = transport_socket_for_source(t, &stats.local.sa);
+  if (phys >= t->socket_count)
+    return false;
+  if (out_stats)
+    *out_stats = stats;
+  if (out_physical)
+    *out_physical = phys;
+  return true;
+}
+
+static inline fp_t
+transport_slot_relative_owd_fp(const transport_conn_path_t *slot,
+                               size_t quic_path) {
+  return (slot && slot->owd_initialized && slot->telemetry_path == quic_path)
+             ? slot->latest_owd_fp
+             : 0;
 }
 
 static inline transport_conn_path_t *
@@ -614,18 +723,12 @@ transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
   transport_conn_path_t *primary = &conn->paths[physical];
   if (primary->state_overridden)
     return primary;
-  struct sockaddr_storage local_addrs[TRANSPORT_MAX_PATHS];
-  size_t socket_count = conn->transport->socket_count;
-  for (size_t i = 0; i < socket_count; i++)
-    local_addrs[i] = conn->transport->sockets[i].local_addr;
-  quicly_path_stats_t primary_stats;
   size_t owner = SIZE_MAX;
   for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
-    if (quicly_get_path_stats(conn->quic, p, &primary_stats) == 0 &&
-        quicly_is_path_available(conn->quic, p) &&
-        !transport_path_is_suspect(&primary_stats) &&
-        transport_path_socket_for_source(local_addrs, socket_count,
-                                         &primary_stats.local.sa) == physical) {
+    size_t owner_phys;
+    if (transport_conn_resolve_quic_path(conn->transport, conn, p, true, NULL,
+                                         &owner_phys) &&
+        owner_phys == physical) {
       owner = p;
       break;
     }
@@ -645,11 +748,10 @@ transport_conn_slot_for_native(transport_conn_t *conn, size_t physical,
     if (prev < TRANSPORT_MAX_SEND_PATHS &&
         !conn->native_paths[prev].state_overridden &&
         transport_conn_slot_owner(&conn->native_paths[prev]) == SIZE_MAX) {
-      quicly_path_stats_t prev_stats;
-      if (quicly_get_path_stats(conn->quic, prev, &prev_stats) == 0 &&
-          !prev_stats.abandoned &&
-          transport_path_socket_for_source(local_addrs, socket_count,
-                                           &prev_stats.local.sa) == physical)
+      size_t prev_phys;
+      if (transport_conn_resolve_quic_path(conn->transport, conn, prev, false,
+                                           NULL, &prev_phys) &&
+          prev_phys == physical)
         conn->native_paths[prev] = *primary;
     }
     *primary = (transport_conn_path_t){0};
@@ -868,11 +970,42 @@ void transport_release_assembler(transport_t *t, frame_assembler_t *assembler);
 void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler);
 bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
                               uint16_t symbols, uint16_t symbol_size);
+void transport_sched_refresh_paths(transport_t *t, transport_conn_t *conn,
+                                   uint64_t now_ms, bool periodic_sample);
+bool transport_sched_path_is_schedulable(const transport_conn_t *conn,
+                                         size_t quic_path, uint64_t now_ms);
+bool transport_sched_path_is_sbd_cooled(const transport_conn_t *conn,
+                                        size_t quic_path, uint64_t now_ms);
+/* Rank healthy candidates after applying the caller's route and size limits. */
+transport_path_mask_t
+transport_sched_select_paths(const transport_t *t, const transport_conn_t *conn,
+                             const transport_path_mask_t *eligible,
+                             uint64_t now_ms);
 size_t transport_select_datagram_path_for_size(transport_conn_t *conn,
                                                size_t payload_size);
 /* zero means unavailable (including a full queue), not a zero path MTU */
 size_t transport_datagram_payload_limit(transport_conn_t *conn,
                                         size_t path_index);
+static inline bool
+transport_track_is_interactive(const moq_track_id_t *track_id) {
+  return track_id && (track_id->type == MOQ_TRACK_AUDIO ||
+                      track_id->type == MOQ_TRACK_INPUT ||
+                      track_id->type == MOQ_TRACK_TEXT ||
+                      track_id->type == MOQ_TRACK_TELEMETRY);
+}
+
+uint8_t transport_classify_object_importance(const moq_track_id_t *track_id,
+                                             bool is_keyframe, uint8_t priority,
+                                             bool checkpoint_recovery,
+                                             uint64_t expires_at_ns,
+                                             bool *out_source_evictable);
+size_t transport_datagram_payload_limit_for_class(transport_conn_t *conn,
+                                                  size_t path_index,
+                                                  uint8_t incoming_class,
+                                                  size_t *out_available);
+size_t transport_conn_queued_ahead_for_class(const transport_conn_t *conn,
+                                             size_t path_index,
+                                             uint8_t incoming_class);
 size_t transport_connection_datagram_symbol_size(transport_conn_t *conn);
 bool transport_queue_datagram_on_quic_path(transport_conn_t *conn,
                                            size_t path_index,

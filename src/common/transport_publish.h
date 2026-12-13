@@ -11,21 +11,40 @@ typedef struct {
   size_t physical, quic, available, payload_limit;
   path_state_t state;
   path_t sample;
-  bool rate_known;
+  bool rate_known, selected;
 } transport_publication_path_t;
 
+qlinq_scheduler_path_t transport_scheduler_reliable_path(transport_conn_t *conn,
+                                                         size_t physical,
+                                                         size_t native,
+                                                         const path_t *sample);
 qlinq_scheduler_path_t transport_scheduler_datagram_path(
     transport_conn_t *conn, const transport_publication_path_t *path,
-    const qlinq_route_policy_t *route, size_t capacity, fp_t rate, fp_t latency,
-    fp_t loss, size_t queue);
+    const qlinq_route_policy_t *route, size_t capacity, const path_t *sample);
 
-static inline uint32_t transport_scheduler_horizon_ms(fp_t horizon) {
-  if (horizon == FP_MAX || horizon <= 0)
+static inline uint64_t transport_scheduler_budget_us(uint64_t expires_at_ns,
+                                                     uint64_t now_ns) {
+  if (!expires_at_ns)
     return 0;
-  uint64_t ms = (uint64_t)(((fp_wide_t)horizon * 1000) / FP_ONE);
-  return ms == 0 ? 1U : (ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms);
+  uint64_t remaining =
+      expires_at_ns > now_ns ? (expires_at_ns - now_ns) / 1000U : 0;
+  return remaining ? remaining : 1;
 }
 
+/* Geometry uses an empty queue when testing whether a frozen slice can ever
+ * fit. Live admission uses the slots reclaimable for this object's class. */
+typedef struct {
+  size_t physical, mtu;
+  quicly_path_stats_t stats;
+} transport_publication_geometry_path_t;
+
+transport_path_mask_t transport_publication_geometry_paths(
+    transport_conn_t *conn, const qlinq_route_policy_t *route,
+    uint8_t importance_class, bool empty_queue, size_t min_mtu,
+    transport_publication_geometry_path_t paths[TRANSPORT_MAX_SEND_PATHS]);
+size_t transport_publication_symbol_size(transport_conn_t *conn,
+                                         const qlinq_route_policy_t *route,
+                                         uint8_t importance_class);
 size_t transport_publish_collect_paths(
     transport_t *t, transport_conn_t *conn, size_t symbol_bytes,
     size_t payload_bytes, uint64_t now_ns,
@@ -35,7 +54,7 @@ size_t transport_publish_collect_paths(
  * overridden on their shared physical socket */
 size_t transport_publish_collect_native_paths(
     transport_t *t, transport_conn_t *conn, size_t symbol_bytes,
-    size_t payload_bytes, uint64_t now_ns,
+    size_t payload_bytes, uint64_t now_ns, uint8_t importance_class,
     transport_publication_path_t paths[TRANSPORT_MAX_SEND_PATHS]);
 size_t transport_publish_path_capacity(transport_conn_t *conn,
                                        const transport_publication_path_t *path,
