@@ -510,6 +510,12 @@ bool transport_path_measure(transport_path_measurement_t *m,
     if (lost > sent)
       lost = sent;
     m->recent_loss = (fp_t)((fp_wide_t)lost * FP_ONE / sent);
+    double sample = (double)lost / (double)sent;
+    double next =
+        !m->loss_sampled ? sample : (0.875 * m->loss_ewma + 0.125 * sample);
+    if (lost == 0 && next < 2e-6)
+      next = 0.0;
+    m->loss_ewma = next;
     m->loss_sampled = true;
   }
   uint64_t delivered = stats->bytes_acked - m->baseline.bytes_acked;
@@ -540,6 +546,17 @@ bool transport_path_measure_on_path(transport_path_measurement_t *m,
 
 fp_t transport_path_recent_loss(const transport_path_measurement_t *m) {
   return m && m->loss_sampled ? m->recent_loss : FP_FROM_FLOAT(0.01f);
+}
+
+fp_t transport_path_ewma_loss(const transport_path_measurement_t *m) {
+  if (!m || !m->loss_sampled)
+    return 0;
+  if (m->loss_ewma <= 0.0)
+    return 0;
+  double scaled = m->loss_ewma * (double)FP_ONE;
+  if (scaled >= (double)FP_ONE)
+    return FP_ONE;
+  return (fp_t)scaled;
 }
 
 fp_t transport_path_probe_cap(const transport_path_measurement_t *m,

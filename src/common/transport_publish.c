@@ -1296,6 +1296,20 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     }
   }
   bool use_fec = profile->fec_enabled || profile->fec_rateless;
+  if (profile->fec_rateless) {
+    /* use ewma snap-to-zero loss for rateless tracks so proactive parity
+     * returns to zero quickly after transient loss bursts */
+    for (size_t i = 0; i < active_paths; i++) {
+      transport_conn_path_t *path = transport_conn_slot_for_native(
+          conn, paths[i].physical, paths[i].quic);
+      if (path && !path->state_overridden && path->measurement.initialized &&
+          path->measurement.quic_path == paths[i].quic) {
+        fp_t ewma_p = transport_path_ewma_loss(&path->measurement);
+        paths[i].sample.p = ewma_p;
+        paths[i].state.p_ewma = ewma_p;
+      }
+    }
+  }
   size_t max_total = QLINQ_FEC_MAX_TOTAL_SYMBOLS;
   if (plan->trimmed_parity_size && !source_only)
     for (size_t i = 0; i < active_paths; i++)
@@ -6111,12 +6125,13 @@ publish_object_ex(transport_t *t, const moq_object_t *obj, size_t fec_limit,
         cached_entry->max_framed_row_len = longest_row(meta, 0, data_symbols);
         cached_entry->prev_block_k = meta->prev_block_k;
       }
-      if (fixed_repair)
+      if (fixed_repair || profile.reactive_repair)
         for (size_t c = 0; c < active_count; c++)
           if (recipient_totals[c] &&
               !transport_sent_recipient_store(cached_entry,
                                               transport_connection_at(t, c)->id,
-                                              recipient_totals[c]))
+                                              recipient_totals[c]) &&
+              fixed_repair)
             return delivered > 0 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
       if (cached_entry && !cached_entry->policy_initialized) {
         cached_entry->policy_initialized = true;

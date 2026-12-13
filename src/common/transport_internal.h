@@ -323,6 +323,19 @@ typedef struct {
   bool state_overridden;
 } transport_conn_path_t;
 
+#define TRANSPORT_RACK_RING_CAP 1024U
+
+typedef struct {
+  bool active;
+  bool is_parity;
+  uint8_t alias;
+  uint16_t symbol_index;
+  uint64_t token;
+  uint64_t sub_generation;
+  uint64_t group_id;
+  uint64_t object_id;
+} transport_rack_inflight_t;
+
 /* Full fixed-capacity receive metadata, allocated on the first accepted data
  * datagram and retained until disconnect to preserve duplicate history. */
 typedef struct {
@@ -538,6 +551,7 @@ typedef struct {
   transport_queued_datagram_meta_t meta;
   transport_deadline_meta_t deadline;
   uint64_t token;
+  uint64_t sub_generation;
   uint8_t *data;
   size_t quic_path;
   int64_t drr_charge;
@@ -545,6 +559,7 @@ typedef struct {
   uint8_t imp_streak, edf_streak; /* next on peek, previous while in flight */
   bool in_flight_pkt;
   bool is_fec;
+  bool has_sub_generation;
 } transport_staged_dgram_t;
 
 typedef struct {
@@ -660,6 +675,8 @@ struct transport_conn_t {
   uint8_t dgram_stage_imp_streak[TRANSPORT_MAX_QUIC_PATHS];
   uint8_t dgram_stage_edf_streak[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t next_dgram_token;
+  transport_rack_inflight_t rack_ring[TRANSPORT_RACK_RING_CAP];
+  size_t rack_ring_cursor;
 };
 
 _Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,
@@ -1079,6 +1096,10 @@ void transport_protocol_resume_deferred(transport_conn_t *conn);
 void transport_protocol_receive_datagram(transport_conn_t *conn,
                                          ptls_iovec_t datagram,
                                          bool received_via_flexicast);
+void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
+                                     uint64_t sub_generation, uint64_t group_id,
+                                     uint64_t object_id, uint16_t symbol_index,
+                                     bool is_parity);
 void transport_protocol_setup(transport_t *t);
 bool transport_protocol_send_hello(transport_conn_t *conn);
 void transport_protocol_maybe_emit_connected(transport_conn_t *conn);

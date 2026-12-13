@@ -866,6 +866,35 @@ static void qlinq_dgram_commit(quicly_datagram_scheduler_t *sched,
     if (offset == SIZE_MAX || !staged_at(conn, offset)->in_flight_pkt)
       continue;
     transport_staged_dgram_t *d = staged_at(conn, offset);
+    if (d->is_fec && d->has_sub_generation && d->data &&
+        d->len >= QLINQ_WIRE_FEC_HEADER_SIZE) {
+      qlinq_wire_fec_header_t hdr;
+      if (qlinq_wire_decode_fec_header(d->data, d->len, &hdr) ==
+          QLINQ_WIRE_OK) {
+        /* retire any prior entry for this token and preserve live slots */
+        size_t pick = SIZE_MAX;
+        for (size_t k = 0; k < TRANSPORT_RACK_RING_CAP; k++) {
+          size_t idx = (conn->rack_ring_cursor + k) % TRANSPORT_RACK_RING_CAP;
+          if (conn->rack_ring[idx].active &&
+              conn->rack_ring[idx].token == d->token)
+            conn->rack_ring[idx].active = false;
+          if (pick == SIZE_MAX && !conn->rack_ring[idx].active)
+            pick = idx;
+        }
+        if (pick != SIZE_MAX) {
+          conn->rack_ring_cursor = (pick + 1U) % TRANSPORT_RACK_RING_CAP;
+          conn->rack_ring[pick] = (transport_rack_inflight_t){
+              .active = true,
+              .is_parity = (hdr.flags & QLINQ_WIRE_FEC_FLAG_PARITY) != 0,
+              .alias = hdr.alias,
+              .symbol_index = hdr.symbol_index,
+              .token = d->token,
+              .sub_generation = d->sub_generation,
+              .group_id = hdr.group_id,
+              .object_id = hdr.object_id};
+        }
+      }
+    }
     const transport_queued_datagram_meta_t *m = &d->meta;
     if ((m->active || d->deadline.has_finite_record || d->deadline.is_repair) &&
         records[i].packet_index < conn->packet_meta_count) {
@@ -919,6 +948,12 @@ static void qlinq_dgram_abandon(quicly_datagram_scheduler_t *sched,
       d->in_flight_pkt = false;
       transport_dgram_lane_refund(conn, d->drr_charge);
       d->drr_charge = 0;
+      for (size_t k = 0; k < TRANSPORT_RACK_RING_CAP; k++) {
+        if (conn->rack_ring[k].active && conn->rack_ring[k].token == d->token) {
+          conn->rack_ring[k].active = false;
+          break;
+        }
+      }
     }
   }
 }
@@ -953,6 +988,31 @@ static void qlinq_dgram_discard(quicly_datagram_scheduler_t *sched,
     free(conn->dgram_stage);
     conn->dgram_stage = NULL;
     conn->dgram_stage_head = 0;
+    memset(conn->rack_ring, 0, sizeof(conn->rack_ring));
+  }
+}
+
+static void qlinq_dgram_on_acked(quicly_datagram_scheduler_t *sched,
+                                 quicly_conn_t *quic, size_t path,
+                                 uint64_t token, quicly_sentmap_event_t event) {
+  (void)sched;
+  (void)path;
+  transport_conn_t *conn = *quicly_get_data(quic);
+  if (!conn)
+    return;
+  if (event == QUICLY_SENTMAP_EVENT_PTO)
+    return; /* probe timeout: packet is not declared lost yet */
+  for (size_t i = 0; i < TRANSPORT_RACK_RING_CAP; i++) {
+    transport_rack_inflight_t *slot = &conn->rack_ring[i];
+    if (!slot->active || slot->token != token)
+      continue;
+    transport_rack_inflight_t entry = *slot;
+    slot->active = false;
+    if (event == QUICLY_SENTMAP_EVENT_LOST)
+      transport_protocol_on_rack_loss(conn, entry.alias, entry.sub_generation,
+                                      entry.group_id, entry.object_id,
+                                      entry.symbol_index, entry.is_parity);
+    return;
   }
 }
 
@@ -963,7 +1023,8 @@ static quicly_datagram_scheduler_t qlinq_datagram_scheduler = {
     .commit = qlinq_dgram_commit,
     .abandon = qlinq_dgram_abandon,
     .count_path = qlinq_dgram_count,
-    .discard_path = qlinq_dgram_discard};
+    .discard_path = qlinq_dgram_discard,
+    .on_acked = qlinq_dgram_on_acked};
 
 /* The low-level queue API has only the wire header. Preserve primary symbols
  * with unknown recovery policy, but allow expendable parity to be reclaimed. */
@@ -1214,10 +1275,33 @@ static bool stage_datagram(transport_conn_t *conn, size_t path_index,
   }
   if (++conn->next_dgram_token == 0)
     conn->next_dgram_token++;
+  uint64_t sub_generation = 0;
+  bool has_sub_generation = false;
+  if (is_fec && copy && datagram.len >= QLINQ_WIRE_FEC_HEADER_SIZE) {
+    qlinq_wire_fec_header_t hdr;
+    moq_track_id_t track;
+    if (qlinq_wire_decode_fec_header(copy, datagram.len, &hdr) ==
+            QLINQ_WIRE_OK &&
+        transport_subscriptions_find_by_alias(&conn->send_subscriptions,
+                                              hdr.alias, &track) == 0) {
+      transport_track_profile_t profile =
+          transport_get_track_profile(conn->transport, &track);
+      const transport_subscription_state_t *sub =
+          transport_subscriptions_get_state(&conn->send_subscriptions,
+                                            hdr.alias);
+      if (sub && profile.reactive_repair && profile.policy.rack_repair &&
+          (profile.fec_enabled || profile.fec_rateless)) {
+        sub_generation = sub->generation;
+        has_sub_generation = true;
+      }
+    }
+  }
   *staged_at(conn, conn->dgram_stage_count) =
       (transport_staged_dgram_t){.token = conn->next_dgram_token,
+                                 .sub_generation = sub_generation,
                                  .deadline = deadline,
                                  .is_fec = is_fec,
+                                 .has_sub_generation = has_sub_generation,
                                  .data = copy,
                                  .meta = meta,
                                  .quic_path = path_index,
@@ -2234,6 +2318,23 @@ static int restage_retained_fec(void *context,
     t->host_callback_active = false;
     if (!writable)
       return 0;
+  }
+  if (meta->fec_data && meta->fec_size >= QLINQ_WIRE_FEC_HEADER_SIZE) {
+    qlinq_wire_fec_header_t hdr;
+    if (qlinq_wire_decode_fec_header(meta->fec_data, meta->fec_size, &hdr) ==
+        QLINQ_WIRE_OK) {
+      /* retire original EAGAIN-dropped token so loss is not double-counted */
+      for (size_t k = 0; k < TRANSPORT_RACK_RING_CAP; k++) {
+        transport_rack_inflight_t *slot = &conn->rack_ring[k];
+        if (slot->active && slot->alias == hdr.alias &&
+            slot->group_id == hdr.group_id &&
+            slot->object_id == hdr.object_id &&
+            slot->symbol_index == hdr.symbol_index) {
+          slot->active = false;
+          break;
+        }
+      }
+    }
   }
   size_t limit = quicly_get_datagram_frame_mtu(conn->quic, meta->quic_path);
   return stage_datagram(conn, meta->quic_path, limit,

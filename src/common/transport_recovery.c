@@ -10,6 +10,7 @@
 
 #define RECOVERY_CONTROL_RETRY_MS 25
 #define QLINQ_HARQ_SACK_THRESHOLD 2U
+#define QLINQ_HARQ_IR_SLACK 1U
 
 static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
                                      uint64_t *out_srtt_us,
@@ -2760,6 +2761,10 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
             } else {
               missing_count =
                   (uint16_t)(effective_k - asm_slot->received_count);
+              if (t->repair_mode == QLINQ_REPAIR_AUTO &&
+                  missing_count > QLINQ_HARQ_SACK_THRESHOLD &&
+                  missing_count < TRANSPORT_REPAIR_MAX_SYMBOLS)
+                missing_count = (uint16_t)(missing_count + QLINQ_HARQ_IR_SLACK);
               if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
                 missing_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
             }
