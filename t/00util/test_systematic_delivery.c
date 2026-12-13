@@ -982,6 +982,118 @@ static void test_prearrival_frontier_defers_fixedrate_nack(void) {
   media_rig_destroy(rig);
 }
 
+typedef struct {
+  bool active;
+  uint64_t target_oid;
+  uint32_t drop_sym_mask;
+  size_t dropped;
+} sd_drop_sym_mask_ctx_t;
+
+static bool sd_filter_drop_sym_mask(media_sim_rig_t *rig,
+                                    const qlinq_wire_fec_header_t *hdr,
+                                    ptls_iovec_t payload) {
+  (void)payload;
+  sd_drop_sym_mask_ctx_t *d = (sd_drop_sym_mask_ctx_t *)rig->filter_ctx;
+  if (!d || !d->active || !hdr)
+    return true;
+  if (hdr->object_id == d->target_oid && hdr->symbol_index < 32U &&
+      (d->drop_sym_mask & (UINT32_C(1) << hdr->symbol_index)) != 0U) {
+    d->drop_sym_mask &= ~(UINT32_C(1) << hdr->symbol_index);
+    d->dropped++;
+    return false;
+  }
+  return true;
+}
+
+/* rateless AUTO uses P_0=0 on clean link, SACK for 1..2 drops, IR for bursts */
+static void test_rateless_harq_sack_and_ir_escalation(void) {
+  moq_track_id_t track;
+  uint8_t alias = 0;
+  media_sim_rig_t *rig =
+      sd_setup_track(19696, 1426, 0, false, true, false, MOQ_TRACK_DATA,
+                     "sd-harq-sack-ir", &track, &alias);
+
+  qlinq_repair_policy_t pol;
+  qlinq_repair_policy_init(&pol);
+  pol.present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_REACTIVE |
+                QLINQ_REPAIR_MAX_INITIAL_EXTRA;
+  pol.proactive_confidence = 95.0;
+  pol.reactive_repair = true;
+  pol.max_initial_extra_percent = 15U;
+  assert(transport_set_track_repair_policy(rig->ep[0].transport, &track, &pol));
+  assert(transport_set_track_repair_policy(rig->ep[1].transport, &track, &pol));
+
+  /* part 1: clean link -> P_0 = 0 (zero proactive parity) */
+  uint8_t rec[1100];
+  transport_stats_t tx0, tx1, rx0, rx1;
+  assert(transport_get_stats(rig->ep[0].transport, &tx0));
+  for (uint64_t i = 0; i < 4U; i++) {
+    media_fill_pattern(rec, sizeof(rec), (unsigned)(2000U + i));
+    qlinq_send_result_t r =
+        media_pub_ex(rig->ep[0].transport, track, 0, i, rec, sizeof(rec));
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+  }
+  sd_flush_all(rig, &track);
+  media_rig_step_ms_track(rig, 30, &track);
+  assert(rig->delivered_count == 4U);
+  assert(transport_get_stats(rig->ep[0].transport, &tx1));
+  assert(tx1.ep.proactive_parity_symbols_sent ==
+         tx0.ep.proactive_parity_symbols_sent);
+
+  /* part 2: single symbol drop -> indexed SACK retransmit, zero FEC decode */
+  sd_drop_sym_mask_ctx_t drop1 = {
+      .active = true, .target_oid = 1U, .drop_sym_mask = (UINT32_C(1) << 1U)};
+  rig->filter_ctx = &drop1;
+  rig->filter = sd_filter_drop_sym_mask;
+  assert(transport_get_stats(rig->ep[0].transport, &tx0));
+  assert(transport_get_stats(rig->ep[1].transport, &rx0));
+  for (uint64_t i = 0; i < 4U; i++) {
+    media_fill_pattern(rec, sizeof(rec), (unsigned)(2100U + i));
+    qlinq_send_result_t r =
+        media_pub_ex(rig->ep[0].transport, track, 0, 4U + i, rec, sizeof(rec));
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+  }
+  sd_flush_all(rig, &track);
+  media_rig_step_ms_track(rig, 60, &track);
+  assert(drop1.dropped == 1U);
+  assert(rig->delivered_count == 8U);
+  assert(transport_get_stats(rig->ep[0].transport, &tx1));
+  assert(transport_get_stats(rig->ep[1].transport, &rx1));
+  assert(tx1.ep.repair_indexed_requests_received ==
+         tx0.ep.repair_indexed_requests_received + 1U);
+  assert(tx1.ep.repair_rateless_requests_received ==
+         tx0.ep.repair_rateless_requests_received);
+  assert(rx1.ep.fec_objects_decoded == rx0.ep.fec_objects_decoded);
+
+  /* part 3: 3-symbol burst drop -> escalates to rateless IR + FEC decode */
+  sd_drop_sym_mask_ctx_t drop3 = {.active = true,
+                                  .target_oid = 2U,
+                                  .drop_sym_mask = (UINT32_C(1) << 0U) |
+                                                   (UINT32_C(1) << 1U) |
+                                                   (UINT32_C(1) << 2U)};
+  rig->filter_ctx = &drop3;
+  rig->filter = sd_filter_drop_sym_mask;
+  assert(transport_get_stats(rig->ep[0].transport, &tx0));
+  assert(transport_get_stats(rig->ep[1].transport, &rx0));
+  for (uint64_t i = 0; i < 4U; i++) {
+    media_fill_pattern(rec, sizeof(rec), (unsigned)(2200U + i));
+    qlinq_send_result_t r =
+        media_pub_ex(rig->ep[0].transport, track, 0, 8U + i, rec, sizeof(rec));
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+  }
+  sd_flush_all(rig, &track);
+  media_rig_step_ms_track(rig, 60, &track);
+  assert(drop3.dropped == 3U);
+  assert(rig->delivered_count == 12U);
+  assert(transport_get_stats(rig->ep[0].transport, &tx1));
+  assert(transport_get_stats(rig->ep[1].transport, &rx1));
+  assert(tx1.ep.repair_rateless_requests_received >
+         tx0.ep.repair_rateless_requests_received);
+  assert(rx1.ep.fec_objects_decoded == rx0.ep.fec_objects_decoded + 1U);
+
+  media_rig_destroy(rig);
+}
+
 /* 14. unsubscribe retires grouped aliases against in-flight BLOCK_FRONTIER */
 static void test_unsubscribe_inflight_frontier_isolation(void) {
   moq_track_id_t track;
@@ -1733,6 +1845,7 @@ int main(void) {
   test_resume_partially_sent_video_frame();
   test_prearrival_block_frontier();
   test_prearrival_frontier_defers_fixedrate_nack();
+  test_rateless_harq_sack_and_ir_escalation();
   test_unsubscribe_inflight_frontier_isolation();
   test_publisher_return_to_previous_group_no_oid_reuse();
   test_timer_first_idle_block_frontier();
