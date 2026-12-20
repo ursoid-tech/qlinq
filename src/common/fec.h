@@ -56,6 +56,16 @@ bool fec_encode_symbols(fec_t *f, const uint8_t *const *data_blocks,
                         const uint32_t *symbol_ids, size_t count,
                         uint8_t *const *outputs);
 
+typedef enum {
+  FEC_DECODE_OK = 0,
+  FEC_DECODE_RANK_DEFICIENT = 1,
+  FEC_DECODE_ERROR = 2,
+} fec_decode_status_t;
+
+/* decode received symbols and distinguish rank deficiency from other errors */
+fec_decode_status_t fec_decode_ex(fec_t *f, uint8_t *const *blocks,
+                                  const bool *missing_mask);
+
 /* decode received symbols. missing source symbols need writable destinations;
  * missing parity buffers may be NULL. missing_mask identifies lost blocks. */
 bool fec_decode(fec_t *f, uint8_t *const *blocks, const bool *missing_mask);

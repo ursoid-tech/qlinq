@@ -88,6 +88,7 @@ typedef struct {
 #define QLINQ_DEADLINE_DECODE_MARGIN_US UINT64_C(500)
 #define QLINQ_FEC_FAST_NACK_MIN_DELAY_US UINT64_C(1000)
 #define QLINQ_FEC_FAST_NACK_MAX_DELAY_US UINT64_C(4000)
+#define QLINQ_FEC_MULTIPATH_SKEW_MAX_DELAY_US UINT64_C(100000)
 #define QLINQ_LIMITER_PEER_REPAIR 0U
 #define QLINQ_LIMITER_AGGREGATE_NACK 1U
 #define QLINQ_LIMITER_AGGREGATE_REPAIR 2U
@@ -312,6 +313,7 @@ typedef struct {
   transport_path_budget_t budget;
   transport_owd_min_filter_t owd_filter;
   int64_t min_owd_ns;
+  int64_t latest_owd_delta_ns;
   bool owd_initialized;
   size_t telemetry_path;
   fp_t latest_owd_fp;
@@ -575,6 +577,8 @@ typedef struct {
 typedef struct {
   transport_owd_min_filter_t owd_filter;
   uint64_t reply_at_ns;
+  int64_t latest_rx_delta_ns;
+  uint64_t latest_rx_delta_at_ns;
   uint64_t latest_rel_owd_us;
   uint64_t owd_rtt_probe_ns;
   uint64_t true_rtt_us;
@@ -676,6 +680,11 @@ struct transport_conn_t {
   transport_repair_limiter_t nack_request_limiter;
   bool cc_state_initialized;
   bool was_cc_limited;
+  bool ecn_baseline_init;
+  uint64_t last_ecn_total;
+  uint64_t last_ecn_ce;
+  uint64_t ecn_prev_acked[TRANSPORT_MAX_SEND_PATHS];
+  bool ecn_prev_live[TRANSPORT_MAX_SEND_PATHS];
   /* positive bytes let DATAGRAM run alongside a writable STREAM */
   int64_t dgram_drr_deficit;
   transport_staged_dgram_t *dgram_stage;
@@ -1007,6 +1016,11 @@ void transport_release_assembler(transport_t *t, frame_assembler_t *assembler);
 void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler);
 bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
                               uint16_t symbols, uint16_t symbol_size);
+void transport_conn_observe_ecn(transport_t *t, transport_conn_t *conn,
+                                uint64_t now_ms);
+void transport_conn_observe_ecn_sample(transport_t *t, transport_conn_t *conn,
+                                       uint64_t ecn_tot, uint64_t ecn_ce,
+                                       uint64_t now_ms);
 void transport_sched_refresh_paths(transport_t *t, transport_conn_t *conn,
                                    uint64_t now_ms, bool periodic_sample);
 bool transport_sched_path_is_schedulable(const transport_conn_t *conn,

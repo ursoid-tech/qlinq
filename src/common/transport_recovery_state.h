@@ -1,6 +1,7 @@
 #ifndef QLINQ_TRANSPORT_RECOVERY_STATE_H
 #define QLINQ_TRANSPORT_RECOVERY_STATE_H
 #include "transport.h"
+#include "transport_paths.h"
 
 #define QLINQ_RECOVERY_WINDOW_OBJECTS TRANSPORT_RECOVERY_WINDOW_OBJECTS
 /* A rateless sender can publish many 32-object windows during one repair RTT.
@@ -251,6 +252,7 @@ typedef struct {
   transport_parity_credit_t parity_credit;
   transport_pending_frontier_nack_t
       pending_frontier_nacks[QLINQ_RECOVERY_WINDOW_OBJECTS];
+  uint64_t path_fec_rx_ns[TRANSPORT_MAX_QUIC_PATHS];
 } transport_subscription_state_t;
 
 #endif

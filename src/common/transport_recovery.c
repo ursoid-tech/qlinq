@@ -9,8 +9,6 @@
 #include <string.h>
 
 #define RECOVERY_CONTROL_RETRY_MS 25
-#define QLINQ_HARQ_SACK_THRESHOLD 2U
-#define QLINQ_HARQ_IR_SLACK 1U
 
 static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
                                      uint64_t *out_srtt_us,
@@ -53,15 +51,150 @@ static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
     *out_rtt_var_us = best_var;
 }
 
-static int64_t fast_gap_nack_delay_ms(const transport_conn_t *conn) {
-  uint64_t srtt_us = 0, rvar_us = 0;
+/* forward-path arrival skew across healthy paths recently carrying this track
+ */
+static uint64_t
+conn_multipath_rx_skew_us(const transport_conn_t *conn,
+                          const transport_subscription_state_t *sub_state,
+                          uint64_t *out_max_rvar_us) {
+  if (out_max_rvar_us)
+    *out_max_rvar_us = 0;
+  if (!conn || !conn->quic || !sub_state)
+    return 0;
+  uint64_t now_ns =
+      conn->transport ? transport_now_ns(conn->transport) : UINT64_C(0);
+  int64_t base_deltas[TRANSPORT_MAX_QUIC_PATHS];
+  int64_t latest_deltas[TRANSPORT_MAX_QUIC_PATHS];
+  size_t delta_count = 0;
+  bool all_have_delta = true;
+  uint64_t min_owd_us = UINT64_MAX;
+  uint64_t max_owd_us = 0;
+  bool all_have_rtt = true;
+  uint64_t max_rvar_us = 0;
+  size_t active_rx_paths = 0;
+
+  for (size_t p = 0; p < TRANSPORT_MAX_QUIC_PATHS; p++) {
+    uint64_t last_rx_ns = sub_state->path_fec_rx_ns[p];
+    if (last_rx_ns == 0U)
+      continue;
+    quicly_path_stats_t stats;
+    if (!quicly_is_path_available(conn->quic, p) ||
+        quicly_get_path_stats(conn->quic, p, &stats) != 0 ||
+        transport_path_is_suspect(&stats) || stats.abandoned ||
+        stats.probe_only)
+      continue;
+    uint64_t srtt_us = transport_effective_rx_true_rtt_us(
+        &conn->rx_telemetry[p], now_ns, &stats);
+    uint64_t min_rtt_us = transport_path_min_rtt_us(&stats);
+    uint64_t active_window_ns = srtt_us > UINT64_C(125000)
+                                    ? srtt_us * UINT64_C(4000)
+                                    : UINT64_C(500000000);
+    if (now_ns > last_rx_ns && now_ns - last_rx_ns > active_window_ns)
+      continue;
+    uint64_t delta_at_ns = conn->rx_telemetry[p].latest_rx_delta_at_ns;
+    bool has_delta =
+        delta_at_ns != 0U &&
+        !(now_ns > delta_at_ns && now_ns - delta_at_ns > active_window_ns);
+    bool has_rtt = (srtt_us != 0U || min_rtt_us != 0U);
+    if (!has_delta && !has_rtt)
+      continue;
+    if (has_delta) {
+      int64_t delta_ns = conn->rx_telemetry[p].latest_rx_delta_ns;
+      int64_t base_delta_ns = delta_ns;
+      (void)transport_owd_min_filter_current(&conn->rx_telemetry[p].owd_filter,
+                                             now_ns, &base_delta_ns);
+      if (base_delta_ns > delta_ns)
+        base_delta_ns = delta_ns;
+      base_deltas[delta_count] = base_delta_ns;
+      latest_deltas[delta_count] = delta_ns;
+      delta_count++;
+    } else {
+      all_have_delta = false;
+    }
+    if (has_rtt) {
+      uint64_t base_owd_us = (min_rtt_us > 0U ? min_rtt_us : srtt_us) / 2U +
+                             conn->rx_telemetry[p].latest_rel_owd_us;
+      uint64_t srtt_owd_us = srtt_us / 2U;
+      uint64_t est_owd_us =
+          base_owd_us > srtt_owd_us ? base_owd_us : srtt_owd_us;
+      if (est_owd_us < min_owd_us)
+        min_owd_us = est_owd_us;
+      if (est_owd_us > max_owd_us)
+        max_owd_us = est_owd_us;
+    } else {
+      all_have_rtt = false;
+    }
+    uint64_t rvar_us = transport_path_rtt_var_us(&stats);
+    if (rvar_us > max_rvar_us)
+      max_rvar_us = rvar_us;
+    active_rx_paths++;
+  }
+
+  if (active_rx_paths >= 1U && out_max_rvar_us)
+    *out_max_rvar_us = max_rvar_us;
+  if (active_rx_paths < 2U)
+    return 0;
+  uint64_t skew_us = 0;
+  if (all_have_delta && delta_count >= 2U) {
+    /* compare baselines against baselines and latest against latest so shared
+     * latency shifts across all paths cancel out instead of inflating skew */
+    int64_t min_base = base_deltas[0], max_base = base_deltas[0];
+    int64_t min_latest = latest_deltas[0], max_latest = latest_deltas[0];
+    for (size_t i = 1; i < delta_count; i++) {
+      if (base_deltas[i] < min_base)
+        min_base = base_deltas[i];
+      if (base_deltas[i] > max_base)
+        max_base = base_deltas[i];
+      if (latest_deltas[i] < min_latest)
+        min_latest = latest_deltas[i];
+      if (latest_deltas[i] > max_latest)
+        max_latest = latest_deltas[i];
+    }
+    uint64_t base_skew_ns =
+        max_base > min_base ? (uint64_t)max_base - (uint64_t)min_base : 0U;
+    uint64_t cur_skew_ns = max_latest > min_latest
+                               ? (uint64_t)max_latest - (uint64_t)min_latest
+                               : 0U;
+    uint64_t skew_ns = base_skew_ns > cur_skew_ns ? base_skew_ns : cur_skew_ns;
+    if (skew_ns == 0U)
+      return 0;
+    skew_us = skew_ns / UINT64_C(1000);
+  } else if (all_have_rtt) {
+    if (max_owd_us <= min_owd_us)
+      return 0;
+    skew_us = max_owd_us - min_owd_us;
+  } else {
+    return 0;
+  }
+  return skew_us > QLINQ_FEC_MULTIPATH_SKEW_MAX_DELAY_US
+             ? QLINQ_FEC_MULTIPATH_SKEW_MAX_DELAY_US
+             : skew_us;
+}
+
+static int64_t
+fast_gap_nack_delay_ms(const transport_conn_t *conn,
+                       const transport_subscription_state_t *sub_state) {
+  uint64_t srtt_us = 0, rvar_us = 0, mp_rvar_us = 0;
   conn_min_srtt_and_var_us(conn, &srtt_us, &rvar_us);
+  uint64_t skew_us = conn_multipath_rx_skew_us(conn, sub_state, &mp_rvar_us);
+  if (mp_rvar_us > rvar_us)
+    rvar_us = mp_rvar_us;
   uint64_t fast_us = rvar_us != 0 ? rvar_us : QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
   if (fast_us < QLINQ_FEC_FAST_NACK_MIN_DELAY_US)
     fast_us = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
   if (fast_us > QLINQ_FEC_FAST_NACK_MAX_DELAY_US)
     fast_us = QLINQ_FEC_FAST_NACK_MAX_DELAY_US;
+  fast_us += skew_us;
   return (int64_t)((fast_us + UINT64_C(999)) / UINT64_C(1000));
+}
+
+int64_t transport_recovery_fast_gap_delay_ms(const transport_conn_t *conn,
+                                             uint8_t alias) {
+  const transport_subscription_state_t *sub_state =
+      conn ? transport_subscriptions_get_state(&conn->receive_subscriptions,
+                                               alias)
+           : NULL;
+  return fast_gap_nack_delay_ms(conn, sub_state);
 }
 
 static int64_t retry_nack_delay_ms(const transport_conn_t *conn) {
@@ -71,19 +204,36 @@ static int64_t retry_nack_delay_ms(const transport_conn_t *conn) {
   return srtt_ms > QLINQ_FEC_NACK_DELAY_MS ? srtt_ms : QLINQ_FEC_NACK_DELAY_MS;
 }
 
+static int64_t assembler_nack_ref_ms(const frame_assembler_t *assembler) {
+  if (assembler->nack_sent)
+    return assembler->last_nack_time_ms;
+  if (assembler->gap_opened && assembler->gap_opened_at_ms != 0)
+    return assembler->gap_opened_at_ms;
+  if (assembler->last_activity_time_ms != 0)
+    return assembler->last_activity_time_ms;
+  return assembler->first_symbol_time_ms;
+}
+
 static int64_t assembler_nack_delay_ms(const transport_conn_t *conn,
                                        const frame_assembler_t *assembler) {
   if (assembler->nack_sent)
     return retry_nack_delay_ms(conn);
+  const transport_subscription_state_t *sub_state =
+      conn ? transport_subscriptions_get_state(&conn->receive_subscriptions,
+                                               assembler->track_id)
+           : NULL;
+  int64_t fast_ms = fast_gap_nack_delay_ms(conn, sub_state);
   if (assembler->gap_opened)
-    return fast_gap_nack_delay_ms(conn);
-  return QLINQ_FEC_NACK_DELAY_MS;
+    return fast_ms;
+  return fast_ms > QLINQ_FEC_NACK_DELAY_MS ? fast_ms : QLINQ_FEC_NACK_DELAY_MS;
 }
 
-static int64_t gap_slot_nack_delay_ms(const transport_conn_t *conn,
-                                      const transport_group_gap_slot_t *gslot) {
+static int64_t
+gap_slot_nack_delay_ms(const transport_conn_t *conn,
+                       const transport_subscription_state_t *sub_state,
+                       const transport_group_gap_slot_t *gslot) {
   if (gslot->detected_at_ms == gslot->first_missing_at_ms)
-    return gslot->pending_datagram_gap ? fast_gap_nack_delay_ms(conn)
+    return gslot->pending_datagram_gap ? fast_gap_nack_delay_ms(conn, sub_state)
                                        : QLINQ_FEC_NACK_DELAY_MS;
   return retry_nack_delay_ms(conn);
 }
@@ -2436,6 +2586,75 @@ void transport_retire_incomplete_assembler(transport_conn_t *conn,
   transport_emit_event(t, &ev);
 }
 
+static uint16_t assembler_target_symbols(const frame_assembler_t *assembler) {
+  uint16_t effective_k =
+      assembler->k_known ? assembler->data_symbols : assembler->total_symbols;
+  if (assembler->ir_slack == 0U)
+    return effective_k;
+  return effective_k <= UINT16_MAX - assembler->ir_slack
+             ? (uint16_t)(effective_k + assembler->ir_slack)
+             : UINT16_MAX;
+}
+
+static uint16_t plan_rateless_assembler_nack(const transport_t *t,
+                                             frame_assembler_t *asm_slot,
+                                             uint16_t effective_k,
+                                             const uint16_t **out_missing) {
+  *out_missing = NULL;
+  uint16_t target = assembler_target_symbols(asm_slot);
+  if (asm_slot->received_count >= target)
+    return 0U;
+
+  uint16_t ir_slack = asm_slot->ir_slack > QLINQ_HARQ_IR_SLACK
+                          ? asm_slot->ir_slack
+                          : QLINQ_HARQ_IR_SLACK;
+  if (!asm_slot->k_known) {
+    uint16_t deficit = (uint16_t)(target - asm_slot->received_count);
+    return deficit <= TRANSPORT_REPAIR_MAX_SYMBOLS - ir_slack
+               ? (uint16_t)(deficit + ir_slack)
+               : TRANSPORT_REPAIR_MAX_SYMBOLS;
+  }
+
+  uint16_t rx_sys = 0;
+  uint16_t miss_sys = 0;
+  for (uint16_t s = 0; s < effective_k; s++) {
+    if (asm_slot->received_mask[s]) {
+      rx_sys++;
+    } else {
+      if (miss_sys < QLINQ_HARQ_SACK_THRESHOLD)
+        asm_slot->missing_indices[miss_sys] = s;
+      miss_sys++;
+    }
+  }
+  if (miss_sys == 0U)
+    return 0U;
+
+  uint16_t rx_repairs = asm_slot->received_count > rx_sys
+                            ? (uint16_t)(asm_slot->received_count - rx_sys)
+                            : 0U;
+  uint16_t target_repairs = miss_sys <= UINT16_MAX - ir_slack
+                                ? (uint16_t)(miss_sys + ir_slack)
+                                : UINT16_MAX;
+  uint16_t ir_deficit = target_repairs > rx_repairs
+                            ? (uint16_t)(target_repairs - rx_repairs)
+                            : 0U;
+  if (ir_deficit == 0U)
+    return 0U;
+
+  /* harq SACK fast-path: retransmit small systematic drops directly when
+   * no more expensive than IR (or with zero parity) to avoid FEC decode */
+  if (t->repair_mode == QLINQ_REPAIR_AUTO &&
+      miss_sys <= QLINQ_HARQ_SACK_THRESHOLD &&
+      (rx_repairs == 0U || miss_sys <= ir_deficit)) {
+    *out_missing = asm_slot->missing_indices;
+    return miss_sys;
+  }
+
+  return ir_deficit > TRANSPORT_REPAIR_MAX_SYMBOLS
+             ? TRANSPORT_REPAIR_MAX_SYMBOLS
+             : ir_deficit;
+}
+
 void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
   /* Expiration releases memory and reports loss even when the receiver-wide
    * NACK budget is exhausted. It must not be gated by request admission. */
@@ -2511,7 +2730,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
                                               sub->alias);
         if (!f_sub)
           continue;
-        int64_t f_delay = fast_gap_nack_delay_ms(conn);
+        int64_t f_delay = fast_gap_nack_delay_ms(conn, f_sub);
         for (size_t fi = 0;
              fi < QLINQ_RECOVERY_WINDOW_OBJECTS && object_nack_budget > 0;
              fi++) {
@@ -2548,9 +2767,10 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
         continue;
       }
       uint8_t alias = sub->alias;
-      uint64_t generation =
-          transport_subscriptions_get_state(&conn->receive_subscriptions, alias)
-              ->generation;
+      const transport_subscription_state_t *gap_sub =
+          transport_subscriptions_get_state(&conn->receive_subscriptions,
+                                            alias);
+      uint64_t generation = gap_sub->generation;
       transport_object_gap_state_t *gap = transport_object_gap(conn, alias);
       if (!gap)
         continue;
@@ -2563,7 +2783,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
       retry_gslot:
         if (object_nack_budget == 0 || gslot->pending.mask == 0)
           continue;
-        int64_t gap_delay = gap_slot_nack_delay_ms(conn, gslot);
+        int64_t gap_delay = gap_slot_nack_delay_ms(conn, gap_sub, gslot);
         if (now_nack_ms - gslot->detected_at_ms >= gap_delay) {
           int64_t default_max_age = assembler_default_max_age_ms(t);
           int64_t gap_max_age =
@@ -2705,8 +2925,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
         continue;
 
       int64_t asm_delay = assembler_nack_delay_ms(conn, asm_slot);
-      int64_t asm_ref_ms = asm_slot->nack_sent ? asm_slot->last_nack_time_ms
-                                               : asm_slot->first_symbol_time_ms;
+      int64_t asm_ref_ms = assembler_nack_ref_ms(asm_slot);
       if (now_nack_ms - asm_ref_ms >= asm_delay) {
         moq_track_id_t resolved_track;
         if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
@@ -2731,44 +2950,8 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
         uint16_t effective_k = asm_slot->k_known ? asm_slot->data_symbols
                                                  : asm_slot->total_symbols;
         if (repair_mode == QLINQ_REPAIR_RATELESS) {
-          if (asm_slot->received_count >= effective_k) {
-            missing_count = 0;
-          } else {
-            /* harq SACK fast-path: retransmit small systematic drops directly
-             * when no parity is on hand to avoid rateless decode overhead */
-            uint16_t rx_sys = 0;
-            uint16_t miss_sys = 0;
-            if (t->repair_mode == QLINQ_REPAIR_AUTO && asm_slot->k_known) {
-              for (uint16_t s = 0; s < effective_k; s++) {
-                if (asm_slot->received_mask[s]) {
-                  rx_sys++;
-                } else {
-                  if (miss_sys < QLINQ_HARQ_SACK_THRESHOLD)
-                    asm_slot->missing_indices[miss_sys] = s;
-                  miss_sys++;
-                }
-              }
-            }
-            uint16_t rx_repairs =
-                asm_slot->received_count > rx_sys
-                    ? (uint16_t)(asm_slot->received_count - rx_sys)
-                    : 0U;
-            if (t->repair_mode == QLINQ_REPAIR_AUTO && asm_slot->k_known &&
-                miss_sys > 0U && miss_sys <= QLINQ_HARQ_SACK_THRESHOLD &&
-                rx_repairs == 0U) {
-              missing_count = miss_sys;
-              missing = asm_slot->missing_indices;
-            } else {
-              missing_count =
-                  (uint16_t)(effective_k - asm_slot->received_count);
-              if (t->repair_mode == QLINQ_REPAIR_AUTO &&
-                  missing_count > QLINQ_HARQ_SACK_THRESHOLD &&
-                  missing_count < TRANSPORT_REPAIR_MAX_SYMBOLS)
-                missing_count = (uint16_t)(missing_count + QLINQ_HARQ_IR_SLACK);
-              if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
-                missing_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
-            }
-          }
+          missing_count =
+              plan_rateless_assembler_nack(t, asm_slot, effective_k, &missing);
         } else {
           uint16_t scan_bound =
               asm_slot->total_known ? asm_slot->total_symbols : effective_k;
@@ -2882,15 +3065,13 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
     }
     if (expires < first_timeout)
       first_timeout = expires;
-    uint16_t effective_k =
-        assembler->k_known ? assembler->data_symbols : assembler->total_symbols;
+    uint16_t target_symbols = assembler_target_symbols(assembler);
     if (has_track && profile.reactive_repair &&
-        assembler->received_count < effective_k &&
+        assembler->received_count < target_symbols &&
         !assembler->nack_deadline_suppressed &&
         assembler_nack_viable(conn, &profile, assembler, now_ns)) {
       int64_t nack_due =
-          add_clamped_ms(assembler->nack_sent ? assembler->last_nack_time_ms
-                                              : assembler->first_symbol_time_ms,
+          add_clamped_ms(assembler_nack_ref_ms(assembler),
                          assembler_nack_delay_ms(conn, assembler));
       nack_due = clamp_nack_due(conn, now, nack_due, nack_stream_ready);
       if (nack_due < first_timeout)
@@ -2914,7 +3095,7 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
               sub->alias);
       if (!f_sub)
         continue;
-      int64_t f_delay = fast_gap_nack_delay_ms(conn);
+      int64_t f_delay = fast_gap_nack_delay_ms(conn, f_sub);
       for (size_t fi = 0; fi < QLINQ_RECOVERY_WINDOW_OBJECTS; fi++) {
         const transport_pending_frontier_nack_t *fs =
             &f_sub->pending_frontier_nacks[fi];
@@ -2964,7 +3145,7 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
                                      UINT64_MAX, false, conn, sub->alias, gap,
                                      dedup, &profile, gslot->group_id,
                                      gslot->first_missing_at_ms, now, now_ns)) {
-          int64_t gap_delay = gap_slot_nack_delay_ms(conn, gslot);
+          int64_t gap_delay = gap_slot_nack_delay_ms(conn, sub_state, gslot);
           int64_t nack_due = add_clamped_ms(gslot->detected_at_ms, gap_delay);
           nack_due = clamp_nack_due(conn, now, nack_due, nack_stream_ready);
           if (nack_due < first_timeout)

@@ -609,6 +609,125 @@ static int test_path_pacing_inputs(void) {
   CHECK(transport_path_ewma_loss(&measurement) == 0,
         "EWMA loss snaps back to zero after sustained clean windows");
 
+  /* congestion-aware proactive parity clamping */
+  CHECK(transport_policy_clamp_proactive_parity(4, 0, 0.0) == 4 &&
+            transport_policy_clamp_proactive_parity(4, 0, 0.05) == 4 &&
+            transport_policy_clamp_proactive_parity(4, 1, 0.05) == 4 &&
+            transport_policy_clamp_proactive_parity(4, 0, 0.25) == 2 &&
+            transport_policy_clamp_proactive_parity(5, 1, 0.25) == 3 &&
+            transport_policy_clamp_proactive_parity(4, 0, 0.45) == 0 &&
+            transport_policy_clamp_proactive_parity(4, 1, 0.45) == 0 &&
+            transport_policy_clamp_proactive_parity(4, 0, 1.0) == 0,
+        "proactive parity clamps linearly across cong_level [0.05, 0.45]");
+
+  /* queue-delay congestion rises only while busy and decays when clear */
+  memset(&measurement, 0, sizeof(measurement));
+  quicly_path_stats_t cstats = {
+      .cwnd = 100000,
+      .bytes_in_flight = 80000,
+      .rtt = {.minimum = 20, .smoothed = 20, .latest = 20}};
+  cstats.local.sa.sa_family = cstats.remote.sa.sa_family = AF_INET;
+  CHECK(transport_path_measure(&measurement, &cstats, 0, 2, 1000),
+        "initialize congestion measurement baseline");
+  CHECK(transport_path_congestion_level(&measurement) == 0.0,
+        "clean path starts with zero congestion level");
+  cstats.rtt.smoothed = 120;
+  cstats.rtt.latest = 120;
+  for (uint64_t t_ms = 1100; t_ms <= 2000; t_ms += 100) {
+    cstats.sent += 20;
+    cstats.acked += 20;
+    cstats.bytes_acked += 20000;
+    transport_path_measure(&measurement, &cstats, 0, 2, t_ms);
+  }
+  CHECK(
+      transport_path_congestion_level(&measurement) >= 0.45,
+      "sustained busy queue inflation drives congestion level past full clamp");
+  cstats.rtt.smoothed = 20;
+  cstats.rtt.latest = 20;
+  cstats.bytes_in_flight = 0;
+  for (uint64_t t_ms = 2100; t_ms <= 6000; t_ms += 100) {
+    cstats.sent += 20;
+    cstats.acked += 20;
+    cstats.bytes_acked += 20000;
+    transport_path_measure(&measurement, &cstats, 0, 0, t_ms);
+  }
+  CHECK(transport_path_congestion_level(&measurement) == 0.0,
+        "queue-delay congestion decays back to zero when RTT recovers");
+
+  /* ECN-CE marks drive congestion level and clean ECN acks decay it */
+  transport_path_observe_ecn(&measurement, 100, 0, 6000);
+  CHECK(transport_path_congestion_level(&measurement) == 0.0,
+        "initial ECN baseline starts at zero congestion");
+  for (uint64_t k = 1; k <= 6; k++)
+    transport_path_observe_ecn(&measurement, 100 + k * 20, k * 16,
+                               6000 + k * 20);
+  CHECK(transport_path_congestion_level(&measurement) >= 0.45,
+        "sustained ECN-CE marks drive congestion level past full clamp");
+  for (uint64_t k = 1; k <= 30; k++)
+    transport_path_observe_ecn(&measurement, 220 + k * 20, 96, 6120 + k * 20);
+  CHECK(transport_path_congestion_level(&measurement) == 0.0,
+        "clean ECN ACKs decay congestion level back to zero");
+
+  /* ECN clamp expires when ECN feedback stops or the path idles */
+  for (uint64_t k = 1; k <= 6; k++)
+    transport_path_observe_ecn(&measurement, 820 + k * 20, 96 + k * 16,
+                               6720 + k * 20);
+  CHECK(transport_path_congestion_level(&measurement) >= 0.45,
+        "ECN-CE marks re-engage congestion clamp");
+  transport_path_observe_ecn(&measurement, 940, 192, 6850);
+  CHECK(transport_path_congestion_level(&measurement) >= 0.45,
+        "ECN clamp stays active before one decay step elapses");
+  for (uint64_t t_ms = 6900; t_ms <= 8500; t_ms += 100) {
+    cstats.sent += 20;
+    cstats.acked += 20;
+    cstats.bytes_acked += 20000;
+    transport_path_measure(&measurement, &cstats, 0, 0, t_ms);
+    transport_path_observe_ecn(&measurement, 940, 192, t_ms);
+  }
+  CHECK(transport_path_congestion_level(&measurement) == 0.0,
+        "ECN clamp expires back to zero once ECN feedback stops");
+
+  /* periodic path measurement before observing fresh ECN counters must not
+   * prematurely decay ECN congestion on low-RTT paths */
+  transport_path_measurement_t low_rtt = {0};
+  quicly_path_stats_t lr_stats = {
+      .cwnd = 100000,
+      .bytes_in_flight = 40000,
+      .rtt = {.minimum = 10, .smoothed = 10, .latest = 10}};
+  lr_stats.local.sa.sa_family = lr_stats.remote.sa.sa_family = AF_INET;
+  CHECK(transport_path_measure(&low_rtt, &lr_stats, 0, 1, 1000),
+        "initialize low-RTT measurement for ECN ordering check");
+  transport_path_observe_ecn(&low_rtt, 100, 0, 1000);
+  for (uint64_t k = 1; k <= 12; k++) {
+    uint64_t t_ms = 1000 + k * 25;
+    lr_stats.sent += 20;
+    lr_stats.acked += 20;
+    lr_stats.bytes_acked += 20000;
+    transport_path_measure(&low_rtt, &lr_stats, 0, 1, t_ms);
+    transport_path_observe_ecn(&low_rtt, 100 + k * 20, k * 10, t_ms);
+  }
+  CHECK(transport_path_congestion_level(&low_rtt) >= 0.45,
+        "fresh ECN-CE marks on 10ms RTT path are not eroded by pathflow tick");
+
+  /* initializing measurement mid-congestion still detects standing queue via
+   * QUIC measured minimum RTT */
+  transport_path_measurement_t mid_cong = {0};
+  quicly_path_stats_t mid_stats = {
+      .cwnd = 100000,
+      .bytes_in_flight = 80000,
+      .rtt = {.minimum = 15, .smoothed = 80, .latest = 80}};
+  mid_stats.local.sa.sa_family = mid_stats.remote.sa.sa_family = AF_INET;
+  CHECK(transport_path_measure(&mid_cong, &mid_stats, 0, 2, 1000),
+        "initialize measurement mid-congestion");
+  for (uint64_t t_ms = 1100; t_ms <= 2000; t_ms += 100) {
+    mid_stats.sent += 20;
+    mid_stats.acked += 20;
+    mid_stats.bytes_acked += 20000;
+    transport_path_measure(&mid_cong, &mid_stats, 0, 2, t_ms);
+  }
+  CHECK(transport_path_congestion_level(&mid_cong) >= 0.45,
+        "QUIC minimum RTT detects standing queue when initialized congested");
+
   transport_path_budget_t budget = {0};
   CHECK(transport_path_admission_rate(FP_FROM_INT(100), FP_FROM_INT(200)) ==
             FP_FROM_INT(125),

@@ -5,6 +5,9 @@
 #include "transport_recovery_state.h"
 #include "transport_wire.h"
 
+#define QLINQ_HARQ_SACK_THRESHOLD 2U
+#define QLINQ_HARQ_IR_SLACK 1U
+
 /* Callers resolve the receive subscription before applying these transitions.
  */
 bool transport_recovery_was_delivered(const transport_object_gap_state_t *state,
@@ -92,6 +95,8 @@ void transport_recovery_cancel_frontier_nack(
     uint64_t object_id);
 void transport_recovery_tick(transport_t *t, int64_t now_ms);
 int64_t transport_recovery_deadline(const transport_conn_t *conn);
+int64_t transport_recovery_fast_gap_delay_ms(const transport_conn_t *conn,
+                                             uint8_t alias);
 bool transport_recovery_deadline_rem_us_viable(const transport_conn_t *conn,
                                                uint64_t rem_us);
 

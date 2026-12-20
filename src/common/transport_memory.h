@@ -33,6 +33,7 @@ typedef struct {
   uint16_t symbol_size;
   uint32_t original_size;
   uint16_t received_count;
+  uint16_t ir_slack;
   uint16_t capacity_symbols;
   uint16_t capacity_symbol_size;
   uint8_t **buffers;
@@ -54,6 +55,7 @@ typedef struct {
   bool nack_deadline_suppressed;
   int64_t first_symbol_time_ms;
   uint64_t first_symbol_time_ns;
+  int64_t gap_opened_at_ms;
   int64_t last_activity_time_ms;
   int64_t last_nack_time_ms;
   uint64_t playout_expires_ns;

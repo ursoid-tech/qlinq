@@ -1,4 +1,5 @@
 #include "transport_policy_scheduler.h"
+#include <math.h>
 #include <string.h>
 
 size_t transport_policy_estimate_parity(size_t sources, fp_t loss,
@@ -26,6 +27,20 @@ size_t transport_policy_estimate_parity(size_t sources, fp_t loss,
   fp_t n = FP_ADD(FP_MUL(c1, fp_sqrt(FP_FROM_INT(sources))),
                   FP_MUL(c2, FP_FROM_INT(sources)));
   return n <= 0 ? 0 : (size_t)FP_TO_INT(fp_ceil(n));
+}
+
+size_t transport_policy_clamp_proactive_parity(size_t raw_parity,
+                                               size_t rank_slack,
+                                               double cong_level) {
+  if (raw_parity == 0U || !isfinite(cong_level) || !(cong_level > 0.05))
+    return raw_parity;
+  if (cong_level >= 0.45)
+    return 0U;
+  size_t margin = raw_parity > rank_slack ? rank_slack : 0U;
+  size_t scalable = raw_parity - margin;
+  double scale = 1.0 - ((cong_level - 0.05) / 0.40);
+  size_t adj = (size_t)((double)scalable * scale);
+  return adj > 0U ? adj + margin : 0U;
 }
 
 static fp_t finish(const transport_policy_path_t *path, size_t count) {

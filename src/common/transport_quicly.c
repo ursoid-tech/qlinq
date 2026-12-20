@@ -238,6 +238,7 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
   assembler->symbol_size = 0;
   assembler->original_size = 0;
   assembler->received_count = 0;
+  assembler->ir_slack = 0;
   assembler->priority = 0;
   assembler->is_keyframe = false;
   assembler->k_known = false;
@@ -250,6 +251,7 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
   assembler->nack_deadline_suppressed = false;
   assembler->first_symbol_time_ms = 0;
   assembler->first_symbol_time_ns = 0;
+  assembler->gap_opened_at_ms = 0;
   assembler->last_activity_time_ms = 0;
   assembler->last_nack_time_ms = 0;
   assembler->playout_expires_ns = 0;
@@ -4521,6 +4523,145 @@ void transport_sched_refresh_paths(transport_t *t, transport_conn_t *conn,
   conn->active_set_initialized = !transport_path_mask_empty(&next_active);
 }
 
+/* attribute connection-wide ECN counters only to paths with clear ACK ownership
+ * across distinct QUIC packet-number spaces */
+void transport_conn_observe_ecn_sample(transport_t *t, transport_conn_t *conn,
+                                       uint64_t ecn_tot, uint64_t ecn_ce,
+                                       uint64_t now_ms) {
+  if (!t || !conn || !conn->quic)
+    return;
+  uint64_t cur_acked[TRANSPORT_MAX_SEND_PATHS] = {0};
+  uint64_t delta_acked[TRANSPORT_MAX_SEND_PATHS] = {0};
+  size_t path_physical[TRANSPORT_MAX_SEND_PATHS];
+  bool path_live[TRANSPORT_MAX_SEND_PATHS] = {false};
+  size_t live_paths = 0;
+  size_t prev_live_paths = 0;
+  size_t only_live_path = SIZE_MAX;
+  size_t ack_owners = 0;
+  size_t only_ack_owner = SIZE_MAX;
+  bool any_departed = false;
+
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    path_physical[p] = SIZE_MAX;
+    if (conn->ecn_baseline_init && conn->ecn_prev_live[p])
+      prev_live_paths++;
+    quicly_path_stats_t stats;
+    int st_rc = quicly_get_path_stats(conn->quic, p, &stats);
+    if (st_rc != 0 || stats.abandoned) {
+      if (conn->ecn_baseline_init &&
+          (conn->ecn_prev_live[p] ||
+           (st_rc == 0 && stats.acked > conn->ecn_prev_acked[p]))) {
+        any_departed = true;
+      }
+      cur_acked[p] = st_rc == 0 ? stats.acked : 0U;
+      continue;
+    }
+    path_live[p] = true;
+    path_physical[p] = transport_socket_for_source(t, &stats.local.sa);
+    cur_acked[p] = stats.acked;
+    live_paths++;
+    only_live_path = p;
+    if (conn->ecn_baseline_init) {
+      if (!conn->ecn_prev_live[p]) {
+        if (cur_acked[p] > 0) {
+          delta_acked[p] = cur_acked[p];
+          ack_owners++;
+          only_ack_owner = p;
+        }
+      } else if (cur_acked[p] > conn->ecn_prev_acked[p]) {
+        delta_acked[p] = cur_acked[p] - conn->ecn_prev_acked[p];
+        ack_owners++;
+        only_ack_owner = p;
+      } else if (cur_acked[p] < conn->ecn_prev_acked[p]) {
+        /* path space recycled across an abandonment */
+        any_departed = true;
+      }
+    }
+  }
+
+  if (!conn->ecn_baseline_init || ecn_tot < conn->last_ecn_total ||
+      ecn_ce < conn->last_ecn_ce) {
+    conn->ecn_baseline_init = true;
+    conn->last_ecn_total = ecn_tot;
+    conn->last_ecn_ce = ecn_ce;
+    for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+      conn->ecn_prev_acked[p] = cur_acked[p];
+      conn->ecn_prev_live[p] = path_live[p];
+    }
+    return;
+  }
+
+  uint64_t d_tot = ecn_tot - conn->last_ecn_total;
+  uint64_t d_ce = ecn_ce - conn->last_ecn_ce;
+  conn->last_ecn_total = ecn_tot;
+  conn->last_ecn_ce = ecn_ce;
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    conn->ecn_prev_acked[p] = cur_acked[p];
+    conn->ecn_prev_live[p] = path_live[p];
+  }
+
+  bool updated[TRANSPORT_MAX_SEND_PATHS] = {false};
+  if ((d_ce > 0 || d_tot > 0) && !any_departed) {
+    if (ack_owners == 1 || (live_paths == 1 && prev_live_paths == 1 &&
+                            only_live_path < TRANSPORT_MAX_SEND_PATHS)) {
+      size_t target_p = ack_owners == 1 ? only_ack_owner : only_live_path;
+      size_t physical = path_physical[target_p];
+      if (physical < t->socket_count &&
+          quicly_is_path_available(conn->quic, target_p)) {
+        transport_conn_path_t *slot =
+            transport_conn_slot_for_native(conn, physical, target_p);
+        if (slot && !slot->state_overridden && slot->measurement.initialized &&
+            slot->measurement.quic_path == target_p) {
+          transport_path_observe_ecn_delta(&slot->measurement, d_tot, d_ce,
+                                           now_ms);
+          updated[target_p] = true;
+        }
+      }
+    } else if (d_ce == 0 && ack_owners > 1) {
+      for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+        size_t physical = path_physical[p];
+        if (delta_acked[p] == 0 || physical >= t->socket_count ||
+            !quicly_is_path_available(conn->quic, p))
+          continue;
+        transport_conn_path_t *slot =
+            transport_conn_slot_for_native(conn, physical, p);
+        if (slot && !slot->state_overridden && slot->measurement.initialized &&
+            slot->measurement.quic_path == p) {
+          transport_path_observe_ecn_delta(&slot->measurement, delta_acked[p],
+                                           0, now_ms);
+          updated[p] = true;
+        }
+      }
+    }
+  }
+
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    size_t physical = path_physical[p];
+    if (!path_live[p] || updated[p] || physical >= t->socket_count ||
+        !quicly_is_path_available(conn->quic, p))
+      continue;
+    transport_conn_path_t *slot =
+        transport_conn_slot_for_native(conn, physical, p);
+    if (slot && !slot->state_overridden && slot->measurement.initialized &&
+        slot->measurement.quic_path == p) {
+      transport_path_decay_ecn(&slot->measurement, now_ms);
+    }
+  }
+}
+
+void transport_conn_observe_ecn(transport_t *t, transport_conn_t *conn,
+                                uint64_t now_ms) {
+  if (!t || !conn || !conn->quic)
+    return;
+  quicly_stats_t qstats;
+  if (quicly_get_stats(conn->quic, &qstats) != 0)
+    return;
+  uint64_t ecn_ce = qstats.num_packets.acked_ecn_counts[2];
+  uint64_t ecn_tot = qstats.num_packets.acked_ecn_counts[0] +
+                     qstats.num_packets.acked_ecn_counts[1] + ecn_ce;
+  transport_conn_observe_ecn_sample(t, conn, ecn_tot, ecn_ce, now_ms);
+}
+
 static void update_path_measurements(transport_t *t, uint64_t now) {
   if (now - t->last_pathflow_update >= QLINQ_PATHFLOW_UPDATE_MS) {
     t->last_pathflow_update = now;
@@ -4600,6 +4741,7 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
         }
         transport_path_update_state(&slot->state, &sample, true);
       }
+      transport_conn_observe_ecn(t, target, now);
       for (size_t i = 0; i < t->socket_count; i++) {
         if (target->paths[i].state_overridden)
           continue;
