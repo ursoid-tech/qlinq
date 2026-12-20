@@ -337,6 +337,7 @@ typedef struct {
   uint16_t parity_len;
   size_t wire_payload;
   size_t capacity[TRANSPORT_MAX_SEND_PATHS];
+  uint32_t priority[TRANSPORT_MAX_SEND_PATHS];
 } repair_placement_t;
 
 static void collect_repair_paths(transport_conn_t *conn,
@@ -382,6 +383,7 @@ static void collect_repair_paths(transport_conn_t *conn,
                               .l = latency,
                               .p = native->state.p_ewma,
                               .q = native->state.q_ewma};
+    plan->priority[i] = transport_socket_uplink_policy(t, sock).priority;
     if (policy_allowed && (horizon == FP_MAX || latency < horizon))
       transport_path_mask_set(&eligible, native->quic);
   }
@@ -400,25 +402,32 @@ static void collect_repair_paths(transport_conn_t *conn,
 
 static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
   size_t best = SIZE_MAX, fallback = SIZE_MAX;
+  uint32_t best_prio = UINT32_MAX, fallback_prio = UINT32_MAX;
   fp_t earliest = FP_MAX;
   for (size_t i = 0; i < plan->count; i++) {
     const transport_publication_path_t *native = &plan->native[i];
     const path_t *path = &plan->paths[i];
+    uint32_t prio = plan->priority[i];
     if (path->x >= native->available || path->x >= plan->capacity[i])
       continue;
-    if (fallback == SIZE_MAX ||
-        native->sample.q < plan->native[fallback].sample.q ||
-        (native->sample.q == plan->native[fallback].sample.q &&
-         native->sample.l < plan->native[fallback].sample.l))
+    if (fallback == SIZE_MAX || prio < fallback_prio ||
+        (prio == fallback_prio &&
+         (native->sample.q < plan->native[fallback].sample.q ||
+          (native->sample.q == plan->native[fallback].sample.q &&
+           native->sample.l < plan->native[fallback].sample.l)))) {
       fallback = i;
+      fallback_prio = prio;
+    }
     if (path->b <= 0 || path->p >= FP_ONE)
       continue;
     /* include repairs already placed on this native path in its finish time */
     fp_t finish = FP_ADD(
         path->l, FP_DIV(FP_ADD(FP_FROM_INT(path->q), FP_FROM_INT(path->x + 1U)),
                         path->b));
-    if (finish <= horizon && finish < earliest) {
+    if (finish <= horizon &&
+        (prio < best_prio || (prio == best_prio && finish < earliest))) {
       earliest = finish;
+      best_prio = prio;
       best = i;
     }
   }

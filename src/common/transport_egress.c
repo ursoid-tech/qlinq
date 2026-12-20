@@ -5,6 +5,205 @@
 #include <string.h>
 
 #define TRANSPORT_EGRESS_BATCH 64U
+#define TRANSPORT_EGRESS_MIN_BURST_BYTES (2U * 1500U)
+#define TRANSPORT_EGRESS_MAX_BURST_BYTES (64U * 1024U)
+
+static transport_rate_bucket_t *egress_bucket(transport_egress_t *egress) {
+  if (!egress)
+    return NULL;
+  return egress->rate_bucket ? egress->rate_bucket : &egress->local_rate_bucket;
+}
+
+static void bucket_refill(transport_rate_bucket_t *rb, uint64_t now_ns) {
+  if (!rb || rb->rate_limit_bps == 0)
+    return;
+  if (!rb->initialized) {
+    rb->initialized = true;
+    rb->last_ns = now_ns;
+    rb->tokens_bytes = rb->burst_bytes;
+    rb->tokens_rem_ns = 0;
+    return;
+  }
+  if (now_ns <= rb->last_ns)
+    return;
+  uint64_t dt = now_ns - rb->last_ns;
+  rb->last_ns = now_ns;
+  __uint128_t num = (__uint128_t)dt * (__uint128_t)rb->rate_limit_bps +
+                    (__uint128_t)rb->tokens_rem_ns;
+  uint64_t add = (uint64_t)(num / UINT64_C(1000000000));
+  rb->tokens_rem_ns = (uint64_t)(num % UINT64_C(1000000000));
+  if (add >= rb->burst_bytes - rb->tokens_bytes) {
+    rb->tokens_bytes = rb->burst_bytes;
+    rb->tokens_rem_ns = 0;
+  } else {
+    rb->tokens_bytes += add;
+  }
+}
+
+void transport_rate_bucket_set(transport_rate_bucket_t *rb,
+                               uint64_t max_bytes_per_second,
+                               uint64_t burst_bytes) {
+  if (!rb)
+    return;
+  if (max_bytes_per_second == 0) {
+    rb->rate_limit_bps = 0;
+    rb->burst_bytes = 0;
+    rb->tokens_bytes = 0;
+    rb->tokens_rem_ns = 0;
+    rb->initialized = false;
+    return;
+  }
+  if (burst_bytes == 0) {
+    burst_bytes = max_bytes_per_second / 50U;
+    if (burst_bytes < TRANSPORT_EGRESS_MIN_BURST_BYTES)
+      burst_bytes = TRANSPORT_EGRESS_MIN_BURST_BYTES;
+    if (burst_bytes > TRANSPORT_EGRESS_MAX_BURST_BYTES)
+      burst_bytes = TRANSPORT_EGRESS_MAX_BURST_BYTES;
+  }
+  rb->rate_limit_bps = max_bytes_per_second;
+  rb->burst_bytes = burst_bytes;
+  if (!rb->initialized) {
+    rb->tokens_bytes = burst_bytes;
+    rb->tokens_rem_ns = 0;
+  } else if (rb->tokens_bytes > burst_bytes) {
+    rb->tokens_bytes = burst_bytes;
+  }
+}
+
+bool transport_rate_bucket_can_send(transport_rate_bucket_t *rb,
+                                    uint64_t now_ns, size_t bytes) {
+  if (!rb || rb->rate_limit_bps == 0)
+    return true;
+  bucket_refill(rb, now_ns);
+  uint64_t len = (uint64_t)bytes;
+  if (len <= rb->tokens_bytes)
+    return true;
+  if (len > rb->burst_bytes && rb->tokens_bytes >= rb->burst_bytes)
+    return true;
+  rb->throttled_packets++;
+  return false;
+}
+
+void transport_rate_bucket_consume(transport_rate_bucket_t *rb, size_t bytes) {
+  if (!rb || rb->rate_limit_bps == 0)
+    return;
+  uint64_t len = (uint64_t)bytes;
+  if (len >= rb->tokens_bytes)
+    rb->tokens_bytes = 0;
+  else
+    rb->tokens_bytes -= len;
+}
+
+static size_t rate_allowed_count(transport_egress_t *egress,
+                                 const struct iovec *datagrams, size_t count) {
+  transport_rate_bucket_t *rb = egress_bucket(egress);
+  if (!rb || rb->rate_limit_bps == 0 || !egress->now_ns)
+    return count;
+  bucket_refill(rb, egress->now_ns(egress->sender_context));
+  size_t allowed = 0;
+  uint64_t used = 0;
+  for (size_t i = 0; i < count; i++) {
+    uint64_t len = (uint64_t)datagrams[i].iov_len;
+    if (used + len <= rb->tokens_bytes) {
+      used += len;
+      allowed++;
+    } else if (i == 0 && len > rb->burst_bytes &&
+               rb->tokens_bytes >= rb->burst_bytes) {
+      allowed = 1;
+      break;
+    } else {
+      break;
+    }
+  }
+  return allowed;
+}
+
+static void rate_consume(transport_egress_t *egress,
+                         const struct iovec *datagrams, size_t sent) {
+  transport_rate_bucket_t *rb = egress_bucket(egress);
+  if (!rb || rb->rate_limit_bps == 0 || !egress->now_ns)
+    return;
+  uint64_t bytes = 0;
+  for (size_t i = 0; i < sent; i++)
+    bytes += (uint64_t)datagrams[i].iov_len;
+  if (bytes >= rb->tokens_bytes)
+    rb->tokens_bytes = 0;
+  else
+    rb->tokens_bytes -= bytes;
+}
+
+void transport_egress_set_rate_limit(transport_egress_t *egress,
+                                     uint64_t max_bytes_per_second,
+                                     uint64_t burst_bytes) {
+  transport_rate_bucket_set(egress_bucket(egress), max_bytes_per_second,
+                            burst_bytes);
+}
+
+size_t transport_egress_rate_available(transport_egress_t *egress,
+                                       uint64_t now_ns) {
+  transport_rate_bucket_t *rb = egress_bucket(egress);
+  if (!rb || rb->rate_limit_bps == 0)
+    return SIZE_MAX;
+  bucket_refill(rb, now_ns);
+  if (rb->tokens_bytes <= (uint64_t)egress->bytes)
+    return 0;
+  uint64_t avail = rb->tokens_bytes - (uint64_t)egress->bytes;
+  return avail > SIZE_MAX ? SIZE_MAX : (size_t)avail;
+}
+
+static uint64_t bucket_wait_ns(transport_rate_bucket_t *rb, uint64_t now_ns,
+                               uint64_t need) {
+  if (!rb || rb->rate_limit_bps == 0)
+    return 0;
+  bucket_refill(rb, now_ns);
+  if (need > rb->burst_bytes)
+    need = rb->burst_bytes;
+  if (rb->tokens_bytes >= need)
+    return now_ns;
+  uint64_t deficit = need - rb->tokens_bytes;
+  __uint128_t num = (__uint128_t)deficit * UINT64_C(1000000000);
+  if (num > rb->tokens_rem_ns)
+    num -= rb->tokens_rem_ns;
+  else
+    num = 0;
+  uint64_t wait_ns =
+      (uint64_t)((num + rb->rate_limit_bps - 1U) / rb->rate_limit_bps);
+  if (wait_ns == 0)
+    wait_ns = 1;
+  return now_ns > UINT64_MAX - wait_ns ? UINT64_MAX : now_ns + wait_ns;
+}
+
+uint64_t transport_rate_bucket_wait_ns(transport_rate_bucket_t *rb,
+                                       uint64_t now_ns, size_t bytes) {
+  return bucket_wait_ns(rb, now_ns, (uint64_t)bytes);
+}
+
+uint64_t transport_egress_wait_for_bytes_ns(transport_egress_t *egress,
+                                            uint64_t now_ns, size_t bytes) {
+  transport_rate_bucket_t *rb = egress_bucket(egress);
+  if (!rb || rb->rate_limit_bps == 0)
+    return 0;
+  uint64_t wait_at =
+      bucket_wait_ns(rb, now_ns, (uint64_t)bytes + (uint64_t)egress->bytes);
+  /* when tokens are already full, wait for socket writability instead of an
+   * immediate timer */
+  return wait_at > now_ns ? wait_at : 0;
+}
+
+uint64_t transport_egress_next_send_ns(transport_egress_t *egress,
+                                       uint64_t now_ns) {
+  transport_rate_bucket_t *rb = egress_bucket(egress);
+  if (!rb || rb->rate_limit_bps == 0 || egress->count == 0)
+    return 0;
+  return bucket_wait_ns(rb, now_ns,
+                        (uint64_t)egress->packets[egress->head].size);
+}
+
+bool transport_egress_ready_to_send(transport_egress_t *egress,
+                                    uint64_t now_ns) {
+  uint64_t next_ns = transport_egress_next_send_ns(egress, now_ns);
+  return next_ns == 0 || next_ns <= now_ns;
+}
 
 bool transport_egress_init(transport_egress_t *egress, size_t max_packets,
                            size_t max_bytes) {
@@ -16,6 +215,7 @@ bool transport_egress_init(transport_egress_t *egress, size_t max_packets,
     return false;
   egress->capacity = max_packets;
   egress->max_bytes = max_bytes;
+  egress->rate_bucket = &egress->local_rate_bucket;
   return true;
 }
 
@@ -161,22 +361,30 @@ submit_validated_batch(transport_egress_t *egress, int path_token,
                        size_t max_gso_segments, uint8_t ecn) {
   size_t first = 0;
   if (egress->count == 0) {
-    ssize_t sent =
-        send_batch(egress, path_token, destination, destination_len, source,
-                   ifindex, datagrams, count, max_gso_segments, ecn);
-    if (sent < 0) {
-      egress->send_errors++;
-      emit_outcomes(egress, path_token, datagrams, meta, 0, count, false);
-      return false;
+    size_t allowed = rate_allowed_count(egress, datagrams, count);
+    if (allowed == 0) {
+      egress->rate_throttled_packets += count;
     } else {
-      first = (size_t)sent;
-      for (size_t i = 0; i < first; i++) {
-        egress->packets_sent++;
-        egress->bytes_sent += datagrams[i].iov_len;
+      ssize_t sent =
+          send_batch(egress, path_token, destination, destination_len, source,
+                     ifindex, datagrams, allowed, max_gso_segments, ecn);
+      if (sent < 0) {
+        egress->send_errors++;
+        emit_outcomes(egress, path_token, datagrams, meta, 0, count, false);
+        return false;
+      } else {
+        first = (size_t)sent;
+        rate_consume(egress, datagrams, first);
+        for (size_t i = 0; i < first; i++) {
+          egress->packets_sent++;
+          egress->bytes_sent += datagrams[i].iov_len;
+        }
+        emit_outcomes(egress, path_token, datagrams, meta, 0, first, true);
+        if (first < allowed)
+          egress->would_block++;
+        if (allowed < count)
+          egress->rate_throttled_packets += count - allowed;
       }
-      emit_outcomes(egress, path_token, datagrams, meta, 0, first, true);
-      if (first < count)
-        egress->would_block++;
     }
   }
   return first == count ||
@@ -342,6 +550,12 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
       continue;
     }
     if (first->meta.fec_size) {
+      if (egress->now_ns &&
+          !transport_egress_ready_to_send(
+              egress, egress->now_ns(egress->sender_context))) {
+        egress->rate_throttled_packets++;
+        return success;
+      }
       int retried = egress->retry_fec(egress->sender_context, &first->meta);
       if (!retried)
         return success;
@@ -379,10 +593,16 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
       compatible++;
     }
 
+    size_t allowed = rate_allowed_count(egress, datagrams, compatible);
+    if (allowed == 0) {
+      egress->rate_throttled_packets++;
+      return success;
+    }
+
     ssize_t sent = send_batch(
         egress, path_token, (const struct sockaddr *)&first->destination,
         first->destination_len, (const struct sockaddr *)&first->source,
-        first->ifindex, datagrams, compatible, first->max_gso_segments,
+        first->ifindex, datagrams, allowed, first->max_gso_segments,
         first->ecn);
     if (sent < 0) {
       egress->send_errors++;
@@ -397,12 +617,17 @@ bool transport_egress_flush(transport_egress_t *egress, int path_token) {
       egress->would_block++;
       return success;
     }
+    rate_consume(egress, datagrams, (size_t)sent);
     for (size_t i = 0; i < (size_t)sent; i++) {
       pop_head_packet(egress, path_token, true);
       budget--;
     }
-    if ((size_t)sent < compatible) {
+    if ((size_t)sent < allowed) {
       egress->would_block++;
+      return success;
+    }
+    if (allowed < compatible) {
+      egress->rate_throttled_packets++;
       return success;
     }
   }

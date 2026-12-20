@@ -288,6 +288,13 @@ typedef enum {
 } qlinq_importance_class_t;
 
 typedef struct {
+  /* lower priority value is preferred (0 = highest priority) */
+  uint32_t priority;
+  /* hard egress cap in bytes per second (0 = unlimited) */
+  uint64_t max_bytes_per_second;
+} qlinq_uplink_policy_t;
+
+typedef struct {
   uint64_t path_token;
   uint8_t uplink_id;
   bool active;
@@ -452,6 +459,8 @@ typedef struct {
    * bind addresses are restored independently of this allowlist. */
   const char *path_interface_names[QLINQ_MAX_PATHS];
   size_t path_interface_count;
+  /* per-uplink priority and bandwidth cap, indexed by uplink_id */
+  qlinq_uplink_policy_t uplink_policies[QLINQ_MAX_PATHS];
   /* Initial congestion window per QUIC path. Zero preserves the default of
    * 100 packets; explicit values are 1..QLINQ_MAX_INITIAL_CWND_PACKETS.
    * Quicly applies a two-packet minimum and also uses this window as the
