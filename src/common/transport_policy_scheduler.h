@@ -35,6 +35,12 @@ typedef struct {
 size_t transport_policy_estimate_parity(size_t sources, fp_t loss,
                                         unsigned confidence);
 
+/* scale down proactive parity under ECN/queue-delay congestion while
+ * preserving rank_slack on non-zero output; clamps to 0 at cong >= 0.45. */
+size_t transport_policy_clamp_proactive_parity(size_t raw_parity,
+                                               size_t rank_slack,
+                                               double cong_level);
+
 /* bounded greedy source placement. every candidate is evaluated with its actual
  * capped object-wide parity, queue capacity and completion horizon. a floor
  * that cannot be met is reported, without preventing useful source admission.

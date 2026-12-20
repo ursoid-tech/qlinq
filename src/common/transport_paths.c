@@ -488,6 +488,7 @@ bool transport_path_measure(transport_path_measurement_t *m,
     m->baseline = *stats;
     m->quic_path = quic_path;
     m->started_ms = now_ms;
+    m->cong_updated_ms = now_ms;
     m->minimum_rtt = rtt_ms;
     m->busy = busy;
     m->initialized = true;
@@ -496,6 +497,42 @@ bool transport_path_measure(transport_path_measurement_t *m,
   if (rtt_ms && (!m->minimum_rtt || rtt_ms < m->minimum_rtt))
     m->minimum_rtt = rtt_ms;
   m->busy = m->busy && busy;
+
+  /* track sustained queue-delay congestion while path is busy */
+  uint64_t cong_step_ms = rtt_ms ? rtt_ms : 20U;
+  if (cong_step_ms < 10U)
+    cong_step_ms = 10U;
+  if (cong_step_ms > 100U)
+    cong_step_ms = 100U;
+  if (now_ms >= m->cong_updated_ms + cong_step_ms) {
+    m->cong_updated_ms = now_ms;
+    uint64_t min_us =
+        m->minimum_rtt ? (uint64_t)m->minimum_rtt * UINT64_C(1000) : 0U;
+    uint64_t srtt_us = transport_path_smoothed_rtt_us(stats);
+    if (srtt_us == 0U && rtt_ms > 0U)
+      srtt_us = (uint64_t)rtt_ms * UINT64_C(1000);
+    uint64_t qdelay_us =
+        (min_us > 0U && srtt_us > min_us) ? (srtt_us - min_us) : 0U;
+    uint64_t target_us = min_us / 2U;
+    if (target_us < UINT64_C(5000))
+      target_us = UINT64_C(5000);
+    if (target_us > UINT64_C(50000))
+      target_us = UINT64_C(50000);
+    if (busy && min_us > 0U && qdelay_us > target_us) {
+      double sev = (double)(qdelay_us - target_us) / (double)srtt_us;
+      if (sev < 0.05)
+        sev = 0.05;
+      if (sev > 0.85)
+        sev = 0.85;
+      m->delay_cong_level = 0.60 * m->delay_cong_level + 0.40 * sev;
+      if (m->delay_cong_level > 1.0)
+        m->delay_cong_level = 1.0;
+    } else {
+      m->delay_cong_level *= 0.75;
+      if (m->delay_cong_level < 1e-3)
+        m->delay_cong_level = 0.0;
+    }
+  }
   uint64_t window_ms = (uint64_t)rtt_ms * 2;
   if (window_ms < 100)
     window_ms = 100;
@@ -557,6 +594,53 @@ fp_t transport_path_ewma_loss(const transport_path_measurement_t *m) {
   if (scaled >= (double)FP_ONE)
     return FP_ONE;
   return (fp_t)scaled;
+}
+
+void transport_path_observe_ecn(transport_path_measurement_t *m,
+                                uint64_t acked_ecn_total,
+                                uint64_t acked_ecn_ce) {
+  if (!m || !m->initialized)
+    return;
+  if (!m->ecn_initialized || acked_ecn_total < m->baseline_ecn_total ||
+      acked_ecn_ce < m->baseline_ecn_ce) {
+    m->baseline_ecn_total = acked_ecn_total;
+    m->baseline_ecn_ce = acked_ecn_ce;
+    m->ecn_initialized = true;
+    m->ecn_alpha = 0.0;
+    m->ecn_cong_level = 0.0;
+    return;
+  }
+  uint64_t d_ce = acked_ecn_ce - m->baseline_ecn_ce;
+  uint64_t d_tot = acked_ecn_total - m->baseline_ecn_total;
+  if (d_ce == 0 && d_tot == 0)
+    return;
+  m->baseline_ecn_ce = acked_ecn_ce;
+  m->baseline_ecn_total = acked_ecn_total;
+  if (d_ce > 0) {
+    uint64_t denom = d_tot >= d_ce ? d_tot : d_ce;
+    double ecn_frac = (double)d_ce / (double)denom;
+    m->ecn_alpha = (15.0 / 16.0) * m->ecn_alpha + (1.0 / 16.0) * ecn_frac;
+    double sev = ecn_frac > m->ecn_alpha ? ecn_frac : m->ecn_alpha;
+    if (sev < 0.05)
+      sev = 0.05;
+    if (sev > 0.85)
+      sev = 0.85;
+    m->ecn_cong_level = 0.60 * m->ecn_cong_level + 0.40 * sev;
+    if (m->ecn_cong_level > 1.0)
+      m->ecn_cong_level = 1.0;
+  } else {
+    m->ecn_alpha *= (15.0 / 16.0);
+    m->ecn_cong_level *= 0.75;
+    if (m->ecn_cong_level < 1e-3)
+      m->ecn_cong_level = 0.0;
+  }
+}
+
+double transport_path_congestion_level(const transport_path_measurement_t *m) {
+  if (!m || !m->initialized)
+    return 0.0;
+  return m->ecn_cong_level > m->delay_cong_level ? m->ecn_cong_level
+                                                 : m->delay_cong_level;
 }
 
 fp_t transport_path_probe_cap(const transport_path_measurement_t *m,

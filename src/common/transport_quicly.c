@@ -4435,6 +4435,13 @@ static void update_path_measurements(transport_t *t, uint64_t now) {
           memset(&slot->state, 0, sizeof(slot->state));
           memset(&slot->budget, 0, sizeof(slot->budget));
         }
+        quicly_stats_t qstats;
+        if (quicly_get_stats(target->quic, &qstats) == 0) {
+          uint64_t ecn_ce = qstats.num_packets.acked_ecn_counts[2];
+          uint64_t ecn_tot = qstats.num_packets.acked_ecn_counts[0] +
+                             qstats.num_packets.acked_ecn_counts[1] + ecn_ce;
+          transport_path_observe_ecn(&slot->measurement, ecn_tot, ecn_ce);
+        }
         fp_t relative_owd =
             slot->owd_initialized && slot->telemetry_path == mapped
                 ? slot->latest_owd_fp

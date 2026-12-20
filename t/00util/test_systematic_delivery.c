@@ -1412,6 +1412,90 @@ static void test_raptorq_rank_deficiency_recovery(void) {
   }
 }
 
+/* ECN/queue congestion scales down proactive parity while preserving explicit
+ * min_initial_parity_symbols floor */
+static void test_congestion_proactive_parity_clamp(void) {
+  moq_track_id_t track;
+  uint8_t alias = 0;
+  media_sim_rig_t *rig =
+      sd_setup_track(19700, 1426, 0, false, false, false, MOQ_TRACK_DATA,
+                     "sd-cong-clamp", &track, &alias);
+
+  /* establish non-overridden path measurement with 10% recent loss */
+  uint8_t rec[1100];
+  media_fill_pattern(rec, sizeof(rec), 5000U);
+  media_pub(rig->ep[0].transport, track, 0, 0, rec, sizeof(rec));
+  sd_flush_all(rig, &track);
+  media_rig_step_ms_track(rig, 15, &track);
+
+  transport_conn_t *sconn = rig->ep[0].transport->conns[0];
+  assert(sconn != NULL);
+  transport_conn_path_t *slot = transport_conn_slot_for_native(sconn, 0, 0);
+  assert(slot != NULL && !slot->state_overridden);
+  slot->measurement.initialized = true;
+  slot->measurement.quic_path = 0;
+  slot->measurement.loss_sampled = true;
+  slot->measurement.recent_loss = FP_FROM_FLOAT(0.10f);
+  slot->state.initialized = 1;
+  slot->state.p_ewma = FP_FROM_FLOAT(0.10f);
+
+  /* clean congestion: proactive parity is emitted */
+  transport_stats_t tx0, tx1;
+  assert(transport_get_stats(rig->ep[0].transport, &tx0));
+  for (uint64_t i = 0; i < 4U; i++) {
+    media_fill_pattern(rec, sizeof(rec), (unsigned)(5010U + i));
+    qlinq_send_result_t r =
+        media_pub_ex(rig->ep[0].transport, track, 0, 10U + i, rec, sizeof(rec));
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+  }
+  sd_flush_all(rig, &track);
+  media_rig_step_ms_track(rig, 15, &track);
+  assert(transport_get_stats(rig->ep[0].transport, &tx1));
+  assert(tx1.ep.proactive_parity_symbols_sent >
+         tx0.ep.proactive_parity_symbols_sent);
+
+  /* high congestion (>= 0.45): clamps proactive parity to 0 */
+  slot->measurement.delay_cong_level = 0.60;
+  assert(transport_get_stats(rig->ep[0].transport, &tx0));
+  for (uint64_t i = 0; i < 4U; i++) {
+    media_fill_pattern(rec, sizeof(rec), (unsigned)(5020U + i));
+    qlinq_send_result_t r =
+        media_pub_ex(rig->ep[0].transport, track, 0, 20U + i, rec, sizeof(rec));
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+  }
+  sd_flush_all(rig, &track);
+  media_rig_step_ms_track(rig, 15, &track);
+  assert(transport_get_stats(rig->ep[0].transport, &tx1));
+  assert(tx1.ep.proactive_parity_symbols_sent ==
+         tx0.ep.proactive_parity_symbols_sent);
+
+  /* explicit min_initial_parity_symbols floor is preserved under congestion */
+  qlinq_repair_policy_t pol;
+  qlinq_repair_policy_init(&pol);
+  pol.present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_MIN_INITIAL |
+                QLINQ_REPAIR_MAX_INITIAL_EXTRA | QLINQ_REPAIR_MAX_EXTRA;
+  pol.proactive_confidence = 95.0;
+  pol.min_initial_parity_symbols = 1U;
+  pol.max_initial_extra_percent = 100U;
+  pol.max_extra_percent = 100U;
+  assert(transport_set_track_repair_policy(rig->ep[0].transport, &track, &pol));
+  slot->measurement.delay_cong_level = 0.60;
+  assert(transport_get_stats(rig->ep[0].transport, &tx0));
+  for (uint64_t i = 0; i < 4U; i++) {
+    media_fill_pattern(rec, sizeof(rec), (unsigned)(5030U + i));
+    qlinq_send_result_t r =
+        media_pub_ex(rig->ep[0].transport, track, 0, 30U + i, rec, sizeof(rec));
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+  }
+  sd_flush_all(rig, &track);
+  media_rig_step_ms_track(rig, 15, &track);
+  assert(transport_get_stats(rig->ep[0].transport, &tx1));
+  assert(tx1.ep.proactive_parity_symbols_sent ==
+         tx0.ep.proactive_parity_symbols_sent + 1U);
+
+  media_rig_destroy(rig);
+}
+
 /* 14. unsubscribe retires grouped aliases against in-flight BLOCK_FRONTIER */
 static void test_unsubscribe_inflight_frontier_isolation(void) {
   moq_track_id_t track;
@@ -2166,6 +2250,7 @@ int main(void) {
   test_rateless_harq_sack_and_ir_escalation();
   test_rateless_harq_sack_ir_crossover();
   test_raptorq_rank_deficiency_recovery();
+  test_congestion_proactive_parity_clamp();
   test_unsubscribe_inflight_frontier_isolation();
   test_publisher_return_to_previous_group_no_oid_reuse();
   test_timer_first_idle_block_frontier();

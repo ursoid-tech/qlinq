@@ -609,6 +609,64 @@ static int test_path_pacing_inputs(void) {
   CHECK(transport_path_ewma_loss(&measurement) == 0,
         "EWMA loss snaps back to zero after sustained clean windows");
 
+  /* congestion-aware proactive parity clamping */
+  CHECK(transport_policy_clamp_proactive_parity(4, 0, 0.0) == 4 &&
+            transport_policy_clamp_proactive_parity(4, 0, 0.05) == 4 &&
+            transport_policy_clamp_proactive_parity(4, 1, 0.05) == 4 &&
+            transport_policy_clamp_proactive_parity(4, 0, 0.25) == 2 &&
+            transport_policy_clamp_proactive_parity(5, 1, 0.25) == 3 &&
+            transport_policy_clamp_proactive_parity(4, 0, 0.45) == 0 &&
+            transport_policy_clamp_proactive_parity(4, 1, 0.45) == 0 &&
+            transport_policy_clamp_proactive_parity(4, 0, 1.0) == 0,
+        "proactive parity clamps linearly across cong_level [0.05, 0.45]");
+
+  /* queue-delay congestion rises only while busy and decays when clear */
+  memset(&measurement, 0, sizeof(measurement));
+  quicly_path_stats_t cstats = {
+      .cwnd = 100000,
+      .bytes_in_flight = 80000,
+      .rtt = {.minimum = 20, .smoothed = 20, .latest = 20}};
+  cstats.local.sa.sa_family = cstats.remote.sa.sa_family = AF_INET;
+  CHECK(transport_path_measure(&measurement, &cstats, 0, 2, 1000),
+        "initialize congestion measurement baseline");
+  CHECK(transport_path_congestion_level(&measurement) == 0.0,
+        "clean path starts with zero congestion level");
+  cstats.rtt.smoothed = 120;
+  cstats.rtt.latest = 120;
+  for (uint64_t t_ms = 1100; t_ms <= 2000; t_ms += 100) {
+    cstats.sent += 20;
+    cstats.acked += 20;
+    cstats.bytes_acked += 20000;
+    transport_path_measure(&measurement, &cstats, 0, 2, t_ms);
+  }
+  CHECK(
+      transport_path_congestion_level(&measurement) >= 0.45,
+      "sustained busy queue inflation drives congestion level past full clamp");
+  cstats.rtt.smoothed = 20;
+  cstats.rtt.latest = 20;
+  cstats.bytes_in_flight = 0;
+  for (uint64_t t_ms = 2100; t_ms <= 6000; t_ms += 100) {
+    cstats.sent += 20;
+    cstats.acked += 20;
+    cstats.bytes_acked += 20000;
+    transport_path_measure(&measurement, &cstats, 0, 0, t_ms);
+  }
+  CHECK(transport_path_congestion_level(&measurement) == 0.0,
+        "queue-delay congestion decays back to zero when RTT recovers");
+
+  /* ECN-CE marks drive congestion level and clean ECN acks decay it */
+  transport_path_observe_ecn(&measurement, 100, 0);
+  CHECK(transport_path_congestion_level(&measurement) == 0.0,
+        "initial ECN baseline starts at zero congestion");
+  for (uint64_t k = 1; k <= 6; k++)
+    transport_path_observe_ecn(&measurement, 100 + k * 20, k * 16);
+  CHECK(transport_path_congestion_level(&measurement) >= 0.45,
+        "sustained ECN-CE marks drive congestion level past full clamp");
+  for (uint64_t k = 1; k <= 30; k++)
+    transport_path_observe_ecn(&measurement, 220 + k * 20, 96);
+  CHECK(transport_path_congestion_level(&measurement) == 0.0,
+        "clean ECN ACKs decay congestion level back to zero");
+
   transport_path_budget_t budget = {0};
   CHECK(transport_path_admission_rate(FP_FROM_INT(100), FP_FROM_INT(200)) ==
             FP_FROM_INT(125),

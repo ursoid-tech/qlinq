@@ -245,6 +245,16 @@ size_t transport_publish_collect_native_paths(
                                              measure_now);
         memset(&path->state, 0, sizeof(path->state));
       }
+      if (!path->state_overridden && path->measurement.initialized &&
+          path->measurement.quic_path == mapped) {
+        quicly_stats_t qstats;
+        if (quicly_get_stats(conn->quic, &qstats) == 0) {
+          uint64_t ecn_ce = qstats.num_packets.acked_ecn_counts[2];
+          uint64_t ecn_tot = qstats.num_packets.acked_ecn_counts[0] +
+                             qstats.num_packets.acked_ecn_counts[1] + ecn_ce;
+          transport_path_observe_ecn(&path->measurement, ecn_tot, ecn_ce);
+        }
+      }
       bool measured = path->measurement.initialized &&
                       path->measurement.quic_path == mapped;
       fp_t relative_owd =
@@ -822,12 +832,61 @@ static size_t single_path_feasible_parity_cap(
   return total_fit - q_syms - data_symbols;
 }
 
+static double effective_parity_congestion(const transport_schedule_t *schedule,
+                                          size_t active_paths,
+                                          const double *cong_levels) {
+  if (!schedule || !cong_levels || active_paths == 0)
+    return 0.0;
+  double weighted = 0.0;
+  size_t total_w = 0;
+  for (size_t i = 0; i < active_paths; i++) {
+    size_t p = schedule->paths[i].x > schedule->paths[i].m
+                   ? schedule->paths[i].x - schedule->paths[i].m
+                   : 0U;
+    if (p > 0) {
+      weighted += cong_levels[i] * (double)p;
+      total_w += p;
+    }
+  }
+  if (total_w == 0) {
+    for (size_t i = 0; i < active_paths; i++) {
+      if (schedule->paths[i].m > 0) {
+        weighted += cong_levels[i] * (double)schedule->paths[i].m;
+        total_w += schedule->paths[i].m;
+      }
+    }
+  }
+  return total_w > 0 ? weighted / (double)total_w : cong_levels[0];
+}
+
+static size_t
+clamp_target_parity_for_congestion(const transport_track_profile_t *profile,
+                                   const transport_schedule_t *schedule,
+                                   size_t active_paths, size_t target,
+                                   const double *cong_levels) {
+  if (target == 0 || !cong_levels)
+    return target;
+  double eff_cong =
+      effective_parity_congestion(schedule, active_paths, cong_levels);
+  size_t rank_slack = profile->fec_rateless ? QLINQ_HARQ_IR_SLACK : 0U;
+  size_t clamped =
+      transport_policy_clamp_proactive_parity(target, rank_slack, eff_cong);
+  size_t min_floor = profile->policy.enabled && (profile->policy.present &
+                                                 QLINQ_REPAIR_MIN_INITIAL) != 0
+                         ? profile->policy.min_initial_parity_symbols
+                         : 0U;
+  if (clamped < min_floor)
+    clamped = min_floor < target ? min_floor : target;
+  return clamped;
+}
+
 static bool adjust_publication_parity(const transport_track_profile_t *profile,
                                       size_t data_symbols, size_t max_total,
                                       size_t active_paths, const size_t *caps,
                                       fp_t horizon, size_t parity_cap,
                                       uint16_t retained_total,
                                       const publication_credit_t *credit,
+                                      const double *cong_levels,
                                       transport_schedule_t *schedule) {
   /* An uncoded path's x is its source allocation. It has no parity rows. */
   if (!profile->fec_enabled && !profile->fec_rateless)
@@ -841,6 +900,8 @@ static bool adjust_publication_parity(const transport_track_profile_t *profile,
     size_t target = schedule->parity_symbols;
     if (target > parity_cap)
       target = parity_cap;
+    target = clamp_target_parity_for_congestion(profile, schedule, active_paths,
+                                                target, cong_levels);
     return (horizon == FP_MAX && target == schedule->parity_symbols) ||
            resize_schedule_parity(schedule, active_paths, target, caps, horizon,
                                   false);
@@ -866,6 +927,8 @@ static bool adjust_publication_parity(const transport_track_profile_t *profile,
     target = parity_cap;
   if (caps && target > room)
     target = room;
+  target = clamp_target_parity_for_congestion(profile, schedule, active_paths,
+                                              target, cong_levels);
   return resize_schedule_parity(schedule, active_paths, target, caps, horizon,
                                 false);
 }
@@ -959,12 +1022,19 @@ static void pin_publication(transport_t *t, transport_conn_t *conn,
       credit = (publication_credit_t){0};
     size_t rr = 0;
     transport_schedule_t candidate;
+    const transport_conn_path_t *pslot =
+        transport_conn_slot_for_native(conn, path->physical, path->quic);
+    double path_cong =
+        (pslot && !pslot->state_overridden && pslot->measurement.initialized &&
+         pslot->measurement.quic_path == path->quic)
+            ? transport_path_congestion_level(&pslot->measurement)
+            : 0.0;
     if (!transport_policy_build_schedule_ex(
             profile, &state, NULL, 1, plan->data_symbols, max_total,
             obj->priority, FP_MAX, &regime, &rr, &candidate) ||
         !adjust_publication_parity(profile, plan->data_symbols, max_total, 1,
                                    NULL, horizon, SIZE_MAX, retained_total,
-                                   &credit, &candidate) ||
+                                   &credit, &path_cong, &candidate) ||
         candidate.parity_symbols < plan->schedule.parity_symbols ||
         !trim_schedule_prefix(&candidate, 1, plan->skip_prefix) ||
         candidate.paths[0].x > capacity)
@@ -1350,6 +1420,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     path_state_t states[TRANSPORT_POLICY_PATHS];
     size_t capacities[TRANSPORT_POLICY_PATHS];
     size_t max_caps[TRANSPORT_POLICY_PATHS];
+    double cong_levels[TRANSPORT_POLICY_PATHS];
     for (size_t i = 0; i < active_paths; i++) {
       states[i] = paths[i].state;
       states[i].l_ewma = publication_deadline_latency(conn, &paths[i], horizon);
@@ -1359,6 +1430,14 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
               : paths[i].available;
       max_caps[i] =
           quicly_get_max_datagram_frames_path(conn->quic, paths[i].quic);
+      const transport_conn_path_t *cslot = transport_conn_slot_for_native(
+          conn, paths[i].physical, paths[i].quic);
+      cong_levels[i] =
+          (cslot && !cslot->state_overridden &&
+           cslot->measurement.initialized &&
+           cslot->measurement.quic_path == paths[i].quic)
+              ? transport_path_congestion_level(&cslot->measurement)
+              : 0.0;
     }
     transport_regime_context_t regime;
     build_regime_context(t, conn, &obj->track_id, profile, paths, active_paths,
@@ -1388,7 +1467,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
         !adjust_publication_parity(profile, data_symbols, max_total,
                                    active_paths, NULL, parity_horizon,
                                    parity_cap, retained_total, &iter_credit,
-                                   &plan->schedule))
+                                   cong_levels, &plan->schedule))
       return QLINQ_SEND_FAILED;
 
     /* if unconstrained parity exceeds the connection's full empty-queue path
@@ -1413,7 +1492,8 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                 max_total, obj->priority, FP_MAX, &regime, &hw_rr, &hw_sched) &&
             adjust_publication_parity(profile, data_symbols, max_total,
                                       active_paths, max_caps, parity_horizon,
-                                      parity_cap, 0, &iter_credit, &hw_sched)) {
+                                      parity_cap, 0, &iter_credit, cong_levels,
+                                      &hw_sched)) {
           plan->schedule = hw_sched;
           next_rr = hw_rr;
         }
@@ -1485,7 +1565,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
           adjust_publication_parity(profile, data_symbols, max_total,
                                     active_paths, capacities, parity_horizon,
                                     parity_cap, retained_total, &iter_credit,
-                                    &constrained) &&
+                                    cong_levels, &constrained) &&
           trim_schedule_prefix(&constrained, active_paths, skip_prefix)) {
         plan->credit = iter_credit;
         plan->schedule = constrained;
@@ -2026,7 +2106,7 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
             &cohort_schedule) ||
         !adjust_publication_parity(profile, data_symbols, fc_max_total, 1, NULL,
                                    horizon, SIZE_MAX, retained_total, &credit,
-                                   &cohort_schedule))
+                                   NULL, &cohort_schedule))
       return QLINQ_SEND_FAILED;
     parity_symbols = cohort_schedule.parity_symbols;
   }
