@@ -857,11 +857,58 @@ connection_parity_credit(const transport_conn_t *conn,
   return state ? &state->parity_credit : NULL;
 }
 
+static qlinq_wire_fec_header_t
+publication_header(qlinq_wire_fec_header_t header, const moq_object_t *obj,
+                   const publication_frame_meta_t *meta, uint64_t send_ns) {
+  header.group_id = obj->group_id;
+  header.object_id = obj->object_id;
+  header.is_keyframe = obj->is_keyframe;
+  header.priority = obj->priority;
+  header.original_size = (uint32_t)obj->size;
+  qlinq_wire_set_fec_deadline(&header, meta->deadline.origin_time_ns,
+                              meta->deadline.expires_at_ns,
+                              meta->deadline.explicit_unlimited, send_ns);
+  header.prev_block_k = meta->prev_block_k;
+  bool source = header.symbol_index < header.data_symbols;
+  if (meta->symbol_framed) {
+    header.flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED;
+    if (source)
+      header.wire_payload_size = meta->row_lens[header.symbol_index];
+  }
+  return header;
+}
+
+/* The first parity row gives the cost of any grant under a fractional
+ * RS cap. A singleton can earn at most one row, larger K always carries
+ * explicit geometry. An already emitted open prefix has its own widths. */
+static size_t publication_credit_header(const moq_object_t *obj,
+                                        const publication_frame_meta_t *meta,
+                                        size_t k, size_t symbol_size,
+                                        uint16_t trimmed_size, size_t row,
+                                        size_t open_prefix, bool compact) {
+  if (!compact)
+    return QLINQ_WIRE_FEC_HEADER_SIZE;
+  qlinq_wire_fec_header_t h = publication_header(
+      (qlinq_wire_fec_header_t){.compact = true,
+                                .symbol_index = (uint16_t)row,
+                                .data_symbols = (uint16_t)k,
+                                .total_symbols = (uint16_t)(k + 1),
+                                .symbol_size = (uint16_t)symbol_size,
+                                .wire_payload_size = trimmed_size},
+      obj, meta, meta->deadline.origin_time_ns);
+  if (row < k && row < open_prefix) {
+    h.flags |= QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK;
+    h.original_size = h.data_symbols = h.total_symbols = 0;
+  }
+  h = qlinq_wire_fec_symbol_header(h);
+  return qlinq_wire_fec_header_size(&h);
+}
+
 static publication_credit_t prepare_parity_credit(
     transport_parity_credit_t *account, const moq_object_t *obj,
     const transport_track_profile_t *profile, size_t k, size_t symbol_size,
     uint16_t trimmed_size, const publication_frame_meta_t *meta,
-    uint16_t retained_total) {
+    uint16_t retained_total, size_t open_prefix, bool compact) {
   const qlinq_effective_repair_policy_t *policy = &profile->policy;
   bool same = account && account->valid && account->last_gid == obj->group_id &&
               account->last_oid == obj->object_id;
@@ -877,18 +924,23 @@ static publication_credit_t prepare_parity_credit(
       (retained_total && !same))
     return (publication_credit_t){0};
 
-  const size_t overhead =
-      QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES;
-  uint64_t payload = obj->size;
-  if (meta && meta->symbol_framed) {
-    payload = 0;
+  size_t parity_overhead =
+      QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES +
+      publication_credit_header(obj, meta, k, symbol_size, trimmed_size, k,
+                                open_prefix, compact);
+  uint64_t source_bytes = obj->size + k * parity_overhead;
+  if (meta->symbol_framed) {
+    source_bytes = 0;
     for (size_t i = 0; i < k; i++)
-      payload += meta->row_lens[i];
+      source_bytes +=
+          meta->row_lens[i] + QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES +
+          publication_credit_header(obj, meta, k, symbol_size, trimmed_size, i,
+                                    open_prefix, compact);
   }
   publication_credit_t credit = {
       .account = account,
-      .accrual = (payload + k * overhead) * policy->max_initial_extra_percent,
-      .cost = ((trimmed_size ? trimmed_size : symbol_size) + overhead) *
+      .accrual = source_bytes * policy->max_initial_extra_percent,
+      .cost = ((trimmed_size ? trimmed_size : symbol_size) + parity_overhead) *
               UINT64_C(100)};
   if (same) {
     credit.budget = account->last_granted;
@@ -1481,10 +1533,11 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       transport_can_trim_rs_parity(conn->peer_capabilities, &obj->track_id,
                                    candidate_total))
     plan->trimmed_parity_size = max_row;
-  plan->credit =
-      prepare_parity_credit(connection_parity_credit(conn, &obj->track_id), obj,
-                            profile, data_symbols, plan->symbol_size,
-                            plan->trimmed_parity_size, meta, retained_total);
+  plan->credit = prepare_parity_credit(
+      connection_parity_credit(conn, &obj->track_id), obj, profile,
+      data_symbols, plan->symbol_size, plan->trimmed_parity_size, meta,
+      retained_total, skip_prefix,
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC) != 0);
 
   /* if all source symbols were already sent and no proactive parity applies,
    * no additional datagram queue capacity is required to close this block */
@@ -2001,7 +2054,7 @@ static bool ensure_encoded_symbols(transport_t *t, const moq_object_t *obj,
 }
 
 static void count_publication_symbol(transport_t *t, bool source,
-                                     size_t payload_size) {
+                                     size_t payload_size, size_t header_size) {
   if (source) {
     t->stats.ep.proactive_source_symbols_sent++;
     t->stats.ep.proactive_source_bytes_sent += payload_size;
@@ -2009,7 +2062,7 @@ static void count_publication_symbol(transport_t *t, bool source,
     t->stats.ep.proactive_parity_symbols_sent++;
     t->stats.ep.proactive_parity_bytes_sent += payload_size;
   }
-  t->stats.ep.datagram_framing_bytes_sent += QLINQ_WIRE_FEC_HEADER_SIZE;
+  t->stats.ep.datagram_framing_bytes_sent += header_size;
 }
 
 /* Unicast and Flexicast encode the same closed block; the selected path and
@@ -2019,28 +2072,15 @@ static size_t write_publication_symbol(transport_t *t, uint8_t *packet,
                                        qlinq_wire_fec_header_t header,
                                        const moq_object_t *obj,
                                        const publication_symbols_t *symbols,
-                                       const publication_frame_meta_t *meta) {
-  header.group_id = obj->group_id;
-  header.object_id = obj->object_id;
-  header.is_keyframe = obj->is_keyframe;
-  header.priority = obj->priority;
-  header.original_size = (uint32_t)obj->size;
-  header.send_time_ns = transport_now_ns(t);
-  header.origin_time_ns = meta->deadline.origin_time_ns;
-  header.remaining_budget_us = transport_fec_wire_budget_us(
-      meta->deadline.expires_at_ns, meta->deadline.explicit_unlimited,
-      header.send_time_ns);
-  header.prev_block_k = meta ? meta->prev_block_k : 0;
+                                       const publication_frame_meta_t *meta,
+                                       size_t *header_size) {
+  header = publication_header(header, obj, meta, transport_now_ns(t));
   bool source = header.symbol_index < header.data_symbols;
-  if (meta && meta->symbol_framed) {
-    header.flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED;
-    if (source)
-      header.wire_payload_size = meta->row_lens[header.symbol_index];
-  }
   const uint8_t *symbol =
       source ? symbols->data[header.symbol_index]
              : symbols->parity[header.symbol_index - header.data_symbols];
-  return qlinq_wire_write_fec_symbol(packet, capacity, header, symbol);
+  return qlinq_wire_write_fec_symbol_ex(packet, capacity, header, symbol,
+                                        header_size);
 }
 
 static transport_deadline_meta_t
@@ -2092,10 +2132,12 @@ static qlinq_send_result_t enqueue_symbols(
   if (!pkt_buf)
     return QLINQ_SEND_FAILED;
 
-  qlinq_wire_fec_header_t header = {.alias = alias,
-                                    .total_symbols = (uint16_t)total_symbols,
-                                    .data_symbols = (uint16_t)data_symbols,
-                                    .symbol_size = (uint16_t)symbol_size};
+  qlinq_wire_fec_header_t header = {
+      .alias = alias,
+      .compact = (conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC) != 0,
+      .total_symbols = (uint16_t)total_symbols,
+      .data_symbols = (uint16_t)data_symbols,
+      .symbol_size = (uint16_t)symbol_size};
   header.wire_payload_size = plan->trimmed_parity_size;
   *emitted_parity = skip_prefix > data_symbols ? skip_prefix - data_symbols : 0;
   size_t queued = 0, queued_bytes = 0;
@@ -2114,8 +2156,9 @@ static qlinq_send_result_t enqueue_symbols(
     }
     header.path_id = (uint8_t)mapped;
     header.symbol_index = (uint16_t)s;
-    size_t pkt_len = write_publication_symbol(t, pkt_buf, packet_capacity,
-                                              header, obj, symbols, meta);
+    size_t width;
+    size_t pkt_len = write_publication_symbol(
+        t, pkt_buf, packet_capacity, header, obj, symbols, meta, &width);
     if (!pkt_len) {
       status = queued ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
       break;
@@ -2138,8 +2181,7 @@ static qlinq_send_result_t enqueue_symbols(
     if (group)
       conn->fec_blocks_symbols_sent[group - t->pending_groups] =
           (uint16_t)(s + 1U);
-    count_publication_symbol(t, s < data_symbols,
-                             pkt_len - QLINQ_WIRE_FEC_HEADER_SIZE);
+    count_publication_symbol(t, s < data_symbols, pkt_len - width, width);
     transport_conn_path_t *slot =
         transport_conn_slot_for_native(conn, paths[scheduled].physical, mapped);
     if (plan->multipath_budget && !slot->state_overridden)
@@ -2340,9 +2382,9 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
                                    (uint16_t)QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY)
           ? max_row
           : 0;
-  publication_credit_t credit =
-      prepare_parity_credit(&flow->parity_credit, obj, profile, data_symbols,
-                            symbol_size, credit_trim, meta, retained_total);
+  publication_credit_t credit = prepare_parity_credit(
+      &flow->parity_credit, obj, profile, data_symbols, symbol_size,
+      credit_trim, meta, retained_total, 0, false);
   fp_t horizon = transport_policy_remaining_horizon_ns(
       meta->deadline.expires_at_ns, transport_now_ns(t),
       QLINQ_DEADLINE_DECODE_MARGIN_US);
@@ -2455,16 +2497,16 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
   size_t sent = 0;
   for (size_t s = 0; s < total_symbols; s++) {
     header.symbol_index = (uint16_t)s;
-    size_t encoded_size = write_publication_symbol(t, packet, packet_size,
-                                                   header, obj, cached, meta);
+    size_t width;
+    size_t encoded_size = write_publication_symbol(
+        t, packet, packet_size, header, obj, cached, meta, &width);
     if (!encoded_size ||
         !fc->enqueue_payload_deadline(
             t, flow, ptls_iovec_init(packet, encoded_size),
             publication_row_meta(meta->deadline, s >= data_symbols),
             fp_to_us(fastest_l) + QLINQ_DEADLINE_DECODE_MARGIN_US))
       break;
-    count_publication_symbol(t, s < data_symbols,
-                             encoded_size - QLINQ_WIRE_FEC_HEADER_SIZE);
+    count_publication_symbol(t, s < data_symbols, encoded_size - width, width);
     sent++;
   }
   /* drain once after enqueuing all symbols of the object */
@@ -4751,28 +4793,29 @@ static void emit_open_systematic_symbols(transport_t *t,
       }
       size_t mapped = paths[scheduled].quic;
       uint16_t wire_len = group->rows[s].len;
-      qlinq_wire_fec_header_t hdr = {.alias = alias,
-                                     .is_keyframe = group->is_keyframe,
-                                     .flags =
-                                         QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |
-                                         QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK,
-                                     .priority = group->priority,
-                                     .path_id = (uint8_t)mapped,
-                                     .group_id = group->group_id,
-                                     .object_id = object_id,
-                                     .symbol_index = (uint16_t)s,
-                                     .total_symbols = 0,
-                                     .data_symbols = 0,
-                                     .symbol_size = (uint16_t)sym_size,
-                                     .original_size = 0,
-                                     .send_time_ns = transport_now_ns(t),
-                                     .wire_payload_size = wire_len,
-                                     .prev_block_k = prev_k};
+      qlinq_wire_fec_header_t hdr = {
+          .alias = alias,
+          .compact =
+              (conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC) != 0,
+          .is_keyframe = group->is_keyframe,
+          .flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |
+                   QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK,
+          .priority = group->priority,
+          .path_id = (uint8_t)mapped,
+          .group_id = group->group_id,
+          .object_id = object_id,
+          .symbol_index = (uint16_t)s,
+          .total_symbols = 0,
+          .data_symbols = 0,
+          .symbol_size = (uint16_t)sym_size,
+          .original_size = 0,
+          .send_time_ns = transport_now_ns(t),
+          .wire_payload_size = wire_len,
+          .prev_block_k = prev_k};
       stamp_pending_group_row(group, (uint16_t)s, hdr.send_time_ns, false);
-      hdr.origin_time_ns = deadline.origin_time_ns;
-      hdr.remaining_budget_us = transport_fec_wire_budget_us(
-          deadline.expires_at_ns, deadline.explicit_unlimited,
-          hdr.send_time_ns);
+      qlinq_wire_set_fec_deadline(
+          &hdr, deadline.origin_time_ns, deadline.expires_at_ns,
+          deadline.explicit_unlimited, hdr.send_time_ns);
       size_t pkt_len = qlinq_wire_write_fec_symbol(
           pkt_buf, sizeof(pkt_buf), hdr, group->data + s * group->row_stride);
       if (!pkt_len) {
@@ -4795,7 +4838,7 @@ static void emit_open_systematic_symbols(transport_t *t,
       group->object_id_assigned = true;
       group->symbol_size = sym_size;
       group->open_emitted = true;
-      count_publication_symbol(t, true, wire_len);
+      count_publication_symbol(t, true, wire_len, pkt_len - wire_len);
       transport_conn_path_t *slot = transport_conn_slot_for_native(
           conn, paths[scheduled].physical, mapped);
       if (multipath_budget && !slot->state_overridden)

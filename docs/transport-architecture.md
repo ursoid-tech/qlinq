@@ -343,14 +343,17 @@ A fixed-FEC track with an explicit initial parity percentage from 1 through
 block. Each unicast subscription keeps its own balance. A native Flexicast
 flow keeps one balance for its shared transmission. The sender credits the
 actual source row lengths and charges the parity width used on that path.
-Both include the 58-byte FEC header and the transport's 36-byte estimate for
-QUIC overhead. A configured total-extra limit still caps parity per block,
-so a small block can earn credit even when its limit allows zero parity rows.
+Both include the corresponding [FEC header](wire-protocol.md) and the
+transport's 36-byte estimate for QUIC overhead. An open source and its
+trimmed repair can have different header sizes. MTU admission still reserves
+58 bytes so a full header fits on any eligible path. A configured total-extra
+limit still caps parity per block, so a small block can earn credit even when
+its limit allows zero parity rows.
 
-For example, ten equal-size one-row blocks at 10% can fund one parity row
-when the peer accepts trimmed RS parity. A peer requiring full-width parity
-can take more blocks to fund the same row. Indexed repairs use the original
-recipient's codeword geometry and its negotiated parity width.
+For example, ten one-row blocks at 10% can fund one parity row when the
+source and parity datagrams have equal sizes. A peer requiring full-width
+parity can take more blocks to fund the same row. Indexed repairs use the
+original recipient's codeword geometry and its negotiated parity width.
 
 The fixed-FEC sender targets at most 48 source rows per sub-block when it
 partitions a large frame. It can choose a smaller block to leave queue slots

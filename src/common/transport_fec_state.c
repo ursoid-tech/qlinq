@@ -577,10 +577,3 @@ void transport_fec_cache_destroy(transport_fec_cache_t *cache) {
     fec_destroy(cache->entries[i].fec);
   memset(cache, 0, sizeof(*cache));
 }
-
-uint64_t transport_fec_wire_budget_us(uint64_t expires_at_ns,
-                                      bool explicit_unlimited,
-                                      uint64_t now_ns) {
-  return qlinq_wire_budget_from_deadline(now_ns, expires_at_ns,
-                                         explicit_unlimited);
-}

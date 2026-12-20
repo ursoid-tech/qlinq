@@ -5,9 +5,10 @@ are unsigned and encoded in network byte order. The current protocol version is
 2. A peer must reject an unsupported stream-frame version. Invalid datagrams
 are discarded.
 
-The systematic-delivery revision of version 2 uses a 58-byte FEC header.
-Deploy both endpoints together. The required block-frontier capability in
-HELLO distinguishes this layout from the earlier 44-byte version 2 layout.
+The systematic-delivery revision of version 2 supports a 58-byte FEC header
+and an optional compact unicast header. The required block-frontier
+capability in HELLO distinguishes this revision from the earlier 44-byte
+version 2 layout.
 
 ## Stream frame envelope
 
@@ -68,13 +69,16 @@ Defined capabilities are reliable objects (`0x01`), datagrams (`0x02`),
 Reed-Solomon FEC (`0x04`), rateless FEC (`0x08`), multipath (`0x10`),
 application authentication (`0x20`), Flexicast datagrams (`0x40`), rolling
 recovery checkpoints (`0x80`), degree-of-freedom rateless repair (`0x100`),
-individual object retirement (`0x200`), block frontiers (`0x400`), and
-trimmed Reed–Solomon parity (`0x800`).
+individual object retirement (`0x200`), block frontiers (`0x400`),
+trimmed Reed–Solomon parity (`0x800`), and compact FEC headers (`0x1000`).
 Every peer must advertise reliable objects, datagrams, and block frontiers.
 Unknown capability bits, duplicate HELLO frames, a peer with the wrong role,
 or an application frame before HELLO are protocol errors. Each
 connection uses the lower local/peer object, subscription, and UDP-payload
 limits.
+
+Both clients and servers advertise compact FEC (`0x1000`) directly in
+HELLO. Older builds that reject this bit cannot complete the handshake.
 
 A track descriptor contains alias, track type, flags, one-byte name length,
 and up to 63 name bytes. A NACK descriptor contains alias, a flags byte,
@@ -122,9 +126,15 @@ object frame. A later frame with a different alias is a protocol error.
 ## Datagram envelope
 
 Datagrams start with the same magic and version followed by a datagram type.
-Type 1 is an FEC symbol and type 2 is telemetry.
+Types 1 and 3 carry FEC symbols with full and compact headers respectively.
+Type 2 carries telemetry. Type 3 is available only on unicast connections
+after HELLO exchange with a peer advertising `0x1000`. Receivers discard
+unnegotiated type 3 datagrams. Type 1 remains valid on every connection
+and is always used for FEC on shared Flexicast flows.
 
-The FEC header occupies 58 bytes.
+### Full FEC header (type 1)
+
+The full FEC header occupies 58 bytes.
 
 | Offset | Size | Field |
 | ---: | ---: | --- |
@@ -154,6 +164,87 @@ The 48-bit budget is a relative duration. Zero selects the track default,
 expired. The elapsed field uses its low 30 bits for the magnitude. High bits
 `00` select microseconds, `01` milliseconds, and `10` units of 100 ms.
 Receivers reject the reserved scale `11`.
+
+### Compact FEC header (type 3)
+
+The header occupies **23 to 44 bytes**. Each datagram carries absolute IDs
+and enough information to locate its symbol even if earlier packets were
+lost. The design draws on the compact source identifiers in the
+[MoQ FEC Core draft, section 5.6](https://datatracker.ietf.org/doc/html/draft-ramadan-moq-fec-core-01#section-5.6)
+and the [MMT for MoQ draft, section 7.2](https://datatracker.ietf.org/doc/html/draft-ramadan-moq-mmt-02#section-7.2).
+The encoding below is private to qlinq.
+
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 4 | Magic `QL`, version `2`, type `3` |
+| 4 | 1 | Track alias |
+| 5 | 1 | Low five bits as in type 1, group ID present (`0x20`), time mode (`0xc0` mask) |
+| 6 | 1 | Priority in the high four bits, path ID in the low four |
+| 7 | 8 | Send timestamp in nanoseconds |
+| 15 | 4 | Elapsed time and optional short budget |
+| 19 | 0 or 6 | Long budget, only in time mode `0xc0` |
+| next | 1, 2 or 4 | Object ID |
+| next | 0, 1, 2 or 4 | Group ID, omitted exactly when zero |
+| next | 3 | Symbol geometry |
+| next | 0, 6 or 8 | Extended geometry |
+| next | variable | One symbol payload |
+
+| Time mode | Bytes 15–18 | Remaining lifetime |
+| --- | --- | --- |
+| `0x00` | Type 1 elapsed field | Track default |
+| `0x40` | Two bytes each for elapsed and remaining microseconds, in that order | 1–65,534 µs, or `0xffff` for expired |
+| `0x80` | Type 1 elapsed field | Explicitly unlimited |
+| `0xc0` | Type 1 elapsed field | Six bytes at offset 19, finite or expired as in type 1 |
+
+A short finite budget requires elapsed plus remaining time below 65,535 µs.
+The sender preserves the selected width when updating timestamps in place.
+IDs use the shortest QUIC variable-length integer encoding, with prefixes
+`00`, `01`, and `10` for 1, 2, and 4 bytes. Either ID at or above `2^30`,
+a priority or path ID above 15, or a symbol size above 2,047 requires type 1.
+
+In the 24-bit geometry word, bits 23–13 hold the symbol size, bits 12–2
+hold an 11-bit value, and bit 0 selects extended geometry. Bit 1 carries
+the previous block's source count (0 or 1) in the basic form and must be
+zero in the extended form. All counts are limited to 1,024. Unframed
+symbols always have a previous count of zero.
+
+- **Basic open row.** The first row of an open block has index and counts
+  zero. The 11-bit value holds its transmitted row length.
+- **Basic closed block.** The block has one source symbol and at most
+  32 total symbols. The original size and transmitted length both equal
+  the symbol size. The 11-bit value holds
+  `((total_symbols - 1) << 5) | symbol_index`. Its top bit must be zero.
+- **Extended geometry.** Use this form only when neither basic form fits,
+  including when the previous count exceeds one. The 11-bit value holds
+  the wire payload size (zero for unframed symbols). A four-byte word
+  follows with two reserved zero bits, then ten bits each for the data
+  count minus one, total count minus one, and symbol index. Open rows
+  encode both counts as zero. Framed rows append the two-byte previous
+  count and derive original size as data count times symbol size. Unframed
+  symbols append the four-byte original size.
+
+For closed framed blocks, set the parity flag exactly when the symbol index
+is at least the data count. Set the end-of-block flag only on the last
+source, including when retransmitting it. Receivers reject nonminimal IDs,
+redundant geometry extensions, and inconsistent lengths or flags.
+
+#### Audio examples
+
+With group ID zero, object ID below 64, and a previous count of zero or one,
+the following source datagrams use a 23-byte header. Sizes exclude separate
+control frames, parity, telemetry, and QUIC, UDP and IP overhead.
+
+| Source | Type 1 | Type 3 |
+| --- | ---: | ---: |
+| 80-byte unframed AUDIO object with a 40 ms budget | 138 bytes | 103 bytes |
+| 120-byte qvpn voice packet plus a 9-byte first open DATA row header, with a 40 ms budget | 187 bytes | 152 bytes |
+
+For group zero the same headers grow to 24 bytes at object ID 64 and
+26 bytes at object ID 16,384. A long budget adds six bytes. A nonzero
+group adds its own encoded length. At 50 packets per second, saving
+34 bytes per packet reduces the source bitrate by 13.6 kbit/s.
+
+### FEC payload rules for both headers
 
 Let `K` be data symbols, `S` symbol size, `N` original object size, and `i`
 symbol index. Unframed symbols use a zero wire payload size field and require

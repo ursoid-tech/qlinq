@@ -138,8 +138,10 @@ static void test_queue_boundary(void) {
          stats.ep.proactive_source_bytes_sent == sizeof(payload));
   assert(stats.ep.proactive_parity_symbols_sent == 1 &&
          stats.ep.proactive_parity_bytes_sent > 0);
+  /* The two-source unframed block carries eight extra geometry bytes. */
+  assert(conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC);
   assert(stats.ep.datagram_framing_bytes_sent ==
-         3 * QLINQ_WIRE_FEC_HEADER_SIZE);
+         3 * (QLINQ_WIRE_FEC_COMPACT_BASE_SIZE + 8U));
   assert(quicly_get_num_datagram_frames_path(conn->quic, 0) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
   fixture_receive(&f, &f.client, 1);

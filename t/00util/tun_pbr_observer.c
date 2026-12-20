@@ -28,8 +28,9 @@ bool __wrap_transport_queue_datagram_on_quic_path_deadline(
       qlinq_wire_decode_fec_header(datagram.base, datagram.len, &fec) ==
           QLINQ_WIRE_OK &&
       !(fec.flags & QLINQ_WIRE_FEC_FLAG_PARITY)) {
-    const uint8_t *row = datagram.base + QLINQ_WIRE_FEC_HEADER_SIZE;
-    size_t size = datagram.len - QLINQ_WIRE_FEC_HEADER_SIZE;
+    size_t header_size = qlinq_wire_fec_header_size(&fec);
+    const uint8_t *row = datagram.base + header_size;
+    size_t size = datagram.len - header_size;
     static const char prefix[] = "PBR_PROBE_VETH_";
     const uint8_t *end = row + size;
     while ((row = memmem(row, end - row, prefix, sizeof(prefix) - 1))) {

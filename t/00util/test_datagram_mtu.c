@@ -89,16 +89,15 @@ static void capture_datagram(quicly_receive_datagram_frame_t *self,
   qlinq_wire_fec_header_t header;
   if (qlinq_wire_decode_fec_header(payload.base, payload.len, &header) ==
       QLINQ_WIRE_OK) {
-    assert(payload.len ==
-           QLINQ_WIRE_FEC_HEADER_SIZE + qlinq_wire_fec_payload_size(&header));
+    size_t header_size = qlinq_wire_fec_header_size(&header);
+    assert(payload.len == header_size + qlinq_wire_fec_payload_size(&header));
     endpoint->symbols++;
     if (header.symbol_size > endpoint->largest_symbol)
       endpoint->largest_symbol = header.symbol_size;
     if (header.group_id == endpoint->observe_group) {
       endpoint->observed_symbols++;
       if (header.symbol_index < header.data_symbols)
-        endpoint->observed_source_bytes +=
-            payload.len - QLINQ_WIRE_FEC_HEADER_SIZE;
+        endpoint->observed_source_bytes += payload.len - header_size;
       if (endpoint->observed_symbol_size)
         assert(endpoint->observed_symbol_size == header.symbol_size);
       endpoint->observed_symbol_size = header.symbol_size;

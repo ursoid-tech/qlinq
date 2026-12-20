@@ -898,7 +898,9 @@ static int repair_response_outcomes(void) {
         stats.ep.repair_build_failures == 1 &&
         stats.ep.repair_queue_failures == 0 &&
         stats.ep.reactive_repair_bytes_sent == 2 &&
-        stats.ep.datagram_framing_bytes_sent == QLINQ_WIRE_FEC_HEADER_SIZE &&
+        /* K=2 unframed, one-byte group and object identifiers. */
+        stats.ep.datagram_framing_bytes_sent ==
+            QLINQ_WIRE_FEC_COMPACT_BASE_SIZE + 1U + 8U &&
         stats.ep.repair_symbols_sent == 1 && stats.ep.protocol_errors == 0);
 cleanup:
   if (!dispose(t))

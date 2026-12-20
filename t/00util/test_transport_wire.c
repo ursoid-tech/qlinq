@@ -51,8 +51,198 @@ static int test_grouped_records(void) {
   return 0;
 }
 
+static int test_compact_fec(void) {
+  const uint8_t audio[] = {'a', 'b', 'c'};
+  const uint8_t golden[] = {0x51, 0x4c, 2, 3,    9, 0x41, 0x24, 1,  2,
+                            3,    4,    5, 6,    7, 8,    0,    17, 0x9c,
+                            0x40, 63,   0, 0x60, 0, 'a',  'b',  'c'};
+  qlinq_wire_fec_header_t h = {.compact = true,
+                               .alias = 9,
+                               .is_keyframe = true,
+                               .priority = 2,
+                               .path_id = 4,
+                               .object_id = 63,
+                               .data_symbols = 1,
+                               .total_symbols = 1,
+                               .symbol_size = 3,
+                               .original_size = 3,
+                               .remaining_budget_us = 40000,
+                               .send_time_ns = UINT64_C(0x0102030405060708)};
+  h.origin_time_ns = h.send_time_ns - 17000;
+  uint8_t buf[96], type;
+  qlinq_wire_fec_header_t out;
+  CHECK(QLINQ_WIRE_FEC_COMPACT_BASE_SIZE == 23 &&
+            qlinq_wire_write_fec_symbol(buf, sizeof(golden), h, audio) ==
+                sizeof(golden) &&
+            !memcmp(buf, golden, sizeof(golden)) &&
+            qlinq_wire_decode_datagram_type(buf, sizeof(golden), &type) ==
+                QLINQ_WIRE_OK &&
+            type == QLINQ_WIRE_DATAGRAM_FEC_COMPACT,
+        "compact audio wire image with 40 ms budget");
+  CHECK(qlinq_wire_decode_fec_header(buf, 23, &out) == QLINQ_WIRE_OK &&
+            out.compact && out.is_keyframe && out.alias == 9 &&
+            out.priority == 2 && out.path_id == 4 && out.object_id == 63 &&
+            out.remaining_budget_us == 40000 &&
+            out.origin_time_ns == h.origin_time_ns &&
+            out.send_time_ns == h.send_time_ns &&
+            qlinq_wire_fec_payload_size(&out) == 3,
+        "compact audio header roundtrip");
+  CHECK(qlinq_wire_stamp_fec_deadline(buf, 23, 1000, 65536000, false, 2000) ==
+                QLINQ_WIRE_INVALID &&
+            !memcmp(buf, golden, sizeof(golden)),
+        "restamp cannot widen a short lifetime");
+  CHECK(qlinq_wire_stamp_fec_deadline(buf, 23, 1000, 3000, false, 3000) ==
+                QLINQ_WIRE_OK &&
+            qlinq_wire_decode_fec_header(buf, 23, &out) == QLINQ_WIRE_OK &&
+            out.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPIRED &&
+            out.origin_time_ns == 1000 && out.send_time_ns == 3000 &&
+            !memcmp(buf + 23, audio, 3),
+        "short expiry preserves payload");
+  buf[17] = buf[18] = 0;
+  CHECK(qlinq_wire_decode_fec_header(buf, 23, &out) == QLINQ_WIRE_INVALID,
+        "reject zero short budget");
+
+  /* Rounding both halves down at enqueue must not force a wider header
+   * at packetization. The lifetime here is exactly 65,535 us. */
+  qlinq_wire_fec_header_t edge = h;
+  qlinq_wire_set_fec_deadline(&edge, 1000, 65536000, false, 2500);
+  CHECK(qlinq_wire_write_fec_symbol(buf, sizeof(buf), edge, audio) == 32 &&
+            qlinq_wire_stamp_fec_deadline(buf, 29, 1000, 65536000, false,
+                                          3000) == QLINQ_WIRE_OK &&
+            qlinq_wire_decode_fec_header(buf, 29, &out) == QLINQ_WIRE_OK &&
+            out.long_budget && out.remaining_budget_us == 65533 &&
+            !memcmp(buf + 29, audio, 3),
+        "fractional enqueue time preserves the lifetime on retry");
+  memcpy(buf, golden, sizeof(golden));
+  buf[15] = 0x9c;
+  buf[16] = 0x40;
+  CHECK(qlinq_wire_decode_fec_header(buf, 23, &out) == QLINQ_WIRE_INVALID,
+        "reject short lifetime with 40 ms elapsed and 40 ms remaining");
+
+  qlinq_wire_fec_header_t wide[] = {h, h, h, h, h, h, h};
+  wide[0].compact = false;
+  wide[1].object_id = UINT64_C(1) << 30;
+  wide[2].group_id = UINT64_MAX;
+  wide[3].total_symbols = 1025;
+  wide[4].priority = 16;
+  wide[5].path_id = 16;
+  wide[6].symbol_size = 2048;
+  for (size_t i = 0; i < sizeof(wide) / sizeof(wide[0]); ++i) {
+    CHECK(qlinq_wire_write_fec_symbol(buf, sizeof(buf), wide[i], audio) == 61 &&
+              buf[3] == QLINQ_WIRE_DATAGRAM_FEC &&
+              qlinq_wire_decode_fec_header(buf, 58, &out) == QLINQ_WIRE_OK &&
+              !out.compact && out.group_id == wide[i].group_id &&
+              out.object_id == wide[i].object_id,
+          "fallback preserves full v2 identifiers");
+  }
+
+  h.remaining_budget_us = QLINQ_WIRE_BUDGET_EXPLICIT_NONE;
+  h.data_symbols = h.total_symbols = 2;
+  h.symbol_index = 1;
+  h.original_size = 5;
+  h.object_id = 16383;
+  CHECK(qlinq_wire_write_fec_symbol(buf, sizeof(buf), h, audio) == 34 &&
+            buf[5] == 0x81 && buf[19] == 0x7f && buf[20] == 0xff &&
+            qlinq_wire_decode_fec_header(buf, 32, &out) == QLINQ_WIRE_OK &&
+            out.data_symbols == 2 && out.symbol_index == 1 &&
+            out.original_size == 5 &&
+            out.remaining_budget_us == QLINQ_WIRE_BUDGET_EXPLICIT_NONE &&
+            qlinq_wire_fec_payload_size(&out) == 2,
+        "extended unframed geometry");
+  return 0;
+}
+
+static int test_compact_framed(void) {
+  const uint8_t row[] = {
+      QLINQ_WIRE_SYM_WHOLE, 0, 2, 0, 0, 0, 0, 0, 0, 'o', 'k'};
+  qlinq_wire_fec_header_t h = {.compact = true,
+                               .flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |
+                                        QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK,
+                               .symbol_size = 1200,
+                               .wire_payload_size = sizeof(row),
+                               .prev_block_k = 1};
+  uint8_t buf[96];
+  qlinq_wire_fec_header_t out;
+  CHECK(qlinq_wire_write_fec_symbol(buf, sizeof(buf), h, row) ==
+                23 + sizeof(row) &&
+            buf[5] == 0x0c && buf[20] == 0x96 && buf[21] == 0 &&
+            buf[22] == 0x2e &&
+            qlinq_wire_decode_fec_header(buf, 23, &out) == QLINQ_WIRE_OK &&
+            out.prev_block_k == 1 && out.wire_payload_size == sizeof(row) &&
+            !out.data_symbols && !out.total_symbols,
+        "first compact open source");
+  h.symbol_index = 1;
+  CHECK(qlinq_wire_write_fec_symbol(buf, sizeof(buf), h, row) ==
+                29 + sizeof(row) &&
+            qlinq_wire_decode_fec_header(buf, 29, &out) == QLINQ_WIRE_OK &&
+            out.flags == h.flags && out.symbol_index == 1,
+        "later open source");
+  buf[25] |= 4;
+  CHECK(qlinq_wire_decode_fec_header(buf, 29, &out) == QLINQ_WIRE_INVALID,
+        "open row cannot advertise final counts");
+
+  h.flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED;
+  h.symbol_size = 16;
+  h.original_size = 32;
+  h.data_symbols = 2;
+  h.total_symbols = 1024;
+  h.object_id = 16384;
+  h.group_id = 64;
+  h.prev_block_k = 1024;
+  h.remaining_budget_us = UINT64_C(0x010203040506);
+  CHECK(qlinq_wire_write_fec_symbol(buf, sizeof(buf), h, row) ==
+                40 + sizeof(row) &&
+            buf[5] == 0xea,
+        "compact framed final source sets EOB");
+  h.symbol_index = 1023;
+  const uint8_t tail[] = {1,    2, 3, 4,    5, 6,    0x80, 0,    0x40, 0, 0x40,
+                          0x40, 2, 0, 0x2d, 0, 0x1f, 0xff, 0xff, 4,    0};
+  CHECK(!qlinq_wire_write_fec_symbol(buf, 39 + sizeof(row), h, row) &&
+            qlinq_wire_write_fec_symbol(buf, 40 + sizeof(row), h, row) ==
+                40 + sizeof(row) &&
+            buf[5] == 0xf8 && !memcmp(buf + 19, tail, sizeof(tail)) &&
+            !memcmp(buf + 40, row, sizeof(row)),
+        "trimmed parity wire image");
+  for (size_t n = 0; n < 40; ++n)
+    CHECK(qlinq_wire_decode_fec_header(buf, n, &out) == QLINQ_WIRE_NEED_MORE &&
+              qlinq_wire_stamp_fec_deadline(buf, n, 1, 10000, false, 2) ==
+                  QLINQ_WIRE_NEED_MORE,
+          "truncated compact header");
+  CHECK(qlinq_wire_stamp_fec_deadline(buf, 40, 1000, 0, false, 2000) ==
+                QLINQ_WIRE_INVALID &&
+            !memcmp(buf + 19, tail, sizeof(tail)),
+        "cannot remove long budget in place");
+  CHECK(qlinq_wire_stamp_fec_deadline(buf, 40, 1000, 5000, false, 2000) ==
+                QLINQ_WIRE_OK &&
+            qlinq_wire_decode_fec_header(buf, 40, &out) == QLINQ_WIRE_OK &&
+            out.long_budget && out.remaining_budget_us == 3 &&
+            qlinq_wire_fec_header_size(&out) == 40 &&
+            out.object_id == h.object_id && out.group_id == h.group_id &&
+            out.prev_block_k == 1024 && out.symbol_index == 1023 &&
+            out.total_symbols == 1024 && out.original_size == 32 &&
+            out.wire_payload_size == sizeof(row),
+        "long deadline retains width and parity geometry after restamp");
+
+  const uint8_t invalid[][2] = {
+      {5, 0xea},  {15, 0xc0}, {24, 0}, /* EOB on parity, scale, zero budget */
+      {25, 0xc0}, {25, 0x40}, {29, 0}, /* noncanonical IDs */
+      {33, 0x2f}, {33, 0x45}, {34, 0x40}, {36, 0xfb}, {39, 1} /* geometry */
+  };
+  for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+    uint8_t bad[40];
+    memcpy(bad, buf, sizeof(bad));
+    bad[invalid[i][0]] = invalid[i][1];
+    CHECK(qlinq_wire_decode_fec_header(bad, sizeof(bad), &out) ==
+              QLINQ_WIRE_INVALID,
+          "reject malformed compact parity");
+  }
+  return 0;
+}
+
 int main(void) {
   CHECK(test_grouped_records() == 0, "grouped record cursor");
+  CHECK(test_compact_fec() == 0, "compact unframed FEC");
+  CHECK(test_compact_framed() == 0, "compact framed FEC");
   uint8_t payload[4096];
   uint8_t frame_buf[8192];
   size_t payload_len = 0;
@@ -377,6 +567,7 @@ int main(void) {
                               .max_fec_object_size = 1024U * 1024U,
                               .max_subscriptions = 32,
                               .max_datagram_size = 1500};
+  hello.capabilities |= QLINQ_WIRE_CAP_COMPACT_FEC;
   CHECK(qlinq_wire_encode_hello(payload, sizeof(payload), &hello) ==
             QLINQ_WIRE_OK,
         "hello encode");

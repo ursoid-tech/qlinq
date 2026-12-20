@@ -9,6 +9,7 @@
 #define QLINQ_WIRE_FRAME_HEADER_SIZE 8U
 #define QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE 20U
 #define QLINQ_WIRE_FEC_HEADER_SIZE 58U
+#define QLINQ_WIRE_FEC_COMPACT_BASE_SIZE 23U
 #define QLINQ_WIRE_TELEMETRY_SIZE 24U
 #define QLINQ_WIRE_HELLO_SIZE 20U
 #define QLINQ_WIRE_FLEXICAST_BIND_SIZE 16U
@@ -105,17 +106,20 @@ typedef enum {
 #define QLINQ_WIRE_CAP_RECOVERY_RETIREMENT 0x00000200U
 #define QLINQ_WIRE_CAP_BLOCK_FRONTIER 0x00000400U
 #define QLINQ_WIRE_CAP_TRIMMED_PARITY 0x00000800U
+#define QLINQ_WIRE_CAP_COMPACT_FEC 0x00001000U
 #define QLINQ_WIRE_CAP_KNOWN                                                   \
   (QLINQ_WIRE_CAP_RELIABLE | QLINQ_WIRE_CAP_DATAGRAM |                         \
    QLINQ_WIRE_CAP_FEC_REED_SOLOMON | QLINQ_WIRE_CAP_FEC_RATELESS |             \
    QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION |                  \
    QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM | QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS |   \
    QLINQ_WIRE_CAP_RATELESS_REPAIR | QLINQ_WIRE_CAP_RECOVERY_RETIREMENT |       \
-   QLINQ_WIRE_CAP_BLOCK_FRONTIER | QLINQ_WIRE_CAP_TRIMMED_PARITY)
+   QLINQ_WIRE_CAP_BLOCK_FRONTIER | QLINQ_WIRE_CAP_TRIMMED_PARITY |             \
+   QLINQ_WIRE_CAP_COMPACT_FEC)
 
 typedef enum {
   QLINQ_WIRE_DATAGRAM_FEC = 1,
-  QLINQ_WIRE_DATAGRAM_TELEMETRY = 2
+  QLINQ_WIRE_DATAGRAM_TELEMETRY = 2,
+  QLINQ_WIRE_DATAGRAM_FEC_COMPACT = 3
 } qlinq_wire_datagram_type_t;
 
 typedef struct {
@@ -172,7 +176,26 @@ typedef struct {
   uint16_t wire_payload_size;
   uint16_t prev_block_k;
   uint64_t remaining_budget_us;
+  /* Request compact encoding when representable. On decode, actual format. */
+  bool compact;
+  bool long_budget; /* Keep space for an in-place deadline update. */
 } qlinq_wire_fec_header_t;
+
+/* Reserve the deadline width for the whole lifetime. Rounding age and
+ * remaining time separately can otherwise change it on a queued retry. */
+static inline void qlinq_wire_set_fec_deadline(qlinq_wire_fec_header_t *h,
+                                               uint64_t origin_ns,
+                                               uint64_t expires_ns,
+                                               bool explicit_unlimited,
+                                               uint64_t send_ns) {
+  h->send_time_ns = send_ns;
+  h->origin_time_ns = origin_ns;
+  h->remaining_budget_us =
+      qlinq_wire_budget_from_deadline(send_ns, expires_ns, explicit_unlimited);
+  uint64_t start_ns = origin_ns ? origin_ns : send_ns;
+  h->long_budget = expires_ns > start_ns &&
+                   expires_ns - start_ns > (UINT16_MAX - 1U) * UINT64_C(1000);
+}
 
 typedef struct {
   uint8_t kind;
@@ -201,6 +224,8 @@ qlinq_wire_decode_symbol_frame(const uint8_t *src, size_t len,
 
 /* wire payload bytes for a symbol, or 0 for invalid geometry */
 size_t qlinq_wire_fec_payload_size(const qlinq_wire_fec_header_t *header);
+/* Returns the encoded width, including fallback to the full v2 header. */
+size_t qlinq_wire_fec_header_size(const qlinq_wire_fec_header_t *header);
 
 typedef struct {
   uint8_t path_id;
@@ -331,12 +356,20 @@ qlinq_wire_decode_track_object(const uint8_t *src, size_t len,
 qlinq_wire_result_t
 qlinq_wire_encode_fec_header(uint8_t *dst, size_t capacity,
                              const qlinq_wire_fec_header_t *header);
+/* Apply the same EOB, parity and length defaults when estimating a row. */
+qlinq_wire_fec_header_t
+qlinq_wire_fec_symbol_header(qlinq_wire_fec_header_t header);
 /* Write one symbol and return the full datagram length, or zero on error.
  * Callers supply the framed row length (zero for full-width parity) and
  * whether the block is open. Closed geometry determines EOB and parity. */
-size_t qlinq_wire_write_fec_symbol(uint8_t *dst, size_t capacity,
-                                   qlinq_wire_fec_header_t header,
-                                   const uint8_t *symbol);
+size_t qlinq_wire_write_fec_symbol_ex(uint8_t *dst, size_t capacity,
+                                      qlinq_wire_fec_header_t header,
+                                      const uint8_t *symbol, size_t *width);
+static inline size_t qlinq_wire_write_fec_symbol(uint8_t *dst, size_t capacity,
+                                                 qlinq_wire_fec_header_t header,
+                                                 const uint8_t *symbol) {
+  return qlinq_wire_write_fec_symbol_ex(dst, capacity, header, symbol, NULL);
+}
 qlinq_wire_result_t
 qlinq_wire_decode_fec_header(const uint8_t *src, size_t len,
                              qlinq_wire_fec_header_t *header);

@@ -838,10 +838,14 @@ static int qlinq_dgram_write(quicly_datagram_scheduler_t *sched,
   }
   if (len != 0)
     memcpy(dst, d->data, len);
-  if (d->is_fec)
-    (void)qlinq_wire_stamp_fec_deadline(
-        dst, len, d->deadline.origin_time_ns, d->deadline.expires_at_ns,
-        d->deadline.explicit_unlimited, transport_now_ns(conn->transport));
+  if (d->is_fec &&
+      qlinq_wire_stamp_fec_deadline(
+          dst, len, d->deadline.origin_time_ns, d->deadline.expires_at_ns,
+          d->deadline.explicit_unlimited,
+          transport_now_ns(conn->transport)) != QLINQ_WIRE_OK) {
+    cancel_staged_datagram(conn, offset);
+    return -1;
+  }
   /* Later peeks in the same packet must see this turn. Abandon unwinds in
    * reverse order, just as it refunds the bytes charged to the DRR lane. */
   uint8_t imp = conn->dgram_stage_imp_streak[path];
@@ -853,6 +857,11 @@ static int qlinq_dgram_write(quicly_datagram_scheduler_t *sched,
   d->in_flight_pkt = true;
   d->drr_charge = transport_dgram_lane_charge(conn, len);
   return 0;
+}
+
+static bool wire_is_parity(const qlinq_wire_fec_header_t *hdr) {
+  return (hdr->flags & QLINQ_WIRE_FEC_FLAG_PARITY) ||
+         (hdr->data_symbols && hdr->symbol_index >= hdr->data_symbols);
 }
 
 static void qlinq_dgram_commit(quicly_datagram_scheduler_t *sched,
@@ -868,8 +877,7 @@ static void qlinq_dgram_commit(quicly_datagram_scheduler_t *sched,
     if (offset == SIZE_MAX || !staged_at(conn, offset)->in_flight_pkt)
       continue;
     transport_staged_dgram_t *d = staged_at(conn, offset);
-    if (d->is_fec && d->has_sub_generation && d->data &&
-        d->len >= QLINQ_WIRE_FEC_HEADER_SIZE) {
+    if (d->is_fec && d->has_sub_generation && d->data) {
       qlinq_wire_fec_header_t hdr;
       if (qlinq_wire_decode_fec_header(d->data, d->len, &hdr) ==
           QLINQ_WIRE_OK) {
@@ -885,15 +893,15 @@ static void qlinq_dgram_commit(quicly_datagram_scheduler_t *sched,
         }
         if (pick != SIZE_MAX) {
           conn->rack_ring_cursor = (pick + 1U) % TRANSPORT_RACK_RING_CAP;
-          conn->rack_ring[pick] = (transport_rack_inflight_t){
-              .active = true,
-              .is_parity = (hdr.flags & QLINQ_WIRE_FEC_FLAG_PARITY) != 0,
-              .alias = hdr.alias,
-              .symbol_index = hdr.symbol_index,
-              .token = d->token,
-              .sub_generation = d->sub_generation,
-              .group_id = hdr.group_id,
-              .object_id = hdr.object_id};
+          conn->rack_ring[pick] =
+              (transport_rack_inflight_t){.active = true,
+                                          .is_parity = wire_is_parity(&hdr),
+                                          .alias = hdr.alias,
+                                          .symbol_index = hdr.symbol_index,
+                                          .token = d->token,
+                                          .sub_generation = d->sub_generation,
+                                          .group_id = hdr.group_id,
+                                          .object_id = hdr.object_id};
         }
       }
     }
@@ -1034,12 +1042,10 @@ static transport_deadline_meta_t wire_importance(ptls_iovec_t datagram) {
   transport_deadline_meta_t deadline = {.importance_class =
                                             TRANSPORT_DGRAM_CRITICAL_CONTROL};
   qlinq_wire_fec_header_t hdr;
-  if (datagram.base && datagram.len >= QLINQ_WIRE_FEC_HEADER_SIZE &&
+  if (datagram.base && datagram.len >= QLINQ_WIRE_FEC_COMPACT_BASE_SIZE &&
       qlinq_wire_decode_fec_header(datagram.base, datagram.len, &hdr) ==
           QLINQ_WIRE_OK) {
-    deadline.is_parity =
-        (hdr.flags & QLINQ_WIRE_FEC_FLAG_PARITY) ||
-        (hdr.data_symbols && hdr.symbol_index >= hdr.data_symbols);
+    deadline.is_parity = wire_is_parity(&hdr);
     deadline.evictable = deadline.is_parity;
     deadline.importance_class = transport_classify_object_importance(
         NULL, hdr.is_keyframe, hdr.priority, false, 0, NULL);
@@ -1209,7 +1215,7 @@ static bool stage_datagram(transport_conn_t *conn, size_t path_index,
   if (live_limit == 0 || datagram.len > live_limit)
     return false;
   qlinq_wire_fec_header_t header;
-  bool is_fec = datagram.len >= QLINQ_WIRE_FEC_HEADER_SIZE &&
+  bool is_fec = datagram.len >= QLINQ_WIRE_FEC_COMPACT_BASE_SIZE &&
                 qlinq_wire_decode_fec_header(datagram.base, datagram.len,
                                              &header) == QLINQ_WIRE_OK;
   if (is_fec) {
@@ -1229,6 +1235,12 @@ static bool stage_datagram(transport_conn_t *conn, size_t path_index,
                                      : UINT64_MAX;
       }
     }
+    /* A compact deadline can be restamped in place only if the optional
+     * budget field keeps its original width. */
+    bool has_budget =
+        deadline.expires_at_ns != 0 || deadline.explicit_unlimited;
+    if (header.compact && (header.remaining_budget_us != 0) != has_budget)
+      return false;
   }
   if (!is_fec) {
     deadline.importance_class = TRANSPORT_DGRAM_CRITICAL_CONTROL;
@@ -1279,18 +1291,15 @@ static bool stage_datagram(transport_conn_t *conn, size_t path_index,
     conn->next_dgram_token++;
   uint64_t sub_generation = 0;
   bool has_sub_generation = false;
-  if (is_fec && copy && datagram.len >= QLINQ_WIRE_FEC_HEADER_SIZE) {
-    qlinq_wire_fec_header_t hdr;
+  if (is_fec) {
     moq_track_id_t track;
-    if (qlinq_wire_decode_fec_header(copy, datagram.len, &hdr) ==
-            QLINQ_WIRE_OK &&
-        transport_subscriptions_find_by_alias(&conn->send_subscriptions,
-                                              hdr.alias, &track) == 0) {
+    if (transport_subscriptions_find_by_alias(&conn->send_subscriptions,
+                                              header.alias, &track) == 0) {
       transport_track_profile_t profile =
           transport_get_track_profile(conn->transport, &track);
       const transport_subscription_state_t *sub =
           transport_subscriptions_get_state(&conn->send_subscriptions,
-                                            hdr.alias);
+                                            header.alias);
       if (sub && profile.reactive_repair && profile.policy.rack_repair &&
           (profile.fec_enabled || profile.fec_rateless)) {
         sub_generation = sub->generation;
@@ -2403,7 +2412,7 @@ static int restage_retained_fec(void *context,
     if (!writable)
       return 0;
   }
-  if (meta->fec_data && meta->fec_size >= QLINQ_WIRE_FEC_HEADER_SIZE) {
+  if (meta->fec_data) {
     qlinq_wire_fec_header_t hdr;
     if (qlinq_wire_decode_fec_header(meta->fec_data, meta->fec_size, &hdr) ==
         QLINQ_WIRE_OK) {
