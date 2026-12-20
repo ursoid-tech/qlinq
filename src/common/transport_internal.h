@@ -88,6 +88,7 @@ typedef struct {
 #define QLINQ_DEADLINE_DECODE_MARGIN_US UINT64_C(500)
 #define QLINQ_FEC_FAST_NACK_MIN_DELAY_US UINT64_C(1000)
 #define QLINQ_FEC_FAST_NACK_MAX_DELAY_US UINT64_C(4000)
+#define QLINQ_FEC_MULTIPATH_SKEW_MAX_DELAY_US UINT64_C(100000)
 #define QLINQ_LIMITER_PEER_REPAIR 0U
 #define QLINQ_LIMITER_AGGREGATE_NACK 1U
 #define QLINQ_LIMITER_AGGREGATE_REPAIR 2U
@@ -565,6 +566,7 @@ typedef struct {
 typedef struct {
   transport_owd_min_filter_t owd_filter;
   uint64_t reply_at_ns;
+  uint64_t last_fec_rx_ns;
   uint64_t latest_rel_owd_us;
   uint64_t owd_rtt_probe_ns;
   uint64_t true_rtt_us;

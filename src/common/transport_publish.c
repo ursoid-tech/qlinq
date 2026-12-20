@@ -542,6 +542,9 @@ static void build_regime_context(const transport_t *t, transport_conn_t *conn,
 
   uint64_t best_rtt_us = UINT64_MAX;
   uint64_t best_var_us = UINT64_MAX;
+  uint64_t min_owd_us = UINT64_MAX;
+  uint64_t max_owd_us = 0;
+  size_t measured_paths = 0;
   if (conn && conn->quic) {
     for (size_t i = 0; i < active_paths; i++) {
       const transport_conn_path_t *slot = transport_conn_slot_for_native(
@@ -553,14 +556,21 @@ static void build_regime_context(const transport_t *t, transport_conn_t *conn,
               ? &qstats
               : NULL;
       if ((slot && slot->state_overridden) || qst) {
-        uint64_t srtt = 0, rvar = 0;
+        uint64_t owd = 0, srtt = 0, rvar = 0;
         transport_conn_path_latency_us(t, conn, paths[i].physical,
-                                       paths[i].quic, qst, NULL, &srtt, &rvar);
+                                       paths[i].quic, qst, &owd, &srtt, &rvar);
         if ((slot && slot->state_overridden) || srtt > 0) {
           if (srtt < best_rtt_us)
             best_rtt_us = srtt;
           if (rvar < best_var_us)
             best_var_us = rvar;
+          if (owd > 0) {
+            if (owd < min_owd_us)
+              min_owd_us = owd;
+            if (owd > max_owd_us)
+              max_owd_us = owd;
+            measured_paths++;
+          }
         }
       }
     }
@@ -570,6 +580,13 @@ static void build_regime_context(const transport_t *t, transport_conn_t *conn,
   if (best_var_us == UINT64_MAX)
     best_var_us = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
 
+  uint64_t skew_us = 0;
+  if (active_paths > 1U && measured_paths > 1U && max_owd_us > min_owd_us) {
+    skew_us = max_owd_us - min_owd_us;
+    if (skew_us > QLINQ_FEC_MULTIPATH_SKEW_MAX_DELAY_US)
+      skew_us = QLINQ_FEC_MULTIPATH_SKEW_MAX_DELAY_US;
+  }
+
   regime->rtt_smooth_us = best_rtt_us;
   if (data_symbols > 1U || grouped || profile->checkpoint_recovery) {
     uint64_t fast = best_var_us;
@@ -577,10 +594,13 @@ static void build_regime_context(const transport_t *t, transport_conn_t *conn,
       fast = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
     if (fast > QLINQ_FEC_FAST_NACK_MAX_DELAY_US)
       fast = QLINQ_FEC_FAST_NACK_MAX_DELAY_US;
-    regime->loss_detect_delay_us = fast;
+    regime->loss_detect_delay_us = fast + skew_us;
   } else {
+    uint64_t base = (uint64_t)QLINQ_FEC_NACK_DELAY_MS * UINT64_C(1000);
     regime->loss_detect_delay_us =
-        (uint64_t)QLINQ_FEC_NACK_DELAY_MS * UINT64_C(1000);
+        base > QLINQ_FEC_FAST_NACK_MIN_DELAY_US + skew_us
+            ? base
+            : QLINQ_FEC_FAST_NACK_MIN_DELAY_US + skew_us;
   }
 }
 

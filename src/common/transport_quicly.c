@@ -251,6 +251,7 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
   assembler->nack_deadline_suppressed = false;
   assembler->first_symbol_time_ms = 0;
   assembler->first_symbol_time_ns = 0;
+  assembler->gap_opened_at_ms = 0;
   assembler->last_activity_time_ms = 0;
   assembler->last_nack_time_ms = 0;
   assembler->playout_expires_ns = 0;

@@ -1777,6 +1777,69 @@ static void test_failover_regressions(void) {
   ms_destroy_rig(rig7);
 }
 
+/* asymmetric multipath striping widens gap NACK delay by active RX skew */
+static void test_asymmetric_multipath_gap_nack_timing(void) {
+  const char *c_ips[2] = {"127.97.1.2", "127.97.2.2"};
+  ms_rig_t *rig = ms_create_rig(20590, "127.97.0.1", c_ips, 2U, 0U, 12U, 0U);
+  /* 6 ms vs 20 ms OWD -> 14 ms one-way arrival skew */
+  ms_set_link(rig, 0U, 6U, 6U, UINT64_C(4000000));
+  ms_set_link(rig, 1U, 20U, 20U, UINT64_C(8000000));
+
+  qlinq_repair_policy_t pol;
+  qlinq_repair_policy_init(&pol);
+  pol.present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_REACTIVE;
+  pol.proactive_confidence = 0.0;
+  pol.reactive_repair = true;
+  moq_track_id_t vid_trk =
+      ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_RATELESS,
+                   "ms-asym-gap", &pol, NULL);
+
+  ms_warm_multipath_probes(rig, 2U, 8U, 100U);
+  transport_conn_t *rx_conn = rig->ep[1].conn;
+  assert(rx_conn != NULL);
+
+  /* before FEC traffic arrives on both paths, gap delay stays in 1..4 ms */
+  int64_t cold_delay = transport_recovery_fast_gap_delay_ms(rx_conn);
+  assert(cold_delay >= 1 && cold_delay <= 4);
+
+  /* warm one striped block so both paths record recent FEC RX timestamps */
+  assert(ms_publish_rec(rig, vid_trk, 0U, 1U, 0U, 28000U, true, 1U, 200000U) ==
+         QLINQ_SEND_SENT);
+  ms_advance_ms(rig, 140U);
+  assert(rig->path_fec_syms[0] > 0U && rig->path_fec_syms[1] > 0U);
+
+  int64_t skew_delay = transport_recovery_fast_gap_delay_ms(rx_conn);
+  assert(skew_delay >= 14 && skew_delay <= 40);
+
+  /* 8 lossless asymmetric striped blocks must complete with zero premature
+   * NACKs */
+  transport_stats_t rx0, rx1, tx0, tx1;
+  assert(transport_get_stats(rig->ep[1].transport, &rx0));
+  assert(transport_get_stats(rig->ep[0].transport, &tx0));
+  memset(rig->path_fec_syms, 0, sizeof(rig->path_fec_syms));
+  memset(rig->rx_tracks, 0, sizeof(rig->rx_tracks));
+  for (uint32_t f = 0; f < 8U; f++) {
+    assert(ms_publish_rec(rig, vid_trk, 0U, 2U, f, 28000U, f == 0U, 1U,
+                          200000U) == QLINQ_SEND_SENT);
+    ms_advance_ms(rig, 70U);
+  }
+  ms_advance_ms(rig, 140U);
+  assert(transport_get_stats(rig->ep[1].transport, &rx1));
+  assert(transport_get_stats(rig->ep[0].transport, &tx1));
+  assert(rig->path_fec_syms[0] > 0U && rig->path_fec_syms[1] > 0U);
+  assert(tx1.ep.multipath_striped_blocks > tx0.ep.multipath_striped_blocks);
+  assert(rig->rx_tracks[0].on_time == 8U);
+  assert(rx1.ep.repair_requests_sent == rx0.ep.repair_requests_sent);
+
+  /* once slow path stops carrying FEC traffic, gap delay decays back to 1..4 ms
+   */
+  ms_advance_ms(rig, 600U);
+  int64_t decayed_delay = transport_recovery_fast_gap_delay_ms(rx_conn);
+  assert(decayed_delay >= 1 && decayed_delay <= 4);
+
+  ms_destroy_rig(rig);
+}
+
 int main(int argc, char **argv) {
   const char *group = argc == 2 ? argv[1] : NULL;
   bool importance = !group || !strcmp(group, "importance");
@@ -1794,6 +1857,7 @@ int main(int argc, char **argv) {
   if (publication) {
     test_section2_pinning_vs_striping();
     test_subblock_regressions();
+    test_asymmetric_multipath_gap_nack_timing();
   }
   if (paths) {
     test_section3_shared_bottleneck_detection();

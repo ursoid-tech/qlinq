@@ -2213,6 +2213,14 @@ static bool scan_and_deliver_framed_symbols(
   return true;
 }
 
+static inline void assembler_open_gap(frame_assembler_t *asm_slot,
+                                      int64_t now_ms) {
+  if (!asm_slot->gap_opened) {
+    asm_slot->gap_opened = true;
+    asm_slot->gap_opened_at_ms = now_ms;
+  }
+}
+
 /* attempt block completion once final K is known and >= K symbols exist */
 static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
                                    frame_assembler_t *asm_slot,
@@ -2275,7 +2283,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
               : QLINQ_FEC_MAX_TOTAL_SYMBOLS;
       if (needed > asm_slot->ir_slack)
         asm_slot->ir_slack = needed;
-      asm_slot->gap_opened = true;
+      assembler_open_gap(asm_slot, transport_now_ms(t));
     }
     return true;
   }
@@ -2530,7 +2538,7 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
                                         frontier.object_id);
     if (asm_slot && asm_slot->total_symbols > 0 && asm_slot->k_known &&
         asm_slot->received_count < asm_slot->data_symbols)
-      asm_slot->gap_opened = true;
+      assembler_open_gap(asm_slot, transport_now_ms(t));
   }
 
   bool terminal_now = transport_dedup_should_drop(
@@ -2824,8 +2832,10 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   uint64_t rx_owd_deduct_us = transport_rx_owd_filter_deduct_ex_us(
       owd_filter, hdr.send_time_ns, now_ns, rx_rtt_min_us, rx_rtt_inf_ns,
       owd_mode, &rx_rel_owd_us);
-  if (rx_path < TRANSPORT_MAX_QUIC_PATHS)
+  if (rx_path < TRANSPORT_MAX_QUIC_PATHS) {
     tconn->rx_telemetry[rx_path].latest_rel_owd_us = rx_rel_owd_us;
+    tconn->rx_telemetry[rx_path].last_fec_rx_ns = now_ns ? now_ns : 1U;
+  }
   transport_subscription_state_t *subscription_state =
       transport_subscriptions_get_state(&tconn->receive_subscriptions,
                                         track_id);
@@ -2897,6 +2907,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
 
   /* mark earlier incomplete assemblers on this track as gap-opened immediately
    */
+  int64_t rx_now_ms = transport_now_ms(t);
   for (size_t ai = transport_next_assembler(tconn, 0);
        ai < t->limits.max_active_receive_objects_per_peer;
        ai = transport_next_assembler(tconn, ai + 1U)) {
@@ -2904,7 +2915,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     if (older->total_symbols != 0 && older->track_id == track_id &&
         (older->group_id < group_id ||
          (older->group_id == group_id && older->object_id < object_id))) {
-      older->gap_opened = true;
+      assembler_open_gap(older, rx_now_ms);
     }
   }
 
@@ -3055,6 +3066,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     asm_slot->ir_slack = 0;
     asm_slot->nack_sent = false;
     asm_slot->gap_opened = false;
+    asm_slot->gap_opened_at_ms = 0;
     asm_slot->nack_deadline_suppressed = false;
     asm_slot->first_symbol_time_ms = transport_now_ms(t);
     asm_slot->first_symbol_time_ns = now_ns;
@@ -3161,7 +3173,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       check_hi = asm_slot->data_symbols;
     for (uint16_t gs = 0; gs < check_hi; gs++) {
       if (!asm_slot->received_mask[gs]) {
-        asm_slot->gap_opened = true;
+        assembler_open_gap(asm_slot, asm_slot->last_activity_time_ms);
         break;
       }
     }
@@ -3170,7 +3182,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
              0 ||
          symbol_index >= asm_slot->data_symbols) &&
         asm_slot->received_count < asm_slot->data_symbols) {
-      asm_slot->gap_opened = true;
+      assembler_open_gap(asm_slot, asm_slot->last_activity_time_ms);
     }
   }
 

@@ -55,6 +55,7 @@ typedef struct {
   bool nack_deadline_suppressed;
   int64_t first_symbol_time_ms;
   uint64_t first_symbol_time_ns;
+  int64_t gap_opened_at_ms;
   int64_t last_activity_time_ms;
   int64_t last_nack_time_ms;
   uint64_t playout_expires_ns;
