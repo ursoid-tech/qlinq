@@ -534,7 +534,6 @@ bool transport_path_measure(transport_path_measurement_t *m,
   uint64_t cong_step_ms = cong_cadence_ms(rtt_ms);
   if (now_ms >= m->cong_updated_ms + cong_step_ms) {
     m->cong_updated_ms = now_ms;
-    decay_ecn_if_stale(m, now_ms, cong_step_ms);
     bool has_quic_min =
         isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f &&
         isfinite(stats->rtt.minimum) && stats->rtt.minimum > 0.0f &&

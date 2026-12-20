@@ -533,9 +533,16 @@ static void build_regime_context(const transport_t *t, transport_conn_t *conn,
 
   uint64_t best_rtt_us = UINT64_MAX;
   uint64_t best_var_us = UINT64_MAX;
+  uint64_t max_var_us = 0;
   uint64_t min_owd_us = UINT64_MAX;
   uint64_t max_owd_us = 0;
+  int64_t min_base_delta_ns = INT64_MAX;
+  int64_t max_base_delta_ns = INT64_MIN;
+  int64_t min_latest_delta_ns = INT64_MAX;
+  int64_t max_latest_delta_ns = INT64_MIN;
   size_t measured_paths = 0;
+  size_t delta_paths = 0;
+  bool all_have_delta = true;
   if (conn && conn->quic) {
     for (size_t i = 0; i < active_paths; i++) {
       const transport_conn_path_t *slot = transport_conn_slot_for_native(
@@ -555,12 +562,40 @@ static void build_regime_context(const transport_t *t, transport_conn_t *conn,
             best_rtt_us = srtt;
           if (rvar < best_var_us)
             best_var_us = rvar;
+          if (rvar > max_var_us)
+            max_var_us = rvar;
           if (owd > 0) {
             if (owd < min_owd_us)
               min_owd_us = owd;
             if (owd > max_owd_us)
               max_owd_us = owd;
             measured_paths++;
+          }
+          uint64_t active_window_ns = srtt > UINT64_C(125000)
+                                          ? srtt * UINT64_C(4000)
+                                          : UINT64_C(500000000);
+          bool has_delta =
+              slot && !slot->state_overridden && slot->owd_initialized &&
+              slot->telemetry_path == paths[i].quic &&
+              slot->last_telemetry_s_ns != 0U &&
+              !(now_ns > slot->last_telemetry_s_ns &&
+                now_ns - slot->last_telemetry_s_ns > active_window_ns);
+          if (has_delta) {
+            int64_t latest_ns = slot->latest_owd_delta_ns;
+            int64_t base_ns = slot->min_owd_ns;
+            if (base_ns > latest_ns)
+              base_ns = latest_ns;
+            if (base_ns < min_base_delta_ns)
+              min_base_delta_ns = base_ns;
+            if (base_ns > max_base_delta_ns)
+              max_base_delta_ns = base_ns;
+            if (latest_ns < min_latest_delta_ns)
+              min_latest_delta_ns = latest_ns;
+            if (latest_ns > max_latest_delta_ns)
+              max_latest_delta_ns = latest_ns;
+            delta_paths++;
+          } else {
+            all_have_delta = false;
           }
         }
       }
@@ -572,26 +607,40 @@ static void build_regime_context(const transport_t *t, transport_conn_t *conn,
     best_var_us = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
 
   uint64_t skew_us = 0;
-  if (active_paths > 1U && measured_paths > 1U && max_owd_us > min_owd_us) {
-    skew_us = max_owd_us - min_owd_us;
+  if (active_paths > 1U) {
+    if (all_have_delta && delta_paths > 1U) {
+      uint64_t base_skew_ns =
+          max_base_delta_ns > min_base_delta_ns
+              ? (uint64_t)max_base_delta_ns - (uint64_t)min_base_delta_ns
+              : 0U;
+      uint64_t cur_skew_ns =
+          max_latest_delta_ns > min_latest_delta_ns
+              ? (uint64_t)max_latest_delta_ns - (uint64_t)min_latest_delta_ns
+              : 0U;
+      uint64_t skew_ns =
+          base_skew_ns > cur_skew_ns ? base_skew_ns : cur_skew_ns;
+      skew_us = skew_ns / UINT64_C(1000);
+    } else if (measured_paths > 1U && max_owd_us > min_owd_us) {
+      skew_us = max_owd_us - min_owd_us;
+    }
     if (skew_us > QLINQ_FEC_MULTIPATH_SKEW_MAX_DELAY_US)
       skew_us = QLINQ_FEC_MULTIPATH_SKEW_MAX_DELAY_US;
   }
 
+  uint64_t fast = (active_paths > 1U && max_var_us > best_var_us) ? max_var_us
+                                                                  : best_var_us;
+  if (fast < QLINQ_FEC_FAST_NACK_MIN_DELAY_US)
+    fast = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
+  if (fast > QLINQ_FEC_FAST_NACK_MAX_DELAY_US)
+    fast = QLINQ_FEC_FAST_NACK_MAX_DELAY_US;
+
   regime->rtt_smooth_us = best_rtt_us;
   if (data_symbols > 1U || grouped || profile->checkpoint_recovery) {
-    uint64_t fast = best_var_us;
-    if (fast < QLINQ_FEC_FAST_NACK_MIN_DELAY_US)
-      fast = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
-    if (fast > QLINQ_FEC_FAST_NACK_MAX_DELAY_US)
-      fast = QLINQ_FEC_FAST_NACK_MAX_DELAY_US;
     regime->loss_detect_delay_us = fast + skew_us;
   } else {
     uint64_t base = (uint64_t)QLINQ_FEC_NACK_DELAY_MS * UINT64_C(1000);
     regime->loss_detect_delay_us =
-        base > QLINQ_FEC_FAST_NACK_MIN_DELAY_US + skew_us
-            ? base
-            : QLINQ_FEC_FAST_NACK_MIN_DELAY_US + skew_us;
+        base > fast + skew_us ? base : fast + skew_us;
   }
 }
 

@@ -136,23 +136,29 @@ conn_multipath_rx_skew_us(const transport_conn_t *conn,
     return 0;
   uint64_t skew_us = 0;
   if (all_have_delta && delta_count >= 2U) {
-    /* cross-path span from earliest path baseline to another path's latest
-     * arrival; clock offset cancels and self-queueing on one path does not
-     * mask skew */
-    uint64_t max_skew_ns = 0;
-    for (size_t b = 0; b < delta_count; b++) {
-      for (size_t a = 0; a < delta_count; a++) {
-        if (a == b || latest_deltas[b] <= base_deltas[a])
-          continue;
-        uint64_t diff_ns =
-            (uint64_t)latest_deltas[b] - (uint64_t)base_deltas[a];
-        if (diff_ns > max_skew_ns)
-          max_skew_ns = diff_ns;
-      }
+    /* compare baselines against baselines and latest against latest so shared
+     * latency shifts across all paths cancel out instead of inflating skew */
+    int64_t min_base = base_deltas[0], max_base = base_deltas[0];
+    int64_t min_latest = latest_deltas[0], max_latest = latest_deltas[0];
+    for (size_t i = 1; i < delta_count; i++) {
+      if (base_deltas[i] < min_base)
+        min_base = base_deltas[i];
+      if (base_deltas[i] > max_base)
+        max_base = base_deltas[i];
+      if (latest_deltas[i] < min_latest)
+        min_latest = latest_deltas[i];
+      if (latest_deltas[i] > max_latest)
+        max_latest = latest_deltas[i];
     }
-    if (max_skew_ns == 0U)
+    uint64_t base_skew_ns =
+        max_base > min_base ? (uint64_t)max_base - (uint64_t)min_base : 0U;
+    uint64_t cur_skew_ns = max_latest > min_latest
+                               ? (uint64_t)max_latest - (uint64_t)min_latest
+                               : 0U;
+    uint64_t skew_ns = base_skew_ns > cur_skew_ns ? base_skew_ns : cur_skew_ns;
+    if (skew_ns == 0U)
       return 0;
-    skew_us = max_skew_ns / UINT64_C(1000);
+    skew_us = skew_ns / UINT64_C(1000);
   } else if (all_have_rtt) {
     if (max_owd_us <= min_owd_us)
       return 0;
@@ -203,6 +209,8 @@ static int64_t assembler_nack_ref_ms(const frame_assembler_t *assembler) {
     return assembler->last_nack_time_ms;
   if (assembler->gap_opened && assembler->gap_opened_at_ms != 0)
     return assembler->gap_opened_at_ms;
+  if (assembler->last_activity_time_ms != 0)
+    return assembler->last_activity_time_ms;
   return assembler->first_symbol_time_ms;
 }
 

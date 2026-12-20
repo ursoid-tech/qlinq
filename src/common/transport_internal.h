@@ -313,6 +313,7 @@ typedef struct {
   transport_path_budget_t budget;
   transport_owd_min_filter_t owd_filter;
   int64_t min_owd_ns;
+  int64_t latest_owd_delta_ns;
   bool owd_initialized;
   size_t telemetry_path;
   fp_t latest_owd_fp;
@@ -671,7 +672,8 @@ struct transport_conn_t {
   bool ecn_baseline_init;
   uint64_t last_ecn_total;
   uint64_t last_ecn_ce;
-  uint64_t ecn_prev_acked[TRANSPORT_MAX_QUIC_PATHS];
+  uint64_t ecn_prev_acked[TRANSPORT_MAX_SEND_PATHS];
+  bool ecn_prev_live[TRANSPORT_MAX_SEND_PATHS];
   /* positive bytes let DATAGRAM run alongside a writable STREAM */
   int64_t dgram_drr_deficit;
   transport_staged_dgram_t *dgram_stage;

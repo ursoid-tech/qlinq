@@ -1782,8 +1782,8 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
   const char *c_ips[2] = {"127.97.1.2", "127.97.2.2"};
   ms_rig_t *rig = ms_create_rig(20590, "127.97.0.1", c_ips, 2U, 0U, 12U, 0U);
   /* 6 ms vs 20 ms OWD -> 14 ms one-way arrival skew */
-  ms_set_link(rig, 0U, 6U, 6U, UINT64_C(4000000));
-  ms_set_link(rig, 1U, 20U, 20U, UINT64_C(8000000));
+  ms_set_link(rig, 0U, 6U, 6U, UINT64_C(8000000));
+  ms_set_link(rig, 1U, 20U, 20U, UINT64_C(16000000));
 
   qlinq_repair_policy_t pol;
   qlinq_repair_policy_init(&pol);
@@ -1946,6 +1946,80 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
       transport_recovery_fast_gap_delay_ms(rx_conn, vid_alias);
   assert(rev_asym_delay >= 1 && rev_asym_delay <= 5);
 
+  /* shared latency increase (+25 ms on BOTH paths while retaining 6 ms
+   * baselines) must not be misattributed as cross-path skew */
+  ms_set_link(rig, 0U, 6U, 6U, UINT64_C(40000000));
+  ms_set_link(rig, 1U, 6U, 6U, UINT64_C(40000000));
+  ms_warm_multipath_probes(rig, 2U, 2U, 60U);
+  memset(&rx_conn->rx_telemetry[0].owd_filter, 0,
+         sizeof(rx_conn->rx_telemetry[0].owd_filter));
+  memset(&rx_conn->rx_telemetry[1].owd_filter, 0,
+         sizeof(rx_conn->rx_telemetry[1].owd_filter));
+  for (size_t p = 0; p < 2U; p++) {
+    qlinq_wire_fec_header_t h = {.alias = vid_alias,
+                                 .flags = 0U,
+                                 .group_id = 5U,
+                                 .object_id = p,
+                                 .symbol_index = 0U,
+                                 .total_symbols = 1U,
+                                 .data_symbols = 1U,
+                                 .symbol_size = pay_len,
+                                 .original_size = pay_len,
+                                 .wire_payload_size = 0U,
+                                 .priority = 1U,
+                                 .send_time_ns = rig->net.now_ns,
+                                 .origin_time_ns = rig->net.now_ns,
+                                 .remaining_budget_us = 250000U};
+    assert(qlinq_wire_encode_fec_header(raw_fec, sizeof(raw_fec), &h) ==
+           QLINQ_WIRE_OK);
+    assert(transport_queue_datagram_on_quic_path_deadline(
+        tx_conn, p, p == 0U ? lim0 : lim1,
+        ptls_iovec_init(raw_fec, sizeof(raw_fec)), 0,
+        QLINQ_SCHEDULER_REASON_INITIAL, NULL,
+        (transport_deadline_meta_t){
+            .origin_time_ns = rig->net.now_ns,
+            .expires_at_ns = rig->net.now_ns + 250000U * MEDIA_US,
+            .has_finite_record = true,
+            .importance_class = TRANSPORT_DGRAM_STANDARD}));
+  }
+  ms_advance_ms(rig, 60U);
+  /* now raise BOTH paths by +25 ms without resetting owd_filter baselines */
+  ms_set_link(rig, 0U, 31U, 6U, UINT64_C(40000000));
+  ms_set_link(rig, 1U, 31U, 6U, UINT64_C(40000000));
+  memset(rig->path_fec_syms, 0, sizeof(rig->path_fec_syms));
+  for (size_t p = 0; p < 2U; p++) {
+    qlinq_wire_fec_header_t h = {.alias = vid_alias,
+                                 .flags = 0U,
+                                 .group_id = 6U,
+                                 .object_id = p,
+                                 .symbol_index = 0U,
+                                 .total_symbols = 1U,
+                                 .data_symbols = 1U,
+                                 .symbol_size = pay_len,
+                                 .original_size = pay_len,
+                                 .wire_payload_size = 0U,
+                                 .priority = 1U,
+                                 .send_time_ns = rig->net.now_ns,
+                                 .origin_time_ns = rig->net.now_ns,
+                                 .remaining_budget_us = 250000U};
+    assert(qlinq_wire_encode_fec_header(raw_fec, sizeof(raw_fec), &h) ==
+           QLINQ_WIRE_OK);
+    assert(transport_queue_datagram_on_quic_path_deadline(
+        tx_conn, p, p == 0U ? lim0 : lim1,
+        ptls_iovec_init(raw_fec, sizeof(raw_fec)), 0,
+        QLINQ_SCHEDULER_REASON_INITIAL, NULL,
+        (transport_deadline_meta_t){
+            .origin_time_ns = rig->net.now_ns,
+            .expires_at_ns = rig->net.now_ns + 250000U * MEDIA_US,
+            .has_finite_record = true,
+            .importance_class = TRANSPORT_DGRAM_STANDARD}));
+  }
+  ms_advance_ms(rig, 80U);
+  assert(rig->path_fec_syms[0] > 0U && rig->path_fec_syms[1] > 0U);
+  int64_t shared_inc_delay =
+      transport_recovery_fast_gap_delay_ms(rx_conn, vid_alias);
+  assert(shared_inc_delay >= 1 && shared_inc_delay <= 5);
+
   /* once slow path stops carrying FEC traffic, gap delay decays back to 1..4 ms
    */
   ms_advance_ms(rig, 600U);
@@ -2015,6 +2089,8 @@ static void test_multipath_ecn_and_parity_row_congestion(void) {
   sconn->last_ecn_ce = 0U;
   sconn->ecn_prev_acked[0] = p0_before.acked;
   sconn->ecn_prev_acked[1] = p1_before.acked;
+  sconn->ecn_prev_live[0] = true;
+  sconn->ecn_prev_live[1] = true;
   transport_conn_observe_ecn_sample(tx, sconn, 120U, 16U, now_ms);
   assert(transport_path_congestion_level(&slot1->measurement) > 0.0);
   assert(transport_path_congestion_level(&slot0->measurement) == 0.0);
@@ -2034,6 +2110,8 @@ static void test_multipath_ecn_and_parity_row_congestion(void) {
   sconn->last_ecn_ce = 16U;
   sconn->ecn_prev_acked[0] = p0_before.acked;
   sconn->ecn_prev_acked[1] = p1_before.acked;
+  sconn->ecn_prev_live[0] = true;
+  sconn->ecn_prev_live[1] = true;
   transport_conn_observe_ecn_sample(tx, sconn, 140U, 32U, now_ms);
   assert(transport_path_congestion_level(&slot0->measurement) == 0.0);
 
@@ -2115,6 +2193,96 @@ static void test_multipath_ecn_and_parity_row_congestion(void) {
          QLINQ_SEND_SENT);
   ms_advance_ms(rig, 80U);
   assert(ms_count_group_parity(rig, 13U) == 0U);
+
+  /* part 3: Gate 2 uses forward-timestamp gap delay so under the same 40 ms
+   * budget and 12 ms vs 36 ms RTTs, forward-only asymmetry (6/6 vs 30/6 ms ->
+   * 24 ms forward skew) preserves proactive parity while reverse-only asymmetry
+   * (6/6 vs 6/30 ms -> 0 ms forward skew) suppresses it */
+  pol.present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_REACTIVE |
+                QLINQ_REPAIR_MAX_INITIAL_EXTRA | QLINQ_REPAIR_MAX_EXTRA;
+  pol.proactive_confidence = 95.0;
+  pol.reactive_repair = true;
+  pol.max_initial_extra_percent = 100U;
+  pol.max_extra_percent = 100U;
+  assert(transport_set_track_repair_policy(tx, &vid_trk, &pol));
+  slot0->measurement.delay_cong_level = 0.0;
+  slot1->measurement.delay_cong_level = 0.0;
+  slot0->measurement.ecn_cong_level = 0.0;
+  slot1->measurement.ecn_cong_level = 0.0;
+
+  ms_set_link(rig, 0U, 6U, 6U, UINT64_C(40000000));
+  ms_set_link(rig, 1U, 30U, 6U, UINT64_C(40000000));
+  ms_warm_multipath_probes(rig, 2U, 4U, 80U);
+  slot0->owd_initialized = true;
+  slot0->telemetry_path = 0U;
+  slot0->min_owd_ns = 6 * MEDIA_MS;
+  slot0->latest_owd_delta_ns = 6 * MEDIA_MS;
+  slot0->latest_owd_fp = 0;
+  slot0->last_telemetry_s_ns = rig->net.now_ns;
+  slot1->owd_initialized = true;
+  slot1->telemetry_path = 1U;
+  slot1->min_owd_ns = 30 * MEDIA_MS;
+  slot1->latest_owd_delta_ns = 30 * MEDIA_MS;
+  slot1->latest_owd_fp = 0;
+  slot1->last_telemetry_s_ns = rig->net.now_ns;
+  slot0->measurement.recent_loss = FP_FROM_FLOAT(0.10f);
+  slot1->measurement.recent_loss = FP_FROM_FLOAT(0.10f);
+  slot0->state.p_ewma = FP_FROM_FLOAT(0.10f);
+  slot1->state.p_ewma = FP_FROM_FLOAT(0.10f);
+  rig->wire_log_count = 0;
+  assert(ms_publish_rec(rig, vid_trk, 0U, 14U, 0U, 6000U, true, 1U, 40000U) ==
+         QLINQ_SEND_SENT);
+  ms_advance_ms(rig, 80U);
+  assert(ms_count_group_parity(rig, 14U) > 0U);
+
+  ms_set_link(rig, 0U, 6U, 6U, UINT64_C(40000000));
+  ms_set_link(rig, 1U, 6U, 30U, UINT64_C(40000000));
+  ms_warm_multipath_probes(rig, 2U, 4U, 80U);
+  slot0->owd_initialized = true;
+  slot0->telemetry_path = 0U;
+  slot0->min_owd_ns = 6 * MEDIA_MS;
+  slot0->latest_owd_delta_ns = 6 * MEDIA_MS;
+  slot0->latest_owd_fp = 0;
+  slot0->last_telemetry_s_ns = rig->net.now_ns;
+  slot1->owd_initialized = true;
+  slot1->telemetry_path = 1U;
+  slot1->min_owd_ns = 6 * MEDIA_MS;
+  slot1->latest_owd_delta_ns = 6 * MEDIA_MS;
+  slot1->latest_owd_fp = 0;
+  slot1->last_telemetry_s_ns = rig->net.now_ns;
+  slot0->measurement.recent_loss = FP_FROM_FLOAT(0.10f);
+  slot1->measurement.recent_loss = FP_FROM_FLOAT(0.10f);
+  slot0->state.p_ewma = FP_FROM_FLOAT(0.10f);
+  slot1->state.p_ewma = FP_FROM_FLOAT(0.10f);
+  rig->wire_log_count = 0;
+  assert(ms_publish_rec(rig, vid_trk, 0U, 15U, 0U, 6000U, true, 1U, 40000U) ==
+         QLINQ_SEND_SENT);
+  ms_advance_ms(rig, 80U);
+  assert(ms_count_group_parity(rig, 15U) == 0U);
+
+  /* part 4: discarding ambiguous ECN deltas across path abandonment prevents
+   * blaming surviving path 0, while subsequent single-path CE is attributed */
+  slot0->measurement.ecn_cong_level = 0.0;
+  slot0->measurement.ecn_alpha = 0.0;
+  slot0->measurement.delay_cong_level = 0.0;
+  assert(quicly_get_path_stats(sconn->quic, 0U, &p0_before) == 0);
+  assert(quicly_get_path_stats(sconn->quic, 1U, &p1_before) == 0);
+  assert(quicly_abandon_path(sconn->quic, p1_before.path_id, 0) == 0);
+  now_ms = (uint64_t)transport_now_ms(tx);
+  sconn->ecn_baseline_init = true;
+  sconn->last_ecn_total = 200U;
+  sconn->last_ecn_ce = 40U;
+  sconn->ecn_prev_acked[0] = p0_before.acked;
+  sconn->ecn_prev_acked[1] = p1_before.acked;
+  sconn->ecn_prev_live[0] = true;
+  sconn->ecn_prev_live[1] = true;
+  /* abandonment transition: delta must be discarded even though only p0 is live
+   */
+  transport_conn_observe_ecn_sample(tx, sconn, 220U, 56U, now_ms);
+  assert(transport_path_congestion_level(&slot0->measurement) == 0.0);
+  /* next observation on steady single-path p0 attributes fresh CE cleanly */
+  transport_conn_observe_ecn_sample(tx, sconn, 240U, 72U, now_ms + 25U);
+  assert(transport_path_congestion_level(&slot0->measurement) > 0.0);
 
   ms_destroy_rig(rig);
 }

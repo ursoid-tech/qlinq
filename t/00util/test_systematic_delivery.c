@@ -1545,6 +1545,60 @@ static void test_raptorq_rank_deficiency_recovery(void) {
     free(rec);
     media_rig_destroy(rig);
   }
+
+  /* part 5: steady in-order arrival restarts the no-gap idle timer instead of
+   * firing a premature tail NACK anchored on first_symbol_time_ms. */
+  {
+    moq_track_id_t track;
+    uint8_t alias = 0;
+    media_sim_rig_t *rig =
+        sd_setup_track(19703, 1426, 0, false, true, true, MOQ_TRACK_DATA,
+                       "sd-in-order-nogap", &track, &alias);
+    uint64_t drop_oid = 0U;
+    rig->filter_ctx = &drop_oid;
+    rig->filter = sd_filter_drop_all_oid;
+
+    size_t sym_cap = transport_get_datagram_symbol_size(rig->ep[0].transport);
+    size_t max_payload = sym_cap - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+    size_t rec_len = 7U * max_payload + 200U;
+    uint8_t *rec = malloc(rec_len);
+    assert(rec != NULL);
+    media_fill_pattern(rec, rec_len, 4400U);
+    qlinq_send_result_t r =
+        media_pub_ex(rig->ep[0].transport, track, 0, 0, rec, rec_len);
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+    sd_flush_all(rig, &track);
+    media_rig_step_ms_track(rig, 10, &track);
+    assert(rig->delivered_count == 0U);
+
+    sent_object_cache_t *cached = transport_sent_cache_find(
+        &rig->ep[0].transport->sent_cache, &track, 0U, 0U);
+    assert(cached != NULL && cached->data_symbols == 8U);
+    rig->filter = NULL;
+
+    transport_stats_t rx0, rx1;
+    assert(transport_get_stats(rig->ep[1].transport, &rx0));
+    /* drip symbols 0..4 in order every 10 ms (40 ms total > 20 ms base timer)
+     */
+    for (uint16_t s = 0; s < 5U; s++) {
+      sd_inject_cached_symbols(rig, alias, cached, &s, 1U);
+      media_rig_step_ms_track(rig, 10, &track);
+    }
+    frame_assembler_t *asm_slot =
+        transport_find_assembler(rig->ep[1].conn, alias, 0U, 0U);
+    assert(asm_slot != NULL && !asm_slot->gap_opened && !asm_slot->nack_sent);
+    assert(transport_get_stats(rig->ep[1].transport, &rx1));
+    assert(rx1.ep.repair_requests_sent == rx0.ep.repair_requests_sent);
+
+    /* once in-order arrival stalls, tail-loss NACK fires and recovers block */
+    media_rig_step_ms_track(rig, 60, &track);
+    assert(transport_get_stats(rig->ep[1].transport, &rx1));
+    assert(rx1.ep.repair_requests_sent > rx0.ep.repair_requests_sent);
+    assert(rig->delivered_count == 1U && rig->lost_events == 0U);
+    media_assert_delivered(rig, 0, rec, rec_len);
+    free(rec);
+    media_rig_destroy(rig);
+  }
 }
 
 /* ECN/queue congestion scales down proactive parity while preserving explicit

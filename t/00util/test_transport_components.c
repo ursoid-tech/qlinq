@@ -682,9 +682,32 @@ static int test_path_pacing_inputs(void) {
     cstats.acked += 20;
     cstats.bytes_acked += 20000;
     transport_path_measure(&measurement, &cstats, 0, 0, t_ms);
+    transport_path_observe_ecn(&measurement, 940, 192, t_ms);
   }
   CHECK(transport_path_congestion_level(&measurement) == 0.0,
         "ECN clamp expires back to zero once ECN feedback stops");
+
+  /* periodic path measurement before observing fresh ECN counters must not
+   * prematurely decay ECN congestion on low-RTT paths */
+  transport_path_measurement_t low_rtt = {0};
+  quicly_path_stats_t lr_stats = {
+      .cwnd = 100000,
+      .bytes_in_flight = 40000,
+      .rtt = {.minimum = 10, .smoothed = 10, .latest = 10}};
+  lr_stats.local.sa.sa_family = lr_stats.remote.sa.sa_family = AF_INET;
+  CHECK(transport_path_measure(&low_rtt, &lr_stats, 0, 1, 1000),
+        "initialize low-RTT measurement for ECN ordering check");
+  transport_path_observe_ecn(&low_rtt, 100, 0, 1000);
+  for (uint64_t k = 1; k <= 12; k++) {
+    uint64_t t_ms = 1000 + k * 25;
+    lr_stats.sent += 20;
+    lr_stats.acked += 20;
+    lr_stats.bytes_acked += 20000;
+    transport_path_measure(&low_rtt, &lr_stats, 0, 1, t_ms);
+    transport_path_observe_ecn(&low_rtt, 100 + k * 20, k * 10, t_ms);
+  }
+  CHECK(transport_path_congestion_level(&low_rtt) >= 0.45,
+        "fresh ECN-CE marks on 10ms RTT path are not eroded by pathflow tick");
 
   /* initializing measurement mid-congestion still detects standing queue via
    * QUIC measured minimum RTT */

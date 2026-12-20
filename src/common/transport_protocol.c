@@ -2664,6 +2664,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       }
     }
     physical->min_owd_ns = base_owd;
+    physical->latest_owd_delta_ns = current;
     physical->owd_initialized = true;
     physical->telemetry_path = telemetry.path_id;
     physical->latest_owd_fp = FP_FROM_INT(relative / 1000U) / 1000000;

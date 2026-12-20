@@ -6,9 +6,11 @@
 /* The test-specific transport object redirects only these native operations.
  * Ordinary integration traffic below always delegates to the pinned library. */
 static struct {
-  bool enabled, delegate_stats;
+  bool enabled, delegate_stats, mirror_candidate;
   transport_path_mask_t available, suspect, stats_unavailable, sendable;
-  size_t stats_queries, attempted[TRANSPORT_MAX_QUIC_PATHS], attempts;
+  uint64_t acked_bonus[TRANSPORT_MAX_SEND_PATHS];
+  size_t stats_queries, candidate_queries;
+  size_t attempted[TRANSPORT_MAX_QUIC_PATHS], attempts;
 } scheduler_check;
 
 int test_quicly_get_path_stats(quicly_conn_t *conn, size_t path,
@@ -16,11 +18,22 @@ int test_quicly_get_path_stats(quicly_conn_t *conn, size_t path,
   if (!scheduler_check.enabled)
     return quicly_get_path_stats(conn, path, stats);
   scheduler_check.stats_queries++;
+  if (path >= TRANSPORT_MAX_SEND_PATHS) {
+    scheduler_check.candidate_queries++;
+    if (scheduler_check.mirror_candidate && path == TRANSPORT_MAX_SEND_PATHS &&
+        quicly_get_path_stats(conn, 0, stats) == 0) {
+      stats->path_index = path;
+      stats->acked += scheduler_check.acked_bonus[0];
+      return 0;
+    }
+  }
   if (transport_path_mask_test(&scheduler_check.stats_unavailable, path))
     return -1;
   if (scheduler_check.delegate_stats) {
     if (quicly_get_path_stats(conn, path, stats) != 0)
       return -1;
+    if (path < TRANSPORT_MAX_SEND_PATHS)
+      stats->acked += scheduler_check.acked_bonus[path];
     if (transport_path_mask_test(&scheduler_check.suspect, path))
       stats->pto_count = TRANSPORT_PATH_FAILOVER_PTO_THRESHOLD;
     return 0;
@@ -346,6 +359,35 @@ int main(void) {
   assert(f.server.conn->paths[0].measurement.quic_path == paths[0] &&
          f.server.conn->paths[0].latest_owd_fp == FP_FROM_FLOAT(0.02f) &&
          f.server.conn->paths[0].budget.debt == 2 * FP_ONE);
+
+  /* ECN ACK attribution must count each QUIC packet-number space once and
+   * ignore migration candidates sharing path_space[0] at >= MAX_SEND_PATHS */
+  transport_conn_t *sc = f.server.conn;
+  transport_conn_path_t *s0 = transport_conn_slot_for_native(sc, 0, paths[0]);
+  transport_conn_path_t *s1 = transport_conn_slot_for_native(sc, 0, paths[1]);
+  assert(s0 && s1 && s0->measurement.initialized &&
+         s1->measurement.initialized);
+  s0->measurement.ecn_cong_level = 0.0;
+  s0->measurement.ecn_alpha = 0.0;
+  s0->measurement.delay_cong_level = 0.0;
+  s1->measurement.ecn_cong_level = 0.0;
+  s1->measurement.ecn_alpha = 0.0;
+  s1->measurement.delay_cong_level = 0.0;
+  memset(&scheduler_check, 0, sizeof(scheduler_check));
+  scheduler_check.enabled = true;
+  scheduler_check.delegate_stats = true;
+  scheduler_check.mirror_candidate = true;
+  transport_path_mask_fill(&scheduler_check.available);
+  uint64_t ecn_now = (uint64_t)transport_now_ms(f.server.transport);
+  sc->ecn_baseline_init = false;
+  transport_conn_observe_ecn_sample(f.server.transport, sc, 100U, 0U, ecn_now);
+  scheduler_check.acked_bonus[paths[0]] = 20U;
+  transport_conn_observe_ecn_sample(f.server.transport, sc, 120U, 16U,
+                                    ecn_now + 20U);
+  assert(scheduler_check.candidate_queries == 0U);
+  assert(transport_path_congestion_level(&s0->measurement) > 0.0);
+  assert(transport_path_congestion_level(&s1->measurement) == 0.0);
+  memset(&scheduler_check, 0, sizeof(scheduler_check));
 
   fixture_destroy(&f);
   puts("===MULTIPATH FEEDBACK OK===");
