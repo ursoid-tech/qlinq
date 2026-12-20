@@ -829,7 +829,7 @@ typedef struct {
 } ms_sbd_result_t;
 
 typedef struct {
-  bool disable_sbd, shared_subnet;
+  bool disable_sbd, shared_subnet, compact;
   uint16_t port;
   uint64_t rate_bps;
   ms_sbd_result_t result;
@@ -848,6 +848,10 @@ static void *run_sbd_trial(void *arg) {
   ms_set_link(rig, 0U, 10U, 10U, trial->rate_bps);
   rig->bottlenecks[0].max_queue_ns = 46U * MEDIA_MS;
   rig->ep[0].transport->sbd_disabled = trial->disable_sbd;
+  if (!trial->compact) {
+    for (size_t i = 0; i < 2; ++i)
+      rig->ep[i].conn->peer_capabilities &= ~QLINQ_WIRE_CAP_COMPACT_FEC;
+  }
 
   qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_CONFIDENCE |
                                           QLINQ_REPAIR_MAX_EXTRA |
@@ -890,9 +894,11 @@ static void *run_sbd_trial(void *arg) {
 static ms_sbd_result_t run_shared_bottleneck_experiment(bool disable_sbd,
                                                         bool shared_subnet,
                                                         uint16_t port,
-                                                        uint64_t rate_bps) {
+                                                        uint64_t rate_bps,
+                                                        bool compact) {
   ms_sbd_trial_t trial = {.disable_sbd = disable_sbd,
                           .shared_subnet = shared_subnet,
+                          .compact = compact,
                           .port = port,
                           .rate_bps = rate_bps};
   pthread_t worker;
@@ -950,29 +956,32 @@ static void test_sbd_pair_cooldowns(void) {
   ms_destroy_rig(rig);
 }
 
-static void run_sbd_suite(uint64_t rate_bps, uint16_t base_port,
+static void run_sbd_suite(uint64_t rate_bps, uint16_t base_port, bool compact,
                           const char *header, ms_sbd_result_t *uncoupled,
                           ms_sbd_result_t *sbd_topo,
                           ms_sbd_result_t *sbd_tunnel) {
-  *uncoupled =
-      run_shared_bottleneck_experiment(true, true, base_port, rate_bps);
+  *uncoupled = run_shared_bottleneck_experiment(true, true, base_port, rate_bps,
+                                                compact);
   *sbd_topo = run_shared_bottleneck_experiment(
-      false, true, (uint16_t)(base_port + 1U), rate_bps);
+      false, true, (uint16_t)(base_port + 1U), rate_bps, compact);
   *sbd_tunnel = run_shared_bottleneck_experiment(
-      false, false, (uint16_t)(base_port + 2U), rate_bps);
-  puts(header);
+      false, false, (uint16_t)(base_port + 2U), rate_bps, compact);
+  printf("  %s %.1f Mbps uplink (%s FEC, 90 base frames, 52ms budget)\n",
+         header, (double)rate_bps / 1e6, compact ? "compact" : "full");
   ms_print_sbd_row("uncoupled 2-path", uncoupled);
   ms_print_sbd_row("SBD (/24 hint)", sbd_topo);
   ms_print_sbd_row("SBD (2 tunnels)", sbd_tunnel);
   assert(sbd_topo->sbd_demotions >= 1U && sbd_tunnel->sbd_demotions >= 1U);
 }
 
-static void test_section3_shared_bottleneck_detection(void) {
+static void test_sbd_wire_load(bool compact) {
   ms_sbd_result_t uncoupled, sbd_topo, sbd_tunnel;
-  run_sbd_suite(
-      4600000, 20503,
-      "  3a. overloaded 4.6 Mbps uplink (90 base frames, 52ms budget):",
-      &uncoupled, &sbd_topo, &sbd_tunnel);
+  /* Keep the full-header calibration. The two tracks offer 12 source
+   * packets every 20 ms. Saving 25-26 bytes each removes 0.123 Mbps,
+   * or 0.1 Mbps at the resolution of these link profiles. */
+  uint64_t savings = compact ? 100000 : 0;
+  run_sbd_suite(4600000 - savings, 20503, compact, "3a. overloaded", &uncoupled,
+                &sbd_topo, &sbd_tunnel);
   assert(sbd_topo.on_time > uncoupled.on_time &&
          sbd_tunnel.on_time > uncoupled.on_time);
   assert(sbd_topo.p95_ns < uncoupled.p95_ns &&
@@ -981,14 +990,18 @@ static void test_section3_shared_bottleneck_detection(void) {
          sbd_tunnel.offered_p95_ns < uncoupled.offered_p95_ns);
   /* payload alone offers 5.08 Mbps before framing and repair; exercise offered
    * p99 deadline separately with room for that overhead, counting every miss */
-  run_sbd_suite(5600000, 20523,
-                "  3b. shared 5.6 Mbps uplink (90 base frames, 52ms budget):",
-                &uncoupled, &sbd_topo, &sbd_tunnel);
+  run_sbd_suite(5600000 - savings, 20523, compact, "3b. shared", &uncoupled,
+                &sbd_topo, &sbd_tunnel);
   assert(uncoupled.sbd_demotions == 0);
   assert(sbd_topo.offered_p99_ns <= 52U * MEDIA_MS &&
          sbd_tunnel.offered_p99_ns <= 52U * MEDIA_MS);
   assert(sbd_topo.offered_p99_ns < uncoupled.offered_p99_ns &&
          sbd_tunnel.offered_p99_ns < uncoupled.offered_p99_ns);
+}
+
+static void test_section3_shared_bottleneck_detection(void) {
+  test_sbd_wire_load(false);
+  test_sbd_wire_load(true);
 
   /* 3c. disjoint bottlenecks negative test + 3d. instant failover from SBD */
   const char *disjoint_ips[2] = {"127.73.1.2", "127.74.2.2"};

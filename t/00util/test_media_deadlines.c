@@ -2774,6 +2774,52 @@ static void test_review7_mixed_push_and_pulled_fec_packet_isolation(void) {
   media_rig_destroy(rig);
 }
 
+/* The entire audio datagram fits in less than one legacy header. A blocked
+ * socket must retire its first RACK token and restamp the retry in place. */
+static void test_compact_audio_socket_retry(void) {
+  qlinq_repair_policy_t policy = DL_POL_REACTIVE_UNLIM;
+  policy.present |= QLINQ_REPAIR_RACK;
+  policy.rack_repair = true;
+  moq_track_id_t track;
+  media_sim_rig_t *rig =
+      dl_setup_track(19953, 4U, &policy, MOQ_TRACK_AUDIO,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "compact-retry", &track);
+  media_stage_obs_t obs = {0};
+  rig->filter_ctx = &obs;
+  rig->filter = media_filter_observe_staged;
+  transport_t *tx = rig->ep[0].transport;
+  transport_conn_t *conn = rig->ep[0].conn;
+  const uint8_t msg[] = {1, 2, 3};
+  uint64_t origin = transport_now_ns(tx);
+  rig->nodes[0].blocked = true;
+  dl_pub_sent(tx, track, 0, 7, msg, sizeof(msg), QLINQ_DEADLINE_FINITE,
+              QLINQ_DEADLINE_MS(40));
+  assert(conn->dgram_stage_count == 1);
+  const transport_staged_dgram_t *row =
+      &conn->dgram_stage[conn->dgram_stage_head];
+  assert(row->len < QLINQ_WIRE_FEC_HEADER_SIZE && row->is_fec &&
+         row->has_sub_generation);
+  /* Inconsistent metadata would remove the optional budget during stamping. */
+  assert(!transport_queue_datagram_on_quic_path_deadline(
+      conn, 0, transport_datagram_payload_limit(conn, 0),
+      ptls_iovec_init(row->data, row->len), 0, QLINQ_SCHEDULER_REASON_INITIAL,
+      NULL, (transport_deadline_meta_t){.has_finite_record = true}));
+
+  size_t slot = conn->rack_ring_cursor;
+  assert(transport_drive_tick(tx, origin));
+  assert(conn->rack_ring[slot].active && conn->rack_ring[slot].object_id == 7);
+  media_rig_step_ms(rig, 7);
+  rig->nodes[0].blocked = false;
+  media_rig_step_ms(rig, 10);
+  assert(!conn->rack_ring[slot].active);
+  assert(obs.count == 1 && obs.seen_send_ns[0] >= origin + 7U * MEDIA_MS);
+  assert(obs.seen_send_ns[0] + obs.seen_budgets[0] * MEDIA_US ==
+         origin + 40U * MEDIA_MS);
+  assert(rig->delivered_count == 1);
+  media_assert_delivered(rig, 0, msg, sizeof(msg));
+  media_rig_destroy(rig);
+}
+
 /* a retained finite row must never migrate to a new incarnation of the same
  * physical socket when backpressure clears */
 static void test_retained_deadline_socket_incarnation(void) {
@@ -2828,6 +2874,7 @@ static void test_retained_deadline_socket_incarnation(void) {
 }
 
 int main(void) {
+  test_compact_audio_socket_retry();
   test_retained_deadline_socket_incarnation();
   test_playable_below_owd_and_gates1_3();
   test_asymmetric_owd_accuracy();

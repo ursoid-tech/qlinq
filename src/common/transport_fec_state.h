@@ -146,7 +146,5 @@ static inline uint64_t
 transport_sent_cache_expires_ns(const sent_object_cache_t *cached) {
   return cached ? cached->expires_at_ns : 0U;
 }
-uint64_t transport_fec_wire_budget_us(uint64_t expires_at_ns,
-                                      bool explicit_unlimited, uint64_t now_ns);
 
 #endif

@@ -1852,13 +1852,18 @@ bool transport_flexicast_receive_packet_ecn(transport_t *t, uint8_t *packet,
   int ret = quicly_flexicast_receive_datagram(
       flow->crypto, packet, packet_size, payload, &packet_number, ecn, now);
   if (ret == QUICLY_FLEXICAST_OK) {
-    /* rewrite header alias to subscriber-local alias in place */
+    /* The control connection's compact negotiation only covers unicast.
+     * Shared packets carry the full header and a flow-local alias. */
     uint8_t type = 0;
-    if (payload->len >= QLINQ_WIRE_FEC_HEADER_SIZE &&
-        qlinq_wire_decode_datagram_type(payload->base, payload->len, &type) ==
-            QLINQ_WIRE_OK &&
-        type == QLINQ_WIRE_DATAGRAM_FEC) {
-      payload->base[4] = flow->alias;
+    if (qlinq_wire_decode_datagram_type(payload->base, payload->len, &type) ==
+        QLINQ_WIRE_OK) {
+      if (type == QLINQ_WIRE_DATAGRAM_FEC_COMPACT) {
+        *payload = ptls_iovec_init(NULL, 0);
+        t->stats.ep.malformed_datagrams++;
+      } else if (type == QLINQ_WIRE_DATAGRAM_FEC &&
+                 payload->len >= QLINQ_WIRE_FEC_HEADER_SIZE) {
+        payload->base[4] = flow->alias;
+      }
     }
     t->stats.ep.group_packets_received++;
     if (quicly_flexicast_ack_is_due(flow->crypto, now) &&

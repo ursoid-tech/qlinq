@@ -97,7 +97,7 @@ static bool filter_early_block(media_sim_rig_t *rig,
   bool is_parity = media_fec_is_parity(h);
   if (!is_parity && ctx->seen_systematic_count < 8U) {
     ctx->seen_systematic_wire_lens[ctx->seen_systematic_count++] =
-        payload.len - QLINQ_WIRE_FEC_HEADER_SIZE;
+        payload.len - qlinq_wire_fec_header_size(h);
   }
   if (!is_parity && h->symbol_index == ctx->drop_sym)
     return false;
@@ -230,6 +230,65 @@ static void test_early_systematic_and_ordering(void) {
       media_assert_delivered(rig, r, ptrs[r], lens[r]);
     media_rig_destroy(rig);
   }
+}
+
+static bool observe_compact_voice(media_sim_rig_t *rig,
+                                  const qlinq_wire_fec_header_t *h,
+                                  ptls_iovec_t payload) {
+  if (media_fec_is_parity(h))
+    return true;
+  size_t *seen = rig->filter_ctx;
+  assert(h->compact && h->group_id == 0 && h->object_id == *seen);
+  assert(h->flags ==
+         (QLINQ_WIRE_FEC_FLAG_KEYFRAME | QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK |
+          QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED));
+  assert(h->priority == 2 && h->data_symbols == 0 && h->total_symbols == 0);
+  assert(h->prev_block_k == (*seen != 0) && h->symbol_index == 0);
+  assert(h->remaining_budget_us > 0 && h->remaining_budget_us <= 40000);
+  const size_t header_size = 23;
+  assert(qlinq_wire_fec_header_size(h) == header_size &&
+         payload.len == header_size + h->wire_payload_size);
+  ++*seen;
+  return true;
+}
+
+/* qvpn's auto media lane uses fixed-rate DATA and lets the timer close each
+ * block. Voice must be playable before closure, even with a short first row. */
+static void test_compact_voice_open_rows(void) {
+  media_sim_rig_t *rig = media_rig_create(19603, 1472, 0, false, false);
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED, "sd-voice");
+  qlinq_repair_policy_t policy = {
+      .present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_REACTIVE |
+                 QLINQ_REPAIR_MAX_INITIAL_EXTRA | QLINQ_REPAIR_MAX_EXTRA |
+                 QLINQ_REPAIR_RACK,
+      .proactive_confidence = 95,
+      .reactive_repair = true,
+      .max_initial_extra_percent = 25,
+      .max_extra_percent = 100,
+      .rack_repair = true};
+  media_set_policy_pair(rig, &policy);
+  sd_subscribe(rig, track);
+  size_t seen = 0;
+  rig->filter_ctx = &seen;
+  rig->filter = observe_compact_voice;
+  uint8_t packet[120];
+  for (unsigned i = 0; i < 5; ++i) {
+    media_fill_pattern(packet, sizeof(packet), i);
+    moq_object_t obj =
+        media_make_obj_deadline(track, 0, i, packet, sizeof(packet),
+                                QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(40));
+    obj.is_keyframe = true;
+    obj.priority = 2;
+    assert(transport_publish_ex(rig->ep[0].transport, &obj) ==
+           QLINQ_SEND_BUFFERED);
+    media_rig_step_ms(rig, 2);
+    assert(seen == i + 1 && rig->delivered_count == i + 1);
+    media_assert_delivered(rig, i, packet, sizeof(packet));
+    media_rig_step_ms(rig, 18);
+    assert(rig->delivered_count == i + 1);
+  }
+  media_rig_destroy(rig);
 }
 
 /* 2. lost last source symbol + lost all parity before idle (M >= 1 & M == 0) */
@@ -2423,6 +2482,7 @@ int main(void) {
   test_sparse_max_frontier();
   test_late_join_with_previous_tail_in_flight();
   test_early_systematic_and_ordering();
+  test_compact_voice_open_rows();
   test_lost_last_source_and_all_parity_idle_tail();
   test_fixedrate_mtu_fragmentation_and_length_recovery();
   test_reordered_subblocks();

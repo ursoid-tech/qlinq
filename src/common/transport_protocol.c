@@ -111,7 +111,7 @@ static uint32_t local_capabilities(const transport_t *t) {
       QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION |
       QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS | QLINQ_WIRE_CAP_RATELESS_REPAIR |
       QLINQ_WIRE_CAP_RECOVERY_RETIREMENT | QLINQ_WIRE_CAP_BLOCK_FRONTIER |
-      QLINQ_WIRE_CAP_TRIMMED_PARITY;
+      QLINQ_WIRE_CAP_TRIMMED_PARITY | QLINQ_WIRE_CAP_COMPACT_FEC;
   if (t->flexicast_enabled)
     capabilities |= QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM;
   return capabilities;
@@ -448,6 +448,7 @@ static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint8_t alias,
   uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_FEC_MAX_SYMBOL_SIZE];
   qlinq_wire_fec_header_t header = {
       .alias = alias,
+      .compact = (conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC) != 0,
       .path_id = (uint8_t)path,
       .flags = cached->symbol_framed ? QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED : 0,
       .is_keyframe = cached->is_keyframe,
@@ -471,11 +472,9 @@ static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint8_t alias,
       return false;
     header.wire_payload_size = (uint16_t)(sf_hdr + sf.content_len);
   }
-  header.send_time_ns = transport_now_ns(conn->transport);
   uint64_t expires_ns = transport_sent_cache_expires_ns(cached);
-  header.origin_time_ns = cached->origin_time_ns;
-  header.remaining_budget_us = transport_fec_wire_budget_us(
-      expires_ns, cached->explicit_unlimited, header.send_time_ns);
+  qlinq_wire_set_fec_deadline(&header, cached->origin_time_ns, expires_ns,
+                              cached->explicit_unlimited, transport_now_ns(t));
   const transport_subscription_state_t *sub =
       transport_subscriptions_get_state(&conn->send_subscriptions, alias);
   transport_deadline_meta_t deadline = {
@@ -490,8 +489,9 @@ static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint8_t alias,
       .repair_sub_generation = sub ? sub->generation : 0,
       .repair_group_id = cached->group_id,
       .repair_object_id = cached->object_id};
-  size_t wire_len =
-      qlinq_wire_write_fec_symbol(packet, sizeof(packet), header, sym_bytes);
+  size_t width;
+  size_t wire_len = qlinq_wire_write_fec_symbol_ex(packet, sizeof(packet),
+                                                   header, sym_bytes, &width);
   if (!wire_len)
     return false;
   if (!transport_queue_datagram_on_quic_path_deadline(
@@ -499,9 +499,8 @@ static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint8_t alias,
           ptls_iovec_init(packet, wire_len), work_id,
           QLINQ_SCHEDULER_REASON_REPAIR, &cached->route_policy, deadline))
     return false;
-  t->stats.ep.reactive_repair_bytes_sent +=
-      wire_len - QLINQ_WIRE_FEC_HEADER_SIZE;
-  t->stats.ep.datagram_framing_bytes_sent += QLINQ_WIRE_FEC_HEADER_SIZE;
+  t->stats.ep.reactive_repair_bytes_sent += wire_len - width;
+  t->stats.ep.datagram_framing_bytes_sent += width;
   plan->paths[slot].x++;
   transport_conn_path_t *target =
       transport_conn_slot_for_native(conn, plan->native[slot].physical, path);
@@ -2724,6 +2723,10 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     return;
   }
 
+  if (datagram_type == QLINQ_WIRE_DATAGRAM_FEC_COMPACT &&
+      (!tconn->protocol_ready ||
+       !(tconn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC)))
+    goto malformed_datagram;
   qlinq_wire_fec_header_t hdr;
   if (qlinq_wire_decode_fec_header(payload.base, payload.len, &hdr) !=
       QLINQ_WIRE_OK)
@@ -2753,6 +2756,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   uint16_t symbol_size = hdr.symbol_size;
   uint32_t original_size = hdr.original_size;
 
+  size_t header_size = qlinq_wire_fec_header_size(&hdr);
   size_t payload_size = qlinq_wire_fec_payload_size(&hdr);
   if (payload_size == 0 || symbol_index >= QLINQ_FEC_MAX_TOTAL_SYMBOLS ||
       total_symbols > QLINQ_FEC_MAX_TOTAL_SYMBOLS ||
@@ -2761,7 +2765,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
        original_size > tconn->negotiated_limits.max_fec_record_bytes) ||
       (symbol_framed &&
        symbol_size > tconn->negotiated_limits.max_fec_record_bytes) ||
-      payload.len != QLINQ_WIRE_FEC_HEADER_SIZE + payload_size)
+      payload.len != header_size + payload_size)
     goto malformed_datagram;
 
   if (symbol_framed && !open_block && symbol_index >= data_symbols &&
@@ -2775,9 +2779,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     qlinq_wire_symbol_frame_t check_sf;
     const uint8_t *check_content = NULL;
     size_t check_hdr = 0;
-    if (qlinq_wire_decode_symbol_frame(
-            payload.base + QLINQ_WIRE_FEC_HEADER_SIZE, payload_size, &check_sf,
-            &check_content, &check_hdr) != QLINQ_WIRE_OK ||
+    if (qlinq_wire_decode_symbol_frame(payload.base + header_size, payload_size,
+                                       &check_sf, &check_content,
+                                       &check_hdr) != QLINQ_WIRE_OK ||
         check_hdr + check_sf.content_len != payload_size ||
         check_sf.content_len == 0 ||
         check_sf.content_len > tconn->negotiated_limits.max_fec_record_bytes)
@@ -3188,8 +3192,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     return;
 
   if (!asm_slot->received_mask[symbol_index]) {
-    memcpy(asm_slot->buffers[symbol_index],
-           payload.base + QLINQ_WIRE_FEC_HEADER_SIZE, payload_size);
+    memcpy(asm_slot->buffers[symbol_index], payload.base + header_size,
+           payload_size);
     /* zero any omitted source tail before FEC decoding */
     memset(asm_slot->buffers[symbol_index] + payload_size, 0,
            asm_slot->symbol_size - payload_size);
