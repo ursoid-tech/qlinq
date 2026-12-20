@@ -76,6 +76,58 @@ static const metric totals[] = {
      "Transport reconnect attempts during the worker lifetime."},
     {"queued_bytes", "transport_queued_bytes", "gauge",
      "Bytes currently queued for transport datagram egress."},
+    {"publish_backpressure", "publish_backpressure_total", "counter",
+     "Publication attempts rejected with backpressure; excludes deferred "
+     "group flushes."},
+    {"datagram_admission_waits", "datagram_admission_waits_total", "counter",
+     "Positive finite admission delay estimates, per path evaluation; not "
+     "distinct objects."},
+    {"datagram_admission_wait_max_ns", "datagram_admission_wait_max_seconds",
+     "gauge",
+     "Largest requested admission delay during the worker lifetime; not "
+     "elapsed waiting time."},
+    {"stream_egress_bytes", "stream_egress_bytes", "gauge",
+     "Bytes queued for reliable stream egress, including control frames."},
+    {"stream_egress_blocked", "stream_egress_blocked_total", "counter",
+     "Blocked reliable stream egress attempts."},
+    {"repair_requests_sent", "repair_requests_sent_total", "counter",
+     "Repair requests successfully queued for transmission."},
+    {"repair_requests_deferred", "repair_requests_deferred_total", "counter",
+     "Repair requests deferred by control stream capacity or request "
+     "limiting."},
+    {"repair_requests_received", "repair_requests_received_total", "counter",
+     "Repair requests received."},
+    {"repair_queue_failures", "repair_queue_failures_total", "counter",
+     "Repair requests whose response could not be fully queued."},
+    {"repair_cache_misses", "repair_cache_misses_total", "counter",
+     "Repair requests for known tracks whose source object is no longer "
+     "cached."},
+    {"repair_build_failures", "repair_build_failures_total", "counter",
+     "Repair requests whose repair batch could not be built."},
+    {"recovery_cache_backpressure", "recovery_cache_backpressure_total",
+     "counter", "Publish attempts blocked by source recovery cache admission."},
+    {"recovery_checkpoints_pending", "recovery_checkpoints_pending", "gauge",
+     "Connection and track states awaiting checkpoint acknowledgement "
+     "progress."},
+    {"recovery_oldest_checkpoint_age_ms",
+     "recovery_oldest_checkpoint_age_seconds", "gauge",
+     "Maximum pending checkpoint age, reset by partial acknowledgement "
+     "progress."},
+    {"fec_pending_objects", "fec_pending_objects", "gauge",
+     "Partial objects awaiting completion; wholly absent objects are "
+     "excluded."},
+    {"fec_oldest_pending_age_ms", "fec_oldest_pending_age_seconds", "gauge",
+     "Maximum age since first symbol of a partial object."},
+    {"fec_assembly_ms_total", "fec_assembly_seconds_total", "counter",
+     "Accumulated first-symbol-to-completion time for completed datagram "
+     "objects, including no-loss assembly."},
+    {"fec_assembly_ms_max", "fec_assembly_max_seconds", "gauge",
+     "Maximum first-symbol-to-completion time; excludes wholly missing "
+     "prefixes."},
+    {"udp_would_block", "udp_would_block_total", "counter",
+     "Socket egress attempts blocked by socket capacity."},
+    {"udp_send_errors", "udp_send_errors_total", "counter",
+     "Socket egress send errors."},
     {"topology_generation", "topology_generation", "gauge",
      "Current transport uplink topology generation."},
     {"route_policy_generation", "route_policy_generation", "gauge",
@@ -99,6 +151,10 @@ static const metric totals[] = {
 };
 
 static const metric path_metrics[] = {
+    {"congestion_window_bytes", "path_congestion_window_bytes", "gauge",
+     "Congestion window on the current QUIC path connection."},
+    {"bytes_in_flight", "path_bytes_in_flight", "gauge",
+     "Unacknowledged bytes on the current QUIC path connection."},
     {"active", "path_active", "gauge",
      "Whether the physical path is active and validated in the last snapshot."},
     {"egress_confined", "path_egress_confined", "gauge",
@@ -209,7 +265,15 @@ char *tm_format(const char *name, const tj_doc *doc, size_t *size) {
       goto done;
     help(out, m->metric, m->type, m->description);
     sample(out, m->metric, name, NULL, NULL);
-    fprintf(out, "%" PRIu64 "\n", value);
+    if (strstr(m->metric, "_seconds")) {
+      uint64_t divisor = !strcmp(m->key, "datagram_admission_wait_max_ns")
+                             ? 1000000000U
+                             : 1000U;
+      fprintf(out, "%" PRIu64 ".%09" PRIu64 "\n", value / divisor,
+              (value % divisor) * (UINT64_C(1000000000) / divisor));
+    } else {
+      fprintf(out, "%" PRIu64 "\n", value);
+    }
   }
   const tj_node *paths = tj_get(doc, root, "paths");
   if (paths && paths->type != TJ_ARRAY)

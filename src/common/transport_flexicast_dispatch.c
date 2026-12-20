@@ -6,6 +6,7 @@
 
 #include "quicly/defaults.h"
 
+#include <net/if.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -428,10 +429,33 @@ static uint8_t flow_ecn_mark(const transport_t *t,
   return mode == QUICLY_ECN_MODE_L4S ? 1U : 2U;
 }
 
+static transport_rate_bucket_t *flexicast_rate_bucket(transport_t *t,
+                                                      size_t socket_index,
+                                                      bool native_multicast,
+                                                      uint32_t ifindex) {
+  if (native_multicast && ifindex != 0) {
+    for (size_t i = 0; i < t->socket_count; i++) {
+      if (t->sockets[i].interface_index == ifindex)
+        return t->sockets[i].egress.rate_bucket;
+    }
+    char ifname[IF_NAMESIZE];
+    if (if_indextoname(ifindex, ifname) != NULL) {
+      uint8_t uid = transport_resolve_uplink_id(t, ifname);
+      if (uid < TRANSPORT_MAX_PATHS)
+        return &t->uplink_rate_buckets[uid];
+    }
+    return NULL;
+  }
+  return t->sockets[socket_index].egress.rate_bucket;
+}
+
 static int submit_protected_packet(
     transport_t *t, size_t socket_index, const struct sockaddr *destination,
     const struct sockaddr *source, bool native_multicast, uint8_t ecn,
-    const transport_flexicast_queued_payload_t *queued) {
+    const transport_flexicast_queued_payload_t *queued,
+    int64_t *retry_delay_ms) {
+  if (retry_delay_ms)
+    *retry_delay_ms = 10;
   if (socket_index == SIZE_MAX || socket_index >= t->socket_count ||
       t->sockets[socket_index].egress_id < 0)
     return -1;
@@ -448,6 +472,23 @@ static int submit_protected_packet(
   uint32_t ifindex = native_multicast && t->flexicast_interface_index
                          ? t->flexicast_interface_index
                          : path.interface_index;
+  transport_rate_bucket_t *rb =
+      flexicast_rate_bucket(t, socket_index, native_multicast, ifindex);
+  uint64_t now_ns = transport_now_ns(t);
+  if (rb && !transport_rate_bucket_can_send(rb, now_ns, queued->packet_size)) {
+    egress->rate_throttled_packets++;
+    if (retry_delay_ms) {
+      uint64_t wait_at =
+          transport_rate_bucket_wait_ns(rb, now_ns, queued->packet_size);
+      if (wait_at > now_ns) {
+        uint64_t d = wait_at - now_ns;
+        *retry_delay_ms = (int64_t)(d / 1000000U + (d % 1000000U != 0));
+      } else {
+        *retry_delay_ms = 1;
+      }
+    }
+    return 0;
+  }
   t->host_callback_active = true;
   ssize_t sent = t->drive_host.send(
       t->drive_host.context, &path,
@@ -455,6 +496,7 @@ static int submit_protected_packet(
       destination_len, ifindex, ecn, 0, &vec, 1);
   t->host_callback_active = false;
   if (sent > 0) {
+    transport_rate_bucket_consume(rb, queued->packet_size);
     egress->packets_sent++;
     egress->bytes_sent += queued->packet_size;
     return 1;
@@ -687,9 +729,10 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
     struct sockaddr_storage source = multicast_source_address(t);
     size_t fd_index = transport_path_socket_for_source(
         local_addrs, t->socket_count, (struct sockaddr *)&source);
-    int result =
-        submit_protected_packet(t, fd_index, group, (struct sockaddr *)&source,
-                                true, flow_ecn_mark(t, NULL), queued);
+    int64_t retry_ms = 10;
+    int result = submit_protected_packet(
+        t, fd_index, group, (struct sockaddr *)&source, true,
+        flow_ecn_mark(t, NULL), queued, &retry_ms);
     if (result > 0) {
       for (size_t i = 0; i < flow->member_count; i++) {
         if (flow->members[i].listening &&
@@ -700,7 +743,7 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
       return FLEXICAST_DISPATCH_OK;
     }
     if (result == 0) {
-      flow->dispatch_retry_at_ms = now + 10;
+      flow->dispatch_retry_at_ms = now + retry_ms;
       return FLEXICAST_DISPATCH_BLOCKED;
     }
     t->stats.ep.group_fallbacks++;
@@ -728,13 +771,15 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
     size_t native;
     size_t fd_index = transport_path_select_peer_egress(
         member->conn->quic, local_addrs, t->socket_count, &stats, &native);
+    int64_t retry_ms = 10;
     int result = fd_index == SIZE_MAX
                      ? -1
-                     : submit_protected_packet(
-                           t, fd_index, &stats.remote.sa, &stats.local.sa,
-                           false, flow_ecn_mark(t, member->conn), queued);
+                     : submit_protected_packet(t, fd_index, &stats.remote.sa,
+                                               &stats.local.sa, false,
+                                               flow_ecn_mark(t, member->conn),
+                                               queued, &retry_ms);
     if (result == 0) {
-      member->dispatch_retry_at_ms = now + 10;
+      member->dispatch_retry_at_ms = now + retry_ms;
       any_blocked = true;
       continue;
     }
@@ -947,10 +992,25 @@ int64_t transport_flexicast_get_first_timeout(transport_t *t) {
           &flow->data_queue.entries[(flow->data_queue.head + qi) %
                                     flow->data_queue.capacity];
       if (!qp->counted) {
-        int64_t timeout =
-            pacing_ready_at(t, flow, pacing_cost(flow, qp->size), now);
-        if (timeout < first_timeout)
-          first_timeout = timeout;
+        bool blocked = flow->dispatch_retry_at_ms > now;
+        if (!blocked && qp->replicated) {
+          bool any_ready = false;
+          for (size_t mi = 0; mi < flow->member_count; mi++) {
+            const transport_flexicast_member_t *m = &flow->members[mi];
+            if (entry_needed_by_listener(t, flow, m, qp) &&
+                m->dispatch_retry_at_ms <= now) {
+              any_ready = true;
+              break;
+            }
+          }
+          blocked = !any_ready;
+        }
+        if (!blocked) {
+          int64_t timeout =
+              pacing_ready_at(t, flow, pacing_cost(flow, qp->size), now);
+          if (timeout < first_timeout)
+            first_timeout = timeout;
+        }
         break;
       }
     }

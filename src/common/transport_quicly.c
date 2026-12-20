@@ -2003,10 +2003,17 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
     return staged_ret;
 
   size_t quic_paths[TRANSPORT_MAX_QUIC_PATHS];
+  size_t throttled_paths[TRANSPORT_MAX_QUIC_PATHS];
   path_t paths[TRANSPORT_MAX_QUIC_PATHS];
+  uint32_t path_prios[TRANSPORT_MAX_QUIC_PATHS];
   size_t count = 0;
+  size_t throttled_count = 0;
+  uint64_t now_ns = transport_now_ns(t);
+  uint64_t rate_retry_ns = 0;
   bool has_datagrams = transport_conn_has_sendable_datagrams(conn);
   bool feedback_only = !quicly_has_pending_stream_data(quic) && !has_datagrams;
+  if (!feedback_only)
+    conn->rate_retry_at_ns = 0;
   size_t symbol_size = 0;
   if (!feedback_only) {
     symbol_size = transport_connection_datagram_symbol_size(conn);
@@ -2035,11 +2042,32 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
      * not influence its ordering. Keep the same owned, available, healthy
      * candidates without calculating estimates. */
     if (feedback_only) {
-      quic_paths[count++] = path;
+      quic_paths[count] = path;
+      path_prios[count++] = 0;
       continue;
     }
     if (!have_stats)
       continue;
+    qlinq_uplink_policy_t up =
+        physical < t->socket_count
+            ? transport_socket_uplink_policy(t, &t->sockets[physical])
+            : (qlinq_uplink_policy_t){0};
+    if (up.max_bytes_per_second > 0 && physical < t->socket_count) {
+      size_t wire_need = symbol_size + 64U;
+      size_t rate_avail =
+          transport_egress_rate_available(&t->sockets[physical].egress, now_ns);
+      if (rate_avail < wire_need) {
+        uint64_t retry_ns = transport_egress_wait_for_bytes_ns(
+            &t->sockets[physical].egress, now_ns, wire_need);
+        if (retry_ns && (!conn->admission_retry_at_ns ||
+                         retry_ns < conn->admission_retry_at_ns))
+          conn->admission_retry_at_ns = retry_ns;
+        if (retry_ns && (!rate_retry_ns || retry_ns < rate_retry_ns))
+          rate_retry_ns = retry_ns;
+        throttled_paths[throttled_count++] = path;
+        continue;
+      }
+    }
     const transport_conn_path_t *physical_path =
         transport_conn_slot_for_native(conn, physical, path);
     fp_t relative_owd =
@@ -2082,11 +2110,35 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
       sample.q = additional > FP_SAFE_WHOLE - sample.q ? FP_SAFE_WHOLE
                                                        : sample.q + additional;
     }
+    if (up.max_bytes_per_second > 0) {
+      size_t wire_sym = symbol_size + 64U;
+      double cap_pps = (double)up.max_bytes_per_second / (double)wire_sym;
+      if (cap_pps > (double)FP_SAFE_WHOLE)
+        cap_pps = (double)FP_SAFE_WHOLE;
+      fp_t fp_cap = FP_FROM_FLOAT((float)cap_pps);
+      if (fp_cap < 1)
+        fp_cap = 1;
+      if (sample.b > fp_cap)
+        sample.b = fp_cap;
+    }
     quic_paths[count] = path;
+    path_prios[count] = up.priority;
     paths[count++] = sample;
   }
-  if (count == 0)
-    return 0;
+  if (count == 0) {
+    if (!feedback_only && rate_retry_ns > now_ns)
+      conn->rate_retry_at_ns = rate_retry_ns;
+    if (throttled_count == 0)
+      return 0;
+    /* keep QUIC ACKs and control frames eligible while app stream data waits
+     * for rate-limit refill */
+    for (size_t i = 0; i < throttled_count; i++) {
+      quic_paths[i] = throttled_paths[i];
+      path_prios[i] = 0;
+    }
+    count = throttled_count;
+    feedback_only = true;
+  }
 
   struct st_quicly_default_scheduler_state_t *sched =
       &((struct _st_quicly_conn_public_t *)quic)->_default_scheduler;
@@ -2119,7 +2171,7 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
     }
   }
 
-  bool allow_app_streams = true;
+  bool allow_app_streams = !feedback_only;
   if (has_control_stream &&
       (conn->scheduler_retry_pending ||
        (t->has_scheduler_ops &&
@@ -2167,10 +2219,38 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
       !feedback_only && allow_app_streams ? head_app_stream : NULL;
   for (size_t pass = 0; pass < 2; pass++) {
     for (size_t attempt = 0; attempt < count; attempt++) {
-      size_t index =
-          feedback_only
-              ? (feedback_start + attempt) % count
-              : transport_stream_select_path(paths, count, &attempted_paths);
+      size_t index = SIZE_MAX;
+      if (feedback_only) {
+        index = (feedback_start + attempt) % count;
+      } else {
+        while (index == SIZE_MAX) {
+          bool found_prio = false;
+          uint32_t best_prio = 0;
+          for (size_t p = 0; p < count; p++) {
+            if (!transport_path_mask_test(&attempted_paths, p) &&
+                (!found_prio || path_prios[p] < best_prio)) {
+              best_prio = path_prios[p];
+              found_prio = true;
+            }
+          }
+          if (!found_prio)
+            break;
+          transport_path_mask_t tier_excluded = attempted_paths;
+          for (size_t p = 0; p < count; p++) {
+            if (path_prios[p] != best_prio)
+              transport_path_mask_set(&tier_excluded, p);
+          }
+          index = transport_stream_select_path(paths, count, &tier_excluded);
+          if (index == SIZE_MAX) {
+            /* preferred tier is unusable; mark it attempted and try next tier
+             */
+            for (size_t p = 0; p < count; p++) {
+              if (path_prios[p] == best_prio)
+                transport_path_mask_set(&attempted_paths, p);
+            }
+          }
+        }
+      }
       if (index == SIZE_MAX)
         break;
       transport_path_mask_set(&attempted_paths,
@@ -2214,6 +2294,8 @@ qlinq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
         transport_path_mask_set(&attempted_paths, i);
     target_stream = NULL;
   }
+  if (!feedback_only && rate_retry_ns > now_ns)
+    conn->rate_retry_at_ns = rate_retry_ns;
   return 0;
 }
 
@@ -2449,6 +2531,76 @@ uint32_t transport_active_uplink_mask(const transport_t *t) {
 }
 
 /* install logical path after host open and egress allocation succeed */
+static uint64_t egress_now_ns(void *context) {
+  return transport_now_ns((const transport_t *)context);
+}
+
+static uint8_t resolve_socket_uplink_id(const transport_t *t,
+                                        const char *interface_name,
+                                        const struct sockaddr_storage *addr) {
+  uint8_t uplink_id = transport_resolve_uplink_id(t, interface_name);
+  if (uplink_id == UINT8_MAX && t->num_path_interface_names == 0) {
+    size_t cfg_idx = configured_address_index(t, addr);
+    if (cfg_idx < TRANSPORT_MAX_PATHS)
+      uplink_id = (uint8_t)cfg_idx;
+    else if (t->num_configured_bind_addrs == 1 &&
+             transport_address_is_wildcard(
+                 (const struct sockaddr *)&t->configured_bind_addrs[0]) &&
+             transport_address_is_wildcard((const struct sockaddr *)addr))
+      uplink_id = 0;
+  }
+  return uplink_id;
+}
+
+bool transport_drive_update_path_interface(
+    transport_t *t, uint64_t path_id, const char *interface_name,
+    const qlinq_uplink_policy_t *single_path_policy) {
+  if (!transport_owner_ok(t) || !interface_name)
+    return false;
+  for (size_t i = 0; i < t->socket_count; i++) {
+    transport_local_path_t *socket = &t->sockets[i];
+    if (socket->drive_id != path_id)
+      continue;
+    copy_interface_name(socket->interface_name, interface_name);
+    uint8_t uplink_id = resolve_socket_uplink_id(t, socket->interface_name,
+                                                 &socket->local_addr);
+    bool changed = (socket->uplink_id != uplink_id);
+    if (changed) {
+      socket->uplink_id = uplink_id;
+      t->topology_generation++;
+    }
+    if (single_path_policy && t->num_path_interface_names == 0 &&
+        uplink_id < TRANSPORT_MAX_PATHS) {
+      if (t->uplink_policies[uplink_id].priority !=
+              single_path_policy->priority ||
+          t->uplink_policies[uplink_id].max_bytes_per_second !=
+              single_path_policy->max_bytes_per_second) {
+        t->uplink_policies[uplink_id] = *single_path_policy;
+        transport_rate_bucket_set(&t->uplink_rate_buckets[uplink_id],
+                                  single_path_policy->max_bytes_per_second, 0);
+        changed = true;
+      }
+    }
+    socket->egress.rate_bucket = uplink_id < TRANSPORT_MAX_PATHS
+                                     ? &t->uplink_rate_buckets[uplink_id]
+                                     : &socket->egress.local_rate_bucket;
+    if (changed) {
+      size_t conns = transport_connection_count(t);
+      for (size_t c = 0; c < conns; c++) {
+        transport_conn_t *conn = transport_connection_at(t, c);
+        if (conn) {
+          conn->admission_retry_at_ns = 0;
+          conn->rate_retry_at_ns = 0;
+          conn->scheduler_retry_pending = false;
+          conn->scheduler_retry_at_ms = 0;
+        }
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 const char *transport_engine_open_path(transport_t *t,
                                        transport_local_path_t *socket) {
   const char *error = "host path creation failed";
@@ -2456,12 +2608,8 @@ const char *transport_engine_open_path(transport_t *t,
   if (t->next_drive_id >= INT_MAX)
     return "path identity space exhausted";
   uint64_t identity = ++t->next_drive_id;
-  uint8_t uplink_id = transport_resolve_uplink_id(t, socket->interface_name);
-  if (uplink_id == UINT8_MAX && t->num_path_interface_names == 0) {
-    size_t cfg_idx = configured_address_index(t, &socket->local_addr);
-    if (cfg_idx < TRANSPORT_MAX_PATHS)
-      uplink_id = (uint8_t)cfg_idx;
-  }
+  uint8_t uplink_id =
+      resolve_socket_uplink_id(t, socket->interface_name, &socket->local_addr);
   bool restrict_egress = socket->restrict_egress ||
                          (t->num_path_interface_names > 0 &&
                           t->drive_host.supports_egress_confinement &&
@@ -2492,12 +2640,7 @@ const char *transport_engine_open_path(transport_t *t,
     t->host_callback_active = false;
     return "invalid host path metadata";
   }
-  uplink_id = transport_resolve_uplink_id(t, path.interface_name);
-  if (uplink_id == UINT8_MAX && t->num_path_interface_names == 0) {
-    size_t cfg_idx = configured_address_index(t, &path.local);
-    if (cfg_idx < TRANSPORT_MAX_PATHS)
-      uplink_id = (uint8_t)cfg_idx;
-  }
+  uplink_id = resolve_socket_uplink_id(t, path.interface_name, &path.local);
   if (restrict_egress &&
       (!t->drive_host.supports_egress_confinement || !path.egress_confined ||
        path.interface_index == 0 || !path.interface_name[0])) {
@@ -2529,6 +2672,9 @@ const char *transport_engine_open_path(transport_t *t,
   socket->egress.validator = validate_socket_egress_packet;
   socket->egress.outcome = record_socket_egress_outcome;
   socket->egress.retry_fec = restage_retained_fec;
+  socket->egress.now_ns = egress_now_ns;
+  if (socket->uplink_id < TRANSPORT_MAX_PATHS)
+    socket->egress.rate_bucket = &t->uplink_rate_buckets[socket->uplink_id];
   return NULL;
 }
 
@@ -2873,6 +3019,10 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     goto Fail;
   }
   t->route_policy = ep->route_policy;
+  memcpy(t->uplink_policies, ep->uplink_policies, sizeof(t->uplink_policies));
+  for (size_t i = 0; i < TRANSPORT_MAX_PATHS; i++)
+    transport_rate_bucket_set(&t->uplink_rate_buckets[i],
+                              t->uplink_policies[i].max_bytes_per_second, 0);
   t->repair_policy_config = ep->repair_policy;
   if ((grp->minimum_rate_bytes_per_second != 0 &&
        grp->maximum_rate_bytes_per_second != 0 &&
@@ -5367,12 +5517,27 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
   stats->ep.assembler_peak_memory_bytes = t->assembler_peak_memory_bytes;
   stats->ep.active_group_flows = 0;
   stats->ep.active_group_members = 0;
+  stats->ep.fec_pending_objects = 0;
+  stats->ep.fec_oldest_pending_age_ms = 0;
   int64_t now_ms = transport_now_ms(t);
   size_t active_count = transport_connection_count(t);
   for (size_t i = 0; i < active_count; i++) {
     const transport_conn_t *conn = transport_connection_at(t, i);
     if (!conn)
       continue;
+    for (size_t a = transport_next_assembler(conn, 0);
+         a < t->limits.max_active_receive_objects_per_peer;
+         a = transport_next_assembler(conn, a + 1U)) {
+      const frame_assembler_t *assembler = &conn->receive->assemblers[a];
+      if (!assembler->total_symbols)
+        continue;
+      stats->ep.fec_pending_objects++;
+      uint64_t age = now_ms > assembler->first_symbol_time_ms
+                         ? (uint64_t)(now_ms - assembler->first_symbol_time_ms)
+                         : 0;
+      if (age > stats->ep.fec_oldest_pending_age_ms)
+        stats->ep.fec_oldest_pending_age_ms = age;
+    }
     for (size_t slot = 0; slot < conn->send_subscriptions.capacity; slot++) {
       const track_subscription_t *sub = &conn->send_subscriptions.entries[slot];
       if (!sub->active)
@@ -5812,14 +5977,26 @@ int64_t transport_get_first_timeout(transport_t *t) {
       return 0;
     needs_measurement_tick = true;
   }
+  uint64_t egress_now = transport_now_ns(t);
+  int64_t egress_timer_now = transport_now_ms(t);
   for (size_t p = 0; p < t->socket_count; p++) {
-    const transport_egress_t *egress = &t->sockets[p].egress;
+    transport_egress_t *egress = &t->sockets[p].egress;
     if (!egress->count)
       continue;
     needs_measurement_tick = true;
     if (egress->earliest_cutoff_ns) {
       int64_t due =
           (int64_t)((egress->earliest_cutoff_ns - 1U) / UINT64_C(1000000) + 1U);
+      if (due < first_timeout)
+        first_timeout = due;
+    }
+    uint64_t next_rate_ns = transport_egress_next_send_ns(egress, egress_now);
+    if (next_rate_ns > egress_now) {
+      uint64_t delta = next_rate_ns - egress_now;
+      uint64_t delay_ms = delta / 1000000U + (delta % 1000000U != 0);
+      int64_t due = delay_ms > (uint64_t)(INT64_MAX - egress_timer_now)
+                        ? INT64_MAX
+                        : egress_timer_now + (int64_t)delay_ms;
       if (due < first_timeout)
         first_timeout = due;
     }
@@ -5916,6 +6093,15 @@ int64_t transport_get_first_timeout(transport_t *t) {
     transport_conn_t *conn = transport_connection_at(t, i);
     if (conn && conn->quic) {
       int64_t deadline = quicly_get_first_timeout(conn->quic);
+      if (conn->rate_retry_at_ns > egress_now && deadline <= egress_timer_now) {
+        uint64_t delta = conn->rate_retry_at_ns - egress_now;
+        uint64_t delay_ms = delta / 1000000U + (delta % 1000000U != 0);
+        int64_t floor_ms = delay_ms > (uint64_t)(INT64_MAX - egress_timer_now)
+                               ? INT64_MAX
+                               : egress_timer_now + (int64_t)delay_ms;
+        if (deadline < floor_ms)
+          deadline = floor_ms;
+      }
       if (deadline < first_timeout)
         first_timeout = deadline;
     }

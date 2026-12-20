@@ -788,9 +788,28 @@ static void implicit_tail_recovery(void) {
       t->receive_datagram.cb(
           &t->receive_datagram, conn->quic,
           ptls_iovec_init(packet, QLINQ_WIRE_FEC_HEADER_SIZE + bytes));
+      if (i == 1) {
+        step(f, 95);
+        transport_stats_t pending, repeated;
+        assert(transport_get_stats(t, &pending));
+        assert(transport_get_stats(t, &repeated));
+        assert(pending.ep.fec_pending_objects == 1 &&
+               pending.ep.fec_oldest_pending_age_ms >= 90 &&
+               repeated.ep.fec_pending_objects ==
+                   pending.ep.fec_pending_objects &&
+               repeated.ep.fec_oldest_pending_age_ms ==
+                   pending.ep.fec_oldest_pending_age_ms);
+      }
     }
     receive_object(f, 1, expected, sizeof(expected));
     assert(t->stats.ep.fec_objects_decoded > 0);
+    transport_stats_t complete;
+    assert(transport_get_stats(t, &complete));
+    assert(complete.ep.fec_pending_objects == 0 &&
+           complete.ep.fec_oldest_pending_age_ms == 0 &&
+           complete.ep.fec_assembly_ms_max >= 90 &&
+           complete.ep.fec_assembly_ms_total >=
+               complete.ep.fec_assembly_ms_max);
     destroy(f);
   }
 }

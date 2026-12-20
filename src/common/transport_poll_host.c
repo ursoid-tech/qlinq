@@ -837,12 +837,14 @@ size_t transport_get_poll_fds(transport_t *t, struct pollfd *fds,
     return 0;
   assert_socket_alignment(t, host);
 
+  uint64_t now_ns = transport_now_ns(t);
   size_t count = 0;
   for (size_t i = 0; i < t->socket_count && count < max_fds; i++) {
     if (host->sockets[i].fd >= 0) {
       fds[count].fd = host->sockets[i].fd;
       fds[count].events = POLLIN;
-      if (t->sockets[i].egress.count > 0)
+      if (t->sockets[i].egress.count > 0 &&
+          transport_egress_ready_to_send(&t->sockets[i].egress, now_ns))
         fds[count].events |= POLLOUT;
       fds[count].revents = 0;
       count++;

@@ -71,6 +71,11 @@ static int run_delivery_mode(qlinq_delivery_t delivery,
       initial.repair_queue_failures != 0 ||
       initial.recovery_checkpoints_pending != 0 ||
       initial.recovery_oldest_checkpoint_age_ms != 0 ||
+      initial.datagram_admission_waits != 0 ||
+      initial.datagram_admission_wait_max_ns != 0 ||
+      initial.fec_pending_objects != 0 ||
+      initial.fec_oldest_pending_age_ms != 0 ||
+      initial.fec_assembly_ms_total != 0 || initial.fec_assembly_ms_max != 0 ||
       initial.assembler_memory_bytes != 0)
     goto Exit;
   qlinq_stream_config_t config =

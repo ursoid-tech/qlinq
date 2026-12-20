@@ -175,6 +175,9 @@ static void note_admission_retry(transport_conn_t *conn,
   uint64_t wait = transport_path_budget_wait(&slot->budget, burst, symbols);
   if (wait == 0 || wait == UINT64_MAX)
     return;
+  conn->transport->stats.ep.datagram_admission_waits++;
+  if (wait > conn->transport->stats.ep.datagram_admission_wait_max_ns)
+    conn->transport->stats.ep.datagram_admission_wait_max_ns = wait;
   uint64_t at = wait > UINT64_MAX - now_ns ? UINT64_MAX : now_ns + wait;
   if (conn->admission_retry_at_ns == 0 || at < conn->admission_retry_at_ns)
     conn->admission_retry_at_ns = at;
@@ -254,6 +257,41 @@ size_t transport_publish_collect_native_paths(
       candidate->quic = mapped;
       candidate->payload_limit = limit;
       candidate->available = available;
+      qlinq_uplink_policy_t up =
+          transport_socket_uplink_policy(t, &t->sockets[physical]);
+      fp_t uplink_fp_cap = 0;
+      if (up.max_bytes_per_second > 0) {
+        size_t wire_need =
+            (payload_bytes > 0 ? payload_bytes : estimate_symbol_size) +
+            QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES;
+        if (wire_need < 64U)
+          wire_need = 64U;
+        size_t rate_avail = transport_egress_rate_available(
+            &t->sockets[physical].egress, admission_now);
+        /* block admission only while the uplink bucket lacks room for this
+         * encoded record; once tokens are available, allow multi-symbol objects
+         * larger than one burst to enter egress and pace out at the cap */
+        if (rate_avail < wire_need) {
+          candidate->available = 0;
+          uint64_t retry_ns = transport_egress_wait_for_bytes_ns(
+              &t->sockets[physical].egress, admission_now, wire_need);
+          if (retry_ns && (!conn->admission_retry_at_ns ||
+                           retry_ns < conn->admission_retry_at_ns))
+            conn->admission_retry_at_ns = retry_ns;
+        }
+        size_t wire_sym =
+            (payload_bytes > estimate_symbol_size ? payload_bytes
+                                                  : estimate_symbol_size) +
+            QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES;
+        if (wire_sym < 64U)
+          wire_sym = 64U;
+        double cap_pps = (double)up.max_bytes_per_second / (double)wire_sym;
+        if (cap_pps > (double)FP_SAFE_WHOLE)
+          cap_pps = (double)FP_SAFE_WHOLE;
+        uplink_fp_cap = FP_FROM_FLOAT((float)cap_pps);
+        if (uplink_fp_cap < 1)
+          uplink_fp_cap = 1;
+      }
       size_t ahead =
           transport_conn_queued_ahead_for_class(conn, mapped, importance_class);
       candidate->sample = transport_path_estimate(
@@ -272,18 +310,28 @@ size_t transport_publish_collect_native_paths(
                                   ? FP_SAFE_WHOLE
                                   : candidate->sample.q + in_flight;
       }
+      candidate->physical_b = candidate->sample.b;
       if (use_probe_cap && !path->state_overridden) {
         fp_t cap =
             transport_path_probe_cap(measured ? &path->measurement : NULL,
                                      &stats, estimate_symbol_size, measure_now);
         if (candidate->sample.b > cap)
           candidate->sample.b = cap;
+        candidate->physical_b = candidate->sample.b;
+        if (uplink_fp_cap > 0 && cap > uplink_fp_cap)
+          cap = uplink_fp_cap;
+        if (uplink_fp_cap > 0 && candidate->sample.b > uplink_fp_cap)
+          candidate->sample.b = uplink_fp_cap;
         /* use current estimate with headroom for multipath admission */
         fp_t rate = transport_path_admission_rate(candidate->sample.b, cap);
+        if (uplink_fp_cap > 0 && rate > uplink_fp_cap)
+          rate = uplink_fp_cap;
         size_t reserved =
             transport_path_budget_update(&path->budget, rate, admission_now);
         if (reserved > candidate->sample.q)
           candidate->sample.q = reserved;
+      } else if (uplink_fp_cap > 0 && candidate->sample.b > uplink_fp_cap) {
+        candidate->sample.b = uplink_fp_cap;
       }
       candidate->rate_known = stats.cwnd > 0 && isfinite(stats.rtt.smoothed) &&
                               stats.rtt.smoothed > 0.0f;
@@ -334,6 +382,36 @@ static size_t scope_publication_paths(transport_t *t, transport_conn_t *conn,
   return active;
 }
 
+/* sum queued egress bytes on sibling sockets and staged datagrams on sibling
+ * connections that share this uplink's rate bucket */
+static size_t uplink_other_queued_bytes(const transport_t *t,
+                                        const transport_conn_t *self_conn,
+                                        size_t self_physical,
+                                        uint8_t uplink_id) {
+  if (!t || uplink_id >= TRANSPORT_MAX_PATHS)
+    return 0;
+  size_t total = 0;
+  for (size_t s = 0; s < t->socket_count; s++) {
+    if (s != self_physical && t->sockets[s].uplink_id == uplink_id)
+      total += t->sockets[s].egress.bytes;
+  }
+  size_t conns = transport_connection_count(t);
+  for (size_t c = 0; c < conns; c++) {
+    const transport_conn_t *other =
+        transport_connection_at((transport_t *)t, c);
+    if (!other || other == self_conn)
+      continue;
+    for (size_t i = 0; i < other->dgram_stage_count; i++) {
+      const transport_staged_dgram_t *d =
+          &other->dgram_stage[(other->dgram_stage_head + i) %
+                              QLINQ_DGRAM_STAGE_CAPACITY];
+      if (d->meta.uplink_id == uplink_id)
+        total += (size_t)d->len + QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES;
+    }
+  }
+  return total;
+}
+
 static size_t keep_selected_paths(transport_publication_path_t *paths,
                                   size_t count) {
   size_t kept = 0;
@@ -341,6 +419,31 @@ static size_t keep_selected_paths(transport_publication_path_t *paths,
     if (paths[i].selected)
       paths[kept++] = paths[i];
   return kept;
+}
+
+static uint32_t
+publication_path_priority(const transport_t *t,
+                          const transport_publication_path_t *p) {
+  return transport_socket_uplink_policy(t, &t->sockets[p->physical]).priority;
+}
+
+static bool sort_paths_by_priority(const transport_t *t,
+                                   transport_publication_path_t *paths,
+                                   size_t count) {
+  bool distinct = false;
+  for (size_t i = 1; i < count; i++) {
+    transport_publication_path_t cur = paths[i];
+    uint32_t cur_prio = publication_path_priority(t, &cur);
+    if (cur_prio != publication_path_priority(t, &paths[0]))
+      distinct = true;
+    size_t j = i;
+    while (j > 0 && publication_path_priority(t, &paths[j - 1]) > cur_prio) {
+      paths[j] = paths[j - 1];
+      j--;
+    }
+    paths[j] = cur;
+  }
+  return distinct;
 }
 
 size_t transport_publish_collect_paths(
@@ -380,6 +483,37 @@ static fp_t schedule_path_finish(const path_t *path, size_t symbols) {
   return FP_ADD(
       path->l,
       FP_DIV(FP_ADD(FP_FROM_INT(path->q), FP_FROM_INT(symbols)), path->b));
+}
+
+/* shift scheduled symbols from lower-priority uplinks to higher-priority ones
+ * while respecting usable capacities and delivery horizon */
+static void
+shift_schedule_to_preferred(const transport_t *t,
+                            const transport_publication_path_t *paths,
+                            const size_t *capacities, size_t active_paths,
+                            fp_t horizon, transport_schedule_t *schedule) {
+  for (size_t hi = 0; hi < active_paths; hi++) {
+    uint32_t hi_prio = publication_path_priority(t, &paths[hi]);
+    path_t *dst = &schedule->paths[hi];
+    if (dst->b <= 0 || dst->p >= FP_ONE)
+      continue;
+    for (size_t lo = active_paths; lo-- > hi + 1U;) {
+      if (publication_path_priority(t, &paths[lo]) <= hi_prio)
+        break;
+      path_t *src = &schedule->paths[lo];
+      while (src->x > 0 && dst->x < capacities[hi]) {
+        if (horizon != FP_MAX &&
+            schedule_path_finish(dst, dst->x + 1U) > horizon)
+          break;
+        src->x--;
+        dst->x++;
+        if (src->m > src->x) {
+          src->m--;
+          dst->m++;
+        }
+      }
+    }
+  }
 }
 
 static bool resize_schedule_parity(transport_schedule_t *schedule,
@@ -1491,6 +1625,20 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   active_paths = keep_selected_paths(paths, active_paths);
   if (!active_paths)
     return QLINQ_SEND_WOULD_BLOCK;
+  bool has_priority_tiers =
+      active_paths > 1 && sort_paths_by_priority(t, paths, active_paths);
+  transport_publication_path_t all_sorted_paths[TRANSPORT_POLICY_PATHS];
+  size_t total_sorted_paths = active_paths;
+  size_t tier_end = active_paths;
+  if (has_priority_tiers) {
+    memcpy(all_sorted_paths, paths, active_paths * sizeof(all_sorted_paths[0]));
+    uint32_t first_prio = publication_path_priority(t, &paths[0]);
+    tier_end = 1;
+    while (tier_end < total_sorted_paths &&
+           publication_path_priority(t, &paths[tier_end]) == first_prio)
+      tier_end++;
+    active_paths = tier_end;
+  }
   plan->multipath_budget = active_paths > 1;
   for (;;) {
     path_state_t states[TRANSPORT_POLICY_PATHS];
@@ -1543,8 +1691,21 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
         !adjust_publication_parity(profile, data_symbols, max_total,
                                    active_paths, NULL, parity_horizon,
                                    parity_cap, retained_total, &iter_credit,
-                                   cong_levels, &plan->schedule))
+                                   cong_levels, &plan->schedule)) {
+      if (has_priority_tiers && tier_end < total_sorted_paths) {
+        uint32_t next_prio =
+            publication_path_priority(t, &all_sorted_paths[tier_end]);
+        while (tier_end < total_sorted_paths &&
+               publication_path_priority(t, &all_sorted_paths[tier_end]) ==
+                   next_prio)
+          tier_end++;
+        memcpy(paths, all_sorted_paths, tier_end * sizeof(paths[0]));
+        active_paths = tier_end;
+        plan->multipath_budget = active_paths > 1;
+        continue;
+      }
       return QLINQ_SEND_FAILED;
+    }
 
     /* if unconstrained parity exceeds the connection's full empty-queue path
      * ceiling (for example, when loss rises before resuming a video subblock),
@@ -1579,6 +1740,10 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     if (!trim_schedule_prefix(&plan->schedule, active_paths, skip_prefix))
       return QLINQ_SEND_FAILED;
 
+    if (has_priority_tiers && active_paths > 1)
+      shift_schedule_to_preferred(t, paths, capacities, active_paths, horizon,
+                                  &plan->schedule);
+
     size_t blocked = active_paths;
     for (size_t i = 0; i < active_paths; i++) {
       size_t symbols = plan->schedule.paths[i].x;
@@ -1599,7 +1764,49 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       }
       bool over_deadline = false;
       if (horizon != FP_MAX && symbols) {
-        if (parity_cap == SIZE_MAX) {
+        bool capped =
+            transport_socket_uplink_policy(t, &t->sockets[paths[i].physical])
+                .max_bytes_per_second > 0;
+        if (capped) {
+          size_t row_bytes = required_row        ? required_row
+                             : max_row           ? max_row
+                             : plan->symbol_size ? plan->symbol_size
+                                                 : estimate_symbol_size;
+          size_t wire_sym = row_bytes + QLINQ_WIRE_FEC_HEADER_SIZE +
+                            QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES;
+          if (wire_sym < 64U)
+            wire_sym = 64U;
+          size_t rate_avail = transport_egress_rate_available(
+              &t->sockets[paths[i].physical].egress, admission_now);
+          size_t other_queued = uplink_other_queued_bytes(
+              t, conn, paths[i].physical,
+              t->sockets[paths[i].physical].uplink_id);
+          rate_avail =
+              rate_avail > other_queued ? rate_avail - other_queued : 0;
+          size_t burst_pkts = rate_avail / wire_sym;
+          const path_t *sp = &plan->schedule.paths[i];
+          /* packets already queued/staged ahead consume burst credit first */
+          size_t total_syms = sp->q + symbols;
+          size_t paced_syms =
+              total_syms > burst_pkts ? total_syms - burst_pkts : 0;
+          fp_t finish = sp->l;
+          if (paced_syms) {
+            finish =
+                (sp->b <= 0 || sp->p >= FP_ONE)
+                    ? FP_MAX
+                    : FP_ADD(sp->l, FP_DIV(FP_FROM_INT(paced_syms), sp->b));
+          }
+          /* even when burst credit covers the object, account for physical
+           * link serialization time */
+          fp_t phys_b = paths[i].physical_b > 0 ? paths[i].physical_b : sp->b;
+          fp_t phys_finish =
+              (phys_b <= 0 || sp->p >= FP_ONE)
+                  ? FP_MAX
+                  : FP_ADD(sp->l, FP_DIV(FP_FROM_INT(total_syms), phys_b));
+          if (phys_finish > finish)
+            finish = phys_finish;
+          over_deadline = finish > horizon;
+        } else if (parity_cap == SIZE_MAX) {
           over_deadline =
               schedule_path_finish(&plan->schedule.paths[i], symbols) > horizon;
         } else if (paths[i].available < max_caps[i]) {
@@ -1643,11 +1850,27 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                                     parity_cap, retained_total, &iter_credit,
                                     cong_levels, &constrained) &&
           trim_schedule_prefix(&constrained, active_paths, skip_prefix)) {
+        if (has_priority_tiers && active_paths > 1)
+          shift_schedule_to_preferred(t, paths, capacities, active_paths,
+                                      horizon, &constrained);
         plan->credit = iter_credit;
         plan->schedule = constrained;
         conn->round_robin_path = constrained_rr;
         break;
       }
+    }
+    if (has_priority_tiers && tier_end < total_sorted_paths) {
+      /* spill over to the next priority tier */
+      uint32_t next_prio =
+          publication_path_priority(t, &all_sorted_paths[tier_end]);
+      while (tier_end < total_sorted_paths &&
+             publication_path_priority(t, &all_sorted_paths[tier_end]) ==
+                 next_prio)
+        tier_end++;
+      memcpy(paths, all_sorted_paths, tier_end * sizeof(paths[0]));
+      active_paths = tier_end;
+      plan->multipath_budget = active_paths > 1;
+      continue;
     }
     if (--active_paths == 0) {
       if (horizon != FP_MAX &&
@@ -4419,42 +4642,72 @@ static void emit_open_systematic_symbols(transport_t *t,
 
     size_t count = group->sealed_symbols -
                    conn->fec_blocks_symbols_sent[group - t->pending_groups];
-    path_state_t states[TRANSPORT_POLICY_PATHS];
-    size_t capacities[TRANSPORT_POLICY_PATHS];
-    bool multipath_budget = path_count > 1U;
-    for (size_t i = 0; i < path_count; i++) {
-      states[i] = paths[i].state;
-      states[i].l_ewma = publication_deadline_latency(conn, &paths[i], horizon);
-      capacities[i] =
-          multipath_budget
-              ? transport_publish_path_capacity(conn, &paths[i], admission_now)
-              : paths[i].available;
+    bool has_prio =
+        path_count > 1U && sort_paths_by_priority(t, paths, path_count);
+    size_t total_paths = path_count;
+    size_t try_paths = path_count;
+    if (has_prio) {
+      uint32_t first_prio = publication_path_priority(t, &paths[0]);
+      try_paths = 1U;
+      while (try_paths < total_paths &&
+             publication_path_priority(t, &paths[try_paths]) == first_prio)
+        try_paths++;
     }
-    transport_track_profile_t uncoded_prof = profile;
-    uncoded_prof.proactive_fec = false;
     transport_schedule_t sched;
     size_t rr = conn->round_robin_path;
-    if (!transport_policy_build_schedule(
-            &uncoded_prof, states, capacities, path_count, count,
-            QLINQ_FEC_MAX_TOTAL_SYMBOLS, group->priority, horizon, &rr, &sched))
-      continue;
-    uint32_t fatal = TRANSPORT_PROTECTION_QUEUE_LIMIT;
-    if (horizon == FP_MAX)
-      fatal |= TRANSPORT_PROTECTION_MINIMUM_UNMET;
-    if ((sched.reasons & fatal) != 0)
-      continue;
-    bool over = false;
-    size_t sum_x = 0;
-    for (size_t i = 0; i < path_count; i++) {
-      sum_x += sched.paths[i].x;
-      if (sched.paths[i].x > capacities[i] ||
-          (horizon != FP_MAX && sched.paths[i].x > 0 &&
-           schedule_path_finish(&sched.paths[i], sched.paths[i].x) > horizon)) {
-        over = true;
-        break;
+    path_state_t states[TRANSPORT_POLICY_PATHS];
+    size_t capacities[TRANSPORT_POLICY_PATHS];
+    bool multipath_budget = false;
+    bool scheduled = false;
+    for (;;) {
+      multipath_budget = try_paths > 1U;
+      for (size_t i = 0; i < try_paths; i++) {
+        states[i] = paths[i].state;
+        states[i].l_ewma =
+            publication_deadline_latency(conn, &paths[i], horizon);
+        capacities[i] = multipath_budget ? transport_publish_path_capacity(
+                                               conn, &paths[i], admission_now)
+                                         : paths[i].available;
       }
+      transport_track_profile_t uncoded_prof = profile;
+      uncoded_prof.proactive_fec = false;
+      rr = conn->round_robin_path;
+      bool built = transport_policy_build_schedule(
+          &uncoded_prof, states, capacities, try_paths, count,
+          QLINQ_FEC_MAX_TOTAL_SYMBOLS, group->priority, horizon, &rr, &sched);
+      uint32_t fatal = TRANSPORT_PROTECTION_QUEUE_LIMIT;
+      if (horizon == FP_MAX)
+        fatal |= TRANSPORT_PROTECTION_MINIMUM_UNMET;
+      if (built && (sched.reasons & fatal) == 0) {
+        if (has_prio && try_paths > 1U)
+          shift_schedule_to_preferred(t, paths, capacities, try_paths, horizon,
+                                      &sched);
+        bool over = false;
+        size_t sum_x = 0;
+        for (size_t i = 0; i < try_paths; i++) {
+          sum_x += sched.paths[i].x;
+          if (sched.paths[i].x > capacities[i] ||
+              (horizon != FP_MAX && sched.paths[i].x > 0 &&
+               schedule_path_finish(&sched.paths[i], sched.paths[i].x) >
+                   horizon)) {
+            over = true;
+            break;
+          }
+        }
+        if (!over && sum_x == count) {
+          path_count = try_paths;
+          scheduled = true;
+          break;
+        }
+      }
+      if (!has_prio || try_paths >= total_paths)
+        break;
+      uint32_t next_prio = publication_path_priority(t, &paths[try_paths]);
+      while (try_paths < total_paths &&
+             publication_path_priority(t, &paths[try_paths]) == next_prio)
+        try_paths++;
     }
-    if (over || sum_x != count)
+    if (!scheduled)
       continue;
 
     size_t bucket = (size_t)(group - t->pending_groups);

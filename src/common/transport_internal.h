@@ -480,6 +480,8 @@ struct transport_t {
   qlinq_repair_policy_t repair_policy_config;
   qlinq_effective_repair_policy_t repair_policy;
   qlinq_route_policy_t route_policy;
+  qlinq_uplink_policy_t uplink_policies[TRANSPORT_MAX_PATHS];
+  transport_rate_bucket_t uplink_rate_buckets[TRANSPORT_MAX_PATHS];
   transport_track_policy_t track_policies[TRANSPORT_TRACK_DIRECTIONS]
                                          [TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
   transport_repair_limiter_t aggregate_repair_limiter;
@@ -529,6 +531,14 @@ struct transport_t {
   uint32_t flexicast_interface_index;
   bool flexicast_interface_set;
 };
+
+static inline qlinq_uplink_policy_t
+transport_socket_uplink_policy(const transport_t *t,
+                               const transport_local_path_t *socket) {
+  if (!t || !socket || socket->uplink_id >= TRANSPORT_MAX_PATHS)
+    return (qlinq_uplink_policy_t){0};
+  return t->uplink_policies[socket->uplink_id];
+}
 
 typedef struct {
   uint64_t work_id;
@@ -644,6 +654,7 @@ struct transport_conn_t {
       sbd_pairs[TRANSPORT_SBD_PAIR_COUNT ? TRANSPORT_SBD_PAIR_COUNT : 1];
   transport_probe_state_t path_probes[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t admission_retry_at_ns;
+  uint64_t rate_retry_at_ns;
   uint64_t abandoned_interface_generation;
   size_t round_robin_path;
   size_t feedback_path;

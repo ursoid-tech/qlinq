@@ -52,4 +52,11 @@ subtest "route policy and custom scheduler" => sub {
 		"route inheritance, scheduler validation, and reliable uplink eligibility";
 };
 
+subtest "uplink priority and bandwidth cap policy" => sub {
+	my ($stderr, $stdout) = run_prog("./t/00util/test_uplink_policy");
+	diag "STDERR:\n$stderr" if $stderr;
+	like $stdout, qr/===UPLINK POLICY OK===/,
+		"per-uplink priority spillover and egress rate cap enforcement";
+};
+
 done_testing();

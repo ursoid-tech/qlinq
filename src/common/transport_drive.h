@@ -64,6 +64,9 @@ bool transport_drive_receive(transport_t *t, uint64_t path_id, void *bytes,
 bool transport_drive_interface(transport_t *t, bool added,
                                const struct sockaddr_storage *address,
                                uint32_t interface_index, const char *name);
+bool transport_drive_update_path_interface(
+    transport_t *t, uint64_t path_id, const char *interface_name,
+    const qlinq_uplink_policy_t *single_path_policy);
 size_t transport_drive_paths(transport_t *t, transport_drive_path_t *paths,
                              size_t capacity);
 #endif
