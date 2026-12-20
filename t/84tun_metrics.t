@@ -166,9 +166,15 @@ with_metrics_fixture('format, units, labels, types, and allowlist', sub {
       . '"sent":12,"received":13,"tx_bytes":18446744073709551615,'
       . '"rx_bytes":1024,"dropped":2,"queued_bytes":123,'
       . '"fec_recovered":9,"fec_decoded":3,"fec_lost":1,'
-      . '"reconnects":2,"token":"never-export-this-secret",'
+      . '"reconnects":2,"publish_backpressure":7,'
+      . '"datagram_admission_waits":11,"datagram_admission_wait_max_ns":1234567,'
+      . '"fec_pending_objects":3,"fec_oldest_pending_age_ms":4567,'
+      . '"fec_assembly_ms_total":45678,"fec_assembly_ms_max":9000,'
+      . '"repair_queue_failures":4,"recovery_checkpoints_pending":2,'
+      . '"recovery_oldest_checkpoint_age_ms":12345,'
+      . '"token":"never-export-this-secret",'
       . '"paths":['
-      . '{"interface":"eth\\"\\\\\\n0","address":"192.0.2.1","active":true,"rtt_ms":42,"tx_bytes":333,"rx_bytes":444,"packets_lost":5},'
+      . '{"interface":"eth\\"\\\\\\n0","address":"192.0.2.1","active":true,"rtt_ms":42,"tx_bytes":333,"rx_bytes":444,"packets_lost":5,"congestion_window_bytes":12000,"bytes_in_flight":6000},'
       . '{"interface":"wwan0","address":"192.0.2.2","active":false,"rtt_ms":99},'
       . '{"interface":"eth2","address":"192.0.2.3","active":true,"rtt_ms":0}'
       . ']}';
@@ -185,6 +191,28 @@ with_metrics_fixture('format, units, labels, types, and allowlist', sub {
     is(metric_value($text, 'fec_decoded_objects_total'), 3, 'fec_decoded_objects_total');
     like($text, qr/interface="eth\\"\\\\\\n0",address="192\.0\.2\.1"\} 0\.042\n/,
          'escapes Prometheus label values and converts ms to seconds');
+    my %diag_expected = (
+        publish_backpressure_total              => 7,
+        datagram_admission_waits_total          => 11,
+        datagram_admission_wait_max_seconds     => 0.001234567,
+        fec_pending_objects                     => 3,
+        fec_oldest_pending_age_seconds          => 4.567,
+        fec_assembly_seconds_total              => 45.678,
+        fec_assembly_max_seconds                => 9,
+        repair_queue_failures_total             => 4,
+        recovery_checkpoints_pending            => 2,
+        recovery_oldest_checkpoint_age_seconds  => 12.345,
+    );
+    for my $k (sort keys %diag_expected) {
+        cmp_ok(abs(metric_value($text, $k) - $diag_expected{$k}), '<', 1e-9,
+               "exports $k");
+    }
+    like($text,
+         qr/qlinq_tun_path_congestion_window_bytes\{tunnel="office",interface="eth\\"\\\\\\n0",address="192\.0\.2\.1"\} 12000\n/,
+         'exports path_congestion_window_bytes');
+    like($text,
+         qr/qlinq_tun_path_bytes_in_flight\{tunnel="office",interface="eth\\"\\\\\\n0",address="192\.0\.2\.1"\} 6000\n/,
+         'exports path_bytes_in_flight');
     unlike($text, qr/never-export-this-secret/, 'secret value excluded');
     unlike($text, qr/token/, 'token field excluded');
 

@@ -745,6 +745,19 @@ typedef struct {
   uint64_t sbd_demotions;
   uint64_t active_path_promotions;
   uint64_t hysteresis_suppressed_switches;
+  /* positive finite admission estimates, counted per path evaluation, not
+   * distinct blocked objects; maximum is a requested delay, not elapsed wait */
+  uint64_t datagram_admission_waits;
+  uint64_t datagram_admission_wait_max_ns;
+  /* active partial objects and oldest age since first received symbol;
+   * entirely missing objects are tracked by recovery checkpoints instead */
+  size_t fec_pending_objects;
+  uint64_t fec_oldest_pending_age_ms;
+  /* time from first received symbol to completion across all completed
+   * datagram objects, including systematic replay and no-loss assembly;
+   * not end-to-end recovery latency; wholly missing prefixes are excluded */
+  uint64_t fec_assembly_ms_total;
+  uint64_t fec_assembly_ms_max;
 } qlinq_endpoint_stats_t;
 
 typedef struct {

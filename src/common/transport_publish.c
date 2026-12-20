@@ -175,6 +175,9 @@ static void note_admission_retry(transport_conn_t *conn,
   uint64_t wait = transport_path_budget_wait(&slot->budget, burst, symbols);
   if (wait == 0 || wait == UINT64_MAX)
     return;
+  conn->transport->stats.ep.datagram_admission_waits++;
+  if (wait > conn->transport->stats.ep.datagram_admission_wait_max_ns)
+    conn->transport->stats.ep.datagram_admission_wait_max_ns = wait;
   uint64_t at = wait > UINT64_MAX - now_ns ? UINT64_MAX : now_ns + wait;
   if (conn->admission_retry_at_ns == 0 || at < conn->admission_retry_at_ns)
     conn->admission_retry_at_ns = at;

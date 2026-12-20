@@ -5225,12 +5225,27 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
   stats->ep.assembler_peak_memory_bytes = t->assembler_peak_memory_bytes;
   stats->ep.active_group_flows = 0;
   stats->ep.active_group_members = 0;
+  stats->ep.fec_pending_objects = 0;
+  stats->ep.fec_oldest_pending_age_ms = 0;
   int64_t now_ms = transport_now_ms(t);
   size_t active_count = transport_connection_count(t);
   for (size_t i = 0; i < active_count; i++) {
     const transport_conn_t *conn = transport_connection_at(t, i);
     if (!conn)
       continue;
+    for (size_t a = transport_next_assembler(conn, 0);
+         a < t->limits.max_active_receive_objects_per_peer;
+         a = transport_next_assembler(conn, a + 1U)) {
+      const frame_assembler_t *assembler = &conn->receive->assemblers[a];
+      if (!assembler->total_symbols)
+        continue;
+      stats->ep.fec_pending_objects++;
+      uint64_t age = now_ms > assembler->first_symbol_time_ms
+                         ? (uint64_t)(now_ms - assembler->first_symbol_time_ms)
+                         : 0;
+      if (age > stats->ep.fec_oldest_pending_age_ms)
+        stats->ep.fec_oldest_pending_age_ms = age;
+    }
     for (size_t slot = 0; slot < conn->send_subscriptions.capacity; slot++) {
       const track_subscription_t *sub = &conn->send_subscriptions.entries[slot];
       if (!sub->active)
