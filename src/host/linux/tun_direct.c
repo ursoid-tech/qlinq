@@ -686,7 +686,8 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
   }
   if (strcmp(state, "connected") == 0 && !have_active_path)
     state = "degraded";
-  fputs("QLINQ_STATUS {", stdout);
+  printf("QLINQ_STATUS {\"sample_time_ms\":%llu,",
+         (unsigned long long)monotonic_ms());
   print_tls(endpoint, peer_id, policy);
   printf(",\"state\":\"%s\",\"sent\":%llu,\"received\":%llu,"
          "\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"tx_mbps\":%.3f,"
@@ -776,16 +777,73 @@ static void print_stats(qlinq_endpoint_t *endpoint, uint32_t peer_id,
       printf(",\"uplink_id\":%u", (unsigned)path.uplink_id);
     printf(",\"egress_confined\":%s,\"incarnation\":%llu,"
            "\"active\":%s,\"tx_bytes\":%llu,\"rx_bytes\":%llu,\"rtt_ms\":%u,"
-           "\"packets_lost\":%llu}",
+           "\"packets_lost\":%llu,\"congestion_window_bytes\":%u,"
+           "\"bytes_in_flight\":%u}",
            path.egress_confined ? "true" : "false",
            (unsigned long long)path.incarnation,
            path.state == QLINQ_PATH_ACTIVE ? "true" : "false",
            (unsigned long long)path.bytes_sent,
            (unsigned long long)path.bytes_received, path.smoothed_rtt_ms,
-           (unsigned long long)path.packets_lost);
+           (unsigned long long)path.packets_lost, path.congestion_window_bytes,
+           path.bytes_in_flight);
     first = false;
   }
-  puts("]}");
+  fputs("]", stdout);
+  printf(",\"publish_backpressure\":%llu",
+         (unsigned long long)stats.publish_backpressure);
+  printf(",\"publish_partial\":%llu",
+         (unsigned long long)stats.publish_partial);
+  printf(",\"datagram_admission_waits\":%llu",
+         (unsigned long long)stats.datagram_admission_waits);
+  printf(",\"datagram_admission_wait_max_ns\":%llu",
+         (unsigned long long)stats.datagram_admission_wait_max_ns);
+  printf(",\"stream_egress_bytes\":%llu",
+         (unsigned long long)stats.stream_egress_bytes);
+  printf(",\"stream_egress_blocked\":%llu",
+         (unsigned long long)stats.stream_egress_blocked);
+  printf(",\"stream_control_failures\":%llu",
+         (unsigned long long)stats.stream_control_failures);
+  printf(",\"repair_requests_sent\":%llu",
+         (unsigned long long)stats.repair_requests_sent);
+  printf(",\"repair_requests_received\":%llu",
+         (unsigned long long)stats.repair_requests_received);
+  printf(",\"repair_requests_deferred\":%llu",
+         (unsigned long long)stats.repair_requests_deferred);
+  printf(",\"repair_requests_throttled\":%llu",
+         (unsigned long long)stats.repair_requests_throttled);
+  printf(",\"repair_requests_aggregate_throttled\":%llu",
+         (unsigned long long)stats.repair_requests_aggregate_throttled);
+  printf(",\"repair_whole_object_requests_sent\":%llu",
+         (unsigned long long)stats.repair_whole_object_requests_sent);
+  printf(",\"repair_symbols_sent\":%llu",
+         (unsigned long long)stats.repair_symbols_sent);
+  printf(",\"repair_cache_misses\":%llu",
+         (unsigned long long)stats.repair_cache_misses);
+  printf(",\"repair_build_failures\":%llu",
+         (unsigned long long)stats.repair_build_failures);
+  printf(",\"repair_queue_failures\":%llu",
+         (unsigned long long)stats.repair_queue_failures);
+  printf(",\"recovery_cache_backpressure\":%llu",
+         (unsigned long long)stats.recovery_cache_backpressure);
+  printf(",\"recovery_cache_payload_bytes\":%llu",
+         (unsigned long long)stats.recovery_cache_payload_bytes);
+  printf(",\"recovery_checkpoints_pending\":%llu",
+         (unsigned long long)stats.recovery_checkpoints_pending);
+  printf(",\"recovery_oldest_checkpoint_age_ms\":%llu",
+         (unsigned long long)stats.recovery_oldest_checkpoint_age_ms);
+  printf(",\"fec_pending_objects\":%llu",
+         (unsigned long long)stats.fec_pending_objects);
+  printf(",\"fec_oldest_pending_age_ms\":%llu",
+         (unsigned long long)stats.fec_oldest_pending_age_ms);
+  printf(",\"fec_assembly_ms_total\":%llu",
+         (unsigned long long)stats.fec_assembly_ms_total);
+  printf(",\"fec_assembly_ms_max\":%llu",
+         (unsigned long long)stats.fec_assembly_ms_max);
+  printf(",\"udp_would_block\":%llu",
+         (unsigned long long)stats.udp_would_block);
+  printf(",\"udp_send_errors\":%llu",
+         (unsigned long long)stats.udp_send_errors);
+  puts("}");
 }
 
 typedef struct {

@@ -2222,6 +2222,20 @@ static bool scan_and_deliver_framed_symbols(
   return true;
 }
 
+static void record_fec_object_completed(transport_t *t, bool got_all_data,
+                                        int64_t first_symbol_time_ms) {
+  int64_t completed_ms = transport_now_ms(t);
+  uint64_t elapsed_ms = completed_ms > first_symbol_time_ms
+                            ? (uint64_t)(completed_ms - first_symbol_time_ms)
+                            : 0;
+  t->stats.ep.fec_assembly_ms_total += elapsed_ms;
+  if (elapsed_ms > t->stats.ep.fec_assembly_ms_max)
+    t->stats.ep.fec_assembly_ms_max = elapsed_ms;
+  t->stats.ep.fec_objects_recovered++;
+  if (!got_all_data)
+    t->stats.ep.fec_objects_decoded++;
+}
+
 /* attempt block completion once final K is known and >= K symbols exist */
 static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
                                    frame_assembler_t *asm_slot,
@@ -2273,6 +2287,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
   if (!success)
     return true;
 
+  int64_t first_symbol_time_ms = asm_slot->first_symbol_time_ms;
   transport_subscription_state_t *sub_state = transport_subscriptions_get_state(
       &tconn->receive_subscriptions, track_id);
   if (asm_slot->symbol_framed) {
@@ -2290,9 +2305,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
     if (receive_subscription_alive(tconn, track_id, generation) &&
         rateless_data)
       transport_recovery_delivered(tconn, track_id, group_id, object_id);
-    t->stats.ep.fec_objects_recovered++;
-    if (!got_all_data)
-      t->stats.ep.fec_objects_decoded++;
+    record_fec_object_completed(t, got_all_data, first_symbol_time_ms);
     return true;
   }
 
@@ -2335,9 +2348,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
       transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
     if (rateless_data)
       transport_recovery_delivered(tconn, track_id, group_id, object_id);
-    t->stats.ep.fec_objects_recovered++;
-    if (!got_all_data)
-      t->stats.ep.fec_objects_decoded++;
+    record_fec_object_completed(t, got_all_data, first_symbol_time_ms);
     uint8_t *owned_copy = NULL;
     const uint8_t *walk_buf = full_data;
     if (rec_count > 1U) {
@@ -2368,9 +2379,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
     transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
   if (rateless_data)
     transport_recovery_delivered(tconn, track_id, group_id, object_id);
-  t->stats.ep.fec_objects_recovered++;
-  if (!got_all_data)
-    t->stats.ep.fec_objects_decoded++;
+  record_fec_object_completed(t, got_all_data, first_symbol_time_ms);
   emit_fec_record_or_expired(t, tconn, resolved_track, group_id, object_id,
                              full_data, original_size, kf, completed_priority,
                              0, 1U, 1U, false, unframed_has_dl, unframed_exp_ns,

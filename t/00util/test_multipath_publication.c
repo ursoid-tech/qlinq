@@ -170,6 +170,10 @@ static void check_constrained_multipath(void) {
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
   assert(t->stats.ep.publish_blocked_path_budget > blocks);
   assert(conn->admission_retry_at_ns != 0);
+  transport_stats_t admission_stats;
+  assert(transport_get_stats(t, &admission_stats));
+  assert(admission_stats.ep.datagram_admission_waits > 0 &&
+         admission_stats.ep.datagram_admission_wait_max_ns > 0);
   assert(!transport_is_track_ready(t, &track));
   /* one eligible path left: prior multipath retry must not suppress writable */
   uint8_t ignored = 0xff;
