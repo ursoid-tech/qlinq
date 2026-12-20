@@ -238,6 +238,7 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
   assembler->symbol_size = 0;
   assembler->original_size = 0;
   assembler->received_count = 0;
+  assembler->ir_slack = 0;
   assembler->priority = 0;
   assembler->is_keyframe = false;
   assembler->k_known = false;

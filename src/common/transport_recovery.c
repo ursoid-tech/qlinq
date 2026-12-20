@@ -9,8 +9,6 @@
 #include <string.h>
 
 #define RECOVERY_CONTROL_RETRY_MS 25
-#define QLINQ_HARQ_SACK_THRESHOLD 2U
-#define QLINQ_HARQ_IR_SLACK 1U
 
 static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
                                      uint64_t *out_srtt_us,
@@ -2436,6 +2434,75 @@ void transport_retire_incomplete_assembler(transport_conn_t *conn,
   transport_emit_event(t, &ev);
 }
 
+static uint16_t assembler_target_symbols(const frame_assembler_t *assembler) {
+  uint16_t effective_k =
+      assembler->k_known ? assembler->data_symbols : assembler->total_symbols;
+  if (assembler->ir_slack == 0U)
+    return effective_k;
+  return effective_k <= UINT16_MAX - assembler->ir_slack
+             ? (uint16_t)(effective_k + assembler->ir_slack)
+             : UINT16_MAX;
+}
+
+static uint16_t plan_rateless_assembler_nack(const transport_t *t,
+                                             frame_assembler_t *asm_slot,
+                                             uint16_t effective_k,
+                                             const uint16_t **out_missing) {
+  *out_missing = NULL;
+  uint16_t target = assembler_target_symbols(asm_slot);
+  if (asm_slot->received_count >= target)
+    return 0U;
+
+  uint16_t ir_slack = asm_slot->ir_slack > QLINQ_HARQ_IR_SLACK
+                          ? asm_slot->ir_slack
+                          : QLINQ_HARQ_IR_SLACK;
+  if (!asm_slot->k_known) {
+    uint16_t deficit = (uint16_t)(target - asm_slot->received_count);
+    return deficit <= TRANSPORT_REPAIR_MAX_SYMBOLS - ir_slack
+               ? (uint16_t)(deficit + ir_slack)
+               : TRANSPORT_REPAIR_MAX_SYMBOLS;
+  }
+
+  uint16_t rx_sys = 0;
+  uint16_t miss_sys = 0;
+  for (uint16_t s = 0; s < effective_k; s++) {
+    if (asm_slot->received_mask[s]) {
+      rx_sys++;
+    } else {
+      if (miss_sys < QLINQ_HARQ_SACK_THRESHOLD)
+        asm_slot->missing_indices[miss_sys] = s;
+      miss_sys++;
+    }
+  }
+  if (miss_sys == 0U)
+    return 0U;
+
+  uint16_t rx_repairs = asm_slot->received_count > rx_sys
+                            ? (uint16_t)(asm_slot->received_count - rx_sys)
+                            : 0U;
+  uint16_t target_repairs = miss_sys <= UINT16_MAX - ir_slack
+                                ? (uint16_t)(miss_sys + ir_slack)
+                                : UINT16_MAX;
+  uint16_t ir_deficit = target_repairs > rx_repairs
+                            ? (uint16_t)(target_repairs - rx_repairs)
+                            : 0U;
+  if (ir_deficit == 0U)
+    return 0U;
+
+  /* harq SACK fast-path: retransmit small systematic drops directly when
+   * no more expensive than IR (or with zero parity) to avoid FEC decode */
+  if (t->repair_mode == QLINQ_REPAIR_AUTO &&
+      miss_sys <= QLINQ_HARQ_SACK_THRESHOLD &&
+      (rx_repairs == 0U || miss_sys <= ir_deficit)) {
+    *out_missing = asm_slot->missing_indices;
+    return miss_sys;
+  }
+
+  return ir_deficit > TRANSPORT_REPAIR_MAX_SYMBOLS
+             ? TRANSPORT_REPAIR_MAX_SYMBOLS
+             : ir_deficit;
+}
+
 void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
   /* Expiration releases memory and reports loss even when the receiver-wide
    * NACK budget is exhausted. It must not be gated by request admission. */
@@ -2731,44 +2798,8 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
         uint16_t effective_k = asm_slot->k_known ? asm_slot->data_symbols
                                                  : asm_slot->total_symbols;
         if (repair_mode == QLINQ_REPAIR_RATELESS) {
-          if (asm_slot->received_count >= effective_k) {
-            missing_count = 0;
-          } else {
-            /* harq SACK fast-path: retransmit small systematic drops directly
-             * when no parity is on hand to avoid rateless decode overhead */
-            uint16_t rx_sys = 0;
-            uint16_t miss_sys = 0;
-            if (t->repair_mode == QLINQ_REPAIR_AUTO && asm_slot->k_known) {
-              for (uint16_t s = 0; s < effective_k; s++) {
-                if (asm_slot->received_mask[s]) {
-                  rx_sys++;
-                } else {
-                  if (miss_sys < QLINQ_HARQ_SACK_THRESHOLD)
-                    asm_slot->missing_indices[miss_sys] = s;
-                  miss_sys++;
-                }
-              }
-            }
-            uint16_t rx_repairs =
-                asm_slot->received_count > rx_sys
-                    ? (uint16_t)(asm_slot->received_count - rx_sys)
-                    : 0U;
-            if (t->repair_mode == QLINQ_REPAIR_AUTO && asm_slot->k_known &&
-                miss_sys > 0U && miss_sys <= QLINQ_HARQ_SACK_THRESHOLD &&
-                rx_repairs == 0U) {
-              missing_count = miss_sys;
-              missing = asm_slot->missing_indices;
-            } else {
-              missing_count =
-                  (uint16_t)(effective_k - asm_slot->received_count);
-              if (t->repair_mode == QLINQ_REPAIR_AUTO &&
-                  missing_count > QLINQ_HARQ_SACK_THRESHOLD &&
-                  missing_count < TRANSPORT_REPAIR_MAX_SYMBOLS)
-                missing_count = (uint16_t)(missing_count + QLINQ_HARQ_IR_SLACK);
-              if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
-                missing_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
-            }
-          }
+          missing_count =
+              plan_rateless_assembler_nack(t, asm_slot, effective_k, &missing);
         } else {
           uint16_t scan_bound =
               asm_slot->total_known ? asm_slot->total_symbols : effective_k;
@@ -2882,10 +2913,9 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
     }
     if (expires < first_timeout)
       first_timeout = expires;
-    uint16_t effective_k =
-        assembler->k_known ? assembler->data_symbols : assembler->total_symbols;
+    uint16_t target_symbols = assembler_target_symbols(assembler);
     if (has_track && profile.reactive_repair &&
-        assembler->received_count < effective_k &&
+        assembler->received_count < target_symbols &&
         !assembler->nack_deadline_suppressed &&
         assembler_nack_viable(conn, &profile, assembler, now_ns)) {
       int64_t nack_due =

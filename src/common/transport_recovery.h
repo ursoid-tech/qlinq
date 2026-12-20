@@ -5,6 +5,9 @@
 #include "transport_recovery_state.h"
 #include "transport_wire.h"
 
+#define QLINQ_HARQ_SACK_THRESHOLD 2U
+#define QLINQ_HARQ_IR_SLACK 1U
+
 /* Callers resolve the receive subscription before applying these transitions.
  */
 bool transport_recovery_was_delivered(const transport_object_gap_state_t *state,

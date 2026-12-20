@@ -33,6 +33,7 @@ typedef struct {
   uint16_t symbol_size;
   uint32_t original_size;
   uint16_t received_count;
+  uint16_t ir_slack;
   uint16_t capacity_symbols;
   uint16_t capacity_symbol_size;
   uint8_t **buffers;

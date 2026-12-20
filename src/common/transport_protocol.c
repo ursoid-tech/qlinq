@@ -2240,6 +2240,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
   }
 
   bool success = false;
+  bool decode_attempted_rq = false;
   if (got_all_data) {
     success = true;
   } else {
@@ -2249,6 +2250,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
       fec_t *fec = transport_fec_cache_get(
           &t->fec_cache, fec_type, data_symbols, parity_symbols, symbol_size);
       if (fec) {
+        decode_attempted_rq = (fec_type == FEC_RAPTORQ);
         for (size_t i = 0; i < total_symbols; i++)
           asm_slot->missing_mask[i] = !asm_slot->received_mask[i];
         success = fec_decode(fec, asm_slot->buffers, asm_slot->missing_mask);
@@ -2261,8 +2263,22 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
     }
   }
 
-  if (!success)
+  if (!success) {
+    if (decode_attempted_rq) {
+      /* raptorq rank deficiency: request additional IR slack beyond received */
+      uint16_t extra = asm_slot->received_count > data_symbols
+                           ? (uint16_t)(asm_slot->received_count - data_symbols)
+                           : 0U;
+      uint16_t needed =
+          extra < QLINQ_FEC_MAX_TOTAL_SYMBOLS - QLINQ_HARQ_IR_SLACK
+              ? (uint16_t)(extra + QLINQ_HARQ_IR_SLACK)
+              : QLINQ_FEC_MAX_TOTAL_SYMBOLS;
+      if (needed > asm_slot->ir_slack)
+        asm_slot->ir_slack = needed;
+      asm_slot->gap_opened = true;
+    }
     return true;
+  }
 
   transport_subscription_state_t *sub_state = transport_subscriptions_get_state(
       &tconn->receive_subscriptions, track_id);
@@ -3036,6 +3052,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     asm_slot->priority = hdr.priority;
     asm_slot->is_keyframe = (is_keyframe != 0);
     asm_slot->received_count = 0;
+    asm_slot->ir_slack = 0;
     asm_slot->nack_sent = false;
     asm_slot->gap_opened = false;
     asm_slot->nack_deadline_suppressed = false;
