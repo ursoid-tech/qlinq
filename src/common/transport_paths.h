@@ -159,6 +159,7 @@ typedef struct {
   double ecn_cong_level;
   double delay_cong_level;
   uint64_t cong_updated_ms;
+  uint64_t ecn_updated_ms;
   uint64_t baseline_ecn_total;
   uint64_t baseline_ecn_ce;
   bool initialized, busy, loss_sampled, ecn_initialized;
@@ -180,8 +181,13 @@ fp_t transport_path_recent_loss(
     const transport_path_measurement_t *measurement);
 fp_t transport_path_ewma_loss(const transport_path_measurement_t *measurement);
 void transport_path_observe_ecn(transport_path_measurement_t *measurement,
-                                uint64_t acked_ecn_total,
-                                uint64_t acked_ecn_ce);
+                                uint64_t acked_ecn_total, uint64_t acked_ecn_ce,
+                                uint64_t now_ms);
+void transport_path_observe_ecn_delta(transport_path_measurement_t *measurement,
+                                      uint64_t delta_ecn_total,
+                                      uint64_t delta_ecn_ce, uint64_t now_ms);
+void transport_path_decay_ecn(transport_path_measurement_t *measurement,
+                              uint64_t now_ms);
 double transport_path_congestion_level(
     const transport_path_measurement_t *measurement);
 fp_t transport_path_probe_cap(const transport_path_measurement_t *measurement,

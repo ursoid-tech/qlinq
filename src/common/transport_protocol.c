@@ -2248,7 +2248,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
   }
 
   bool success = false;
-  bool decode_attempted_rq = false;
+  bool rank_deficient_rq = false;
   if (got_all_data) {
     success = true;
   } else {
@@ -2258,10 +2258,13 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
       fec_t *fec = transport_fec_cache_get(
           &t->fec_cache, fec_type, data_symbols, parity_symbols, symbol_size);
       if (fec) {
-        decode_attempted_rq = (fec_type == FEC_RAPTORQ);
         for (size_t i = 0; i < total_symbols; i++)
           asm_slot->missing_mask[i] = !asm_slot->received_mask[i];
-        success = fec_decode(fec, asm_slot->buffers, asm_slot->missing_mask);
+        fec_decode_status_t status =
+            fec_decode_ex(fec, asm_slot->buffers, asm_slot->missing_mask);
+        success = (status == FEC_DECODE_OK);
+        rank_deficient_rq =
+            (fec_type == FEC_RAPTORQ && status == FEC_DECODE_RANK_DEFICIENT);
         if (success) {
           for (size_t i = 0; i < data_symbols; i++)
             asm_slot->received_mask[i] = true;
@@ -2272,7 +2275,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
   }
 
   if (!success) {
-    if (decode_attempted_rq) {
+    if (rank_deficient_rq) {
       /* raptorq rank deficiency: request additional IR slack beyond received */
       uint16_t extra = asm_slot->received_count > data_symbols
                            ? (uint16_t)(asm_slot->received_count - data_symbols)
@@ -2834,13 +2837,19 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       owd_mode, &rx_rel_owd_us);
   if (rx_path < TRANSPORT_MAX_QUIC_PATHS) {
     tconn->rx_telemetry[rx_path].latest_rel_owd_us = rx_rel_owd_us;
-    tconn->rx_telemetry[rx_path].last_fec_rx_ns = now_ns ? now_ns : 1U;
+    if (hdr.send_time_ns != 0 && now_ns != 0) {
+      tconn->rx_telemetry[rx_path].latest_rx_delta_ns =
+          (int64_t)(now_ns - hdr.send_time_ns);
+      tconn->rx_telemetry[rx_path].latest_rx_delta_at_ns = now_ns;
+    }
   }
   transport_subscription_state_t *subscription_state =
       transport_subscriptions_get_state(&tconn->receive_subscriptions,
                                         track_id);
   if (!subscription_state)
     return;
+  if (rx_path < TRANSPORT_MAX_QUIC_PATHS)
+    subscription_state->path_fec_rx_ns[rx_path] = now_ns ? now_ns : 1U;
   /* Only validated data for a live subscription needs receive metadata.
    * Leave recovery and completion state untouched if allocation fails so a
    * later symbol or repair can retry the object. */
@@ -2946,7 +2955,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       if (asm_slot->data_symbols != data_symbols ||
           (asm_slot->total_known && !rateless &&
            asm_slot->total_symbols != total_symbols) ||
-          total_symbols < asm_slot->total_symbols)
+          (!rateless && total_symbols < asm_slot->total_symbols))
         goto malformed_datagram;
     } else {
       for (uint16_t s = data_symbols; s < asm_slot->total_symbols; s++) {

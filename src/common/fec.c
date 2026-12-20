@@ -434,16 +434,17 @@ bool fec_encode(fec_t *f, const uint8_t *const *data_blocks,
                             parity_blocks);
 }
 
-bool fec_decode(fec_t *f, uint8_t *const *blocks, const bool *missing_mask) {
+fec_decode_status_t fec_decode_ex(fec_t *f, uint8_t *const *blocks,
+                                  const bool *missing_mask) {
   if (!f || !blocks || !missing_mask)
-    return false;
+    return FEC_DECODE_ERROR;
 
   size_t total_symbols = f->data_symbols + f->parity_symbols;
   for (size_t i = 0; i < total_symbols; i++) {
     /* missing parity carries no payload. only source destinations and the
      * actually received parity symbols require buffers. */
     if (!blocks[i] && (i < f->data_symbols || !missing_mask[i]))
-      return false;
+      return FEC_DECODE_ERROR;
   }
 
   if (f->type == FEC_REED_SOLOMON) {
@@ -454,7 +455,7 @@ bool fec_decode(fec_t *f, uint8_t *const *blocks, const bool *missing_mask) {
     }
     int res = reed_solomon_decode(f->rs, f->shards, f->marks, total_symbols,
                                   f->symbol_size);
-    return res == 0;
+    return res == 0 ? FEC_DECODE_OK : FEC_DECODE_ERROR;
   } else if (f->type == FEC_RAPTORQ) {
     /* dynamic raptorq core decoding using preallocated context buffers */
     size_t drops = 0;
@@ -474,29 +475,29 @@ bool fec_decode(fec_t *f, uint8_t *const *blocks, const bool *missing_mask) {
     }
 
     if (drops > available_repairs) {
-      return false;
+      return FEC_DECODE_RANK_DEFICIENT;
     }
 
     if (drops == 0) {
-      return true;
+      return FEC_DECODE_OK;
     }
 
     uint32_t overhead = available_repairs - drops;
     nanorq_core dec;
     if (!nanorq_core_encoder_new(f->data_symbols, overhead, &dec)) {
-      return false;
+      return FEC_DECODE_ERROR;
     }
 
     struct nanorq_core_mem_reqs reqs;
     if (!reserve_raptorq_workspace(f, overhead, &reqs))
-      return false;
+      return FEC_DECODE_ERROR;
 
     /* decoding reuses prep and schedule buffers, invalidating cached encoder */
     f->rq_enc_cached = false;
 
     if (!nanorq_core_prepare(&dec, f->rq_prep_mem,
                              f->rq_capacity.prepare_bytes)) {
-      return false;
+      return FEC_DECODE_ERROR;
     }
 
     for (size_t i = 0; i < drops; i++) {
@@ -505,7 +506,7 @@ bool fec_decode(fec_t *f, uint8_t *const *blocks, const bool *missing_mask) {
     for (size_t i = 0; i < overhead; ++i)
       nanorq_core_replace_symbol(&dec, dec.P.Kprime + i, repair_esi[drops + i]);
     if (!nanorq_core_patch_matrix(&dec))
-      return false;
+      return FEC_DECODE_ERROR;
 
     schedule S_dec = {0};
     S_dec.ops.a = f->rq_ops;
@@ -513,10 +514,13 @@ bool fec_decode(fec_t *f, uint8_t *const *blocks, const bool *missing_mask) {
 
     nanorq_core_set_op_callback(&dec, &S_dec, ops_push);
 
-    if (!nanorq_core_precalculate(&dec, f->rq_work_mem,
-                                  f->rq_capacity.work_bytes) ||
-        S_dec.overflowed || S_dec.cpidx != 2) {
-      return false;
+    bool precalc_ok = nanorq_core_precalculate(&dec, f->rq_work_mem,
+                                               f->rq_capacity.work_bytes);
+    if (S_dec.overflowed) {
+      return FEC_DECODE_ERROR;
+    }
+    if (!precalc_ok || S_dec.cpidx != 2) {
+      return FEC_DECODE_RANK_DEFICIENT;
     }
 
     uint8_t *D = f->rq_D;
@@ -547,8 +551,12 @@ bool fec_decode(fec_t *f, uint8_t *const *blocks, const bool *missing_mask) {
       mix_symbol(f, &dec, D, src_esi, blocks[src_esi]);
     }
 
-    return true;
+    return FEC_DECODE_OK;
   }
 
-  return false;
+  return FEC_DECODE_ERROR;
+}
+
+bool fec_decode(fec_t *f, uint8_t *const *blocks, const bool *missing_mask) {
+  return fec_decode_ex(f, blocks, missing_mask) == FEC_DECODE_OK;
 }

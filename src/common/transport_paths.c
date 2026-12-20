@@ -468,6 +468,37 @@ bool transport_address_is_wildcard(const struct sockaddr *sa) {
   return false;
 }
 
+static uint64_t cong_cadence_ms(uint32_t rtt_ms) {
+  uint64_t step = rtt_ms ? rtt_ms : 20U;
+  if (step < 10U)
+    step = 10U;
+  if (step > 100U)
+    step = 100U;
+  return step;
+}
+
+static void decay_ecn_if_stale(transport_path_measurement_t *m, uint64_t now_ms,
+                               uint64_t step_ms) {
+  if (!m || !m->initialized)
+    return;
+  if (m->ecn_cong_level <= 0.0 && m->ecn_alpha <= 0.0)
+    return;
+  if (now_ms < m->ecn_updated_ms + step_ms)
+    return;
+  uint64_t steps = (now_ms - m->ecn_updated_ms) / step_ms;
+  if (steps > 64U)
+    steps = 64U;
+  for (uint64_t s = 0; s < steps; s++) {
+    m->ecn_alpha *= (15.0 / 16.0);
+    m->ecn_cong_level *= 0.75;
+  }
+  if (m->ecn_alpha < 1e-4)
+    m->ecn_alpha = 0.0;
+  if (m->ecn_cong_level < 1e-3)
+    m->ecn_cong_level = 0.0;
+  m->ecn_updated_ms = now_ms;
+}
+
 bool transport_path_measure(transport_path_measurement_t *m,
                             const quicly_path_stats_t *stats, size_t quic_path,
                             size_t queued_datagrams, uint64_t now_ms) {
@@ -489,6 +520,7 @@ bool transport_path_measure(transport_path_measurement_t *m,
     m->quic_path = quic_path;
     m->started_ms = now_ms;
     m->cong_updated_ms = now_ms;
+    m->ecn_updated_ms = now_ms;
     m->minimum_rtt = rtt_ms;
     m->busy = busy;
     m->initialized = true;
@@ -499,15 +531,18 @@ bool transport_path_measure(transport_path_measurement_t *m,
   m->busy = m->busy && busy;
 
   /* track sustained queue-delay congestion while path is busy */
-  uint64_t cong_step_ms = rtt_ms ? rtt_ms : 20U;
-  if (cong_step_ms < 10U)
-    cong_step_ms = 10U;
-  if (cong_step_ms > 100U)
-    cong_step_ms = 100U;
+  uint64_t cong_step_ms = cong_cadence_ms(rtt_ms);
   if (now_ms >= m->cong_updated_ms + cong_step_ms) {
     m->cong_updated_ms = now_ms;
+    decay_ecn_if_stale(m, now_ms, cong_step_ms);
+    bool has_quic_min =
+        isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f &&
+        isfinite(stats->rtt.minimum) && stats->rtt.minimum > 0.0f &&
+        stats->rtt.minimum < 1.0e9f;
     uint64_t min_us =
-        m->minimum_rtt ? (uint64_t)m->minimum_rtt * UINT64_C(1000) : 0U;
+        has_quic_min
+            ? transport_path_min_rtt_us(stats)
+            : (m->minimum_rtt ? (uint64_t)m->minimum_rtt * UINT64_C(1000) : 0U);
     uint64_t srtt_us = transport_path_smoothed_rtt_us(stats);
     if (srtt_us == 0U && rtt_ms > 0U)
       srtt_us = (uint64_t)rtt_ms * UINT64_C(1000);
@@ -596,26 +631,23 @@ fp_t transport_path_ewma_loss(const transport_path_measurement_t *m) {
   return (fp_t)scaled;
 }
 
-void transport_path_observe_ecn(transport_path_measurement_t *m,
-                                uint64_t acked_ecn_total,
-                                uint64_t acked_ecn_ce) {
+void transport_path_decay_ecn(transport_path_measurement_t *m,
+                              uint64_t now_ms) {
   if (!m || !m->initialized)
     return;
-  if (!m->ecn_initialized || acked_ecn_total < m->baseline_ecn_total ||
-      acked_ecn_ce < m->baseline_ecn_ce) {
-    m->baseline_ecn_total = acked_ecn_total;
-    m->baseline_ecn_ce = acked_ecn_ce;
-    m->ecn_initialized = true;
-    m->ecn_alpha = 0.0;
-    m->ecn_cong_level = 0.0;
+  decay_ecn_if_stale(m, now_ms, cong_cadence_ms(m->minimum_rtt));
+}
+
+void transport_path_observe_ecn_delta(transport_path_measurement_t *m,
+                                      uint64_t d_tot, uint64_t d_ce,
+                                      uint64_t now_ms) {
+  if (!m || !m->initialized)
+    return;
+  if (d_ce == 0 && d_tot == 0) {
+    transport_path_decay_ecn(m, now_ms);
     return;
   }
-  uint64_t d_ce = acked_ecn_ce - m->baseline_ecn_ce;
-  uint64_t d_tot = acked_ecn_total - m->baseline_ecn_total;
-  if (d_ce == 0 && d_tot == 0)
-    return;
-  m->baseline_ecn_ce = acked_ecn_ce;
-  m->baseline_ecn_total = acked_ecn_total;
+  m->ecn_updated_ms = now_ms;
   if (d_ce > 0) {
     uint64_t denom = d_tot >= d_ce ? d_tot : d_ce;
     double ecn_frac = (double)d_ce / (double)denom;
@@ -631,9 +663,37 @@ void transport_path_observe_ecn(transport_path_measurement_t *m,
   } else {
     m->ecn_alpha *= (15.0 / 16.0);
     m->ecn_cong_level *= 0.75;
+    if (m->ecn_alpha < 1e-4)
+      m->ecn_alpha = 0.0;
     if (m->ecn_cong_level < 1e-3)
       m->ecn_cong_level = 0.0;
   }
+}
+
+void transport_path_observe_ecn(transport_path_measurement_t *m,
+                                uint64_t acked_ecn_total, uint64_t acked_ecn_ce,
+                                uint64_t now_ms) {
+  if (!m || !m->initialized)
+    return;
+  if (!m->ecn_initialized || acked_ecn_total < m->baseline_ecn_total ||
+      acked_ecn_ce < m->baseline_ecn_ce) {
+    m->baseline_ecn_total = acked_ecn_total;
+    m->baseline_ecn_ce = acked_ecn_ce;
+    m->ecn_initialized = true;
+    m->ecn_updated_ms = now_ms;
+    m->ecn_alpha = 0.0;
+    m->ecn_cong_level = 0.0;
+    return;
+  }
+  uint64_t d_ce = acked_ecn_ce - m->baseline_ecn_ce;
+  uint64_t d_tot = acked_ecn_total - m->baseline_ecn_total;
+  if (d_ce == 0 && d_tot == 0) {
+    transport_path_decay_ecn(m, now_ms);
+    return;
+  }
+  m->baseline_ecn_ce = acked_ecn_ce;
+  m->baseline_ecn_total = acked_ecn_total;
+  transport_path_observe_ecn_delta(m, d_tot, d_ce, now_ms);
 }
 
 double transport_path_congestion_level(const transport_path_measurement_t *m) {

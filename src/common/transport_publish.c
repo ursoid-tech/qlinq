@@ -245,16 +245,6 @@ size_t transport_publish_collect_native_paths(
                                              measure_now);
         memset(&path->state, 0, sizeof(path->state));
       }
-      if (!path->state_overridden && path->measurement.initialized &&
-          path->measurement.quic_path == mapped) {
-        quicly_stats_t qstats;
-        if (quicly_get_stats(conn->quic, &qstats) == 0) {
-          uint64_t ecn_ce = qstats.num_packets.acked_ecn_counts[2];
-          uint64_t ecn_tot = qstats.num_packets.acked_ecn_counts[0] +
-                             qstats.num_packets.acked_ecn_counts[1] + ecn_ce;
-          transport_path_observe_ecn(&path->measurement, ecn_tot, ecn_ce);
-        }
-      }
       bool measured = path->measurement.initialized &&
                       path->measurement.quic_path == mapped;
       fp_t relative_owd =
@@ -317,6 +307,7 @@ size_t transport_publish_collect_native_paths(
       active_paths++;
     }
   }
+  transport_conn_observe_ecn(t, conn, measure_now);
   return active_paths;
 }
 
@@ -852,27 +843,32 @@ static size_t single_path_feasible_parity_cap(
   return total_fit - q_syms - data_symbols;
 }
 
+/* weight congestion by emitted parity row placement [data_symbols, total) */
 static double effective_parity_congestion(const transport_schedule_t *schedule,
+                                          size_t data_symbols,
                                           size_t active_paths,
                                           const double *cong_levels) {
   if (!schedule || !cong_levels || active_paths == 0)
     return 0.0;
   double weighted = 0.0;
   size_t total_w = 0;
+  size_t cursor = 0;
   for (size_t i = 0; i < active_paths; i++) {
-    size_t p = schedule->paths[i].x > schedule->paths[i].m
-                   ? schedule->paths[i].x - schedule->paths[i].m
-                   : 0U;
-    if (p > 0) {
-      weighted += cong_levels[i] * (double)p;
-      total_w += p;
+    size_t start = cursor;
+    size_t end = cursor + schedule->paths[i].x;
+    cursor = end;
+    if (end > data_symbols) {
+      size_t parity_start = start > data_symbols ? start : data_symbols;
+      size_t parity_on_path = end - parity_start;
+      weighted += cong_levels[i] * (double)parity_on_path;
+      total_w += parity_on_path;
     }
   }
   if (total_w == 0) {
     for (size_t i = 0; i < active_paths; i++) {
-      if (schedule->paths[i].m > 0) {
-        weighted += cong_levels[i] * (double)schedule->paths[i].m;
-        total_w += schedule->paths[i].m;
+      if (schedule->paths[i].x > 0) {
+        weighted += cong_levels[i] * (double)schedule->paths[i].x;
+        total_w += schedule->paths[i].x;
       }
     }
   }
@@ -882,12 +878,12 @@ static double effective_parity_congestion(const transport_schedule_t *schedule,
 static size_t
 clamp_target_parity_for_congestion(const transport_track_profile_t *profile,
                                    const transport_schedule_t *schedule,
-                                   size_t active_paths, size_t target,
-                                   const double *cong_levels) {
+                                   size_t data_symbols, size_t active_paths,
+                                   size_t target, const double *cong_levels) {
   if (target == 0 || !cong_levels)
     return target;
-  double eff_cong =
-      effective_parity_congestion(schedule, active_paths, cong_levels);
+  double eff_cong = effective_parity_congestion(schedule, data_symbols,
+                                                active_paths, cong_levels);
   size_t rank_slack = profile->fec_rateless ? QLINQ_HARQ_IR_SLACK : 0U;
   size_t clamped =
       transport_policy_clamp_proactive_parity(target, rank_slack, eff_cong);
@@ -916,40 +912,51 @@ static bool adjust_publication_parity(const transport_track_profile_t *profile,
            resize_schedule_parity(schedule, active_paths,
                                   retained_total - data_symbols, caps, horizon,
                                   true);
+  size_t target = 0;
   if (!credit->account) {
-    size_t target = schedule->parity_symbols;
+    target = schedule->parity_symbols;
     if (target > parity_cap)
       target = parity_cap;
-    target = clamp_target_parity_for_congestion(profile, schedule, active_paths,
-                                                target, cong_levels);
-    return (horizon == FP_MAX && target == schedule->parity_symbols) ||
-           resize_schedule_parity(schedule, active_paths, target, caps, horizon,
-                                  false);
+  } else {
+    size_t demand = 0, room = 0;
+    fp_t floor_loss = transport_path_default_sample().p;
+    for (size_t i = 0; i < active_paths; i++) {
+      const path_t *path = &schedule->paths[i];
+      if (!path->m)
+        continue;
+      fp_t loss = path->p > floor_loss ? path->p : floor_loss;
+      size_t requested = transport_policy_estimate_parity(
+          path->m, loss, profile->policy.proactive_confidence);
+      if (requested != SIZE_MAX)
+        demand += requested;
+      if (caps && caps[i] > path->m)
+        room += caps[i] - path->m;
+    }
+    target = credit->budget < demand ? credit->budget : demand;
+    if (target > max_total - data_symbols)
+      target = max_total - data_symbols;
+    if (target > parity_cap)
+      target = parity_cap;
+    if (caps && target > room)
+      target = room;
   }
-  size_t demand = 0, room = 0;
-  fp_t floor_loss = transport_path_default_sample().p;
-  for (size_t i = 0; i < active_paths; i++) {
-    const path_t *path = &schedule->paths[i];
-    if (!path->m)
-      continue;
-    fp_t loss = path->p > floor_loss ? path->p : floor_loss;
-    size_t requested = transport_policy_estimate_parity(
-        path->m, loss, profile->policy.proactive_confidence);
-    if (requested != SIZE_MAX)
-      demand += requested;
-    if (caps && caps[i] > path->m)
-      room += caps[i] - path->m;
+  /* place candidate parity rows first so congestion weights match emitted rows
+   */
+  bool resized = false;
+  if (target > 0 && (horizon != FP_MAX || target != schedule->parity_symbols)) {
+    if (!resize_schedule_parity(schedule, active_paths, target, caps, horizon,
+                                false))
+      return false;
+    target = schedule->parity_symbols;
+    resized = true;
   }
-  size_t target = credit->budget < demand ? credit->budget : demand;
-  if (target > max_total - data_symbols)
-    target = max_total - data_symbols;
-  if (target > parity_cap)
-    target = parity_cap;
-  if (caps && target > room)
-    target = room;
-  target = clamp_target_parity_for_congestion(profile, schedule, active_paths,
-                                              target, cong_levels);
-  return resize_schedule_parity(schedule, active_paths, target, caps, horizon,
+  size_t clamped = clamp_target_parity_for_congestion(
+      profile, schedule, data_symbols, active_paths, target, cong_levels);
+  if (resized && clamped == schedule->parity_symbols)
+    return true;
+  if (!resized && horizon == FP_MAX && clamped == schedule->parity_symbols)
+    return true;
+  return resize_schedule_parity(schedule, active_paths, clamped, caps, horizon,
                                 false);
 }
 

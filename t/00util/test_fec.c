@@ -412,6 +412,70 @@ static int test_parity_resize_budget(void) {
   return 0;
 }
 
+static int test_raptorq_decode_status(void) {
+  /* K=8, missing={4,7}, repairs={10,14} is rank-deficient; ESI 15 completes */
+  enum { K = 8, P = 8, N = K + P, SYM = 64 };
+  uint8_t src[K][SYM];
+  uint8_t par[P][SYM];
+  uint8_t dst[K][SYM];
+  const uint8_t *src_ptrs[K];
+  uint8_t *par_ptrs[P];
+  uint8_t *blocks[N];
+  for (size_t i = 0; i < K; i++) {
+    for (size_t j = 0; j < SYM; j++)
+      src[i][j] = (uint8_t)(i * 29U + j * 7U + 3U);
+    src_ptrs[i] = src[i];
+  }
+  for (size_t i = 0; i < P; i++)
+    par_ptrs[i] = par[i];
+
+  fec_t *enc = fec_create_ex(FEC_RAPTORQ, K, P, SYM);
+  assert(enc != NULL);
+  assert(fec_encode(enc, src_ptrs, par_ptrs));
+  fec_destroy(enc);
+
+  /* 1. rank deficiency returns FEC_DECODE_RANK_DEFICIENT */
+  fec_memory_budget_t budget = {0};
+  fec_t *dec = fec_create_bounded(FEC_RAPTORQ, K, P, SYM, &budget);
+  assert(dec != NULL);
+  bool missing[N];
+  for (size_t i = 0; i < N; i++)
+    missing[i] = true;
+  for (size_t i = 0; i < K; i++) {
+    memcpy(dst[i], src[i], SYM);
+    blocks[i] = dst[i];
+    if (i != 4 && i != 7)
+      missing[i] = false;
+  }
+  memset(dst[4], 0, SYM);
+  memset(dst[7], 0, SYM);
+  for (size_t i = 0; i < P; i++)
+    blocks[K + i] = par[i];
+  missing[10] = false;
+  missing[14] = false;
+  assert(fec_decode_ex(dec, blocks, missing) == FEC_DECODE_RANK_DEFICIENT);
+
+  /* 2. adding ESI 15 succeeds with FEC_DECODE_OK */
+  missing[15] = false;
+  assert(fec_decode_ex(dec, blocks, missing) == FEC_DECODE_OK);
+  assert(memcmp(dst[4], src[4], SYM) == 0 && memcmp(dst[7], src[7], SYM) == 0);
+  fec_destroy(dec);
+
+  /* 3. workspace memory budget refusal returns FEC_DECODE_ERROR */
+  fec_memory_budget_t tight = {0};
+  fec_t *dec_tight = fec_create_bounded(FEC_RAPTORQ, K, P, SYM, &tight);
+  assert(dec_tight != NULL);
+  tight.limit = tight.current + 1U;
+  memset(dst[4], 0, SYM);
+  memset(dst[7], 0, SYM);
+  assert(fec_decode_ex(dec_tight, blocks, missing) == FEC_DECODE_ERROR);
+  assert(tight.refusals > 0U);
+  fec_destroy(dec_tight);
+  assert(tight.current == 0U);
+  puts("RaptorQ decode status distinguishes rank deficiency from OOM OK");
+  return 0;
+}
+
 int main(void) {
   printf("running FEC test suite...\n");
   if (test_memory_budget() != 0 || test_parity_resize_budget() != 0)
@@ -432,6 +496,8 @@ int main(void) {
   if (run_test(FEC_RAPTORQ, "RaptorQ") != 0)
     return 1;
   if (test_raptorq_extra_equations() != 0)
+    return 1;
+  if (test_raptorq_decode_status() != 0)
     return 1;
   if (test_short_symbols() != 0)
     return 1;

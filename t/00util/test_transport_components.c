@@ -655,17 +655,55 @@ static int test_path_pacing_inputs(void) {
         "queue-delay congestion decays back to zero when RTT recovers");
 
   /* ECN-CE marks drive congestion level and clean ECN acks decay it */
-  transport_path_observe_ecn(&measurement, 100, 0);
+  transport_path_observe_ecn(&measurement, 100, 0, 6000);
   CHECK(transport_path_congestion_level(&measurement) == 0.0,
         "initial ECN baseline starts at zero congestion");
   for (uint64_t k = 1; k <= 6; k++)
-    transport_path_observe_ecn(&measurement, 100 + k * 20, k * 16);
+    transport_path_observe_ecn(&measurement, 100 + k * 20, k * 16,
+                               6000 + k * 20);
   CHECK(transport_path_congestion_level(&measurement) >= 0.45,
         "sustained ECN-CE marks drive congestion level past full clamp");
   for (uint64_t k = 1; k <= 30; k++)
-    transport_path_observe_ecn(&measurement, 220 + k * 20, 96);
+    transport_path_observe_ecn(&measurement, 220 + k * 20, 96, 6120 + k * 20);
   CHECK(transport_path_congestion_level(&measurement) == 0.0,
         "clean ECN ACKs decay congestion level back to zero");
+
+  /* ECN clamp expires when ECN feedback stops or the path idles */
+  for (uint64_t k = 1; k <= 6; k++)
+    transport_path_observe_ecn(&measurement, 820 + k * 20, 96 + k * 16,
+                               6720 + k * 20);
+  CHECK(transport_path_congestion_level(&measurement) >= 0.45,
+        "ECN-CE marks re-engage congestion clamp");
+  transport_path_observe_ecn(&measurement, 940, 192, 6850);
+  CHECK(transport_path_congestion_level(&measurement) >= 0.45,
+        "ECN clamp stays active before one decay step elapses");
+  for (uint64_t t_ms = 6900; t_ms <= 8500; t_ms += 100) {
+    cstats.sent += 20;
+    cstats.acked += 20;
+    cstats.bytes_acked += 20000;
+    transport_path_measure(&measurement, &cstats, 0, 0, t_ms);
+  }
+  CHECK(transport_path_congestion_level(&measurement) == 0.0,
+        "ECN clamp expires back to zero once ECN feedback stops");
+
+  /* initializing measurement mid-congestion still detects standing queue via
+   * QUIC measured minimum RTT */
+  transport_path_measurement_t mid_cong = {0};
+  quicly_path_stats_t mid_stats = {
+      .cwnd = 100000,
+      .bytes_in_flight = 80000,
+      .rtt = {.minimum = 15, .smoothed = 80, .latest = 80}};
+  mid_stats.local.sa.sa_family = mid_stats.remote.sa.sa_family = AF_INET;
+  CHECK(transport_path_measure(&mid_cong, &mid_stats, 0, 2, 1000),
+        "initialize measurement mid-congestion");
+  for (uint64_t t_ms = 1100; t_ms <= 2000; t_ms += 100) {
+    mid_stats.sent += 20;
+    mid_stats.acked += 20;
+    mid_stats.bytes_acked += 20000;
+    transport_path_measure(&mid_cong, &mid_stats, 0, 2, t_ms);
+  }
+  CHECK(transport_path_congestion_level(&mid_cong) >= 0.45,
+        "QUIC minimum RTT detects standing queue when initialized congested");
 
   transport_path_budget_t budget = {0};
   CHECK(transport_path_admission_rate(FP_FROM_INT(100), FP_FROM_INT(200)) ==

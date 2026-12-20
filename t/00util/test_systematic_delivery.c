@@ -1410,6 +1410,141 @@ static void test_raptorq_rank_deficiency_recovery(void) {
     media_assert_delivered(rig, 3, recs[3], sizeof(recs[3]));
     media_rig_destroy(rig);
   }
+
+  /* part 3: indexed repair accepted after IR expands symbol-framed block
+   * (K=14, missing={13}, repair={24} -> total_symbols grows to 25, then AUTO
+   * sends indexed SACK(1) for ESI 13 carrying hdr.total_symbols=14 < 25). */
+  {
+    moq_track_id_t track;
+    uint8_t alias = 0;
+    media_sim_rig_t *rig =
+        sd_setup_track(19701, 1426, 0, false, true, true, MOQ_TRACK_DATA,
+                       "sd-rq-ir-then-sack", &track, &alias);
+    uint64_t drop_oid = 0U;
+    rig->filter_ctx = &drop_oid;
+    rig->filter = sd_filter_drop_all_oid;
+
+    size_t sym_cap = transport_get_datagram_symbol_size(rig->ep[0].transport);
+    size_t max_payload = sym_cap - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+    size_t rec_len = 13U * max_payload + 200U;
+    uint8_t *rec = malloc(rec_len);
+    assert(rec != NULL);
+    media_fill_pattern(rec, rec_len, 4200U);
+    qlinq_send_result_t r =
+        media_pub_ex(rig->ep[0].transport, track, 0, 0, rec, rec_len);
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+    sd_flush_all(rig, &track);
+    media_rig_step_ms_track(rig, 10, &track);
+    assert(rig->delivered_count == 0U);
+
+    sent_object_cache_t *cached = transport_sent_cache_find(
+        &rig->ep[0].transport->sent_cache, &track, 0U, 0U);
+    assert(cached != NULL && cached->data_symbols == 14U &&
+           cached->total_symbols == 14U);
+    cached->next_repair_symbol = 25U;
+    cached->remaining_repair_symbols = 8U;
+
+    rig->filter = NULL;
+    const uint16_t init_syms[14] = {0, 1, 2, 3,  4,  5,  6,
+                                    7, 8, 9, 10, 11, 12, 24};
+    sd_inject_cached_symbols(rig, alias, cached, init_syms, 14U);
+
+    frame_assembler_t *asm_slot =
+        transport_find_assembler(rig->ep[1].conn, alias, 0U, 0U);
+    assert(asm_slot != NULL);
+    assert(asm_slot->k_known && asm_slot->total_known &&
+           asm_slot->total_symbols == 25U);
+    assert(asm_slot->received_count == 14U && asm_slot->ir_slack == 1U);
+
+    uint64_t mal0 = rig->ep[1].conn->malformed_datagrams;
+    transport_stats_t tx0, tx1;
+    assert(transport_get_stats(rig->ep[0].transport, &tx0));
+    media_rig_step_ms_track(rig, 60, &track);
+
+    assert(rig->ep[1].conn->malformed_datagrams == mal0);
+    assert(rig->delivered_count == 1U && rig->lost_events == 0U);
+    assert(transport_find_assembler(rig->ep[1].conn, alias, 0U, 0U) == NULL);
+    assert(transport_get_stats(rig->ep[0].transport, &tx1));
+    assert(tx1.ep.repair_indexed_requests_received ==
+           tx0.ep.repair_indexed_requests_received + 1U);
+    assert(tx1.ep.repair_rateless_requests_received ==
+           tx0.ep.repair_rateless_requests_received);
+    media_assert_delivered(rig, 0, rec, rec_len);
+    free(rec);
+    media_rig_destroy(rig);
+  }
+
+  /* part 4: decoder workspace memory refusal does not masquerade as rank
+   * deficiency or trigger an ir_slack/IR NACK spiral. */
+  {
+    moq_track_id_t track;
+    uint8_t alias = 0;
+    media_sim_rig_t *rig =
+        sd_setup_track(19702, 1426, 0, false, true, true, MOQ_TRACK_DATA,
+                       "sd-rq-oom-no-spiral", &track, &alias);
+    uint64_t drop_oid = 0U;
+    rig->filter_ctx = &drop_oid;
+    rig->filter = sd_filter_drop_all_oid;
+
+    size_t sym_cap = transport_get_datagram_symbol_size(rig->ep[0].transport);
+    size_t max_payload = sym_cap - QLINQ_WIRE_SYMBOL_FRAME_SIZE;
+    size_t rec_len = 7U * max_payload + 200U;
+    uint8_t *rec = malloc(rec_len);
+    assert(rec != NULL);
+    media_fill_pattern(rec, rec_len, 4300U);
+    qlinq_send_result_t r =
+        media_pub_ex(rig->ep[0].transport, track, 0, 0, rec, rec_len);
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+    sd_flush_all(rig, &track);
+    media_rig_step_ms_track(rig, 10, &track);
+    assert(rig->delivered_count == 0U);
+
+    sent_object_cache_t *cached = transport_sent_cache_find(
+        &rig->ep[0].transport->sent_cache, &track, 0U, 0U);
+    assert(cached != NULL && cached->data_symbols == 8U);
+
+    /* warm cached codec object, then cap budget right above current usage so
+     * reserve_raptorq_workspace() refuses the decode matrix allocation */
+    transport_t *rx_t = rig->ep[1].transport;
+    fec_t *warm = transport_fec_cache_get(&rx_t->fec_cache, FEC_RAPTORQ, 8U, 2U,
+                                          cached->symbol_size);
+    assert(warm != NULL);
+    size_t saved_limit = rx_t->fec_cache.memory.limit;
+    uint64_t refusals0 = rx_t->fec_cache.memory.refusals;
+    rx_t->fec_cache.memory.limit = rx_t->fec_cache.memory.current + 1U;
+
+    rig->filter = NULL;
+    const uint16_t init_syms[8] = {0, 1, 2, 3, 5, 6, 8, 9};
+    sd_inject_cached_symbols(rig, alias, cached, init_syms, 8U);
+
+    frame_assembler_t *asm_slot =
+        transport_find_assembler(rig->ep[1].conn, alias, 0U, 0U);
+    assert(asm_slot != NULL);
+    assert(rx_t->fec_cache.memory.refusals > refusals0);
+    assert(asm_slot->received_count == 8U);
+    assert(asm_slot->ir_slack == 0U);
+    assert(rig->delivered_count == 0U);
+
+    /* stepping the recovery timer must not trigger an IR/SACK NACK spiral */
+    transport_stats_t tx0, tx1;
+    assert(transport_get_stats(rig->ep[0].transport, &tx0));
+    media_rig_step_ms_track(rig, 40, &track);
+    assert(transport_get_stats(rig->ep[0].transport, &tx1));
+    assert(tx1.ep.repair_rateless_requests_received ==
+           tx0.ep.repair_rateless_requests_received);
+    assert(tx1.ep.repair_indexed_requests_received ==
+           tx0.ep.repair_indexed_requests_received);
+    assert(asm_slot->ir_slack == 0U);
+
+    /* lifting memory pressure allows clean decode without bogus ir_slack */
+    rx_t->fec_cache.memory.limit = saved_limit;
+    const uint16_t extra_sym[1] = {10};
+    sd_inject_cached_symbols(rig, alias, cached, extra_sym, 1U);
+    assert(rig->delivered_count == 1U && rig->lost_events == 0U);
+    media_assert_delivered(rig, 0, rec, rec_len);
+    free(rec);
+    media_rig_destroy(rig);
+  }
 }
 
 /* ECN/queue congestion scales down proactive parity while preserving explicit
