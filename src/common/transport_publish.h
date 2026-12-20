@@ -11,6 +11,7 @@ typedef struct {
   size_t physical, quic, available, payload_limit;
   path_state_t state;
   path_t sample;
+  fp_t physical_b;
   bool rate_known, selected;
 } transport_publication_path_t;
 

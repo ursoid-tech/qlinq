@@ -65,6 +65,16 @@ typedef void (*transport_egress_outcome_t)(void *, int,
                                            size_t, size_t, bool);
 
 typedef struct {
+  uint64_t rate_limit_bps;
+  uint64_t burst_bytes;
+  uint64_t tokens_bytes;
+  uint64_t tokens_rem_ns;
+  uint64_t last_ns;
+  bool initialized;
+  uint64_t throttled_packets;
+} transport_rate_bucket_t;
+
+typedef struct {
   transport_egress_sender_t sender;
   void *sender_context;
   transport_egress_validator_t validator;
@@ -72,6 +82,7 @@ typedef struct {
   /* Positive transfers a retained FEC record to its native DATAGRAM lane.
    * Zero defers the retry, negative cancels. */
   int (*retry_fec)(void *, const transport_egress_meta_t *);
+  uint64_t (*now_ns)(void *);
   transport_egress_packet_t *packets;
   size_t capacity;
   size_t max_bytes;
@@ -88,6 +99,9 @@ typedef struct {
   uint64_t packets_queued;
   uint64_t bytes_queued;
   uint64_t packets_dropped;
+  transport_rate_bucket_t local_rate_bucket;
+  transport_rate_bucket_t *rate_bucket;
+  uint64_t rate_throttled_packets;
 } transport_egress_t;
 
 bool transport_egress_init(transport_egress_t *egress, size_t max_packets,
@@ -125,5 +139,24 @@ bool transport_egress_submit_pktinfo_meta(
 void transport_egress_expire(transport_egress_t *egress, int path_token,
                              uint64_t now_ns);
 bool transport_egress_flush(transport_egress_t *egress, int path_token);
+void transport_rate_bucket_set(transport_rate_bucket_t *rb,
+                               uint64_t max_bytes_per_second,
+                               uint64_t burst_bytes);
+bool transport_rate_bucket_can_send(transport_rate_bucket_t *rb,
+                                    uint64_t now_ns, size_t bytes);
+void transport_rate_bucket_consume(transport_rate_bucket_t *rb, size_t bytes);
+uint64_t transport_rate_bucket_wait_ns(transport_rate_bucket_t *rb,
+                                       uint64_t now_ns, size_t bytes);
+void transport_egress_set_rate_limit(transport_egress_t *egress,
+                                     uint64_t max_bytes_per_second,
+                                     uint64_t burst_bytes);
+size_t transport_egress_rate_available(transport_egress_t *egress,
+                                       uint64_t now_ns);
+bool transport_egress_ready_to_send(transport_egress_t *egress,
+                                    uint64_t now_ns);
+uint64_t transport_egress_next_send_ns(transport_egress_t *egress,
+                                       uint64_t now_ns);
+uint64_t transport_egress_wait_for_bytes_ns(transport_egress_t *egress,
+                                            uint64_t now_ns, size_t bytes);
 
 #endif
