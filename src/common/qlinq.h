@@ -617,6 +617,16 @@ void qlinq_context_destroy(qlinq_context_t *context);
  * The port is the listener's control port in both cases. */
 qlinq_endpoint_t *qlinq_listen(qlinq_context_t *context,
                                const qlinq_endpoint_config_t *config);
+/* listener-only opt-in policy for the private authentication request;
+ * called on the owner thread before accepting auth or activating subscriptions.
+ * credential is borrowed for this call; callback must not call QLINQ.
+ * replaces shared-secret comparison on this listener. */
+typedef bool (*qlinq_admission_callback_t)(void *user_data, uint32_t peer_id,
+                                           qlinq_bytes_t credential);
+qlinq_endpoint_t *qlinq_listen_with_admission(
+    qlinq_context_t *context, const qlinq_endpoint_config_t *config,
+    qlinq_admission_callback_t callback, void *user_data);
+
 qlinq_endpoint_t *qlinq_connect(qlinq_context_t *context,
                                 const qlinq_endpoint_config_t *config);
 
@@ -700,6 +710,11 @@ qlinq_status_t qlinq_endpoint_flush(qlinq_endpoint_t *endpoint);
 qlinq_status_t qlinq_endpoint_shutdown(qlinq_endpoint_t *endpoint,
                                        const char *reason);
 bool qlinq_endpoint_is_drained(qlinq_endpoint_t *endpoint);
+/* stop one peer's delivery and begin closing its connection; other peers and
+ * the listener stay active while callers continue servicing the context */
+qlinq_status_t qlinq_endpoint_disconnect_peer(qlinq_endpoint_t *endpoint,
+                                              uint32_t peer_id,
+                                              const char *reason);
 /* Replaces the identity used for future handshakes. Existing sessions retain
  * their current TLS state. Failure leaves the previous identity installed. */
 qlinq_status_t qlinq_endpoint_reload_credentials(qlinq_endpoint_t *endpoint,
@@ -745,6 +760,11 @@ bool qlinq_stream_get_route_policy(qlinq_stream_t *stream,
                                    qlinq_route_policy_t *effective);
 qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                                       const qlinq_record_t *record);
+/* reliable records only; skips subscribers with full queues so PARTIAL means
+ * some subscribers received the record. note: qlinq_stream_is_writable() and
+ * QLINQ_EVENT_STREAM_WRITABLE still track all-subscriber readiness. */
+qlinq_send_result_t qlinq_stream_send_independent(qlinq_stream_t *stream,
+                                                  const qlinq_record_t *record);
 /* flushes grouped records and emits end-of-track checkpoint metadata */
 qlinq_status_t qlinq_stream_finish(qlinq_stream_t *stream);
 

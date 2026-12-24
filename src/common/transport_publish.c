@@ -1,24 +1,31 @@
 #include "transport_publish_internal.h"
 
-static qlinq_send_result_t publish_reliable(transport_t *t,
-                                            const moq_object_t *obj) {
+static qlinq_send_result_t
+publish_reliable(transport_t *t, const moq_object_t *obj, bool independent) {
   if (obj->size > t->limits.max_reliable_record_bytes)
     return QLINQ_SEND_INVALID;
   size_t active_count = transport_connection_count(t);
-  size_t eligible = 0, reserved_bytes = 0, reserved_vectors = 0;
-  /* Preflight every recipient before writing any frame. A full stream or
-   * endpoint budget is retryable without duplicating earlier recipients. */
+  size_t eligible = 0, open_failed = 0, blocked = 0, reserved_bytes = 0,
+         reserved_vectors = 0;
+  bool admitted[TRANSPORT_HARD_MAX_CONNECTIONS] = {false};
+  /* preflight every recipient before writing any frame; a full stream or
+   * endpoint budget is retryable without duplicating earlier recipients */
   for (size_t i = 0; i < active_count; i++) {
     transport_conn_t *conn = transport_connection_at(t, i);
     if (!transport_publish_recipient_eligible(t, conn, &obj->track_id))
       continue;
-    if (obj->size > conn->negotiated_limits.max_reliable_record_bytes)
-      return QLINQ_SEND_INVALID;
+    if (obj->size > conn->negotiated_limits.max_reliable_record_bytes) {
+      if (!independent)
+        return QLINQ_SEND_INVALID;
+      eligible++;
+      continue;
+    }
     eligible++;
     track_subscription_t *sub =
         transport_subscriptions_find(&conn->send_subscriptions, &obj->track_id);
     quicly_stream_t *stream = conn->stream;
     size_t frame_len = QLINQ_WIRE_FRAME_HEADER_SIZE + obj->size;
+    transport_stream_ctx_t *ctx = NULL;
     if (sub) {
       if (!sub->stream || !quicly_sendstate_is_open(&sub->stream->sendstate)) {
         sub->stream = NULL;
@@ -26,29 +33,39 @@ static qlinq_send_result_t publish_reliable(transport_t *t,
         if (err != 0 || !sub->stream) {
           transport_log(t, QLINQ_LOG_ERROR, "stream", conn->id, SIZE_MAX,
                         "failed to open reliable track stream: %d", err);
-          return QLINQ_SEND_FAILED;
+          if (!independent)
+            return QLINQ_SEND_FAILED;
+          open_failed++;
+          continue;
         }
       }
       stream = sub->stream;
-      transport_stream_ctx_t *ctx = stream->data;
-      if (ctx && ctx->route_policy_set &&
-          !qlinq_route_policy_equal(&ctx->route_policy, &obj->route_policy) &&
-          (ctx->retained_frame_bytes != 0 ||
-           ctx->streambuf.egress.vecs.size != 0))
-        return QLINQ_SEND_WOULD_BLOCK;
+      ctx = stream->data;
       frame_len += QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE;
+    }
+    if (ctx && ctx->route_policy_set &&
+        !qlinq_route_policy_equal(&ctx->route_policy, &obj->route_policy) &&
+        (ctx->retained_frame_bytes || ctx->streambuf.egress.vecs.size)) {
+      if (!independent)
+        return QLINQ_SEND_WOULD_BLOCK;
+      blocked++;
+      continue;
     }
     if (!transport_stream_can_accept_batch(stream, frame_len, &reserved_bytes,
                                            &reserved_vectors)) {
       t->stats.ep.publish_blocked_stream_sendbuf++;
-      return QLINQ_SEND_WOULD_BLOCK;
+      if (!independent)
+        return QLINQ_SEND_WOULD_BLOCK;
+      blocked++;
+      continue;
     }
+    admitted[i] = true;
   }
   size_t delivered = 0;
   for (size_t i = 0; i < active_count; i++) {
-    transport_conn_t *conn = transport_connection_at(t, i);
-    if (!transport_publish_recipient_eligible(t, conn, &obj->track_id))
+    if (!admitted[i])
       continue;
+    transport_conn_t *conn = transport_connection_at(t, i);
     track_subscription_t *sub =
         transport_subscriptions_find(&conn->send_subscriptions, &obj->track_id);
     if (sub && sub->stream && sub->stream->data) {
@@ -73,7 +90,16 @@ static qlinq_send_result_t publish_reliable(transport_t *t,
         (sub ? QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE : 0U);
     delivered++;
   }
-  return eligible == 0 ? QLINQ_SEND_NO_SUBSCRIBERS : QLINQ_SEND_SENT;
+  if (!eligible)
+    return QLINQ_SEND_NO_SUBSCRIBERS;
+  if (!delivered) {
+    if (blocked > 0)
+      return QLINQ_SEND_WOULD_BLOCK;
+    if (open_failed > 0)
+      return QLINQ_SEND_FAILED;
+    return QLINQ_SEND_INVALID;
+  }
+  return delivered == eligible ? QLINQ_SEND_SENT : QLINQ_SEND_PARTIAL;
 }
 
 static bool subblock_k_feasible(transport_t *t, const moq_object_t *obj,
@@ -660,7 +686,7 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
   transport_track_profile_t profile =
       transport_get_track_profile(t, &obj->track_id);
   if (profile.reliable)
-    return publish_reliable(t, obj);
+    return publish_reliable(t, obj, false);
 
   /* audio, video, text tracks go over unreliable datagram frames with FEC */
   bool symbol_framed = meta && meta->symbol_framed;
@@ -1039,15 +1065,16 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
   return QLINQ_SEND_SENT;
 }
 
-static qlinq_send_result_t publish_record(transport_t *t,
-                                          const moq_object_t *obj) {
+static qlinq_send_result_t
+publish_record(transport_t *t, const moq_object_t *obj, bool independent) {
   if (!obj || obj->deadline_mode > QLINQ_DEADLINE_NONE ||
       !transport_track_id_valid(&obj->track_id) ||
       !qlinq_route_policy_valid(&obj->route_policy))
     return QLINQ_SEND_INVALID;
   transport_track_profile_t profile =
       transport_get_track_profile(t, &obj->track_id);
-  if (profile.reliable && obj->deadline_mode == QLINQ_DEADLINE_FINITE)
+  if ((independent && !profile.reliable) ||
+      (profile.reliable && obj->deadline_mode == QLINQ_DEADLINE_FINITE))
     return QLINQ_SEND_INVALID;
   if (profile.reliable &&
       (obj->route_policy.enabled || obj->route_policy.tag != 0) &&
@@ -1081,6 +1108,8 @@ static qlinq_send_result_t publish_record(transport_t *t,
   }
   if (!tp_publication_valid(t, &effective_obj))
     return QLINQ_SEND_INVALID;
+  if (independent)
+    return publish_reliable(t, &effective_obj, true);
   size_t fec_limit = tp_publication_fec_limit(t, &effective_obj.track_id);
   if (profile.grouped_records) {
     if (!tp_record_fits_fec_limit(obj->size, fec_limit))
@@ -1091,11 +1120,11 @@ static qlinq_send_result_t publish_record(transport_t *t,
   return tp_publish_object(t, &effective_obj, fec_limit, NULL);
 }
 
-qlinq_send_result_t transport_publish_ex(transport_t *t,
-                                         const moq_object_t *obj) {
+static qlinq_send_result_t publish(transport_t *t, const moq_object_t *obj,
+                                   bool independent) {
   if (!transport_owner_ok(t))
     return QLINQ_SEND_INVALID;
-  qlinq_send_result_t result = publish_record(t, obj);
+  qlinq_send_result_t result = publish_record(t, obj, independent);
   switch (result) {
   case QLINQ_SEND_SENT:
     t->stats.ep.publish_delivered++;
@@ -1120,6 +1149,16 @@ qlinq_send_result_t transport_publish_ex(transport_t *t,
     break;
   }
   return result;
+}
+
+qlinq_send_result_t transport_publish_ex(transport_t *t,
+                                         const moq_object_t *obj) {
+  return publish(t, obj, false);
+}
+
+qlinq_send_result_t transport_publish_independent(transport_t *t,
+                                                  const moq_object_t *obj) {
+  return publish(t, obj, true);
 }
 
 bool transport_publish(transport_t *t, const moq_object_t *obj) {

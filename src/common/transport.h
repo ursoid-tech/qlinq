@@ -208,6 +208,9 @@ bool transport_wake_scheduler(transport_t *t);
 qlinq_send_result_t transport_publish_ex(transport_t *t,
                                          const moq_object_t *obj);
 
+qlinq_send_result_t transport_publish_independent(transport_t *t,
+                                                  const moq_object_t *obj);
+
 /* Compatibility wrapper: true only when the object was delivered, buffered,
  * or had no eligible recipients. */
 bool transport_publish(transport_t *t, const moq_object_t *obj);

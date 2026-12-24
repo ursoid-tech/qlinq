@@ -87,6 +87,8 @@ struct qlinq_endpoint {
   qlinq_stream_t *closed_streams;
   qlinq_peer_state_t *peers;
   qlinq_secret_t secret;
+  qlinq_admission_callback_t admission_callback;
+  void *admission_user_data;
   qlinq_repair_policy_t repair_policy;
   qlinq_route_policy_t route_policy;
   uint64_t records_received;
@@ -114,6 +116,7 @@ struct qlinq_context {
   pthread_t owner_thread;
   bool in_log;
   bool in_record_callback;
+  bool in_admission_callback;
   bool in_interface_callback;
   bool writable_pending;
   bool in_scheduler_callback;
@@ -142,7 +145,8 @@ _Static_assert(TRANSPORT_MAX_PATHS == QLINQ_MAX_PATHS,
 static bool context_access(const qlinq_context_t *context) {
   return context && pthread_equal(context->owner_thread, pthread_self()) &&
          !context->in_log && !context->in_record_callback &&
-         !context->in_interface_callback && !context->in_scheduler_callback;
+         !context->in_admission_callback && !context->in_interface_callback &&
+         !context->in_scheduler_callback;
 }
 
 static bool endpoint_access(const qlinq_endpoint_t *endpoint) {
@@ -864,10 +868,27 @@ static void on_transport_event(void *user_data,
     break;
   case TRANSPORT_EVENT_AUTH: {
     bool accepted = false;
-    if (!qlinq_auth_respond(endpoint->transport, source->conn,
-                            endpoint->listener, &endpoint->secret,
-                            source->auth.token, source->auth.token_len,
-                            &accepted)) {
+    bool responded;
+    if (endpoint->admission_callback) {
+      qlinq_peer_state_t *peer = find_peer(endpoint, source->conn);
+      if (peer && peer->ready)
+        break;
+      if (peer) {
+        endpoint->context->in_admission_callback = true;
+        accepted = endpoint->admission_callback(
+            endpoint->admission_user_data, peer->id,
+            (qlinq_bytes_t){source->auth.token, source->auth.token_len});
+        endpoint->context->in_admission_callback = false;
+      }
+      responded =
+          transport_respond_auth(endpoint->transport, source->conn, accepted);
+    } else {
+      responded = qlinq_auth_respond(endpoint->transport, source->conn,
+                                     endpoint->listener, &endpoint->secret,
+                                     source->auth.token, source->auth.token_len,
+                                     &accepted);
+    }
+    if (!responded) {
       queue_error(endpoint, QLINQ_STATUS_STATE,
                   "unable to send authentication response");
       break;
@@ -1233,6 +1254,24 @@ qlinq_endpoint_t *qlinq_listen(qlinq_context_t *context,
   return open_endpoint(context, config, true);
 }
 
+qlinq_endpoint_t *qlinq_listen_with_admission(
+    qlinq_context_t *context, const qlinq_endpoint_config_t *config,
+    qlinq_admission_callback_t callback, void *user_data) {
+  if (!context_access(context))
+    return NULL;
+  if (!callback) {
+    set_status(context, QLINQ_STATUS_INVALID);
+    return NULL;
+  }
+  qlinq_endpoint_t *endpoint = qlinq_listen(context, config);
+  if (endpoint) {
+    qlinq_secret_clear(&endpoint->secret);
+    endpoint->admission_callback = callback;
+    endpoint->admission_user_data = user_data;
+  }
+  return endpoint;
+}
+
 qlinq_endpoint_t *qlinq_connect(qlinq_context_t *context,
                                 const qlinq_endpoint_config_t *config) {
   return open_endpoint(context, config, false);
@@ -1294,6 +1333,35 @@ qlinq_status_t qlinq_endpoint_shutdown(qlinq_endpoint_t *endpoint,
   transport_shutdown(endpoint->transport, reason);
   set_status(endpoint->context, QLINQ_STATUS_OK);
   return QLINQ_STATUS_OK;
+}
+
+qlinq_status_t qlinq_endpoint_disconnect_peer(qlinq_endpoint_t *endpoint,
+                                              uint32_t id, const char *reason) {
+  if (!endpoint_access(endpoint))
+    return QLINQ_STATUS_STATE;
+  if (!endpoint->active || !endpoint->transport) {
+    set_status(endpoint->context, QLINQ_STATUS_STATE);
+    return QLINQ_STATUS_STATE;
+  }
+  if (id == 0) {
+    set_status(endpoint->context, QLINQ_STATUS_INVALID);
+    return QLINQ_STATUS_INVALID;
+  }
+  for (qlinq_peer_state_t *peer = endpoint->peers; peer; peer = peer->next) {
+    if (peer->id != id)
+      continue;
+    if (!conn_is_open(peer->connection)) {
+      set_status(endpoint->context, QLINQ_STATUS_STATE);
+      return QLINQ_STATUS_STATE;
+    }
+    transport_close_conn_with_error(endpoint->transport, peer->connection, 0,
+                                    reason);
+    endpoint->service_pending = true;
+    set_status(endpoint->context, QLINQ_STATUS_OK);
+    return QLINQ_STATUS_OK;
+  }
+  set_status(endpoint->context, QLINQ_STATUS_INVALID);
+  return QLINQ_STATUS_INVALID;
 }
 
 bool qlinq_endpoint_is_drained(qlinq_endpoint_t *endpoint) {
@@ -1563,8 +1631,9 @@ bool qlinq_stream_is_writable(qlinq_stream_t *stream) {
          transport_is_track_ready(stream->endpoint->transport, &stream->track);
 }
 
-qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
-                                      const qlinq_record_t *record) {
+static qlinq_send_result_t stream_send(qlinq_stream_t *stream,
+                                       const qlinq_record_t *record,
+                                       bool independent) {
   if (!stream_access(stream))
     return QLINQ_SEND_INVALID;
 
@@ -1605,7 +1674,9 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                          .flush_fec_block = record->flush_fec_block};
   stream->endpoint->service_pending = true;
   qlinq_send_result_t result =
-      transport_publish_ex(stream->endpoint->transport, &object);
+      independent
+          ? transport_publish_independent(stream->endpoint->transport, &object)
+          : transport_publish_ex(stream->endpoint->transport, &object);
   if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED ||
       result == QLINQ_SEND_PARTIAL)
     stream->records_sent++;
@@ -1614,6 +1685,17 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
     stream->endpoint->context->writable_pending = true;
   }
   return result;
+}
+
+qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
+                                      const qlinq_record_t *record) {
+  return stream_send(stream, record, false);
+}
+
+qlinq_send_result_t
+qlinq_stream_send_independent(qlinq_stream_t *stream,
+                              const qlinq_record_t *record) {
+  return stream_send(stream, record, true);
 }
 
 qlinq_status_t qlinq_stream_finish(qlinq_stream_t *stream) {
@@ -2149,7 +2231,8 @@ bool qlinq_endpoint_has_ready_peer(const qlinq_endpoint_t *endpoint) {
 bool qlinq_context_in_callback(const qlinq_context_t *context) {
   return context &&
          (context->in_log || context->in_record_callback ||
-          context->in_interface_callback || context->in_scheduler_callback);
+          context->in_admission_callback || context->in_interface_callback ||
+          context->in_scheduler_callback);
 }
 
 void qlinq_stream_set_bridge_hooks(qlinq_stream_t *stream,
