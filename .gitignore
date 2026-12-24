@@ -77,6 +77,7 @@ t/assets/
 /t/00util/test_udp_gro
 /t/00util/test_udp_gso_prefix
 /t/00util/test_udp_receive
+/t/00util/test_uplink_policy
 /t/00util/test_xfer_file
 /t/00util/test_xfer_protocol
 

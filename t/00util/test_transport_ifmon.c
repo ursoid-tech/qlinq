@@ -78,12 +78,8 @@ static void fixture_init_addresses(ifmon_fixture_t *f, const char *bind_address,
   f->host.custom_iface_filter = callback || allow_name != NULL;
   f->accept_candidates = true;
   assert(pipe(f->host.ifmon_pipe) == 0);
-  int p0 = fcntl(f->host.ifmon_pipe[0], F_GETFL, 0);
-  int p1 = fcntl(f->host.ifmon_pipe[1], F_GETFL, 0);
-  assert(p0 >= 0 &&
-         fcntl(f->host.ifmon_pipe[0], F_SETFL, p0 | O_NONBLOCK) == 0);
-  assert(p1 >= 0 &&
-         fcntl(f->host.ifmon_pipe[1], F_SETFL, p1 | O_NONBLOCK) == 0);
+  assert(set_pipe_nonblocking(f->host.ifmon_pipe[0]));
+  assert(set_pipe_nonblocking(f->host.ifmon_pipe[1]));
   transport_drive_host_t adapter = {.context = f,
                                     .initial_time_ns = 1000000000U,
                                     .open = fixture_open,
@@ -467,8 +463,8 @@ static void stable_uplink_identity_and_incarnation(void) {
   f.host.custom_iface_filter = true;
   f.accept_candidates = true;
   assert(pipe(f.host.ifmon_pipe) == 0);
-  assert(portable_socket_set_nonblocking(f.host.ifmon_pipe[0]));
-  assert(portable_socket_set_nonblocking(f.host.ifmon_pipe[1]));
+  assert(set_pipe_nonblocking(f.host.ifmon_pipe[0]));
+  assert(set_pipe_nonblocking(f.host.ifmon_pipe[1]));
   transport_drive_host_t adapter = {.context = &f,
                                     .initial_time_ns = 1000000000U,
                                     .open = fixture_open,

@@ -1,6 +1,10 @@
 #ifndef QLINQ_SCHEDULER_H
 #define QLINQ_SCHEDULER_H
 
+#ifndef QLINQ_H
+#error "include qlinq.h instead of qlinq_scheduler.h"
+#endif
+
 /* pluggable external scheduler SPI; included by qlinq.h */
 
 typedef enum {

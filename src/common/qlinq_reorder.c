@@ -1025,6 +1025,103 @@ bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, transport_t *t,
   return true;
 }
 
+static bool group_slot_ready_for_settle(const qlinq_reorder_t *r,
+                                        const qlinq_reorder_group_t *g,
+                                        uint64_t object_id) {
+  const qlinq_reorder_slot_t *s = &g->slots[object_id % r->capacity];
+  if (!s->active || s->object_id != object_id)
+    return false;
+  if (s->retired)
+    return true;
+  if (!s->symbol_framed)
+    return s->records != NULL || s->next_symbol > 0;
+  uint32_t next_sym = s->next_symbol;
+  for (const qlinq_reorder_record_t *rec = s->records; rec; rec = rec->next) {
+    if (rec->symbol_index < next_sym)
+      continue;
+    if (rec->symbol_index > next_sym)
+      return false;
+    next_sym += rec->symbol_span;
+  }
+  return s->data_symbols > 0 && next_sym >= s->data_symbols;
+}
+
+static uint64_t group_settle_start_id(const qlinq_reorder_t *r,
+                                      const qlinq_reorder_group_t *g,
+                                      bool is_head) {
+  uint64_t start = g->next_object_id;
+  if (g->startup || (is_head && r->awaiting_baseline)) {
+    uint64_t first_id;
+    if (earliest_observed_id(r, g, NULL, NULL, NULL, false, &first_id))
+      start = first_id;
+  }
+  return start;
+}
+
+static bool group_contiguous_through(const qlinq_reorder_t *r,
+                                     const qlinq_reorder_group_t *g,
+                                     bool is_head, uint64_t end_object_id) {
+  if (!g || !g->initialized)
+    return false;
+  if (qlinq_reorder_group_past(g, end_object_id))
+    return true;
+  if (!g->slots || !r->capacity)
+    return false;
+  uint64_t start = group_settle_start_id(r, g, is_head);
+  if (start > end_object_id || end_object_id - start >= r->capacity)
+    return false;
+  for (uint64_t oid = start;; oid++) {
+    if (!group_slot_ready_for_settle(r, g, oid))
+      return false;
+    if (oid == end_object_id)
+      return true;
+  }
+}
+
+static bool group_has_no_internal_gaps(const qlinq_reorder_t *r,
+                                       const qlinq_reorder_group_t *g,
+                                       bool is_head) {
+  if (!g || !g->initialized || g->active_count == 0)
+    return true;
+  if (!g->slots || !r->capacity)
+    return false;
+  uint64_t max_oid = 0;
+  bool found = false;
+  for (size_t i = 0; i < r->capacity; i++) {
+    const qlinq_reorder_slot_t *s = &g->slots[i];
+    if (!s->active)
+      continue;
+    if (!found || s->object_id > max_oid) {
+      max_oid = s->object_id;
+      found = true;
+    }
+  }
+  return !found || group_contiguous_through(r, g, is_head, max_oid);
+}
+
+bool qlinq_reorder_can_settle_flush(const qlinq_reorder_t *r, uint64_t group_id,
+                                    uint64_t object_id) {
+  if (!r)
+    return true;
+  const qlinq_reorder_group_t *head = qlinq_reorder_head_const(r);
+  if (!head || !head->initialized)
+    return true;
+  if (r->speculative_head)
+    return false;
+  if (head->group_id > group_id)
+    return true;
+  if (head->group_id == group_id)
+    return group_contiguous_through(r, head, true, object_id);
+  const qlinq_reorder_group_t *staged = qlinq_reorder_staged_const(r);
+  if (!group_has_no_internal_gaps(r, head, true))
+    return false;
+  if (!staged || !staged->initialized || staged->group_id < group_id)
+    return false;
+  if (staged->group_id > group_id)
+    return true;
+  return group_contiguous_through(r, staged, false, object_id);
+}
+
 bool qlinq_reorder_flush(qlinq_reorder_t *r) {
   const qlinq_reorder_group_t *head = qlinq_reorder_head_const(r);
   if (!head || !head->slots || !head->initialized)

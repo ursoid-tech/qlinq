@@ -134,7 +134,8 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
   bool needs_control_retire =
       rx_profile.checkpoint_recovery || rx_profile.grouped_records ||
       (t->flexicast_enabled && !t->is_server &&
-       (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM) != 0 &&
+       (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_REQUIRED) ==
+           QLINQ_WIRE_CAP_FLEXICAST_REQUIRED &&
        (subscribed_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0);
   if (needs_control_retire)
     transport_subscriptions_retire(&conn->receive_subscriptions, alias);
@@ -921,11 +922,13 @@ int64_t transport_get_first_timeout(transport_t *t) {
       }
     }
     if (retry_ns) {
-      uint64_t delta = retry_ns > egress_now ? retry_ns - egress_now : 0;
-      uint64_t delay_ms = delta / 1000000U + (delta % 1000000U != 0);
-      int64_t due = delay_ms > (uint64_t)(INT64_MAX - egress_timer_now)
-                        ? INT64_MAX
-                        : egress_timer_now + (int64_t)delay_ms;
+      int64_t due;
+      if (retry_ns <= egress_now) {
+        due = (int64_t)(egress_now / 1000000U);
+      } else {
+        uint64_t due_ms = retry_ns / 1000000U + (retry_ns % 1000000U != 0);
+        due = due_ms > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)due_ms;
+      }
       if (due < first_timeout)
         first_timeout = due;
     }

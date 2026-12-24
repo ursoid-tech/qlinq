@@ -1004,7 +1004,7 @@ qlinq_wire_encode_flexicast_bind(uint8_t *dst, size_t capacity,
     return QLINQ_WIRE_INVALID;
   if (capacity < QLINQ_WIRE_FLEXICAST_BIND_SIZE)
     return QLINQ_WIRE_TOO_LARGE;
-  if (bind->flow_id == 0 || bind->key_epoch == 0)
+  if (bind->flow_id == 0 || bind->key_epoch == 0 || bind->ack_path_id == 0)
     return QLINQ_WIRE_INVALID;
   dst[0] = bind->alias;
   dst[1] = 0;
@@ -1012,6 +1012,7 @@ qlinq_wire_encode_flexicast_bind(uint8_t *dst, size_t capacity,
   dst[3] = 0;
   write_u64(dst + 4, bind->flow_id);
   write_u32(dst + 12, bind->key_epoch);
+  write_u32(dst + 16, bind->ack_path_id);
   return QLINQ_WIRE_OK;
 }
 
@@ -1024,8 +1025,10 @@ qlinq_wire_decode_flexicast_bind(const uint8_t *src, size_t len,
   bind->alias = src[0];
   bind->flow_id = read_u64(src + 4);
   bind->key_epoch = read_u32(src + 12);
-  return bind->flow_id != 0 && bind->key_epoch != 0 ? QLINQ_WIRE_OK
-                                                    : QLINQ_WIRE_INVALID;
+  bind->ack_path_id = read_u32(src + 16);
+  return bind->flow_id != 0 && bind->key_epoch != 0 && bind->ack_path_id != 0
+             ? QLINQ_WIRE_OK
+             : QLINQ_WIRE_INVALID;
 }
 
 static qlinq_wire_result_t encode_u8_u64_u64(uint8_t *dst, size_t capacity,

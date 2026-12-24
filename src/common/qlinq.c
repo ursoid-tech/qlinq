@@ -758,6 +758,23 @@ static bool activate_stream_for_peer(qlinq_endpoint_t *endpoint,
   return true;
 }
 
+static bool stream_end_bound_can_settle_on_disconnect(qlinq_stream_t *stream,
+                                                      transport_conn_t *conn) {
+  if (!stream || !stream->has_end_bound || !stream->endpoint ||
+      !stream->endpoint->transport || !conn)
+    return true;
+  if (!transport_rx_history_settled_through(
+          stream->endpoint->transport, conn, &stream->track,
+          stream->end_group_id, stream->end_object_id))
+    return false;
+  if (!stream->ordered)
+    return true;
+  const qlinq_stream_reorder_t *entry = find_stream_reorder(stream, conn);
+  return !entry ||
+         qlinq_reorder_can_settle_flush(&entry->reorder, stream->end_group_id,
+                                        stream->end_object_id);
+}
+
 static void failover_single_publisher(qlinq_endpoint_t *endpoint,
                                       qlinq_stream_t *stream,
                                       bool report_error) {
@@ -768,7 +785,12 @@ static void failover_single_publisher(qlinq_endpoint_t *endpoint,
     return;
   transport_conn_t *old_conn = stream->active_sub_conn;
   stream->active_sub_conn = NULL;
-  if (old_conn && stream->ordered &&
+  uint32_t old_peer_id = old_conn ? peer_id(endpoint, old_conn) : 0;
+  /* defer unsettled end-bound reorder teardown until disconnect finishes */
+  bool defer_unsettled_end =
+      old_conn && old_peer_id != 0 && stream->has_end_bound &&
+      !stream_end_bound_can_settle_on_disconnect(stream, old_conn);
+  if (old_conn && stream->ordered && !defer_unsettled_end &&
       !remove_stream_reorder(stream, old_conn, true)) {
     reject_stream_record(endpoint, old_conn, &stream->track,
                          QLINQ_STATUS_RESOURCE_LIMIT,
@@ -776,6 +798,9 @@ static void failover_single_publisher(qlinq_endpoint_t *endpoint,
                              ? "record callback rejected final record"
                              : "unable to queue final record");
   }
+  if (old_conn && stream->pre_disconnect_callback && old_peer_id != 0 &&
+      !defer_unsettled_end)
+    stream->pre_disconnect_callback(stream->bridge_hook_user_data, old_peer_id);
   bool tried = false;
   for (qlinq_peer_state_t *peer = endpoint->peers; peer; peer = peer->next) {
     if (peer->ready && conn_is_open(peer->connection)) {
@@ -880,15 +905,26 @@ static void on_transport_event(void *user_data,
                              : "unspecified";
     for (qlinq_stream_t *stream = endpoint->streams; stream;
          stream = stream->next) {
-      if (stream->ordered && !remove_stream_reorder(stream, source->conn, true))
-        reject_stream_record(endpoint, source->conn, &stream->track,
-                             QLINQ_STATUS_RESOURCE_LIMIT,
-                             endpoint->context->record_callback
-                                 ? "record callback rejected final record"
-                                 : "unable to queue final record");
-      if (stream->pre_disconnect_callback)
-        stream->pre_disconnect_callback(stream->bridge_hook_user_data,
-                                        event.peer_id);
+      bool can_settle =
+          stream_end_bound_can_settle_on_disconnect(stream, source->conn);
+      if (can_settle) {
+        if (stream->ordered &&
+            !remove_stream_reorder(stream, source->conn, true))
+          reject_stream_record(endpoint, source->conn, &stream->track,
+                               QLINQ_STATUS_RESOURCE_LIMIT,
+                               endpoint->context->record_callback
+                                   ? "record callback rejected final record"
+                                   : "unable to queue final record");
+        if (stream->pre_disconnect_callback)
+          stream->pre_disconnect_callback(stream->bridge_hook_user_data,
+                                          event.peer_id);
+      } else {
+        if (stream->pre_disconnect_callback)
+          stream->pre_disconnect_callback(stream->bridge_hook_user_data,
+                                          event.peer_id);
+        if (stream->ordered)
+          (void)remove_stream_reorder(stream, source->conn, false);
+      }
     }
     (void)queue_event(endpoint->context, &event, NULL, 0, reason);
     remove_peer(endpoint, source->conn);

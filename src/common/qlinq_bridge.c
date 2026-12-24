@@ -349,6 +349,10 @@ static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
   }
 
   if (!qlinq_endpoint_has_ready_peer(bridge->upstream_ep)) {
+    maybe_latch_upstream_end(bridge);
+    if (bridge->propagate_track_end && bridge->upstream_end_received &&
+        !bridge->upstream_end_settled && bridge->upstream_end_peer_id != 0)
+      return;
     close_upstream_stream(bridge, false);
     return;
   }
@@ -401,6 +405,12 @@ static void bridge_on_downstream_control(void *user_data,
             bridge->upstream_track))
       bridge->service_pending = true;
   } else {
+    if (event->type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
+        bridge->queued_records != 0 &&
+        downstream_subscriber_count(bridge) != 0) {
+      bridge->downstream_blocked = false;
+      bridge->service_pending = true;
+    }
     reconcile_subscriptions(bridge);
   }
 }
@@ -686,11 +696,17 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
     maybe_complete_downstream(bridge);
   }
   if (bridge->service_pending) {
+    bridge->service_pending = false;
     qlinq_status_t rc2 = qlinq_service(bridge->ctx, 0);
     process_events(bridge);
-    bridge->service_pending = false;
     if (service_poll_failed(rc2))
       return rc2;
+    if (!bridge->shutting_down && !bridge->downstream_blocked &&
+        bridge->queued_records != 0 &&
+        downstream_subscriber_count(bridge) != 0) {
+      drain_forwarding_queue(bridge);
+      maybe_complete_downstream(bridge);
+    }
   }
 
   return (bridge->failed && !bridge->shutting_down) ? bridge->failure_status
@@ -736,7 +752,9 @@ qlinq_status_t qlinq_bridge_shutdown(qlinq_bridge_t *bridge,
   bridge->shutting_down = true;
   (void)qlinq_endpoint_shutdown(bridge->upstream_ep, reason);
   (void)qlinq_endpoint_shutdown(bridge->downstream_ep, reason);
+  process_events(bridge);
   qlinq_status_t rc = qlinq_service(bridge->ctx, 0);
+  process_events(bridge);
   bridge->service_pending = true;
   return service_poll_failed(rc) ? rc : QLINQ_STATUS_OK;
 }

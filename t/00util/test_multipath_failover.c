@@ -5,11 +5,9 @@
 #include <errno.h>
 #include <stdio.h>
 
-#define transport_udp_send_batch_ecn real_udp_send_batch_ecn
 #define transport_udp_send_batch_pktinfo real_udp_send_batch_pktinfo
 #include "../../src/common/transport_udp.c"
 #undef transport_udp_send_batch_pktinfo
-#undef transport_udp_send_batch_ecn
 
 /* Replace only the socket send boundary. Both real QLINQ schedulers and
  * encrypted QUIC recovery run unchanged; a dropped send still succeeds. */

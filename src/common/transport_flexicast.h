@@ -9,11 +9,11 @@
 
 #if QUICLY_HAVE_FLEXICAST
 #include "quicly/flexicast.h"
+#include "quicly/flexicast_session.h"
 #endif
 
 #define TRANSPORT_FLEXICAST_MAX_FLOWS 256U
 #define TRANSPORT_FLEXICAST_FLOW_ID_SIZE 8U
-#define TRANSPORT_FLEXICAST_SECRET_SIZE 32U
 #define TRANSPORT_FLEXICAST_MISSED_FEEDBACK_WINDOWS 3U
 #define TRANSPORT_FLEXICAST_QUEUE_CAPACITY 256U
 #define TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS                                    \
@@ -39,24 +39,16 @@ typedef struct transport_flexicast_member_t {
   transport_conn_t *conn;
   bool joined;
   bool listening;
-  bool offer_pending;
-  bool reoffer_pending;
   bool rejoining;
-  bool offer_bind_sent;
+  bool offer_bind_pending;
   uint8_t alias; /* subscriber-local alias used in binding */
+  uint32_t ack_path_id;
   uint32_t offer_epoch;
-  uint32_t join_epoch_floor; /* rejects controls predating demotion/reoffer */
-  quicly_flexicast_announce_frame_t offer_announce;
-  bool key_pending; /* retry FC_KEY when control stream is backpressured */
   bool recovery_baseline_pending;
-  uint32_t join_sequence; /* epoch carried by active JOIN */
-  int64_t transition_window_started_ms;
-  uint16_t transitions_in_window;
   uint64_t acknowledged_delivery_epoch;
   int64_t first_unacknowledged_ms; /* zero when no active delivery debt */
   uint64_t resolved_queue_tags[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS];
   int64_t dispatch_retry_at_ms;
-  int64_t ready_deadline_ms;
 } transport_flexicast_member_t;
 
 typedef struct transport_flexicast_member_map_entry_t {
@@ -96,36 +88,35 @@ typedef struct transport_flexicast_queue_t {
 typedef struct transport_flexicast_flow_t {
   bool active;
   bool source;
+  bool withdrawing;
   bool native_multicast;
   bool binding_received;
   bool announcement_received;
   bool join_sent;
-  bool ready_pending;
   bool multicast_unavailable;
   bool membership_acquired;
   uint8_t ip_version;
   uint8_t alias;
+  uint32_t ack_path_id;
   uint32_t key_epoch;
+  uint32_t bind_generation;
+  uint32_t next_bind_epoch;
+  int64_t ack_path_wait_deadline_ms;
   uint64_t flow_id;
   moq_track_id_t track_id;
-  uint8_t secret[TRANSPORT_FLEXICAST_SECRET_SIZE];
+  transport_t *owner;
+  quicly_flexicast_source_t *source_session;
   quicly_flexicast_cc_t *cc;
-  quicly_flexicast_flow_t *crypto;
+  quicly_flexicast_flow_t *crypto; /* non-owning view from source/receiver */
   transport_conn_t *control_conn;
+  quicly_flexicast_announce_frame_t announce;
   uint8_t source_ip[16];
   uint8_t group_ip[16];
   uint16_t udp_port;
   uint32_t ack_delay_msec;
   uint32_t interface_index;
   transport_flexicast_queue_t data_queue;
-  uint64_t pacing_rate_bytes_per_second;
-  /* exact rate is numerator / divisor */
-  uint64_t pacing_rate_numerator;
-  uint32_t pacing_rate_divisor;
-  uint64_t pacing_tokens;
-  uint64_t pacing_burst_bytes;
-  uint64_t pacing_remainder;
-  int64_t pacing_last_refill_ms;
+  quicly_flexicast_pacer_t pacer;
   int64_t dispatch_retry_at_ms;
   uint64_t active_queue_tags[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS];
   int64_t last_payload_sent_ms;
@@ -137,8 +128,6 @@ typedef struct transport_flexicast_flow_t {
   size_t feedback_outstanding_count;
   size_t member_capacity;
   size_t member_map_capacity;
-  bool rekey_pending;
-  int64_t rekey_ready_at_ms;
   uint64_t delivery_epoch;
   transport_parity_credit_t parity_credit;
   struct transport_flexicast_flow_t *hash_next;
@@ -169,11 +158,7 @@ typedef struct transport_flexicast_registry_t {
   size_t capacity;
   size_t active_count;
   size_t member_capacity;
-  uint64_t pacing_tokens;
-  uint64_t pacing_rate;
-  uint64_t pacing_burst;
-  uint64_t pacing_remainder;
-  int64_t pacing_last_refill_ms;
+  quicly_flexicast_pacer_t aggregate_pacer;
 } transport_flexicast_registry_t;
 
 bool transport_flexicast_registry_init(transport_flexicast_registry_t *registry,

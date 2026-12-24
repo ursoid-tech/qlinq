@@ -769,7 +769,8 @@ size_t transport_path_budget_update(transport_path_budget_t *budget, fp_t rate,
     budget->at_ns = now_ns;
     budget->rate = rate > 0 ? rate : 1;
   }
-  return (size_t)(((fp_wide_t)budget->debt + FP_ONE - 1) / FP_ONE);
+  fp_wide_t whole = ((fp_wide_t)budget->debt + FP_ONE - 1) / FP_ONE;
+  return whole > (fp_wide_t)SIZE_MAX ? SIZE_MAX : (size_t)whole;
 }
 
 void transport_path_budget_charge(transport_path_budget_t *budget) {
@@ -781,16 +782,20 @@ uint64_t transport_path_budget_wait(const transport_path_budget_t *budget,
                                     size_t burst, size_t symbols) {
   if (!budget || symbols > burst)
     return UINT64_MAX;
-  fp_t required = FP_FROM_INT(burst - symbols);
+  size_t headroom = burst - symbols;
+  if (headroom > (size_t)FP_MAX_WHOLE)
+    return 0;
+  fp_t required = FP_FROM_INT(headroom);
   if (budget->debt <= required)
     return 0;
   if (budget->rate <= 0)
     return UINT64_MAX;
-  fp_wide_t needed = budget->debt - required;
-  fp_wide_t ns =
-      (needed * 1000000000U - budget->drain_remainder + budget->rate - 1) /
-      budget->rate;
-  return ns > UINT64_MAX ? UINT64_MAX : (uint64_t)ns;
+  fp_wide_t needed = (fp_wide_t)budget->debt - required;
+  fp_wide_t num = needed * 1000000000U - budget->drain_remainder;
+  if (num <= 0)
+    return 0;
+  fp_wide_t ns = (num + budget->rate - 1) / budget->rate;
+  return ns <= 0 ? 0 : (ns > UINT64_MAX ? UINT64_MAX : (uint64_t)ns);
 }
 
 bool transport_path_matches_local(const quicly_path_stats_t *stats,

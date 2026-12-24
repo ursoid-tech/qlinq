@@ -1529,16 +1529,13 @@ static void discard_connection(transport_conn_t *conn, quicly_error_t error,
 static void observe_quic_cc_state(transport_conn_t *conn,
                                   const quicly_stats_t *stats) {
   bool cc_limited;
-  if (stats->cc.type == &quicly_cc_type_bbr) {
-    cc_limited =
-        stats->cc.state.bbr.rst.app_limited == 0 && stats->cc.cwnd != 0;
-  } else if (stats->cc.type == &quicly_cc_type_cubic) {
+  if (stats->cc.type == &quicly_cc_type_cubic) {
     cc_limited = stats->cc.state.pico.cubic.cc_limited != 0;
   } else {
     quicly_path_stats_t path;
     if (quicly_get_path_stats(conn->quic, 0, &path) != 0 || path.cwnd == 0)
       return;
-    cc_limited = path.bytes_in_flight >= path.cwnd;
+    cc_limited = path.cc_limited != 0 || path.bytes_in_flight >= path.cwnd;
   }
   if (conn->cc_state_initialized && cc_limited == conn->was_cc_limited)
     return;
@@ -2003,6 +2000,7 @@ static int64_t group_bucket_flush_deadline(const transport_t *t,
    * delays by expiry so a finite group can still retire. Keep the ordinary
    * resource backoff above if retirement itself needs to retry. */
   if (t->has_scheduler_ops && !group->retiring) {
+    bool has_recipient = false;
     uint64_t earliest = UINT64_MAX;
     for (size_t i = 0; i < transport_connection_count(t); i++) {
       const transport_conn_t *conn =
@@ -2012,16 +2010,20 @@ static int64_t group_bucket_flush_deadline(const transport_t *t,
         continue;
       const track_subscription_t *sub = transport_subscriptions_find_const(
           &conn->send_subscriptions, &group->track_id);
+      has_recipient = true;
       if (sub->scheduler_defer_until_ns < earliest)
         earliest = sub->scheduler_defer_until_ns;
       if (!earliest)
         break;
     }
-    if (earliest != UINT64_MAX) {
+    if (has_recipient) {
       if (!group->has_unlimited_record && group->max_expires_ns &&
           group->max_expires_ns < earliest)
         earliest = group->max_expires_ns;
-      int64_t due = (int64_t)(earliest / 1000000U + (earliest % 1000000U != 0));
+      int64_t due =
+          earliest / 1000000U + (earliest % 1000000U != 0) > (uint64_t)INT64_MAX
+              ? INT64_MAX
+              : (int64_t)(earliest / 1000000U + (earliest % 1000000U != 0));
       if (due > deadline)
         deadline = due;
     }

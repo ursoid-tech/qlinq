@@ -2596,6 +2596,17 @@ static void test_scheduler_defer(size_t paths, bool grouped,
            QLINQ_SEND_WOULD_BLOCK);
     assert(scheduler.calls == 1);
   }
+  if (!grouped && paths == 1) {
+    /* explicit scheduler wakeup clears per-subscription datagram deferrals */
+    assert(transport_wake_scheduler(t));
+    assert(transport_is_track_ready(t, &track));
+    assert(ms_publish_rec(rig, track, 0, 0, 0, 100, false, 1, 500000) ==
+           QLINQ_SEND_SENT);
+    assert(scheduler.calls == 2);
+    t->drive_host.monotonic_ns = NULL;
+    ms_destroy_rig(rig);
+    return;
+  }
   rig->net.now_ns = retry - 1;
   assert(!transport_is_track_ready(t, &track));
   rig->net.now_ns = retry;

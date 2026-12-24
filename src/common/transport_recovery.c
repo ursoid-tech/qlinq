@@ -925,14 +925,14 @@ void transport_recovery_note_object_deadline(
   transport_dedup_note_deadline(&sub_state->dedup, group_id, object_id,
                                 unlimited, expires_at_ns);
   transport_object_gap_state_t *gap = &sub_state->object_gap;
-  if (!transport_gap_has_active_windows(gap))
-    return;
-  for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
-    transport_recovery_window_t *w = &gap->recovery_windows[i];
-    if (w->active && w->group_id == group_id)
-      missing_set32_note_deadline(&w->missing, w->first_object_id,
-                                  w->final_object_id, object_id, unlimited,
-                                  expires_at_ns);
+  if (transport_gap_has_active_windows(gap)) {
+    for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
+      transport_recovery_window_t *w = &gap->recovery_windows[i];
+      if (w->active && w->group_id == group_id)
+        missing_set32_note_deadline(&w->missing, w->first_object_id,
+                                    w->final_object_id, object_id, unlimited,
+                                    expires_at_ns);
+    }
   }
   transport_group_gap_slot_t *gslot = transport_gap_find_slot(gap, group_id);
   if (gslot && gslot->pending.mask != 0)

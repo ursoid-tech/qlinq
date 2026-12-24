@@ -108,57 +108,20 @@ bool tun_coalesce_pair(const tun_packet_view_t *a, const tun_packet_view_t *b) {
          compatible(a->data, b->data, &first, first.payload, 1);
 }
 
-bool tun_coalesce(const tun_packet_view_t *packets, size_t count, void *scratch,
-                  size_t capacity, tun_coalesce_output_t *out) {
-  if (!out)
-    return false;
-  if (!scratch) {
-    *out = (tun_coalesce_output_t){0};
-    if (!packets || !count || !packets[0].data || !packets[0].size)
-      return false;
-    *out = (tun_coalesce_output_t){.packet = packets[0], .count = 1};
-    return true;
-  }
-  uint8_t header_scratch[TUN_COALESCE_HEADER_CAPACITY];
-  struct iovec iov[66];
-  size_t iov_count = 0;
-  if (!tun_coalesce_iov(packets, count, header_scratch, iov,
-                        sizeof(iov) / sizeof(iov[0]), capacity, out,
-                        &iov_count))
-    return false;
-  if (iov_count == 0)
-    return true;
-  uint8_t *p = scratch;
-  size_t offset = 0;
-  for (size_t i = 0; i < iov_count; i++) {
-    memcpy(p + offset, iov[i].iov_base, iov[i].iov_len);
-    offset += iov[i].iov_len;
-  }
-  out->packet.data = p;
-  return true;
-}
-
-bool tun_coalesce_iov(const tun_packet_view_t *packets, size_t count,
-                      uint8_t header_scratch[TUN_COALESCE_HEADER_CAPACITY],
-                      struct iovec *iov, size_t iov_capacity, size_t capacity,
-                      tun_coalesce_output_t *out, size_t *iov_count) {
-  if (!out || !iov_count)
-    return false;
-  *out = (tun_coalesce_output_t){0};
-  *iov_count = 0;
-  if (!packets || !count || !packets[0].data || !packets[0].size)
-    return false;
-  *out = (tun_coalesce_output_t){.packet = packets[0], .count = 1};
+static size_t coalesce_plan(const tun_packet_view_t *packets, size_t count,
+                            size_t max_packets, size_t capacity,
+                            uint8_t *header_dst, tcp_t *first_out,
+                            tun_coalesce_output_t *out) {
   tcp_t first;
-  if (!header_scratch || !iov || iov_capacity < 2 || count < 2 ||
-      !decode(packets, &first, true) || (first.flags & 9) ||
+  if (max_packets < 2 || !decode(packets, &first, true) || (first.flags & 9) ||
       first.header > TUN_COALESCE_HEADER_CAPACITY)
-    return true;
+    return 1;
   size_t used = 1, size = packets[0].size, payload = first.payload;
   uint8_t flags = first.flags;
   if (capacity > TUN_RX_AGGREGATE_CAPACITY)
     capacity = TUN_RX_AGGREGATE_CAPACITY;
-  size_t max_packets = count < iov_capacity - 1U ? count : iov_capacity - 1U;
+  if (max_packets > count)
+    max_packets = count;
   while (used < max_packets) {
     tcp_t next;
     if (!decode(packets + used, &next, true) || first.ip != next.ip ||
@@ -174,27 +137,20 @@ bool tun_coalesce_iov(const tun_packet_view_t *packets, size_t count,
       break;
   }
   if (used == 1)
-    return true;
-  memcpy(header_scratch, packets[0].data, first.header);
+    return 1;
+  memcpy(header_dst, packets[0].data, first.header);
   if (first.ip == 20) {
-    put(header_scratch + 2, size);
-    put(header_scratch + 10, 0);
-    put(header_scratch + 10, ~fold(sum(header_scratch, 20)));
+    put(header_dst + 2, size);
+    put(header_dst + 10, 0);
+    put(header_dst + 10, ~fold(sum(header_dst, 20)));
   } else {
-    put(header_scratch + 4, size - 40);
+    put(header_dst + 4, size - 40);
   }
-  header_scratch[first.ip + 13] = flags;
-  put(header_scratch + first.ip + 16,
-      fold(pseudo(header_scratch, size - first.ip)));
-  iov[0] = (struct iovec){.iov_base = header_scratch, .iov_len = first.header};
-  for (size_t i = 0; i < used; i++) {
-    iov[i + 1] =
-        (struct iovec){.iov_base = (void *)(packets[i].data + first.header),
-                       .iov_len = packets[i].size - first.header};
-  }
-  *iov_count = used + 1;
+  header_dst[first.ip + 13] = flags;
+  put(header_dst + first.ip + 16, fold(pseudo(header_dst, size - first.ip)));
+  *first_out = first;
   *out = (tun_coalesce_output_t){
-      .packet = {.data = header_scratch,
+      .packet = {.data = header_dst,
                  .size = size,
                  .header_size = first.ip,
                  .version = first.ip == 20 ? 4 : 6},
@@ -205,5 +161,57 @@ bool tun_coalesce_iov(const tun_packet_view_t *packets, size_t count,
                   .checksum_start = first.ip,
                   .checksum_offset = 16},
       .count = used};
+  return used;
+}
+
+bool tun_coalesce(const tun_packet_view_t *packets, size_t count, void *scratch,
+                  size_t capacity, tun_coalesce_output_t *out) {
+  if (!out)
+    return false;
+  *out = (tun_coalesce_output_t){0};
+  if (!packets || !count || !packets[0].data || !packets[0].size)
+    return false;
+  *out = (tun_coalesce_output_t){.packet = packets[0], .count = 1};
+  if (!scratch || count < 2)
+    return true;
+  uint8_t *p = scratch;
+  tcp_t first;
+  size_t used = coalesce_plan(packets, count, count, capacity, p, &first, out);
+  if (used == 1)
+    return true;
+  size_t offset = first.header;
+  for (size_t i = 0; i < used; i++) {
+    size_t body = packets[i].size - first.header;
+    memcpy(p + offset, packets[i].data + first.header, body);
+    offset += body;
+  }
+  return true;
+}
+
+bool tun_coalesce_iov(const tun_packet_view_t *packets, size_t count,
+                      uint8_t header_scratch[TUN_COALESCE_HEADER_CAPACITY],
+                      struct iovec *iov, size_t iov_capacity, size_t capacity,
+                      tun_coalesce_output_t *out, size_t *iov_count) {
+  if (!out || !iov_count)
+    return false;
+  *out = (tun_coalesce_output_t){0};
+  *iov_count = 0;
+  if (!packets || !count || !packets[0].data || !packets[0].size)
+    return false;
+  *out = (tun_coalesce_output_t){.packet = packets[0], .count = 1};
+  if (!header_scratch || !iov || iov_capacity < 2 || count < 2)
+    return true;
+  tcp_t first;
+  size_t used = coalesce_plan(packets, count, iov_capacity - 1U, capacity,
+                              header_scratch, &first, out);
+  if (used == 1)
+    return true;
+  iov[0] = (struct iovec){.iov_base = header_scratch, .iov_len = first.header};
+  for (size_t i = 0; i < used; i++) {
+    iov[i + 1] =
+        (struct iovec){.iov_base = (void *)(packets[i].data + first.header),
+                       .iov_len = packets[i].size - first.header};
+  }
+  *iov_count = used + 1;
   return true;
 }

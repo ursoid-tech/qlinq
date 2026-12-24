@@ -806,6 +806,16 @@ static bool rx_history_settled_range(const transport_t *t,
         return false;
     }
   }
+  if (st->pending_frontier_nack_mask != 0) {
+    for (size_t i = 0; i < QLINQ_RECOVERY_WINDOW_OBJECTS; i++) {
+      const transport_pending_frontier_nack_t *fs =
+          &st->pending_frontier_nacks[i];
+      if (fs->active && (!bounded || fs->group_id > after) &&
+          (fs->group_id < group_id ||
+           (fs->group_id == group_id && fs->object_id <= object_id)))
+        return false;
+    }
+  }
   if (conn->receive) {
     for (size_t a = transport_next_assembler(conn, 0);
          a < t->limits.max_active_receive_objects_per_peer;

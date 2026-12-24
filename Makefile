@@ -156,7 +156,8 @@ FLEXICAST_OBJS = src/common/transport_flexicast.o \
                  src/common/transport_flexicast_dispatch.o \
                  src/common/transport_flexicast_host.o \
                  deps/quicly/lib/flexicast.o \
-                 deps/quicly/lib/flexicast_cc_multicast.o
+                 deps/quicly/lib/flexicast_cc_multicast.o \
+                 deps/quicly/lib/flexicast_session.o
 FC_STUB_OBJS = src/common/qlinq_fc_stub.o
 FLEXICAST_CHECK_BINARIES = t/00util/test_flexicast_transport
 CHECK_TESTS = $(wildcard t/*.t)
@@ -407,7 +408,7 @@ ifeq ($(UNAME_S),Linux)
 QUICLY_INTEGRATION_TEST = t/00util/test_quicly_integration
 TRANSPORT_TESTS += $(QUICLY_INTEGRATION_TEST)
 t/00util/test_quicly_integration: t/00util/test_quicly_integration.o $(COMMON_OBJS)
-	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=quicly_send,--wrap=quicly_receive,--wrap=quicly_close,--wrap=quicly_bbr_packet_sent
+	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=quicly_send,--wrap=quicly_receive,--wrap=quicly_close,--wrap=quicly_bbr_record_packet
 endif
 
 $(filter-out $(QUICLY_INTEGRATION_TEST) t/00util/test_multipath_failover t/00util/test_multipath_feedback t/00util/test_publication_limits t/00util/test_interleaved_receive,$(TRANSPORT_TESTS)): %: %.o $(COMMON_OBJS)
@@ -566,13 +567,13 @@ check: all $(CHECK_BINARIES) gencerts check-reports
 
 clean:
 	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp libqlinq_unicast.a libqlinq_unicast.a.tmp .build-config .build-config.tmp
-	rm -f $(CHECK_BINARIES) $(TRANSPORT_TESTS) $(API_TESTS)
+	rm -f $(CHECK_BINARIES) t/00util/test_flexicast_transport
 	rm -f t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel t/00util/fuzz_transport_wire
 	rm -f t/00util/test_transport_engine.map t/00util/test_recovery_latency.map
 	rm -f examples/transit_benchmark examples/transit_udp_calibration
 	find src deps t examples -name "*.o" -delete
 	find src t examples -name "*.d" -delete
-	rm -f $(QUICLY_OBJS:.o=.d) deps/quicly/lib/flexicast.d deps/quicly/lib/flexicast_cc_multicast.d $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
+	rm -f $(QUICLY_OBJS:.o=.d) deps/quicly/deps/picotls/lib/fusion.d deps/quicly/lib/flexicast.d deps/quicly/lib/flexicast_cc_multicast.d deps/quicly/lib/flexicast_session.d $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
 
 # Check certificate lifetime on every invocation, including existing fixtures.
 # Grouped targets keep each certificate/key pair together under parallel make.

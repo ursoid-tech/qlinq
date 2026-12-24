@@ -535,8 +535,8 @@ static void host_dispose(void *context) {
   transport_poll_host_t *host = context;
   if (host->ifmon_pipe[0] >= 0) {
     ifmon_watch_stop(&host->ifmon_w);
-    CLOSE_SOCKET(host->ifmon_pipe[0]);
-    CLOSE_SOCKET(host->ifmon_pipe[1]);
+    close(host->ifmon_pipe[0]);
+    close(host->ifmon_pipe[1]);
   }
   transport_interface_batch_t *batch =
       atomic_load_explicit(&host->interface_updates, memory_order_relaxed);

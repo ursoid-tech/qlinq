@@ -21,8 +21,6 @@ static ssize_t interrupted_recvmsg(int fd, struct msghdr *message, int flags) {
 #define QLINQ_UDP_RECEIVE_PORTABLE 1
 #define recvmsg interrupted_recvmsg
 #define transport_udp_receive_batch portable_receive_batch
-#define transport_udp_send_batch portable_send_batch
-#define transport_udp_send_batch_ecn portable_send_batch_ecn
 #define transport_udp_send_batch_pktinfo portable_send_batch_pktinfo
 #define transport_udp_enable_recv_ecn portable_enable_recv_ecn
 #define transport_udp_enable_recv_pktinfo portable_enable_recv_pktinfo
@@ -42,8 +40,6 @@ static ssize_t interrupted_recvmsg(int fd, struct msghdr *message, int flags) {
 #undef transport_udp_enable_recv_pktinfo
 #undef transport_udp_enable_recv_ecn
 #undef transport_udp_send_batch_pktinfo
-#undef transport_udp_send_batch_ecn
-#undef transport_udp_send_batch
 #undef transport_udp_receive_batch
 #undef recvmsg
 

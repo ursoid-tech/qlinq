@@ -29,7 +29,7 @@ static uint32_t local_capabilities(const transport_t *t) {
       QLINQ_WIRE_CAP_RECOVERY_RETIREMENT | QLINQ_WIRE_CAP_BLOCK_FRONTIER |
       QLINQ_WIRE_CAP_TRIMMED_PARITY | QLINQ_WIRE_CAP_COMPACT_FEC;
   if (t->flexicast_enabled)
-    capabilities |= QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM;
+    capabilities |= QLINQ_WIRE_CAP_FLEXICAST_REQUIRED;
   return capabilities;
 }
 
@@ -1205,7 +1205,8 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     qlinq_wire_flexicast_bind_t bind;
     const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
     if (!conn->authenticated || !fc ||
-        (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_DATAGRAM) == 0 ||
+        (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_REQUIRED) !=
+            QLINQ_WIRE_CAP_FLEXICAST_REQUIRED ||
         qlinq_wire_decode_flexicast_bind(input.base, input.len, &bind) !=
             QLINQ_WIRE_OK ||
         !fc->receive_bind(t, conn, &bind)) {

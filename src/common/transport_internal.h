@@ -684,6 +684,9 @@ struct transport_conn_t {
   uint64_t next_dgram_token;
   transport_rack_inflight_t rack_ring[TRANSPORT_RACK_RING_CAP];
   size_t rack_ring_cursor;
+#if QUICLY_HAVE_FLEXICAST
+  quicly_flexicast_receiver_t *fc_receiver;
+#endif
 };
 
 _Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,

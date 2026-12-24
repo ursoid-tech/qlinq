@@ -443,6 +443,21 @@ static void test_cc_state_entries(void) {
   }
   /* Repeated app-limited sends count a single entry into that state. */
   assert(t->stats.ep.quic_app_limited_entries == previous + 1);
+
+  /* Backlogged reliable stream under BBR enters CC-limited state via pacing. */
+  moq_track_id_t rtrack =
+      transport_test_track(MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "cc-bulk");
+  fixture_subscribe(&f, &f.client, rtrack);
+  uint64_t cc_before = t->stats.ep.quic_cc_limited_entries;
+  uint8_t bulk[65536] = {7};
+  moq_object_t robj = {
+      .track_id = rtrack, .object_id = 1, .data = bulk, .size = sizeof(bulk)};
+  assert(transport_publish_ex(t, &robj) == QLINQ_SEND_SENT);
+  for (int i = 0; i < 64 && t->stats.ep.quic_cc_limited_entries == cc_before;
+       i++) {
+    transport_tick(t);
+  }
+  assert(t->stats.ep.quic_cc_limited_entries > cc_before);
   fixture_destroy(&f);
 }
 

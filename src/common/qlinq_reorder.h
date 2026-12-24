@@ -143,6 +143,8 @@ bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, transport_t *t,
                                      int64_t now_ms, bool force_step);
 
 bool qlinq_reorder_flush(qlinq_reorder_t *r);
+bool qlinq_reorder_can_settle_flush(const qlinq_reorder_t *r, uint64_t group_id,
+                                    uint64_t object_id);
 void qlinq_reorder_truncate_after(qlinq_reorder_t *r, uint64_t group_id,
                                   uint64_t object_id);
 

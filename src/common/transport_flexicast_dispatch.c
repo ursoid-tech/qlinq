@@ -253,53 +253,15 @@ static size_t active_sender_count(const transport_t *t,
   return count != 0 ? count : 1;
 }
 
-/* credit elapsed interval at previous rate using wide intermediate math */
-static void refill_tokens(uint64_t *tokens, uint64_t *remainder,
-                          int64_t *last_refill, uint64_t numerator,
-                          uint32_t divisor, uint64_t burst, int64_t now) {
-  if (*last_refill == 0 || now <= *last_refill || burst == 0)
-    return;
-  uint64_t elapsed = (uint64_t)(now - *last_refill);
-  *last_refill = now;
-  uint64_t denominator = (uint64_t)(divisor != 0 ? divisor : 1) * 1000U;
-  uint64_t room = *tokens < burst ? burst - *tokens : 0;
-  __extension__ typedef unsigned __int128 wide_t;
-  wide_t credit = (wide_t)numerator * elapsed + *remainder;
-  wide_t added = credit / denominator;
-  if (added >= room) {
-    *tokens = burst;
-    *remainder = 0;
-  } else {
-    *tokens += (uint64_t)added;
-    *remainder = (uint64_t)(credit % denominator);
-  }
-}
-
-static uint64_t pacing_burst(const transport_t *t, uint64_t rate,
-                             uint64_t suggested) {
-  uint64_t minimum = t->limits.max_udp_payload_bytes * 4U;
-  uint64_t burst = suggested < minimum ? minimum : suggested;
-  uint64_t traditional_maximum = t->limits.max_udp_payload_bytes * 10U;
-  if (burst > traditional_maximum)
-    burst = traditional_maximum;
-  uint64_t millisecond = rate / 1000U + (rate % 1000U != 0);
-  if (burst < millisecond)
-    burst = millisecond;
-  uint64_t maximum = t->limits.max_egress_bytes_per_socket;
-  if (maximum < t->limits.max_udp_payload_bytes)
-    maximum = t->limits.max_udp_payload_bytes;
-  return burst > maximum ? maximum : burst;
+static const quicly_flexicast_pacer_t *
+aggregate_pacer_const(const transport_t *t) {
+  return t->flexicast_cc_aggregate_rate_limit != 0
+             ? &t->flexicast.aggregate_pacer
+             : NULL;
 }
 
 static void refresh_pacer_at(transport_t *t, transport_flexicast_flow_t *flow,
                              int64_t now) {
-  refill_tokens(&flow->pacing_tokens, &flow->pacing_remainder,
-                &flow->pacing_last_refill_ms, flow->pacing_rate_numerator,
-                flow->pacing_rate_divisor, flow->pacing_burst_bytes, now);
-  transport_flexicast_registry_t *registry = &t->flexicast;
-  refill_tokens(&registry->pacing_tokens, &registry->pacing_remainder,
-                &registry->pacing_last_refill_ms, registry->pacing_rate, 1,
-                registry->pacing_burst, now);
   size_t active = active_sender_count(t, flow, now);
   uint64_t aggregate = t->flexicast_cc_aggregate_rate_limit;
   quicly_flexicast_cc_output_t cc_output;
@@ -329,77 +291,31 @@ static void refresh_pacer_at(transport_t *t, transport_flexicast_flow_t *flow,
     divisor = (uint32_t)active;
     rate = numerator / divisor + (numerator % divisor != 0);
   }
-  uint64_t burst = pacing_burst(t, rate, cc_output.burst_bytes);
-  if (flow->pacing_last_refill_ms == 0) {
-    flow->pacing_tokens = burst;
-    flow->pacing_last_refill_ms = now;
-  }
-  if (flow->pacing_rate_divisor != divisor)
-    flow->pacing_remainder = 0;
-  flow->pacing_rate_numerator = numerator;
-  flow->pacing_rate_divisor = divisor;
-  flow->pacing_rate_bytes_per_second = rate;
-  flow->pacing_burst_bytes = burst;
-  if (flow->pacing_tokens > burst)
-    flow->pacing_tokens = burst;
+  size_t max_burst = t->limits.max_egress_bytes_per_socket;
+  uint64_t burst = quicly_flexicast_pacer_calc_burst(
+      rate, cc_output.burst_bytes, t->limits.max_udp_payload_bytes, max_burst);
+  quicly_flexicast_pacer_update(&flow->pacer, numerator, divisor, burst, now);
   if (aggregate != 0) {
-    uint64_t aggregate_burst = pacing_burst(t, aggregate, 0);
-    if (registry->pacing_last_refill_ms == 0) {
-      registry->pacing_tokens = aggregate_burst;
-      registry->pacing_last_refill_ms = now;
-    }
-    registry->pacing_rate = aggregate;
-    registry->pacing_burst = aggregate_burst;
-    if (registry->pacing_tokens > aggregate_burst)
-      registry->pacing_tokens = aggregate_burst;
+    uint64_t aggregate_burst = quicly_flexicast_pacer_calc_burst(
+        aggregate, 0, t->limits.max_udp_payload_bytes, max_burst);
+    quicly_flexicast_pacer_update(&t->flexicast.aggregate_pacer, aggregate, 1,
+                                  aggregate_burst, now);
   }
 }
 
 static uint64_t pacing_available(const transport_t *t,
                                  const transport_flexicast_flow_t *flow) {
-  uint64_t available = flow->pacing_tokens;
-  if (t->flexicast_cc_aggregate_rate_limit != 0 &&
-      available > t->flexicast.pacing_tokens)
-    available = t->flexicast.pacing_tokens;
-  return available;
+  return quicly_flexicast_pacer_available(&flow->pacer,
+                                          aggregate_pacer_const(t));
 }
 
 static int64_t pacing_ready_at(const transport_t *t,
                                const transport_flexicast_flow_t *flow,
                                size_t cost, int64_t now) {
-  if (flow->pacing_last_refill_ms == 0)
+  if (flow->pacer.rate_divisor == 0)
     return now;
-  uint64_t tokens = flow->pacing_tokens, remainder = flow->pacing_remainder;
-  int64_t refill = flow->pacing_last_refill_ms;
-  refill_tokens(&tokens, &remainder, &refill, flow->pacing_rate_numerator,
-                flow->pacing_rate_divisor, flow->pacing_burst_bytes, now);
-  uint64_t shared = t->flexicast.pacing_tokens;
-  remainder = t->flexicast.pacing_remainder;
-  refill = t->flexicast.pacing_last_refill_ms;
-  refill_tokens(&shared, &remainder, &refill, t->flexicast.pacing_rate, 1,
-                t->flexicast.pacing_burst, now);
-  uint64_t delay = 0;
-  if (cost > tokens ||
-      (t->flexicast_cc_aggregate_rate_limit != 0 && cost > shared)) {
-    if (flow->pacing_rate_numerator == 0)
-      return INT64_MAX;
-    uint64_t deficit = cost > tokens ? cost - tokens : 0;
-    uint64_t needed = deficit * 1000U * flow->pacing_rate_divisor;
-    delay = needed / flow->pacing_rate_numerator +
-            (needed % flow->pacing_rate_numerator != 0);
-    if (t->flexicast_cc_aggregate_rate_limit != 0 && cost > shared) {
-      needed = (cost - shared) * 1000U;
-      uint64_t shared_delay =
-          needed / t->flexicast_cc_aggregate_rate_limit +
-          (needed % t->flexicast_cc_aggregate_rate_limit != 0);
-      if (delay < shared_delay)
-        delay = shared_delay;
-    }
-    if (delay == 0)
-      delay = 1;
-  }
-  int64_t ready =
-      delay > (uint64_t)(INT64_MAX - now) ? INT64_MAX : now + (int64_t)delay;
+  int64_t ready = quicly_flexicast_pacer_ready_at(
+      &flow->pacer, aggregate_pacer_const(t), cost, now);
   return ready < flow->dispatch_retry_at_ms ? flow->dispatch_retry_at_ms
                                             : ready;
 }
@@ -516,7 +432,7 @@ account_protected_packet(transport_t *t, transport_flexicast_flow_t *flow,
                          uint32_t physical_fanout, bool app_limited) {
   int64_t now = transport_now_ms(t);
   quicly_flexicast_send_context_t ctx = {
-      .pacing_rate_bytes_per_second = flow->pacing_rate_bytes_per_second,
+      .pacing_rate_bytes_per_second = flow->pacer.rate_bytes_per_second,
       .physical_fanout = physical_fanout != 0 ? physical_fanout : 1U,
       .flags = QUICLY_FLEXICAST_SAMPLE_VALID |
                (app_limited ? QUICLY_FLEXICAST_SAMPLE_APP_LIMITED : 0U)};
@@ -527,14 +443,10 @@ account_protected_packet(transport_t *t, transport_flexicast_flow_t *flow,
   if (!queued->counted) {
     t->stats.ep.group_packets_sent++;
     t->stats.flexicast_paced_packets++;
-    flow->pacing_tokens = queued->packet_size <= flow->pacing_tokens
-                              ? flow->pacing_tokens - queued->packet_size
-                              : 0;
+    quicly_flexicast_pacer_consume(&flow->pacer, queued->packet_size);
     if (t->flexicast_cc_aggregate_rate_limit != 0)
-      t->flexicast.pacing_tokens =
-          queued->packet_size <= t->flexicast.pacing_tokens
-              ? t->flexicast.pacing_tokens - queued->packet_size
-              : 0;
+      quicly_flexicast_pacer_consume(&t->flexicast.aggregate_pacer,
+                                     queued->packet_size);
     queued->counted = true;
   }
   if (!recipient)
@@ -912,7 +824,7 @@ bool transport_flexicast_track_ready(transport_t *t,
     return false;
   for (size_t i = 0; i < t->flexicast.capacity; i++) {
     transport_flexicast_flow_t *flow = &t->flexicast.flows[i];
-    if (!flow->active || !flow->source ||
+    if (!flow->active || !flow->source || flow->withdrawing ||
         !transport_track_id_equal(&flow->track_id, track) ||
         transport_flexicast_listening_members(flow) == 0)
       continue;
@@ -933,47 +845,45 @@ int64_t transport_flexicast_get_first_timeout(transport_t *t) {
     return INT64_MAX;
   int64_t now = transport_now_ms(t);
   int64_t first_timeout = INT64_MAX;
+  if (!t->is_server && t->client_conn && t->client_conn->fc_receiver) {
+    int64_t rto = quicly_flexicast_receiver_get_first_timeout(
+        t->client_conn->fc_receiver, now);
+    if (rto < first_timeout)
+      first_timeout = rto;
+  }
   for (size_t i = 0; i < t->flexicast.capacity; i++) {
     transport_flexicast_flow_t *flow = &t->flexicast.flows[i];
     if (!flow->active || flow->source)
       continue;
-    if ((flow->ready_pending && flow->crypto) ||
-        (flow->binding_received && flow->announcement_received &&
-         !flow->join_sent && !flow->multicast_unavailable)) {
+    if (flow->binding_received && flow->announcement_received &&
+        !flow->join_sent && !flow->multicast_unavailable) {
       int64_t retry = now > INT64_MAX - 10 ? INT64_MAX : now + 10;
       if (retry < first_timeout)
         first_timeout = retry;
     }
-    if (!flow->crypto)
-      continue;
-    int64_t deadline = quicly_flexicast_get_ack_deadline(flow->crypto);
-    if (deadline < first_timeout)
-      first_timeout = deadline;
   }
   if (!t->is_server)
     return first_timeout;
   for (size_t i = 0; i < t->flexicast.capacity; i++) {
     transport_flexicast_flow_t *flow = &t->flexicast.flows[i];
-    if (!flow->active || !flow->source || !flow->crypto)
+    if (!flow->active || !flow->source || !flow->source_session ||
+        !flow->crypto)
       continue;
-    if (flow->rekey_pending && flow->rekey_ready_at_ms < first_timeout)
-      first_timeout = flow->rekey_ready_at_ms;
+    int64_t sto =
+        quicly_flexicast_source_get_first_timeout(flow->source_session, now);
+    if (sto < first_timeout)
+      first_timeout = sto;
     for (size_t member_index = 0; member_index < flow->member_count;
          member_index++) {
       const transport_flexicast_member_t *member = &flow->members[member_index];
       int64_t feedback_deadline = tf_member_feedback_deadline(flow, member);
       if (feedback_deadline < first_timeout)
         first_timeout = feedback_deadline;
-      if (member->joined && !member->listening &&
-          member->ready_deadline_ms > 0 &&
-          member->ready_deadline_ms < first_timeout)
-        first_timeout = member->ready_deadline_ms;
-    }
-    if (flow->feedback_outstanding_count != 0) {
-      quicly_flexicast_cc_output_t output;
-      quicly_flexicast_cc_get_flow_output(flow->crypto, &output);
-      if (output.next_timeout < first_timeout)
-        first_timeout = output.next_timeout;
+      if (member->offer_bind_pending) {
+        int64_t retry = now > INT64_MAX - 10 ? INT64_MAX : now + 10;
+        if (retry < first_timeout)
+          first_timeout = retry;
+      }
     }
     if (flow->data_queue.count == 0 ||
         transport_flexicast_listening_members(flow) == 0)

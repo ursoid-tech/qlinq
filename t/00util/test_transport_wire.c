@@ -282,8 +282,10 @@ int main(void) {
             strcmp(decoded_track.name, track.name) == 0,
         "track roundtrip");
 
-  qlinq_wire_flexicast_bind_t bind = {
-      .alias = 7, .flow_id = UINT64_C(0xfedcba9876543210), .key_epoch = 3};
+  qlinq_wire_flexicast_bind_t bind = {.alias = 7,
+                                      .flow_id = UINT64_C(0xfedcba9876543210),
+                                      .key_epoch = 3,
+                                      .ack_path_id = 5};
   qlinq_wire_flexicast_bind_t decoded_bind;
   uint8_t binding[QLINQ_WIRE_FLEXICAST_BIND_SIZE];
   CHECK(qlinq_wire_encode_flexicast_bind(binding, sizeof(binding), &bind) ==
@@ -292,7 +294,8 @@ int main(void) {
                                              &decoded_bind) == QLINQ_WIRE_OK &&
             decoded_bind.alias == bind.alias &&
             decoded_bind.flow_id == bind.flow_id &&
-            decoded_bind.key_epoch == bind.key_epoch,
+            decoded_bind.key_epoch == bind.key_epoch &&
+            decoded_bind.ack_path_id == bind.ack_path_id,
         "Flexicast binding roundtrip");
   binding[1] = 1;
   CHECK(qlinq_wire_decode_flexicast_bind(binding, sizeof(binding),
@@ -306,6 +309,11 @@ int main(void) {
   CHECK(qlinq_wire_encode_flexicast_bind(binding, sizeof(binding), &bind) ==
             QLINQ_WIRE_INVALID,
         "zero Flexicast key epoch");
+  bind.key_epoch = 3;
+  bind.ack_path_id = 0;
+  CHECK(qlinq_wire_encode_flexicast_bind(binding, sizeof(binding), &bind) ==
+            QLINQ_WIRE_INVALID,
+        "zero Flexicast ack path id");
 
   uint8_t corrupted[8192];
   memcpy(corrupted, frame_buf, frame_len);
@@ -567,7 +575,8 @@ int main(void) {
                               .max_fec_object_size = 1024U * 1024U,
                               .max_subscriptions = 32,
                               .max_datagram_size = 1500};
-  hello.capabilities |= QLINQ_WIRE_CAP_COMPACT_FEC;
+  hello.capabilities |=
+      QLINQ_WIRE_CAP_COMPACT_FEC | QLINQ_WIRE_CAP_FLEXICAST_REQUIRED;
   CHECK(qlinq_wire_encode_hello(payload, sizeof(payload), &hello) ==
             QLINQ_WIRE_OK,
         "hello encode");

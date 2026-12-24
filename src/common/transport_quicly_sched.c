@@ -80,6 +80,14 @@ bool transport_wake_scheduler(transport_t *t) {
     conn->admission_retry_at_ns = 0;
     conn->scheduler_retry_at_ms = 0;
     conn->scheduler_retry_pending = false;
+    for (size_t si = 0; si < conn->send_subscriptions.capacity; si++) {
+      if (conn->send_subscriptions.entries[si].active)
+        conn->send_subscriptions.entries[si].scheduler_defer_until_ns = 0;
+    }
+  }
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    if (t->pending_groups[b].size > 0)
+      t->pending_groups[b].flush_retry_at_ms = 0;
   }
   t->send_backlog = true;
   return true;
