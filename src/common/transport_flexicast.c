@@ -948,15 +948,19 @@ static void on_source_member_state(quicly_flexicast_source_t *source,
     return;
   if (new_state == QUICLY_FLEXICAST_MEMBER_OFFERED) {
     member->joined = false;
+    member->key_sent = false;
     member->recovery_baseline_pending = false;
     set_member_listening(flow, member, false);
   } else if (new_state == QUICLY_FLEXICAST_MEMBER_JOINED) {
     member->joined = true;
-    if (reason == QUICLY_FLEXICAST_MEMBER_EVENT_JOINED)
+    if (reason == QUICLY_FLEXICAST_MEMBER_EVENT_JOINED) {
+      member->key_sent = false;
       member->recovery_baseline_pending = !member->rejoining;
+    }
     set_member_listening(flow, member, false);
   } else if (new_state == QUICLY_FLEXICAST_MEMBER_LISTENING) {
     member->joined = true;
+    member->key_sent = true;
     set_member_listening(flow, member, true);
     member->rejoining = false;
     if (member->recovery_baseline_pending) {
@@ -980,8 +984,11 @@ static void on_source_rekey(quicly_flexicast_source_t *source,
   if (!flow || !flow->owner)
     return;
   flow->key_epoch = (uint32_t)(key_sequence + 1U);
-  for (size_t i = 0; i < flow->member_count; i++)
+  for (size_t i = 0; i < flow->member_count; i++) {
+    if (flow->members[i].joined)
+      flow->members[i].key_sent = true;
     set_member_listening(flow, &flow->members[i], false);
+  }
   flow->owner->stats.ep.group_rekeys++;
 }
 

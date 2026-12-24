@@ -8,7 +8,7 @@ void test_fifty_writer_fifo(void);
 typedef struct {
   quicly_flexicast_cc_t *cc;
   int64_t now;
-  uint64_t epochs[64], rtt_epochs[64];
+  uint64_t epochs[64], next_pn;
   transport_group_cc_trace_state_t state;
 } fixture_t;
 static uint64_t rate(quicly_flexicast_cc_t *cc) {
@@ -36,47 +36,36 @@ static quicly_flexicast_feedback_t input(fixture_t *w, unsigned id,
   f.now = w->now;
   f.acked_packets = 1;
   f.acked_bytes = 1200;
-  f.largest_acknowledged = w->epochs[id];
+  f.largest_acknowledged = ++w->next_pn;
   f.latest_rtt_msec = rtt;
   f.minimum_rtt_msec = 10;
   f.smoothed_rtt_msec = rtt;
-  f.raw_rtt_msec = rtt + 10;
-  f.rtt_ack_delay_msec = f.applied_ack_delay_msec = 10;
-  f.rtt_sample_flags = QUICLY_FLEXICAST_RTT_VALID;
-  f.rtt_sample_epoch = ++w->rtt_epochs[id];
-  f.rtt_sample_at = w->now;
+  f.ack_delay_msec = 10;
+  f.rtt_sample_status = QUICLY_FLEXICAST_RTT_FRESH;
   f.delivery_sample_flags = 0;
   f.delivery_rate_sample_epoch = w->epochs[id];
   return f;
 }
-static void completed_sample(quicly_flexicast_feedback_t *f, uint64_t ref,
-                             uint64_t delivered, int64_t acked_at_end,
-                             uint32_t duration_ms) {
+static void sample(quicly_flexicast_feedback_t *f, uint64_t delivered) {
   f->delivery_sample_flags = QUICLY_FLEXICAST_SAMPLE_VALID;
-  f->delivery_sample_fanout = 1;
-  f->delivery_sample_pacing_rate_bytes_per_second = ref;
   f->delivery_rate_bytes_per_second = delivered;
-  f->delivery_sample_bytes = (__uint128_t)delivered * duration_ms / 1000;
-  f->delivery_sample_sent_at_end = acked_at_end - f->raw_rtt_msec;
-  f->delivery_sample_sent_at_start =
-      f->delivery_sample_sent_at_end - duration_ms;
-  f->delivery_sample_acked_at_start = acked_at_end - duration_ms;
-  f->delivery_sample_acked_at_end = acked_at_end;
-}
-static void sample(quicly_flexicast_feedback_t *f, uint64_t ref,
-                   uint64_t delivered) {
-  completed_sample(f, ref, delivered, f->now - 1, 1000);
 }
 static void submit(fixture_t *w, const quicly_flexicast_feedback_t *f) {
   quicly_flexicast_cc_on_feedback(w->cc, f);
   assert(
       transport_group_cc_mcbbr_get_trace_state(w->cc, f->member_id, &w->state));
 }
+static void record_packet(fixture_t *w, const quicly_flexicast_feedback_t *f,
+                          uint64_t pacing_rate, uint32_t fanout,
+                          int64_t sent_at) {
+  transport_group_cc_mcbbr_on_packet_submitted(w->cc, f->largest_acknowledged,
+                                               pacing_rate, fanout, sent_at);
+}
 static void warm(fixture_t *w, bool capacity) {
   for (unsigned e = 0; e < 10; e++) {
     quicly_flexicast_feedback_t f = input(w, 1, 100, 1000);
     if (capacity)
-      sample(&f, rate(w->cc), rate(w->cc));
+      sample(&f, rate(w->cc));
     submit(w, &f);
   }
 }
@@ -104,26 +93,23 @@ static void no_unsupported_growth(unsigned mode) {
   fixture_t w = create();
   warm(&w, false);
   ce(&w);
+  int64_t cut_at = w.now;
   uint64_t before = rate(w.cc);
   for (unsigned e = 0; e < 20; e++) {
     quicly_flexicast_feedback_t f = input(&w, 1, 100, 1000);
     if (mode == 0)
       f.acked_packets = f.acked_bytes = 0;
     if (mode == 1)
-      f.rtt_sample_flags = 0;
-    if (mode == 2)
-      f.rtt_sample_flags |= QUICLY_FLEXICAST_RTT_ACK_DELAY_INCONSISTENT;
+      f.rtt_sample_status = QUICLY_FLEXICAST_RTT_STALE;
+    if (mode == 2) {
+      f.rtt_sample_status = QUICLY_FLEXICAST_RTT_UNSPECIFIED;
+      f.latest_rtt_msec = 0;
+    }
     if (mode == 3)
-      f.rtt_sample_epoch = 1;
+      f.ack_delay_msec = (uint32_t)(f.now - cut_at + 1);
     if (mode == 4)
-      f.rtt_sample_at = f.now + 1;
-    if (mode == 5)
-      f.rtt_sample_at = f.now - 2000;
-    if (mode == 6)
-      f.raw_rtt_msec = 50;
-    if (mode == 7)
       f.epoch = 1;
-    if (mode == 8)
+    if (mode == 5)
       f.lost_packets = 1;
     submit(&w, &f);
     assert(rate(w.cc) == before);
@@ -135,9 +121,26 @@ static void proof_and_invalid_capacity(unsigned mode) {
   warm(&w, true);
   uint64_t before = rate(w.cc);
   assert(before > 32000);
+  if (mode == 6 || mode == 7 || mode == 8) {
+    /* prime shadow bucket with lower rate, zero fanout, or zero pacing rate */
+    uint64_t ref = mode == 6 ? 32000 : (mode == 7 ? before : 0);
+    uint32_t fan = mode == 7 ? 0 : 1;
+    quicly_flexicast_feedback_t f0 = input(&w, 1, 100, 1000);
+    record_packet(&w, &f0, ref, fan, f0.now - 110);
+    submit(&w, &f0);
+    quicly_flexicast_feedback_t f1 = input(&w, 1, 100, 1000);
+    record_packet(&w, &f1, ref, fan, f1.now - 110);
+    submit(&w, &f1);
+  }
   for (unsigned e = 0; e < 8; e++) {
     quicly_flexicast_feedback_t f = input(&w, 1, 100, 1000);
-    sample(&f, before, before);
+    sample(&f, mode == 6 ? 32000 : before);
+    if (mode == 6)
+      record_packet(&w, &f, 32000, 1, f.now - 110);
+    else if (mode == 7)
+      record_packet(&w, &f, before, 0, f.now - 110);
+    else if (mode == 8)
+      record_packet(&w, &f, 0, 1, f.now - 110);
     switch (mode) {
     case 0:
       f.delivery_sample_flags |= QUICLY_FLEXICAST_SAMPLE_APP_LIMITED;
@@ -155,38 +158,12 @@ static void proof_and_invalid_capacity(unsigned mode) {
       f.delivery_rate_sample_epoch = 1;
       break;
     case 5:
-      f.delivery_sample_fanout = 0;
+      f.delivery_rate_bytes_per_second = 0;
       break;
     case 6:
-      f.delivery_sample_bytes = 0;
-      break;
     case 7:
-      f.delivery_sample_pacing_rate_bytes_per_second = 0;
-      break;
     case 8:
-      f.delivery_sample_sent_at_end = f.delivery_sample_sent_at_start - 1;
       break;
-    case 9:
-      f.delivery_sample_acked_at_end = f.now + 1;
-      break;
-    case 10:
-      f.delivery_sample_acked_at_end = f.delivery_sample_acked_at_start;
-      break;
-    case 11:
-      f.delivery_sample_acked_at_start -= 2000;
-      f.delivery_sample_acked_at_end -= 2000;
-      f.delivery_sample_sent_at_start -= 2000;
-      f.delivery_sample_sent_at_end -= 2000;
-      break;
-    case 12:
-      f.delivery_sample_sent_at_end = f.now;
-      break;
-    case 13:
-      f.delivery_sample_sent_at_start = -1;
-      break;
-    case 14:
-      sample(&f, 32000, 32000);
-      break; /* lower old pacing rate is no proof of current rate */
     default:
       assert(0);
     }
@@ -203,7 +180,7 @@ static void capacity_and_radio_loss(bool growing) {
   for (unsigned e = 0; e < (growing ? 2U : 6U); e++) {
     quicly_flexicast_feedback_t f =
         input(&w, 1, growing ? (e == 0 ? 130 : 170) : 100, 1000);
-    sample(&f, rate(w.cc), rate(w.cc) / 4);
+    sample(&f, rate(w.cc) / 4);
     submit(&w, &f);
     if (!growing)
       assert(rate(w.cc) >= before);
@@ -220,7 +197,7 @@ static void loss_burst_vetoes_growth(void) {
   uint64_t before = rate(w.cc);
   for (unsigned e = 0; e < 2; e++) {
     quicly_flexicast_feedback_t f = input(&w, 1, 100, 1000);
-    sample(&f, rate(w.cc), rate(w.cc));
+    sample(&f, rate(w.cc));
     f.lost_packets = 100;
     submit(&w, &f);
     assert(rate(w.cc) == before);
@@ -237,7 +214,7 @@ static void stable_delay_loss_response(bool policed) {
     if (policed)
       delivered = paced > 8000 ? 8000 : paced;
     quicly_flexicast_feedback_t f = input(&w, 1, 40, 1000);
-    sample(&f, paced, delivered);
+    sample(&f, delivered);
     f.acked_packets = delivered / 100;
     f.lost_packets = (paced - delivered) / 100;
     f.acked_bytes = delivered;
@@ -250,7 +227,7 @@ static void stable_delay_loss_response(bool policed) {
     assert(cuts >= 2 && rate(w.cc) >= 8000 && rate(w.cc) <= 9000);
     for (unsigned e = 0; e < 12; ++e) {
       quicly_flexicast_feedback_t f = input(&w, 1, 40, 1000);
-      sample(&f, rate(w.cc), rate(w.cc));
+      sample(&f, rate(w.cc));
       submit(&w, &f);
     }
     assert(rate(w.cc) > 9000);
@@ -265,7 +242,6 @@ static void group_service_provenance(void) {
     MATCHED_SERVICE,
     MATCHED_RADIO,
     NATIVE_SHARED_LOSS,
-    UNMATCHED,
     MIXED,
     STALE,
     ACK_STRETCHED,
@@ -275,31 +251,42 @@ static void group_service_provenance(void) {
   for (unsigned mode = MATCHED_SERVICE; mode <= CAPPED_RATIO; ++mode) {
     fixture_t w = create();
     assert(quicly_flexicast_cc_on_member_added(w.cc, 2, w.now) == 0);
+    uint64_t paced = rate(w.cc);
+    uint64_t ref = mode == CAPPED_RATIO ? UINT64_MAX : paced;
+    uint32_t fanout = mode == NATIVE_SHARED_LOSS ? 1U : 2U;
+
+    /* ACK 1 establishes bucket clock and start send timestamp */
+    quicly_flexicast_feedback_t f0 = input(&w, 1, 100, 1000);
+    int64_t start_sent = f0.now - 110;
+    record_packet(&w, &f0, ref, fanout, start_sent);
+    submit(&w, &f0);
+
+    /* ACK 2 builds the bucket whose counts and send span will be published */
     quicly_flexicast_feedback_t prior = input(&w, 1, 100, 1000);
+    int64_t end_sent =
+        mode == ACK_STRETCHED
+            ? start_sent + 500
+            : (mode == ZERO_SEND_SPAN
+                   ? start_sent
+                   : (mode == CAPPED_RATIO ? start_sent + 1 : prior.now - 110));
+    record_packet(&w, &prior, ref, fanout, end_sent);
     prior.acked_packets = 4;
     prior.lost_packets =
         mode == MATCHED_RADIO || mode == NATIVE_SHARED_LOSS ? 4 : 0;
     submit(&w, &prior);
 
-    uint64_t paced = rate(w.cc);
+    /* ACK 3 publishes ACK 2's bucket */
     quicly_flexicast_feedback_t f =
         input(&w, 1, 100, mode == STALE ? 10000 : 1000);
-    completed_sample(&f, paced, paced / 4, prior.now - (mode == UNMATCHED),
-                     1000);
-    f.delivery_sample_fanout = 2;
-    if (mode == NATIVE_SHARED_LOSS) {
-      f.delivery_sample_fanout = 1;
-      f.delivery_rate_bytes_per_second = paced / 2;
-    } else if (mode == ACK_STRETCHED) {
-      f.delivery_sample_sent_at_start = f.delivery_sample_sent_at_end - 500;
-    } else if (mode == ZERO_SEND_SPAN) {
-      f.delivery_sample_sent_at_start = f.delivery_sample_sent_at_end;
-    } else if (mode == CAPPED_RATIO) {
-      f.delivery_sample_pacing_rate_bytes_per_second = UINT64_MAX;
-      f.delivery_rate_bytes_per_second = UINT64_MAX / 3;
-      f.delivery_sample_sent_at_start = f.delivery_sample_sent_at_end - 1;
+    record_packet(&w, &f, ref, fanout, f.now - 110);
+    uint64_t delivered = paced / 4;
+    if (mode == NATIVE_SHARED_LOSS)
+      delivered = paced / 2;
+    else if (mode == CAPPED_RATIO)
+      delivered = UINT64_MAX / 3;
+    sample(&f, delivered);
+    if (mode == CAPPED_RATIO)
       f.delivery_sample_flags |= QUICLY_FLEXICAST_SAMPLE_HOST_LIMITED;
-    }
     if (mode == MIXED)
       f.delivery_sample_flags |= QUICLY_FLEXICAST_SAMPLE_MIXED;
     f.acked_packets = 4;
@@ -318,11 +305,10 @@ static void group_service_drains_after_queue_evidence(void) {
   quicly_flexicast_feedback_t f = input(&w, 1, 100, 1000);
   f.acked_packets = 8;
   submit(&w, &f);
-  int64_t previous_at = f.now;
 
   uint64_t paced = rate(w.cc);
   f = input(&w, 1, 100, 1000);
-  completed_sample(&f, paced, paced / 2, previous_at, 1000);
+  sample(&f, paced / 2);
   f.acked_packets = 8;
   f.lost_packets = 4;
   submit(&w, &f);
@@ -352,15 +338,14 @@ static void group_service_limited_queue_with_baseline_loss(void) {
     for (unsigned i = 0; i < 6; ++i) {
       f = input(&w, 1, 100, 1000);
       uint64_t paced = rate(w.cc);
-      sample(&f, paced, paced * 3 / 4);
+      sample(&f, paced * 3 / 4);
       f.acked_packets = 8;
       f.lost_packets = baseline_loss ? 2 : 0;
       submit(&w, &f);
     }
     uint64_t before = rate(w.cc);
-    int64_t previous_at = f.now;
-    f = input(&w, 1, 140, 1000);
-    completed_sample(&f, before, before / 2, previous_at, 1000);
+    f = input(&w, 1, 140, 7000);
+    sample(&f, before / 2);
     f.acked_packets = 8;
     f.lost_packets = 4;
     submit(&w, &f);
@@ -374,24 +359,36 @@ static void group_service_limited_queue_with_baseline_loss(void) {
 static void group_service_respects_a_fully_served_offer(void) {
   fixture_t w = create();
   assert(quicly_flexicast_cc_on_member_added(w.cc, 2, w.now) == 0);
+  uint64_t paced = rate(w.cc);
   quicly_flexicast_feedback_t f = input(&w, 1, 100, 1000);
+  record_packet(&w, &f, paced, 1, f.now - 110);
   f.acked_packets = 8;
   submit(&w, &f);
-  int64_t previous_at = f.now;
   f = input(&w, 2, 100, 0);
+  record_packet(&w, &f, paced / 4, 1, f.now - 110);
   f.acked_packets = 8;
   submit(&w, &f);
 
-  uint64_t paced = rate(w.cc);
   f = input(&w, 1, 100, 1000);
-  completed_sample(&f, paced, paced / 2, previous_at, 1000);
+  record_packet(&w, &f, paced, 1, f.now - 110);
+  f.acked_packets = 8;
+  submit(&w, &f);
+  f = input(&w, 2, 100, 0);
+  record_packet(&w, &f, paced / 4, 1, f.now - 110);
+  f.acked_packets = 8;
+  submit(&w, &f);
+
+  f = input(&w, 1, 100, 1000);
+  record_packet(&w, &f, paced, 1, f.now - 110);
+  sample(&f, paced / 2);
   f.acked_packets = 8;
   submit(&w, &f);
   assert(rate(w.cc) == paced);
 
   /* receiver was fully served at a lower stamped pacing rate */
   f = input(&w, 2, 100, 0);
-  completed_sample(&f, paced / 4, paced / 4, previous_at, 1000);
+  record_packet(&w, &f, paced / 4, 1, f.now - 110);
+  sample(&f, paced / 4);
   f.acked_packets = 8;
   f.lost_packets = 4;
   submit(&w, &f);
@@ -407,28 +404,23 @@ static void group_service_holds_then_allows_growth(bool expire) {
   quicly_flexicast_feedback_t f = input(&w, 1, 100, 1000);
   f.acked_packets = 8;
   submit(&w, &f);
-  int64_t previous_at = f.now;
   f = input(&w, 1, 100, 1000);
-  completed_sample(&f, paced, paced / 2, previous_at, 1000);
-  f.acked_packets = 8;
+  sample(&f, paced / 2);
+  f.acked_packets = 2;
   submit(&w, &f);
   assert(rate(w.cc) == paced);
 
   for (unsigned e = 0; e < 3; ++e) {
     f = input(&w, 1, 100, 1000);
-    sample(&f, paced, paced);
-    f.acked_packets = 8;
+    sample(&f, paced);
+    f.acked_packets = 2;
     submit(&w, &f);
     assert(rate(w.cc) == paced);
   }
   for (unsigned e = 0; e < 16 && rate(w.cc) == paced; ++e) {
-    previous_at = f.now;
     f = input(&w, 1, 100, expire ? 7000 : 1000);
-    if (expire)
-      sample(&f, paced, paced);
-    else
-      completed_sample(&f, paced, paced, previous_at, 1000);
-    f.acked_packets = 8;
+    sample(&f, paced);
+    f.acked_packets = expire ? 2 : 8;
     submit(&w, &f);
   }
   assert(rate(w.cc) > paced);
@@ -608,7 +600,7 @@ static void epoch_clears_samples(void) {
   ce(&w);
   uint64_t before = rate(w.cc);
   quicly_flexicast_cc_on_epoch_reset(w.cc, w.now);
-  w.epochs[1] = w.rtt_epochs[1] = 0;
+  w.epochs[1] = 0;
   quicly_flexicast_feedback_t f = input(&w, 1, 100, 1000);
   submit(&w, &f);
   assert(rate(w.cc) == before && w.state.last_rtt_sample_epoch == 1);
@@ -631,12 +623,15 @@ static void precut_capacity_is_not_current_proof(void) {
   int64_t cut_at = w.now;
   uint64_t before = rate(w.cc);
   assert(before > 32000);
-  warm(&w, false);
-  assert(rate(w.cc) == before);
+  quicly_flexicast_feedback_t f0 = input(&w, 1, 100, 100);
+  record_packet(&w, &f0, before, 1, cut_at - 10);
+  submit(&w, &f0);
+  quicly_flexicast_feedback_t f1 = input(&w, 1, 100, 100);
+  record_packet(&w, &f1, before, 1, cut_at - 1);
+  submit(&w, &f1);
   quicly_flexicast_feedback_t f = input(&w, 1, 100, 1000);
-  sample(&f, before, before);
-  f.delivery_sample_sent_at_start = cut_at - 10;
-  f.delivery_sample_sent_at_end = cut_at - 1;
+  record_packet(&w, &f, before, 1, f.now - 110);
+  sample(&f, before);
   submit(&w, &f);
   assert(rate(w.cc) == before);
   transport_group_cc_mcbbr_free(w.cc);
@@ -684,9 +679,15 @@ static void zero_clock_and_overflow(void) {
   w = create();
   warm(&w, true);
   before = rate(w.cc);
+  quicly_flexicast_feedback_t f0 = input(&w, 1, 100, 1000);
+  record_packet(&w, &f0, UINT64_MAX, UINT32_MAX, f0.now - 110);
+  submit(&w, &f0);
+  quicly_flexicast_feedback_t f1 = input(&w, 1, 100, 1000);
+  record_packet(&w, &f1, UINT64_MAX, UINT32_MAX, f1.now - 110);
+  submit(&w, &f1);
   f = input(&w, 1, 100, 1000);
-  sample(&f, UINT64_MAX, UINT64_MAX);
-  f.delivery_sample_fanout = UINT32_MAX;
+  record_packet(&w, &f, UINT64_MAX, UINT32_MAX, f.now - 110);
+  sample(&f, UINT64_MAX);
   submit(&w, &f);
   assert(rate(w.cc) > before && w.state.recent_delivery_ratio_ppm == 1000000);
   transport_group_cc_mcbbr_free(w.cc);
@@ -722,7 +723,7 @@ static void bbrv3_drain_and_cohort(void) {
       .active_senders = 1, .median_sender_rate_bytes_per_second = base + 1500};
   transport_group_cc_mcbbr_set_hints(w.cc, &h, w.now);
   quicly_flexicast_feedback_t f = input(&w, 1, 100, 1000);
-  sample(&f, base, base);
+  sample(&f, base);
   submit(&w, &f);
   assert(rate(w.cc) == base + 1500);
   transport_group_cc_mcbbr_free(w.cc);
@@ -733,14 +734,14 @@ static void pending_drain_clears_on_recovery(void) {
   warm(&w, true);
   uint64_t peak = rate(w.cc);
   quicly_flexicast_feedback_t f = input(&w, 1, 130, 1000);
-  completed_sample(&f, peak, peak / 2, f.now - 1, 25);
+  sample(&f, peak / 2);
   submit(&w, &f);
-  /* Full delivery at baseline RTT interrupts the queued reports. */
+  /* full delivery at baseline RTT interrupts the queued reports */
   f = input(&w, 1, 100, 200);
-  completed_sample(&f, peak, peak, f.now - 1, 25);
+  sample(&f, peak);
   submit(&w, &f);
   f = input(&w, 1, 165, 100);
-  completed_sample(&f, peak, peak / 2, f.now - 1, 25);
+  sample(&f, peak / 2);
   submit(&w, &f);
   assert(rate(w.cc) == peak);
   transport_group_cc_mcbbr_free(w.cc);
@@ -751,8 +752,13 @@ static void precut_service_cannot_confirm_drain(void) {
   warm(&w, true);
   assert(quicly_flexicast_cc_on_member_added(w.cc, 2, w.now) == 0);
   uint64_t peak = rate(w.cc);
+  /* prime shadow bucket for member 1 before ECN cut */
+  quicly_flexicast_feedback_t f0 = input(&w, 1, 100, 200);
+  record_packet(&w, &f0, peak, 1, f0.now - 110);
+  submit(&w, &f0);
   quicly_flexicast_feedback_t f = input(&w, 1, 130, 1000);
-  sample(&f, peak, peak / 4);
+  record_packet(&w, &f, peak, 1, f.now - 140);
+  sample(&f, peak / 4);
   submit(&w, &f);
   assert(rate(w.cc) == peak);
   f = input(&w, 2, 100, 260);
@@ -761,16 +767,17 @@ static void precut_service_cannot_confirm_drain(void) {
   uint64_t after_ecn = rate(w.cc);
   assert(after_ecn < peak);
   int64_t cut_at = w.now;
+  /* RTT describes a new packet; published delivery bucket predates cut */
   f = input(&w, 1, 165, 250);
-  /* The RTT describes a new packet. The delivery bucket predates the cut. */
-  completed_sample(&f, peak, peak / 4, cut_at + 80, 200);
-  assert(f.rtt_sample_at - f.raw_rtt_msec > cut_at &&
-         f.delivery_sample_sent_at_end < cut_at);
+  record_packet(&w, &f, after_ecn, 1, f.now - 175);
+  assert(f.now - 175 > cut_at);
+  sample(&f, peak / 4);
   submit(&w, &f);
   assert(rate(w.cc) == after_ecn);
+  /* next bucket is sent entirely post-cut */
   f = input(&w, 1, 200, 1000);
-  completed_sample(&f, after_ecn, after_ecn / 4, f.now - 1, 200);
-  assert(f.delivery_sample_sent_at_start > cut_at);
+  record_packet(&w, &f, after_ecn, 1, f.now - 210);
+  sample(&f, after_ecn / 4);
   submit(&w, &f);
   assert(rate(w.cc) < after_ecn);
   transport_group_cc_mcbbr_free(w.cc);
@@ -782,22 +789,24 @@ static void active_drain_waits_for_group_flight(void) {
   assert(quicly_flexicast_cc_on_member_added(w.cc, 2, w.now) == 0);
   uint64_t peak = rate(w.cc);
   uint64_t confirmed_service = peak / 2;
-  int64_t cut_at = 0;
+  /* prime shadow bucket with 1000 ms ack delay so i >= 2 buckets predate cut */
+  quicly_flexicast_feedback_t f0 = input(&w, 1, 100, 1000);
+  f0.ack_delay_msec = 1000;
+  record_packet(&w, &f0, peak, 1, f0.now - 1100);
+  submit(&w, &f0);
+  quicly_flexicast_feedback_t f1 = input(&w, 1, 100, 1000);
+  f1.ack_delay_msec = 1000;
+  record_packet(&w, &f1, peak, 1, f1.now - 1100);
+  submit(&w, &f1);
   for (unsigned i = 0; i < 5; ++i) {
     quicly_flexicast_feedback_t f = input(&w, 1, 130 + 35 * i, i ? 250 : 3000);
-    f.rtt_ack_delay_msec = f.applied_ack_delay_msec = 1000;
-    f.raw_rtt_msec = f.latest_rtt_msec + f.applied_ack_delay_msec;
-    completed_sample(&f, peak, i < 2 ? confirmed_service : peak / 12, f.now - 1,
-                     200);
-    f.acked_bytes = f.delivery_sample_bytes;
-    if (i >= 2)
-      assert(f.delivery_sample_sent_at_end < cut_at);
+    f.ack_delay_msec = 1000;
+    record_packet(&w, &f, peak, 1, f.now - (int64_t)(f.latest_rtt_msec + 1000));
+    sample(&f, i < 2 ? confirmed_service : peak / 12);
     submit(&w, &f);
-    if (i == 1)
-      cut_at = f.now;
     assert(rate(w.cc) == (i == 0 ? peak : peak / 2));
   }
-  /* A different member's ACK advances the drain to its original target. */
+  /* a different member's ACK advances the drain to its original target */
   quicly_flexicast_feedback_t f = input(&w, 2, 100, 550);
   submit(&w, &f);
   uint64_t expected = confirmed_service * 4 / 5;
@@ -814,7 +823,7 @@ static void measured_drain_in_small_cohort(void) {
   transport_group_cc_mcbbr_set_hints(w.cc, &h, w.now);
   for (unsigned i = 0; i < 3; ++i) {
     quicly_flexicast_feedback_t f = input(&w, 1, 200 + 110 * i, 1000);
-    sample(&f, rate(w.cc), peak / 3);
+    sample(&f, peak / 3);
     submit(&w, &f);
   }
   assert(rate(w.cc) <= peak / 3);
@@ -829,14 +838,14 @@ static void drain_active_and_hint_isolation(void) {
   uint64_t peak = rate(w.cc);
   uint64_t cap = (peak * 3) / 4;
   quicly_flexicast_feedback_t f = input(&w, 1, 130, 1000);
-  sample(&f, peak, cap);
+  sample(&f, cap);
   submit(&w, &f);
   f = input(&w, 1, 165, 1000);
-  sample(&f, peak, cap);
+  sample(&f, cap);
   submit(&w, &f);
   uint64_t expected = (cap * 80) / 100;
   assert(rate(w.cc) + 2 >= expected && rate(w.cc) <= expected + 2);
-  /* An ECN cut from a different member preserves the active drain's hold. */
+  /* an ECN cut from a different member preserves the active drain's hold */
   transport_group_cc_hints_t h = {.active_senders = 4,
                                   .median_sender_rate_bytes_per_second =
                                       rate(w.cc) * 2};
@@ -886,14 +895,11 @@ static void loopback_low_startup_ramp(void) {
                                      .acked_bytes = 2400,
                                      .largest_acknowledged = step * 2,
                                      .latest_rtt_msec = rtt,
-                                     .raw_rtt_msec = rtt,
-                                     .rtt_sample_flags =
-                                         QUICLY_FLEXICAST_RTT_VALID,
-                                     .rtt_sample_epoch = step,
-                                     .rtt_sample_at = now};
+                                     .rtt_sample_status =
+                                         QUICLY_FLEXICAST_RTT_FRESH};
     if (step >= 3) {
       f.delivery_rate_sample_epoch = step - 2;
-      sample(&f, rate(cc), rate(cc));
+      sample(&f, rate(cc));
     }
     uint64_t prev = rate(cc);
     quicly_flexicast_cc_on_feedback(cc, &f);
@@ -910,27 +916,26 @@ inconsistent_feedback(fixture_t *w, uint32_t wire_rtt, uint32_t ack_delay,
   w->now += step;
   uint32_t raw_rtt = wire_rtt + ack_delay;
   uint64_t ep = ++w->epochs[1];
-  return (quicly_flexicast_feedback_t){
-      .member_id = 1,
-      .epoch = ep,
-      .now = w->now,
-      .acked_packets = acked_packets,
-      .lost_packets = lost_packets,
-      .acked_bytes = acked_packets * 1200,
-      .largest_acknowledged = ep * acked_packets,
-      .minimum_rtt_msec = min_rtt,
-      .raw_rtt_msec = raw_rtt,
-      .latest_rtt_msec = raw_rtt,
-      .smoothed_rtt_msec = raw_rtt,
-      .rtt_ack_delay_msec = ack_delay,
-      .rtt_sample_flags = QUICLY_FLEXICAST_RTT_VALID |
-                          QUICLY_FLEXICAST_RTT_ACK_DELAY_INCONSISTENT,
-      .rtt_sample_epoch = ++w->rtt_epochs[1],
-      .rtt_sample_at = w->now};
+  uint64_t pn = ++w->next_pn;
+  transport_group_cc_mcbbr_on_packet_submitted(w->cc, pn, rate(w->cc), 1,
+                                               w->now - (int64_t)raw_rtt);
+  return (quicly_flexicast_feedback_t){.member_id = 1,
+                                       .epoch = ep,
+                                       .now = w->now,
+                                       .acked_packets = acked_packets,
+                                       .lost_packets = lost_packets,
+                                       .acked_bytes = acked_packets * 1200,
+                                       .largest_acknowledged = pn,
+                                       .minimum_rtt_msec = min_rtt,
+                                       .latest_rtt_msec = raw_rtt,
+                                       .smoothed_rtt_msec = raw_rtt,
+                                       .ack_delay_msec = ack_delay,
+                                       .rtt_sample_status =
+                                           QUICLY_FLEXICAST_RTT_FRESH};
 }
 
 static void quicly_unsubtracted_min_rtt_recovery(void) {
-  /* recover from pre-feedback timeout cut when quicly flags ack_delay */
+  /* recover from pre-feedback timeout cut when quicly leaves min_rtt raw */
   fixture_t w = create();
   transport_group_cc_mcbbr_on_submitted(w.cc, w.now);
   for (unsigned e = 1; e <= 9; e++)
@@ -941,11 +946,7 @@ static void quicly_unsubtracted_min_rtt_recovery(void) {
     uint32_t wire_rtt = 2040, ack_delay = 300 + (step % 4) * 300;
     quicly_flexicast_feedback_t f = inconsistent_feedback(
         &w, wire_rtt, ack_delay, 2340, 8, step % 2 ? 2 : 1, 600);
-    sample(&f, rate(w.cc), (rate(w.cc) * 8) / 10);
-    f.delivery_sample_sent_at_start = w.now - (int64_t)wire_rtt - 600;
-    f.delivery_sample_sent_at_end = w.now - (int64_t)wire_rtt;
-    f.delivery_sample_acked_at_start = w.now - 600;
-    f.delivery_sample_acked_at_end = w.now - 1;
+    sample(&f, (rate(w.cc) * 8) / 10);
     f.delivery_rate_sample_epoch = f.epoch;
     submit(&w, &f);
   }
@@ -1057,7 +1058,7 @@ static void sticky_ack_leader_and_outlier_fade(void) {
   for (unsigned round = 0; round < 6; round++) {
     for (unsigned id = 1; id <= 6; id++) {
       quicly_flexicast_feedback_t f = input(&w, id, 100, 100);
-      sample(&f, rate(w.cc), rate(w.cc));
+      sample(&f, rate(w.cc));
       submit(&w, &f);
     }
   }
@@ -1094,7 +1095,6 @@ static void sticky_ack_leader_and_outlier_fade(void) {
 
 static quicly_flexicast_feedback_t steady_feedback(uint64_t ep, int64_t now,
                                                    uint64_t acked_packets,
-                                                   uint64_t ref_rate,
                                                    uint64_t delivered_rate) {
   quicly_flexicast_feedback_t f = {.member_id = 1,
                                    .epoch = ep,
@@ -1105,15 +1105,11 @@ static quicly_flexicast_feedback_t steady_feedback(uint64_t ep, int64_t now,
                                    .latest_rtt_msec = 100,
                                    .minimum_rtt_msec = 10,
                                    .smoothed_rtt_msec = 100,
-                                   .raw_rtt_msec = 110,
-                                   .rtt_ack_delay_msec = 10,
-                                   .applied_ack_delay_msec = 10,
-                                   .rtt_sample_flags =
-                                       QUICLY_FLEXICAST_RTT_VALID,
-                                   .rtt_sample_epoch = ep,
-                                   .rtt_sample_at = now,
+                                   .ack_delay_msec = 10,
+                                   .rtt_sample_status =
+                                       QUICLY_FLEXICAST_RTT_FRESH,
                                    .delivery_rate_sample_epoch = ep};
-  sample(&f, ref_rate, delivered_rate);
+  sample(&f, delivered_rate);
   return f;
 }
 
@@ -1132,16 +1128,14 @@ static void bbrv3_startup_plateau_and_probebw(void) {
   /* grow in STARTUP while link supports full rate up to 24000 B/s */
   while (rate(cc) < 24000) {
     now += 400;
-    quicly_flexicast_feedback_t f =
-        steady_feedback(++ep, now, 4, rate(cc), rate(cc));
+    quicly_flexicast_feedback_t f = steady_feedback(++ep, now, 4, rate(cc));
     quicly_flexicast_cc_on_feedback(cc, &f);
   }
   uint64_t plateau = rate(cc);
   /* non-growing rounds capped at 20000 B/s exit STARTUP without bloat/loss */
   for (unsigned r = 0; r < 2; r++) {
     now += 400;
-    quicly_flexicast_feedback_t f =
-        steady_feedback(++ep, now, 4, rate(cc), 20000);
+    quicly_flexicast_feedback_t f = steady_feedback(++ep, now, 4, 20000);
     quicly_flexicast_cc_on_feedback(cc, &f);
   }
   assert(rate(cc) == plateau);
@@ -1149,8 +1143,7 @@ static void bbrv3_startup_plateau_and_probebw(void) {
   uint64_t first_probe = 0;
   for (unsigned r = 0; r < 6; r++) {
     now += 1200;
-    quicly_flexicast_feedback_t f =
-        steady_feedback(++ep, now, 6, rate(cc), rate(cc));
+    quicly_flexicast_feedback_t f = steady_feedback(++ep, now, 6, rate(cc));
     quicly_flexicast_cc_on_feedback(cc, &f);
     if (r == 0)
       first_probe = rate(cc);
@@ -1166,25 +1159,22 @@ static void probebw_queue_evidence_must_follow_probe(void) {
     warm(&w, false);
     ce(&w);
     quicly_flexicast_feedback_t f = input(&w, 1, 100, 3000);
-    sample(&f, rate(w.cc), rate(w.cc));
+    sample(&f, rate(w.cc));
     submit(&w, &f);
     int64_t probe_at = w.now + 1000;
     uint64_t before_probe = 0;
     for (unsigned i = 0; i < 4; ++i) {
       f = input(&w, 1, 100, i ? 250 : 1000);
       before_probe = rate(w.cc);
-      sample(&f, before_probe, before_probe);
+      sample(&f, before_probe);
       submit(&w, &f);
     }
     uint64_t probe_rate = rate(w.cc);
     assert(probe_rate > before_probe && before_probe >= 32000);
 
     f = input(&w, 1, 140, 100);
-    if (!post_probe) {
-      f.raw_rtt_msec = (uint32_t)(f.now - probe_at + 1);
-      f.rtt_ack_delay_msec = f.applied_ack_delay_msec =
-          f.raw_rtt_msec - f.latest_rtt_msec;
-    }
+    if (!post_probe)
+      f.ack_delay_msec = (uint32_t)(f.now - probe_at + 1) - f.latest_rtt_msec;
     submit(&w, &f);
     assert(rate(w.cc) == (post_probe ? before_probe : probe_rate));
     transport_group_cc_mcbbr_free(w.cc);
@@ -1232,7 +1222,7 @@ static void speculative_growth_requires_probe_feedback(bool shared) {
     submit(&w, &f);
     uint64_t reduced = rate(w.cc);
     f = input(&w, 1, 2000, 8000);
-    sample(&f, reduced, reduced);
+    sample(&f, reduced);
     submit(&w, &f);
     uint64_t trial_rate = rate(w.cc);
     assert(trial_rate > reduced);
@@ -1240,10 +1230,8 @@ static void speculative_growth_requires_probe_feedback(bool shared) {
       assert(trial_rate - reduced < w.cc->config.maximum_datagram_size / 2);
 
     f = input(&w, 1, 2000, 3500);
-    if (!post_growth) {
-      f.raw_rtt_msec = 6000;
-      f.rtt_ack_delay_msec = f.applied_ack_delay_msec = 4000;
-    }
+    if (!post_growth)
+      f.ack_delay_msec = 4000;
     submit(&w, &f);
     assert(post_growth ? rate(w.cc) > trial_rate : rate(w.cc) == trial_rate);
     transport_group_cc_mcbbr_free(w.cc);
@@ -1265,8 +1253,7 @@ static void lagging_sender_recovers_on_current_feedback(void) {
     quicly_flexicast_feedback_t f = input(&w, 1, 100, 1250);
     assert(f.now < hold);
     if (mode == OLD_RTT) {
-      f.raw_rtt_msec = 1400;
-      f.rtt_ack_delay_msec = f.applied_ack_delay_msec = 1300;
+      f.ack_delay_msec = 1300;
     } else if (mode == LOSS) {
       f.lost_packets = 4;
     } else if (mode == ECN) {
@@ -1277,8 +1264,7 @@ static void lagging_sender_recovers_on_current_feedback(void) {
       uint64_t trial = rate(w.cc);
       assert(trial > reduced && w.state.growth_blocked_until == hold);
       f = input(&w, 1, 100, 500);
-      f.raw_rtt_msec = 700;
-      f.rtt_ack_delay_msec = f.applied_ack_delay_msec = 600;
+      f.ack_delay_msec = 600;
       submit(&w, &f);
       assert(rate(w.cc) == trial);
     } else if (mode == ECN) {
@@ -1321,7 +1307,7 @@ static void tdma_long_cycle_slot_quantization(void) {
     quicly_flexicast_cc_on_member_added(cc, m, now);
   transport_group_cc_hints_t h = {.active_senders = 3};
   transport_group_cc_mcbbr_set_hints(cc, &h, now);
-  uint64_t ep[100] = {0}, rtt_ep[100] = {0};
+  uint64_t ep[100] = {0};
   for (unsigned round = 0; round < 30; round++) {
     for (unsigned m = 1; m <= 99; m++) {
       now += 120;
@@ -1338,12 +1324,8 @@ static void tdma_long_cycle_slot_quantization(void) {
           .latest_rtt_msec = cur_rtt,
           .minimum_rtt_msec = min_rtt,
           .smoothed_rtt_msec = cur_rtt,
-          .raw_rtt_msec = cur_rtt + 400,
-          .rtt_ack_delay_msec = 400,
-          .applied_ack_delay_msec = 400,
-          .rtt_sample_flags = QUICLY_FLEXICAST_RTT_VALID,
-          .rtt_sample_epoch = ++rtt_ep[m],
-          .rtt_sample_at = now,
+          .ack_delay_msec = 400,
+          .rtt_sample_status = QUICLY_FLEXICAST_RTT_FRESH,
           .delivery_sample_flags = QUICLY_FLEXICAST_SAMPLE_VALID |
                                    QUICLY_FLEXICAST_SAMPLE_APP_LIMITED};
       quicly_flexicast_cc_on_feedback(cc, &f);
@@ -1355,9 +1337,9 @@ static void tdma_long_cycle_slot_quantization(void) {
 
 int main(void) {
   bounded_recovery();
-  for (unsigned m = 0; m < 9; m++)
+  for (unsigned m = 0; m < 6; m++)
     no_unsupported_growth(m);
-  for (unsigned m = 0; m < 15; m++)
+  for (unsigned m = 0; m < 9; m++)
     proof_and_invalid_capacity(m);
   capacity_and_radio_loss(false);
   capacity_and_radio_loss(true);

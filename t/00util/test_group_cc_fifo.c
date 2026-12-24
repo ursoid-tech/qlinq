@@ -128,9 +128,12 @@ static void send_packet(simulation_t *s, arrival_t a) {
   assert(w->count < HISTORY);
   if (!w->count)
     transport_group_cc_mcbbr_on_submitted(w->cc, lround(a.at));
+  size_t pn = w->count;
   packet_t *p = &w->packets[w->count++];
   p->submitted = a.at;
   p->pacing_rate = w->cc->output.rate_bytes_per_second;
+  transport_group_cc_mcbbr_on_packet_submitted(w->cc, pn, p->pacing_rate, 1,
+                                               lround(a.at));
   ++s->offered;
   if (s->queued == FIFO_PACKETS) {
     ++s->overflow;
@@ -192,15 +195,8 @@ static void transmit_step(simulation_t *s, bool shared, int64_t now) {
 static void export_previous_bucket(const delivery_bucket_t *b,
                                    quicly_flexicast_feedback_t *f) {
   f->delivery_rate_sample_epoch = b->epoch;
-  f->delivery_sample_bytes = b->bytes;
   f->delivery_rate_bytes_per_second = b->rate;
-  f->delivery_sample_pacing_rate_bytes_per_second = b->pacing_rate;
   f->delivery_sample_flags = b->flags;
-  f->delivery_sample_fanout = 1;
-  f->delivery_sample_sent_at_start = b->sent_start;
-  f->delivery_sample_sent_at_end = b->sent_end;
-  f->delivery_sample_acked_at_start = b->ack_start;
-  f->delivery_sample_acked_at_end = b->ack_end;
 }
 
 /* DRR selects reporting receivers; ACK prefix visible after propagation and
@@ -243,18 +239,12 @@ static void report(simulation_t *s, writer_t *w, unsigned member, int64_t now) {
                                    .acked_packets = acknowledged,
                                    .lost_packets = end - begin - acknowledged,
                                    .acked_bytes = acknowledged * PACKET_BYTES,
-                                   .raw_rtt_msec = raw,
                                    .latest_rtt_msec = rtt,
                                    .minimum_rtt_msec = rx->min_raw_rtt,
                                    .smoothed_rtt_msec = rx->smoothed_rtt,
-                                   .rtt_sample_at = now,
-                                   .rtt_sample_epoch = rx->feedback_epoch,
-                                   .rtt_ack_delay_msec = delay,
-                                   .applied_ack_delay_msec = applied,
-                                   .rtt_sample_flags =
-                                       QUICLY_FLEXICAST_RTT_VALID};
-  if (delay && !applied)
-    f.rtt_sample_flags |= QUICLY_FLEXICAST_RTT_ACK_DELAY_INCONSISTENT;
+                                   .ack_delay_msec = delay,
+                                   .rtt_sample_status =
+                                       QUICLY_FLEXICAST_RTT_FRESH};
   export_previous_bucket(&rx->bucket, &f);
   if (rx->last_ack) {
     int64_t start = lround(w->packets[begin - 1].submitted);

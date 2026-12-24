@@ -37,6 +37,11 @@ uint64_t transport_group_cc_mcbbr_burst_bytes(const quicly_flexicast_cc_t *cc);
 /* notify controller when physical submission creates or clears delivery debt */
 void transport_group_cc_mcbbr_on_submitted(quicly_flexicast_cc_t *cc,
                                            int64_t now);
+void transport_group_cc_mcbbr_on_packet_submitted(quicly_flexicast_cc_t *cc,
+                                                  uint64_t packet_number,
+                                                  uint64_t pacing_rate,
+                                                  uint32_t physical_fanout,
+                                                  int64_t now);
 void transport_group_cc_mcbbr_on_delivery_clear(quicly_flexicast_cc_t *cc);
 void transport_group_cc_mcbbr_set_hints(quicly_flexicast_cc_t *cc,
                                         const transport_group_cc_hints_t *hints,

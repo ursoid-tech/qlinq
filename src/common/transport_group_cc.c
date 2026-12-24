@@ -10,11 +10,28 @@
 #define DELAY_POINTS 4
 /* preserve response horizon when feedback spans rounds */
 #define FEEDBACK_ENTRIES_PER_ROUND 16U
+#define MCBBR_SENT_RING 2048U
 
 typedef struct {
   uint32_t rtt;
   int64_t at;
 } delay_point_t;
+
+typedef struct {
+  uint64_t pn;
+  uint64_t pacing_rate;
+  int64_t sent_at;
+  uint32_t fanout;
+  bool valid;
+  bool submitted;
+} mcbbr_sent_t;
+
+typedef struct {
+  int64_t sent_start, sent_end, ack_start, ack_end, next_sent;
+  uint64_t pacing_rate, acked, lost;
+  uint32_t fanout;
+  bool valid, has_bytes, mixed;
+} mcbbr_bucket_t;
 
 typedef enum {
   BBR_STARTUP,
@@ -49,6 +66,7 @@ typedef struct {
   uint32_t loss_baseline, loss_candidate, loss_epochs;
   uint64_t loss_probe_delivery, loss_probe_rate, policer_rate;
   uint32_t loss_probe_samples, radio_ratio, policer_clear_samples;
+  mcbbr_bucket_t cur_bucket, pub_bucket;
   bool active, feedback_seen, window_stable, bloated_last;
 } mcbbr_peer_t;
 
@@ -57,6 +75,7 @@ typedef struct {
   quicly_flexicast_cc_config_t config;
   transport_group_cc_hints_t hints;
   mcbbr_peer_t *peers;
+  mcbbr_sent_t *sent;
   size_t active, occupied, peer_capacity;
   uint64_t rate, bw_hi, leader_id, startup_bw_anchor, burst_bytes;
   int64_t last_cut, last_growth, blocked_until, next_timeout, last_timeout;
@@ -72,9 +91,12 @@ typedef struct {
 
 typedef struct {
   int64_t rtt_at, sample_sent_at;
-  uint32_t latest_rtt, raw_rtt, flight_rtt, current_loss;
+  int64_t sample_sent_start, sample_sent_end, sample_ack_start, sample_ack_end;
+  uint32_t latest_rtt, raw_rtt, flight_rtt, current_loss, sample_fanout;
   uint64_t pacing_rate, group_flight, flight, flat_loss_rate, service_limit;
-  bool fresh_rtt, growing, bloated, corroborated, queued, rtt_calm;
+  uint64_t sample_pacing_rate, sample_acked, sample_lost;
+  bool fresh_rtt, ack_delay_inconsistent, growing, bloated, corroborated,
+      queued, rtt_calm;
   bool fresh_delivery, measured, usable, supports, capacity_drop, new_loss;
   bool due, post_cut, delivery_post_cut, rf_loss_only, cohort_saturated;
 } feedback_ctx_t;
@@ -316,6 +338,8 @@ static void suspended(quicly_flexicast_cc_t *cc, uint64_t id, int64_t now) {
     s->service_sample_at = 0;
     m->active = false;
     m->feedback_acked = m->feedback_lost = 0;
+    m->cur_bucket = (mcbbr_bucket_t){0};
+    m->pub_bucket = (mcbbr_bucket_t){0};
     m->stable_at = 0;
     m->point_count = 0;
     m->window_stable = m->bloated_last = false;
@@ -357,6 +381,8 @@ static void epoch_reset(quicly_flexicast_cc_t *cc, int64_t now) {
                         .clean_ratio = clean,
                         .loss_baseline = loss};
   }
+  if (s->sent)
+    memset(s->sent, 0, MCBBR_SENT_RING * sizeof(*s->sent));
   s->last_cut = s->last_growth = s->blocked_until = s->service_sample_at = 0;
   s->leader_id = 0;
   s->drain = (mcbbr_drain_t){0};
@@ -425,30 +451,87 @@ static void timeout_cut(group_mcbbr_t *s, int64_t now) {
   apply_cut_peers(s);
 }
 
-/* extract path wire RTT, recovering samples flagged by unsubtracted min_rtt */
+static mcbbr_sent_t *ensure_sent_ring(group_mcbbr_t *s) {
+  if (!s->sent)
+    s->sent = calloc(MCBBR_SENT_RING, sizeof(*s->sent));
+  return s->sent;
+}
+
+static const mcbbr_sent_t *find_sent(const group_mcbbr_t *s, uint64_t pn) {
+  if (!s->sent)
+    return NULL;
+  const mcbbr_sent_t *entry = &s->sent[pn & (MCBBR_SENT_RING - 1U)];
+  return entry->valid && entry->pn == pn ? entry : NULL;
+}
+
+static void packet_sent(quicly_flexicast_cc_t *cc, uint64_t pn, size_t size,
+                        int64_t now) {
+  (void)size;
+  group_mcbbr_t *s = (group_mcbbr_t *)cc;
+  mcbbr_sent_t *ring = ensure_sent_ring(s);
+  if (!ring)
+    return;
+  mcbbr_sent_t *entry = &ring[pn & (MCBBR_SENT_RING - 1U)];
+  *entry = (mcbbr_sent_t){.pn = pn,
+                          .pacing_rate = bound(s, s->rate),
+                          .sent_at = now,
+                          .fanout = 1,
+                          .valid = true,
+                          .submitted = false};
+}
+
+static void member_pending_updated(quicly_flexicast_cc_t *cc,
+                                   uint64_t member_id, int has_pending,
+                                   uint64_t oldest_pending_pn,
+                                   int64_t oldest_sent_at, int64_t now) {
+  (void)now;
+  if (member_id != 0 || !has_pending || oldest_sent_at <= 0)
+    return;
+  group_mcbbr_t *s = (group_mcbbr_t *)cc;
+  if (!s->sent)
+    return;
+  mcbbr_sent_t *entry = &s->sent[oldest_pending_pn & (MCBBR_SENT_RING - 1U)];
+  if (entry->valid && entry->pn == oldest_pending_pn)
+    entry->sent_at = oldest_sent_at;
+}
+
+/* extract path wire RTT, recovering samples with unsubtracted min_rtt */
 static bool extract_rtt(const group_mcbbr_t *s,
                         const quicly_flexicast_feedback_t *f,
-                        uint32_t *wire_out, uint32_t *raw_out,
-                        uint32_t *flight_out) {
-  if (!(f->rtt_sample_flags & QUICLY_FLEXICAST_RTT_VALID) ||
-      !f->rtt_sample_epoch || f->latest_rtt_msec > f->raw_rtt_msec ||
-      f->rtt_sample_at <= 0 || f->rtt_sample_at > f->now ||
-      f->rtt_sample_at < f->raw_rtt_msec ||
-      (uint64_t)(f->now - f->rtt_sample_at) > s->config.feedback_timeout_msec)
+                        const mcbbr_sent_t *sent, uint32_t *wire_out,
+                        uint32_t *raw_out, uint32_t *flight_out,
+                        bool *inconsistent_out) {
+  *inconsistent_out = false;
+  if (f->rtt_sample_status == QUICLY_FLEXICAST_RTT_STALE || f->now <= 0)
     return false;
-  uint32_t raw = f->raw_rtt_msec ? f->raw_rtt_msec : 1;
+  if (f->rtt_sample_status == QUICLY_FLEXICAST_RTT_UNSPECIFIED &&
+      f->latest_rtt_msec == 0)
+    return false;
   uint32_t wire = f->latest_rtt_msec ? f->latest_rtt_msec : 1;
-  if (f->rtt_sample_flags & QUICLY_FLEXICAST_RTT_ACK_DELAY_INCONSISTENT) {
-    if (f->applied_ack_delay_msec != 0 ||
-        f->latest_rtt_msec != f->raw_rtt_msec || f->rtt_ack_delay_msec == 0 ||
-        f->raw_rtt_msec < f->rtt_ack_delay_msec ||
-        (uint64_t)f->raw_rtt_msec >=
-            (uint64_t)f->minimum_rtt_msec + f->rtt_ack_delay_msec)
-      return false;
-    wire = f->raw_rtt_msec - f->rtt_ack_delay_msec;
-    if (!wire)
-      wire = 1;
+  uint32_t raw;
+  if (sent && sent->sent_at > 0 && f->now >= sent->sent_at) {
+    uint64_t obs = (uint64_t)(f->now - sent->sent_at);
+    uint32_t obs_raw = obs > UINT32_MAX ? UINT32_MAX : (uint32_t)obs;
+    if (f->ack_delay_msec > 0 && f->latest_rtt_msec == obs_raw &&
+        obs_raw >= f->ack_delay_msec &&
+        (uint64_t)obs_raw < (uint64_t)f->minimum_rtt_msec + f->ack_delay_msec) {
+      *inconsistent_out = true;
+      raw = obs_raw ? obs_raw : 1;
+      wire = obs_raw - f->ack_delay_msec;
+      if (!wire)
+        wire = 1;
+    } else {
+      raw = (uint64_t)wire + f->ack_delay_msec > UINT32_MAX
+                ? UINT32_MAX
+                : wire + f->ack_delay_msec;
+    }
+  } else {
+    raw = (uint64_t)wire + f->ack_delay_msec > UINT32_MAX
+              ? UINT32_MAX
+              : wire + f->ack_delay_msec;
   }
+  if (f->now < raw)
+    return false;
   if (raw < wire)
     raw = wire;
   uint32_t ack_part = raw - wire;
@@ -461,23 +544,24 @@ static bool extract_rtt(const group_mcbbr_t *s,
 }
 
 static bool delivery_sample(const group_mcbbr_t *s, const mcbbr_peer_t *m,
-                            const quicly_flexicast_feedback_t *f) {
-  uint32_t rtt = f->raw_rtt_msec ? f->raw_rtt_msec : peer_flight_rtt(m);
+                            const quicly_flexicast_feedback_t *f,
+                            const feedback_ctx_t *ctx) {
+  uint32_t rtt = ctx->fresh_rtt ? ctx->raw_rtt : peer_flight_rtt(m);
   uint64_t horizon = s->config.feedback_timeout_msec + 6 * (uint64_t)rtt;
   return (f->delivery_sample_flags & QUICLY_FLEXICAST_SAMPLE_VALID) != 0 &&
          !(f->delivery_sample_flags & (QUICLY_FLEXICAST_SAMPLE_APP_LIMITED |
                                        QUICLY_FLEXICAST_SAMPLE_MIXED)) &&
-         f->delivery_rate_sample_epoch && f->delivery_sample_fanout &&
-         f->delivery_sample_bytes &&
-         f->delivery_sample_pacing_rate_bytes_per_second &&
-         f->delivery_rate_bytes_per_second &&
-         f->delivery_sample_sent_at_start >= 0 &&
-         f->delivery_sample_sent_at_end >= f->delivery_sample_sent_at_start &&
-         f->delivery_sample_acked_at_start >= 0 &&
-         f->delivery_sample_acked_at_end > f->delivery_sample_acked_at_start &&
-         f->delivery_sample_sent_at_end <= f->delivery_sample_acked_at_end &&
-         f->delivery_sample_acked_at_end <= f->now &&
-         (uint64_t)(f->now - f->delivery_sample_acked_at_end) <= horizon;
+         (!m->pub_bucket.valid || !m->pub_bucket.mixed) &&
+         f->delivery_rate_sample_epoch != 0 && ctx->sample_fanout != 0 &&
+         ctx->sample_pacing_rate != 0 &&
+         f->delivery_rate_bytes_per_second != 0 &&
+         ctx->sample_sent_start >= 0 &&
+         ctx->sample_sent_end >= ctx->sample_sent_start &&
+         ctx->sample_ack_start >= 0 &&
+         ctx->sample_ack_end > ctx->sample_ack_start &&
+         ctx->sample_sent_end <= ctx->sample_ack_end &&
+         ctx->sample_ack_end <= f->now &&
+         (uint64_t)(f->now - ctx->sample_ack_end) <= horizon;
 }
 
 /* flat RTT with poor delivery ratio cannot separate RF loss from a shallow
@@ -769,7 +853,7 @@ static void observe(group_mcbbr_t *s, mcbbr_peer_t *m,
   m->minimum_rtt =
       f->minimum_rtt_msec ? f->minimum_rtt_msec : m->win_min[0].rtt;
   m->rtt_at = rtt_at;
-  m->rtt_epoch = f->rtt_sample_epoch;
+  m->rtt_epoch++;
   m->bloated_last = bloated;
   ctx->bloated = bloated;
   ctx->growing = growing;
@@ -779,21 +863,20 @@ static void observe(group_mcbbr_t *s, mcbbr_peer_t *m,
  * separate peaks allow a fully served lower offer to clear pressure */
 static uint64_t group_service_limit(group_mcbbr_t *s,
                                     const quicly_flexicast_feedback_t *f,
-                                    bool measured, uint64_t acked,
-                                    uint64_t lost, uint64_t pacing_rate,
-                                    uint64_t flight) {
+                                    const feedback_ctx_t *ctx) {
   if (s->active < 2)
     return 0;
+  uint64_t flight = ctx->group_flight;
   bool recent = s->service_sample_at > 0 && f->now >= s->service_sample_at &&
                 (uint64_t)(f->now - s->service_sample_at) <= 6 * flight;
-  if (measured && acked && (__uint128_t)acked + lost >= 4 &&
-      f->delivery_sample_sent_at_end > f->delivery_sample_sent_at_start) {
-    uint64_t offered = f->delivery_sample_pacing_rate_bytes_per_second;
-    uint32_t fanout = f->delivery_sample_fanout;
+  uint64_t acked = ctx->sample_acked, lost = ctx->sample_lost;
+  if (ctx->measured && acked && (__uint128_t)acked + lost >= 4 &&
+      ctx->sample_sent_end > ctx->sample_sent_start) {
+    uint64_t offered = ctx->sample_pacing_rate;
+    uint32_t fanout = ctx->sample_fanout;
     uint64_t send_span =
-        f->delivery_sample_sent_at_end - f->delivery_sample_sent_at_start;
-    uint64_t ack_span =
-        f->delivery_sample_acked_at_end - f->delivery_sample_acked_at_start;
+        (uint64_t)(ctx->sample_sent_end - ctx->sample_sent_start);
+    uint64_t ack_span = (uint64_t)(ctx->sample_ack_end - ctx->sample_ack_start);
     __uint128_t delivered =
         (__uint128_t)f->delivery_rate_bytes_per_second * fanout;
     /* use packet send timing when ACK spacing stretches the bucket */
@@ -821,7 +904,7 @@ static uint64_t group_service_limit(group_mcbbr_t *s,
       s->service_peak > s->service_rate ? s->service_peak : s->service_rate;
   return recent && s->peak_fraction < PPM * 96 / 100 &&
                  s->service_fraction < PPM * 96 / 100 &&
-                 best < scale(pacing_rate, 31, 32)
+                 best < scale(ctx->pacing_rate, 31, 32)
              ? best
              : 0;
 }
@@ -835,12 +918,12 @@ static void evaluate_delivery(group_mcbbr_t *s, mcbbr_peer_t *m,
       m->supports_streak = 0;
     return;
   }
-  uint64_t ref = f->delivery_sample_pacing_rate_bytes_per_second;
-  uint64_t fan = f->delivery_sample_fanout;
+  uint64_t ref = ctx->sample_pacing_rate;
+  uint64_t fan = ctx->sample_fanout;
   uint32_t r = f->delivery_rate_bytes_per_second >= ref / fan + (ref % fan != 0)
                    ? PPM
                    : ratio(f->delivery_rate_bytes_per_second * fan, ref);
-  ctx->delivery_post_cut = sent_post_cut(s, f->delivery_sample_sent_at_start);
+  ctx->delivery_post_cut = sent_post_cut(s, ctx->sample_sent_start);
   if (m->flat_loss_valid_until && f->now >= m->flat_loss_valid_until) {
     m->flat_loss_valid_until = 0;
     m->loss_probe_rate = m->policer_rate = 0;
@@ -967,7 +1050,7 @@ static bool update_drain(group_mcbbr_t *s, const mcbbr_peer_t *m,
     if (d->member_id != m->id || f->now < after(d->started_at, interval(s)) ||
         (s->cut_seen && f->now < after(s->last_cut, interval(s))))
       return false;
-    if (f->delivery_sample_sent_at_start < d->confirm_after)
+    if (ctx->sample_sent_start < d->confirm_after)
       return false;
     uint64_t target = bound(s, scale(m->ceiling, 4, 5));
     if (target >= ctx->pacing_rate)
@@ -1101,8 +1184,7 @@ static void try_ack_growth(group_mcbbr_t *s, mcbbr_peer_t *m,
   bool clear = f->now >= s->blocked_until && !ctx->queued && !f->ecn_ce_count &&
                !eff_loss;
   bool inconsistent_proof =
-      (f->rtt_sample_flags & QUICLY_FLEXICAST_RTT_ACK_DELAY_INCONSISTENT) &&
-      m->rtt_at == 0 && m->supports_streak >= 2;
+      ctx->ack_delay_inconsistent && m->rtt_at == 0 && m->supports_streak >= 2;
   bool proof = ctx->supports &&
                (inconsistent_proof ||
                 (m->rtt_at > 0 && f->now >= m->rtt_at &&
@@ -1296,6 +1378,58 @@ static void update_loss_baseline(mcbbr_peer_t *m,
   }
 }
 
+static void update_shadow_bucket(mcbbr_peer_t *m,
+                                 const quicly_flexicast_feedback_t *f,
+                                 const mcbbr_sent_t *sent) {
+  if (f->acked_bytes == 0 || f->now <= 0)
+    return;
+  if (f->delivery_rate_sample_epoch == 0 && m->delivery_epoch != 0) {
+    m->cur_bucket = (mcbbr_bucket_t){0};
+    m->pub_bucket = (mcbbr_bucket_t){0};
+  }
+  int64_t obs_sent = sent && sent->sent_at > 0 ? sent->sent_at : 0;
+  if (!m->cur_bucket.valid || f->now < m->cur_bucket.ack_end) {
+    m->cur_bucket = (mcbbr_bucket_t){.ack_start = f->now,
+                                     .ack_end = f->now,
+                                     .sent_start = obs_sent,
+                                     .sent_end = obs_sent,
+                                     .next_sent = obs_sent,
+                                     .valid = true};
+    return;
+  }
+  if (f->now > m->cur_bucket.ack_end) {
+    if (m->cur_bucket.has_bytes &&
+        m->cur_bucket.ack_end > m->cur_bucket.ack_start)
+      m->pub_bucket = m->cur_bucket;
+    int64_t next_start = m->cur_bucket.next_sent;
+    m->cur_bucket = (mcbbr_bucket_t){.ack_start = m->cur_bucket.ack_end,
+                                     .ack_end = f->now,
+                                     .sent_start = next_start,
+                                     .sent_end = next_start,
+                                     .next_sent = next_start,
+                                     .valid = true};
+  }
+  if (sent) {
+    if (!m->cur_bucket.has_bytes) {
+      m->cur_bucket.pacing_rate = sent->pacing_rate;
+      m->cur_bucket.fanout = sent->fanout;
+    } else if (m->cur_bucket.pacing_rate != sent->pacing_rate ||
+               m->cur_bucket.fanout != sent->fanout) {
+      m->cur_bucket.mixed = true;
+    }
+    if (obs_sent > 0 &&
+        (m->cur_bucket.sent_start == 0 || obs_sent < m->cur_bucket.sent_start))
+      m->cur_bucket.sent_start = obs_sent;
+    if (obs_sent > m->cur_bucket.sent_end)
+      m->cur_bucket.sent_end = obs_sent;
+    if (obs_sent > m->cur_bucket.next_sent)
+      m->cur_bucket.next_sent = obs_sent;
+  }
+  m->cur_bucket.acked = add_sat(m->cur_bucket.acked, f->acked_packets);
+  m->cur_bucket.lost = add_sat(m->cur_bucket.lost, f->lost_packets);
+  m->cur_bucket.has_bytes = true;
+}
+
 static void feedback_received(quicly_flexicast_cc_t *cc,
                               const quicly_flexicast_feedback_t *f) {
   group_mcbbr_t *s = (group_mcbbr_t *)cc;
@@ -1308,11 +1442,13 @@ static void feedback_received(quicly_flexicast_cc_t *cc,
     output(s, 0, reason);
     return;
   }
-  uint64_t bucket_acked = 0, bucket_lost = 0;
-  if (m->feedback_seen && m->feedback_at == f->delivery_sample_acked_at_end &&
-      m->feedback_at < f->now) {
-    bucket_acked = m->feedback_acked;
-    bucket_lost = m->feedback_lost;
+  const mcbbr_sent_t *sent = find_sent(s, f->largest_acknowledged);
+  uint64_t prev_acked = 0, prev_lost = 0;
+  int64_t prev_at = 0;
+  if (m->feedback_seen && m->feedback_at < f->now) {
+    prev_acked = m->feedback_acked;
+    prev_lost = m->feedback_lost;
+    prev_at = m->feedback_at;
   }
   if (!m->feedback_seen || m->feedback_at != f->now)
     m->feedback_acked = m->feedback_lost = 0;
@@ -1324,13 +1460,13 @@ static void feedback_received(quicly_flexicast_cc_t *cc,
   m->feedback_seen = true;
   s->last_timeout = f->now;
   s->unanswered = 0;
+  if (s->sent)
+    update_shadow_bucket(m, f, sent);
 
-  feedback_ctx_t ctx = {.rtt_at = f->rtt_sample_at,
-                        .pacing_rate = bound(s, s->rate)};
-  bool rtt_valid =
-      extract_rtt(s, f, &ctx.latest_rtt, &ctx.raw_rtt, &ctx.flight_rtt);
-  ctx.fresh_rtt = rtt_valid && f->rtt_sample_epoch > m->rtt_epoch &&
-                  ctx.rtt_at >= m->rtt_at;
+  feedback_ctx_t ctx = {.rtt_at = f->now, .pacing_rate = bound(s, s->rate)};
+  bool rtt_valid = extract_rtt(s, f, sent, &ctx.latest_rtt, &ctx.raw_rtt,
+                               &ctx.flight_rtt, &ctx.ack_delay_inconsistent);
+  ctx.fresh_rtt = rtt_valid && ctx.rtt_at >= m->rtt_at;
   if (ctx.fresh_rtt) {
     ctx.sample_sent_at = rtt_sent_at(ctx.rtt_at, ctx.raw_rtt);
     ctx.post_cut = sent_post_cut(s, ctx.sample_sent_at);
@@ -1357,7 +1493,28 @@ static void feedback_received(quicly_flexicast_cc_t *cc,
   ctx.fresh_delivery = f->delivery_rate_sample_epoch > m->delivery_epoch;
   if (ctx.fresh_delivery)
     m->delivery_epoch = f->delivery_rate_sample_epoch;
-  ctx.measured = ctx.fresh_delivery && delivery_sample(s, m, f);
+  if (m->pub_bucket.valid) {
+    ctx.sample_pacing_rate = m->pub_bucket.pacing_rate;
+    ctx.sample_fanout = m->pub_bucket.fanout;
+    ctx.sample_sent_start = m->pub_bucket.sent_start;
+    ctx.sample_sent_end = m->pub_bucket.sent_end;
+    ctx.sample_ack_start = m->pub_bucket.ack_start;
+    ctx.sample_ack_end = m->pub_bucket.ack_end;
+    ctx.sample_acked = m->pub_bucket.acked;
+    ctx.sample_lost = m->pub_bucket.lost;
+  } else {
+    uint32_t rtt = ctx.fresh_rtt ? ctx.raw_rtt : peer_flight_rtt(m);
+    ctx.sample_pacing_rate = ctx.pacing_rate;
+    ctx.sample_fanout = 1U;
+    ctx.sample_ack_end = f->now;
+    ctx.sample_ack_start = f->now > 0 ? f->now - 1 : 0;
+    ctx.sample_sent_end = f->now > rtt ? f->now - (int64_t)rtt : 0;
+    ctx.sample_sent_start =
+        ctx.sample_sent_end > 0 ? ctx.sample_sent_end - 1 : 0;
+    ctx.sample_acked = prev_at > 0 ? prev_acked : f->acked_packets;
+    ctx.sample_lost = prev_at > 0 ? prev_lost : f->lost_packets;
+  }
+  ctx.measured = ctx.fresh_delivery && delivery_sample(s, m, f, &ctx);
   ctx.usable = ctx.measured && !(f->delivery_sample_flags &
                                  QUICLY_FLEXICAST_SAMPLE_HOST_LIMITED);
 
@@ -1388,9 +1545,7 @@ static void feedback_received(quicly_flexicast_cc_t *cc,
       ((cohort_med > 0 && ctx.pacing_rate > (__uint128_t)cohort_med * 7 / 4) ||
        (ctx.pacing_rate > channel_share_rate(s) && ctx.usable &&
         m->recent_ratio < PPM / 4U));
-  ctx.service_limit =
-      group_service_limit(s, f, ctx.measured, bucket_acked, bucket_lost,
-                          ctx.pacing_rate, ctx.group_flight);
+  ctx.service_limit = group_service_limit(s, f, &ctx);
 
   if (!apply_congestion_cut(s, m, f, &ctx, drain_entered, &reason) &&
       f->acked_packets)
@@ -1422,11 +1577,35 @@ quicly_flexicast_cc_type_t transport_group_cc_mcbbr = {
     .on_member_removed = removed,
     .on_member_suspended = suspended,
     .on_epoch_reset = epoch_reset,
+    .on_packet_sent = packet_sent,
     .on_feedback = feedback_received,
-    .on_timeout = timed_out};
+    .on_timeout = timed_out,
+    .on_member_pending_updated = member_pending_updated};
 
 bool transport_group_cc_mcbbr_is(const quicly_flexicast_cc_t *cc) {
   return cc != NULL && cc->type == &transport_group_cc_mcbbr;
+}
+
+void transport_group_cc_mcbbr_on_packet_submitted(quicly_flexicast_cc_t *cc,
+                                                  uint64_t packet_number,
+                                                  uint64_t pacing_rate,
+                                                  uint32_t physical_fanout,
+                                                  int64_t now) {
+  if (!transport_group_cc_mcbbr_is(cc))
+    return;
+  group_mcbbr_t *s = (group_mcbbr_t *)cc;
+  mcbbr_sent_t *ring = ensure_sent_ring(s);
+  if (!ring)
+    return;
+  mcbbr_sent_t *entry = &ring[packet_number & (MCBBR_SENT_RING - 1U)];
+  if (!entry->valid || entry->pn != packet_number || !entry->submitted) {
+    *entry = (mcbbr_sent_t){.pn = packet_number,
+                            .pacing_rate = pacing_rate,
+                            .sent_at = now,
+                            .fanout = physical_fanout,
+                            .valid = true,
+                            .submitted = true};
+  }
 }
 
 void transport_group_cc_mcbbr_on_submitted(quicly_flexicast_cc_t *cc,
@@ -1484,6 +1663,7 @@ void transport_group_cc_mcbbr_free(quicly_flexicast_cc_t *cc) {
   if (!transport_group_cc_mcbbr_is(cc))
     return;
   group_mcbbr_t *s = (group_mcbbr_t *)cc;
+  free(s->sent);
   free(s->peers);
   free(s);
 }

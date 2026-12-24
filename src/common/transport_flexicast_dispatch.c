@@ -93,7 +93,7 @@ bool tf_reserve_queue_slots(transport_flexicast_flow_t *flow, size_t count,
 
 static bool
 member_may_hold_current_key(const transport_flexicast_member_t *member) {
-  return member->listening || (member->joined && member->ready_deadline_ms > 0);
+  return member->listening || (member->joined && member->key_sent);
 }
 
 /* Snapshot the original recipients by tag. An earlier entry can be removed
@@ -377,12 +377,11 @@ static void refresh_pacer_at(transport_t *t, transport_flexicast_flow_t *flow,
   }
   size_t max_burst = t->limits.max_egress_bytes_per_socket;
   uint64_t mcbbr_burst = transport_group_cc_mcbbr_burst_bytes(flow->cc);
-  uint64_t burst =
-      mcbbr_burst != 0
-          ? mcbbr_pacing_burst(t, rate, mcbbr_burst)
-          : quicly_flexicast_pacer_calc_burst(rate, cc_output.burst_bytes,
-                                              t->limits.max_udp_payload_bytes,
-                                              max_burst);
+  uint64_t burst = mcbbr_burst != 0
+                       ? mcbbr_pacing_burst(t, rate, mcbbr_burst)
+                       : quicly_flexicast_pacer_calc_burst(
+                             rate, cc_output.burst_bytes,
+                             t->limits.max_udp_payload_bytes, max_burst);
   quicly_flexicast_pacer_update(&flow->pacer, numerator, divisor, burst, now);
   if (aggregate != 0) {
     uint64_t aggregate_burst = quicly_flexicast_pacer_calc_burst(
@@ -545,6 +544,10 @@ account_protected_packet(transport_t *t, transport_flexicast_flow_t *flow,
   (void)quicly_flexicast_mark_submitted(flow->crypto,
                                         recipient ? recipient->conn->id : 0,
                                         queued->packet_number, now, &ctx);
+  if (mcbbr)
+    transport_group_cc_mcbbr_on_packet_submitted(
+        flow->cc, queued->packet_number, ctx.pacing_rate_bytes_per_second,
+        ctx.physical_fanout, now);
   tf_record_delivery_submission(t, flow, recipient, !queued->counted);
   if (mcbbr || !queued->counted) {
     quicly_flexicast_pacer_consume(&flow->pacer, queued->packet_size);

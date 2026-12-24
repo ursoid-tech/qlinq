@@ -39,6 +39,7 @@ typedef struct transport_flexicast_member_t {
   transport_conn_t *conn;
   bool joined;
   bool listening;
+  bool key_sent;
   bool rejoining;
   bool offer_bind_pending;
   uint8_t alias; /* subscriber-local alias used in binding */

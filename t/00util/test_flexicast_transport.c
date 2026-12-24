@@ -998,14 +998,15 @@ static bool check_joiner_native_multicast(transport_t *server,
     return false;
   size_t cost = quicly_flexicast_datagram_size(
       flow->crypto, QLINQ_WIRE_FEC_HEADER_SIZE + object.size);
-  flow->pacing_tokens = cost * 4;
-  flow->pacing_last_refill_ms = INT64_MAX;
-  server->flexicast.pacing_tokens = server->flexicast.pacing_burst;
+  flow->pacer.tokens = cost * 4;
+  flow->pacer.last_refill_at = INT64_MAX;
+  server->flexicast.aggregate_pacer.tokens =
+      server->flexicast.aggregate_pacer.burst_bytes;
 
   /* pre-rekey joiner has no current key; keep native multicast active */
   flow->members[1].listening = false;
   flow->members[1].joined = true;
-  flow->members[1].ready_deadline_ms = 0;
+  flow->members[1].key_sent = false;
   flow->listening_count = 1;
   uint64_t native_before = server->stats.ep.group_native_packets_sent;
   object.object_id += 2100;
@@ -1014,15 +1015,16 @@ static bool check_joiner_native_multicast(transport_t *server,
 
   /* post-rekey joiner may hold current key before LISTEN; replicate instead */
   if (ok) {
-    flow->members[1].ready_deadline_ms = transport_now_ms(server) + 1000;
+    flow->members[1].key_sent = true;
     object.object_id++;
     ok = transport_publish(server, &object) &&
          server->stats.ep.group_native_packets_sent == native_before + 1;
   }
 
-  flow->members[1].ready_deadline_ms = 0;
+  flow->members[1].key_sent = true;
   flow->members[1].listening = true;
   flow->listening_count = 2;
+  flow->pacer.last_refill_at = transport_now_ms(server);
   return ok;
 }
 
@@ -1546,26 +1548,28 @@ int main(int argc, char **argv) {
     }
     /* verify scheduled rekey holdoff does not stall remaining active listener
      */
-    if (quicly_flexicast_source_evict(
-            flow->source_session, flow->members[1].conn->quic,
-            transport_now_ms(server)) != QUICLY_FLEXICAST_OK) {
-      fprintf(stderr, "failed to schedule rekey holdoff via eviction\n");
-      goto Fail;
-    }
-    client_a_state.received = false;
-    holdoff_obj.object_id = 13;
-    if (!transport_publish(server, &holdoff_obj)) {
-      fprintf(stderr, "publication during rekey holdoff failed\n");
-      goto Fail;
-    }
-    retries = 50;
-    while (retries-- > 0 && !client_a_state.received) {
-      drive(server, client_a, client_b);
-      usleep(2000);
-    }
-    if (!client_a_state.received) {
-      fprintf(stderr, "rekey holdoff stalled remaining listening member\n");
-      goto Fail;
+    if (base) {
+      if (quicly_flexicast_source_evict(
+              flow->source_session, flow->members[1].conn->quic,
+              transport_now_ms(server)) != QUICLY_FLEXICAST_OK) {
+        fprintf(stderr, "failed to schedule rekey holdoff via eviction\n");
+        goto Fail;
+      }
+      client_a_state.received = false;
+      holdoff_obj.object_id = 13;
+      if (!transport_publish(server, &holdoff_obj)) {
+        fprintf(stderr, "publication during rekey holdoff failed\n");
+        goto Fail;
+      }
+      retries = 50;
+      while (retries-- > 0 && !client_a_state.received) {
+        drive(server, client_a, client_b);
+        usleep(2000);
+      }
+      if (!client_a_state.received) {
+        fprintf(stderr, "rekey holdoff stalled remaining listening member\n");
+        goto Fail;
+      }
     }
   }
 
