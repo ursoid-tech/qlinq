@@ -413,24 +413,6 @@ ssize_t transport_udp_send_batch_pktinfo(
 #endif
 }
 
-ssize_t transport_udp_send_batch_ecn(int fd, const struct sockaddr *destination,
-                                     socklen_t destination_len,
-                                     const struct iovec *datagrams,
-                                     size_t count, size_t max_gso_segments,
-                                     uint8_t ecn) {
-  return transport_udp_send_batch_pktinfo(fd, destination, destination_len,
-                                          NULL, 0, datagrams, count,
-                                          max_gso_segments, ecn);
-}
-
-ssize_t transport_udp_send_batch(int fd, const struct sockaddr *destination,
-                                 socklen_t destination_len,
-                                 const struct iovec *datagrams, size_t count,
-                                 size_t max_gso_segments) {
-  return transport_udp_send_batch_ecn(fd, destination, destination_len,
-                                      datagrams, count, max_gso_segments, 0);
-}
-
 ssize_t transport_udp_receive_batch(int fd, transport_udp_datagram_t *datagrams,
                                     size_t count) {
   if (fd < 0 || (!datagrams && count != 0)) {

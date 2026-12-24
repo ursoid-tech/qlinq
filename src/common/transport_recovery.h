@@ -75,6 +75,11 @@ bool transport_dedup_group_status(const transport_dedup_horizon_t *horizon,
                                   uint64_t group_id, bool *has_max_object,
                                   uint64_t *max_object_id, bool *group_closed,
                                   uint64_t *final_object_id);
+void transport_dedup_note_deadline(transport_dedup_horizon_t *horizon,
+                                   uint64_t group_id, uint64_t object_id,
+                                   bool unlimited, uint64_t expires_at_ns);
+uint64_t transport_dedup_group_floor(const transport_dedup_horizon_t *horizon,
+                                     uint64_t group_id);
 /* NULL means success; failures retain their protocol close reason. */
 const char *
 transport_recovery_checkpoint(transport_conn_t *conn,
@@ -99,5 +104,86 @@ int64_t transport_recovery_fast_gap_delay_ms(const transport_conn_t *conn,
                                              uint8_t alias);
 bool transport_recovery_deadline_rem_us_viable(const transport_conn_t *conn,
                                                uint64_t rem_us);
+
+/* unified per-subscription receive block history */
+bool transport_rx_history_is_terminal(
+    const transport_subscription_state_t *sub_state, bool checkpoint_recovery,
+    uint64_t group_id, uint64_t object_id);
+void transport_rx_history_observe(transport_subscription_state_t *sub_state,
+                                  bool checkpoint_recovery, int64_t now_ms,
+                                  uint64_t group_id, uint64_t object_id);
+bool transport_rx_history_note_frontier(
+    transport_subscription_state_t *sub_state, uint64_t group_id,
+    uint64_t object_id, uint16_t final_k, bool group_end, bool has_dl_info,
+    bool unlimited, uint64_t expires_ns);
+bool transport_rx_history_remember_frontier(
+    transport_subscription_state_t *sub_state, uint64_t group_id,
+    uint64_t object_id, uint16_t final_k);
+uint16_t transport_rx_history_lookup_frontier(
+    const transport_subscription_state_t *sub_state, uint64_t group_id,
+    uint64_t object_id);
+bool transport_rx_history_lookup_frontier_deadline(
+    const transport_subscription_state_t *sub_state, uint64_t group_id,
+    uint64_t object_id, bool *out_unlimited, uint64_t *out_expires_ns);
+uint16_t transport_rx_history_partial_span(
+    const transport_subscription_state_t *sub_state, uint64_t group_id,
+    uint64_t object_id);
+bool transport_rx_history_load_partial(
+    const transport_subscription_state_t *sub_state, uint64_t group_id,
+    uint64_t object_id, bool *delivered_mask, uint16_t capacity);
+void transport_rx_history_mark_terminal(
+    transport_subscription_state_t *sub_state, uint64_t group_id,
+    uint64_t object_id);
+void transport_rx_history_complete(transport_conn_t *conn, uint8_t alias,
+                                   bool checkpoint_recovery, uint64_t group_id,
+                                   uint64_t object_id);
+bool transport_rx_history_retire(transport_conn_t *conn, uint8_t alias,
+                                 uint64_t group_id, uint64_t object_id,
+                                 bool note_control_group);
+bool transport_rx_history_has_assembler(transport_conn_t *conn,
+                                        const moq_track_id_t *track,
+                                        uint64_t group_id, uint64_t object_id);
+bool transport_rx_history_object_is_terminal(transport_conn_t *conn,
+                                             const moq_track_id_t *track,
+                                             uint64_t group_id,
+                                             uint64_t object_id);
+bool transport_rx_history_earliest_group(const transport_t *t,
+                                         const transport_conn_t *conn,
+                                         const moq_track_id_t *track,
+                                         uint64_t ceiling, uint64_t *out_group);
+bool transport_rx_history_earliest_object(const transport_t *t,
+                                          const transport_conn_t *conn,
+                                          const moq_track_id_t *track,
+                                          uint64_t group_id, uint64_t floor_id,
+                                          uint64_t *out_object_id);
+bool transport_rx_history_group_status(const transport_conn_t *conn,
+                                       const moq_track_id_t *track,
+                                       uint64_t group_id, bool *has_max_object,
+                                       uint64_t *max_object_id,
+                                       bool *group_closed,
+                                       uint64_t *final_object_id);
+bool transport_rx_history_pending_between(const transport_t *t,
+                                          const transport_conn_t *conn,
+                                          const moq_track_id_t *track,
+                                          uint64_t after, uint64_t before);
+
+bool transport_rx_history_group_settled(const transport_t *t,
+                                        const transport_conn_t *conn,
+                                        const moq_track_id_t *track,
+                                        uint64_t group_id,
+                                        uint64_t next_object_id, bool exhausted,
+                                        bool checkpoint_recovery);
+bool transport_rx_history_baseline(const transport_conn_t *conn,
+                                   const moq_track_id_t *track,
+                                   uint64_t *out_group_id,
+                                   uint64_t *out_object_id);
+bool transport_rx_history_past_group(const transport_conn_t *conn,
+                                     const moq_track_id_t *track,
+                                     uint64_t target_group);
+bool transport_rx_history_settled_through(const transport_t *t,
+                                          const transport_conn_t *conn,
+                                          const moq_track_id_t *track,
+                                          uint64_t group_id,
+                                          uint64_t object_id);
 
 #endif

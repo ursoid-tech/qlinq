@@ -122,6 +122,19 @@ static qlinq_repair_policy_t example(void) {
   return p;
 }
 
+static double negbin_cdf(size_t k, double p, size_t r) {
+  double log_q = log(1.0 - p);
+  double log_p = log(p);
+  double lg_k = lgamma((double)k);
+  double sum = 0.0;
+  for (size_t i = 0; i <= r; i++) {
+    double lp = lgamma((double)(k + i)) - lg_k - lgamma((double)(i + 1U)) +
+                (double)k * log_q + (double)i * log_p;
+    sum += exp(lp);
+  }
+  return sum;
+}
+
 static void test_estimator(void) {
   const size_t counts[] = {1, 32, 100};
   const float losses[] = {0, 0.0001f, 0.01f, 0.1f, 0.5f, 0.999f};
@@ -140,11 +153,22 @@ static void test_estimator(void) {
               transport_policy_estimate_parity(counts[c], p, confidence - 1);
           assert(est >= lower);
         }
+        double pd = (double)p / (double)FP_ONE;
+        if (pd > 0.0 && pd <= 0.5 && counts[c] <= 100) {
+          double want = (double)confidence / 100.0;
+          assert(negbin_cdf(counts[c], pd, est) >= want - 1e-7);
+          if (est > 0)
+            assert(negbin_cdf(counts[c], pd, est - 1U) < want + 1e-7);
+        }
       }
     }
   }
+  /* zero parity when originals alone meet confidence target */
+  assert(transport_policy_estimate_parity(3, FP_FROM_FLOAT(0.003f), 99) == 0);
+  assert(transport_policy_estimate_parity(4, FP_FROM_FLOAT(0.003f), 99) == 1);
+  assert(transport_policy_estimate_parity(20, FP_FROM_FLOAT(0.0005f), 99) == 0);
   assert(transport_policy_estimate_parity(100, 0, 99) == 0);
-  assert(transport_policy_estimate_parity(100, FP_FROM_FLOAT(0.5f), 99) == 133);
+  assert(transport_policy_estimate_parity(100, FP_FROM_FLOAT(0.5f), 99) == 135);
   assert(transport_policy_estimate_parity(100, FP_FROM_FLOAT(0.5f), 50) == 100);
   assert(transport_policy_estimate_parity(100, FP_FROM_FLOAT(0.5f), 0) == 0);
   assert(transport_policy_estimate_parity(100, FP_FROM_FLOAT(0.5f), 49) ==

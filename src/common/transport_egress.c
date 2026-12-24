@@ -440,39 +440,6 @@ bool transport_egress_submit_pktinfo_meta(
   return success;
 }
 
-bool transport_egress_submit_pktinfo(transport_egress_t *egress, int path_token,
-                                     const struct sockaddr *destination,
-                                     socklen_t destination_len,
-                                     const struct sockaddr *source,
-                                     uint32_t ifindex,
-                                     const struct iovec *datagrams,
-                                     size_t count, size_t max_gso_segments,
-                                     uint8_t ecn) {
-  return transport_egress_submit_pktinfo_meta(
-      egress, path_token, destination, destination_len, source, ifindex,
-      datagrams, NULL, count, max_gso_segments, ecn);
-}
-
-bool transport_egress_submit_ecn(transport_egress_t *egress, int path_token,
-                                 const struct sockaddr *destination,
-                                 socklen_t destination_len,
-                                 const struct iovec *datagrams, size_t count,
-                                 size_t max_gso_segments, uint8_t ecn) {
-  return transport_egress_submit_pktinfo(egress, path_token, destination,
-                                         destination_len, NULL, 0, datagrams,
-                                         count, max_gso_segments, ecn);
-}
-
-bool transport_egress_submit(transport_egress_t *egress, int path_token,
-                             const struct sockaddr *destination,
-                             socklen_t destination_len,
-                             const struct iovec *datagrams, size_t count,
-                             size_t max_gso_segments) {
-  return transport_egress_submit_ecn(egress, path_token, destination,
-                                     destination_len, datagrams, count,
-                                     max_gso_segments, 0);
-}
-
 static void release_head(transport_egress_t *egress) {
   transport_egress_packet_t *packet = &egress->packets[egress->head];
   egress->bytes -= packet->size;

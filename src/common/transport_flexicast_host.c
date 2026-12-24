@@ -6,19 +6,9 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #endif
-#include <fcntl.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
-static bool set_multicast_fd_nonblocking(int fd) {
-#ifdef _WIN32
-  u_long enabled = 1;
-  return ioctlsocket(fd, FIONBIO, &enabled) == 0;
-#else
-  int flags = fcntl(fd, F_GETFL, 0);
-  return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-#endif
-}
 
 static uint32_t find_interface_index(int family, const void *address) {
   if (!address)
@@ -51,7 +41,8 @@ static uint32_t find_interface_index(int family, const void *address) {
   uint8_t scratchpad[IFMON_SCRATCHPAD_SIZE];
   if (ifmon_list_get(&interfaces, scratchpad, sizeof(scratchpad)) != 0)
     return 0;
-  for (int i = 0; i < interfaces.count; i++) {
+  uint32_t result = 0;
+  for (int i = 0; i < interfaces.count && result == 0; i++) {
     for (int a = 0; a < interfaces.ifaces[i].addr_count; a++) {
       const ifmon_addr_t *candidate = &interfaces.ifaces[i].addrs[a];
       if (candidate->family != family)
@@ -61,11 +52,14 @@ static uint32_t find_interface_index(int family, const void *address) {
                                           : (const void *)&candidate->ip.v6;
       size_t size =
           family == AF_INET ? sizeof(struct in_addr) : sizeof(struct in6_addr);
-      if (memcmp(candidate_address, address, size) == 0)
-        return interfaces.ifaces[i].index;
+      if (memcmp(candidate_address, address, size) == 0) {
+        result = interfaces.ifaces[i].index;
+        break;
+      }
     }
   }
-  return 0;
+  ifmon_list_dispose(&interfaces);
+  return result;
 #endif
 }
 
@@ -139,9 +133,7 @@ static int open_receive_socket(uint8_t ip_version, uint16_t port) {
                  sizeof(receive_buffer)) == 0;
 #ifdef __linux__
   if (configured)
-    configured = setsockopt(fd, family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6,
-                            family == AF_INET ? IP_PKTINFO : IPV6_RECVPKTINFO,
-                            &reuse, sizeof(reuse)) == 0;
+    configured = transport_udp_enable_recv_pktinfo(fd, family);
 #else
   /* native delivery requires ancillary source/destination/interface metadata */
   configured = false;
@@ -162,7 +154,7 @@ static int open_receive_socket(uint8_t ip_version, uint16_t port) {
     configured =
         bind(fd, (struct sockaddr *)&bind_address, sizeof(bind_address)) == 0;
   }
-  if (!configured || !set_multicast_fd_nonblocking(fd)) {
+  if (!configured || !portable_socket_set_nonblocking(fd)) {
     CLOSE_SOCKET(fd);
     return -1;
   }

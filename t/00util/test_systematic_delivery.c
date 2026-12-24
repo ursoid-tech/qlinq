@@ -2445,8 +2445,8 @@ static void test_sparse_max_frontier(void) {
   transport_event_t retired = {.type = TRANSPORT_EVENT_OBJECT_LOST,
                                .object = {.group_id = 0, .object_id = 2},
                                .loss_terminal = true};
-  rig->reorder_lost++;
-  assert(qlinq_reorder_object_lost(r, t, conn, &track, &retired));
+  assert(qlinq_reorder_object_lost(r, t, conn, &track, &retired) ==
+         QLINQ_REORDER_OK);
   sd_inject_whole(conn, alias, 0, 3, &rec, 1);
   assert(rig->delivered_count == 1);
 
@@ -2478,7 +2478,187 @@ static void test_sparse_max_frontier(void) {
   media_rig_destroy(rig);
 }
 
+static void test_partial_object_timeout(void) {
+  moq_track_id_t track;
+  uint8_t alias, rec = 0x31;
+  media_sim_rig_t *rig =
+      sd_setup_track(19693, 1472, 0, true, false, false, MOQ_TRACK_DATA,
+                     "sd-partial-timeout", &track, &alias);
+  transport_conn_t *conn = rig->ep[1].conn;
+  conn->transport->fec_assembler_timeout_ms = 50;
+
+  /* The first record can be delivered before the second symbol times out. */
+  media_inject_framed_symbol(conn, alias, 0, 0, 0, 2, 2, 64, false, false,
+                             QLINQ_WIRE_SYM_WHOLE, &rec, 1);
+  assert(rig->delivered_count == 1 && rig->reorder_lost == 0);
+  media_rig_step_ms_track(rig, 100, &track);
+  assert(rig->lost_events == 1 && rig->last_loss_terminal);
+  sd_inject_whole(conn, alias, 0, 1, &rec, 1);
+  assert(rig->delivered_count == 2 && rig->delivered_oids[1] == 1);
+  assert(rig->reorder_lost == 1);
+  media_rig_destroy(rig);
+}
+
+static void test_loss_between_buffered_groups(bool gap, bool late,
+                                              uint64_t lost_id) {
+  moq_track_id_t track;
+  uint8_t alias, rec = 0x31;
+  media_sim_rig_t *rig =
+      sd_setup_track(19694, 1472, 0, true, false, false, MOQ_TRACK_DATA,
+                     "sd-between-groups", &track, &alias);
+  transport_conn_t *conn = rig->ep[1].conn;
+  conn->transport->fec_assembler_timeout_ms = 50;
+
+  /* At timeout group 1 either falls between two buffered groups or has
+   * already been passed, depending on whether group 0 still has a gap. */
+  media_inject_framed_symbol(conn, alias, 1, lost_id, 1, 2, 2, 64, false, true,
+                             QLINQ_WIRE_SYM_FRAG_END, &rec, 1);
+  media_rig_step_ms_track(rig, 20, &track);
+  sd_inject_whole(conn, alias, 0, 0, &rec, 1);
+  if (gap)
+    sd_inject_whole(conn, alias, 0, 2, &rec, 1);
+  sd_inject_whole(conn, alias, 2, 0, &rec, 1);
+  media_rig_step_ms_track(rig, 40, &track);
+  assert(rig->lost_events == 1 && rig->last_loss_terminal);
+  assert(rig->delivered_count == (gap ? 1U : 2U) && rig->reorder_lost == 1);
+
+  /* Late records expose the already counted loss at 1:1 as a gap. */
+  if (late) {
+    sd_inject_whole(conn, alias, 1, 0, &rec, 1);
+    sd_inject_whole(conn, alias, 1, 2, &rec, 1);
+  }
+  media_rig_step_ms_track(rig, 100, &track);
+  assert(rig->reorder_lost == (gap ? 2U : 1U));
+  assert(rig->delivered_count == (gap ? (late ? 5U : 3U) : 2U));
+  if (gap) {
+    assert(rig->delivered_gids[1] == 0 && rig->delivered_oids[1] == 2);
+    if (late) {
+      assert(rig->delivered_gids[2] == 1 && rig->delivered_oids[2] == 0);
+      assert(rig->delivered_gids[3] == 1 && rig->delivered_oids[3] == 2);
+    }
+  }
+  size_t last = rig->delivered_count - 1;
+  assert(rig->delivered_gids[last] == 2 && rig->delivered_oids[last] == 0);
+  media_rig_destroy(rig);
+}
+
+/* A terminal loss beyond the staged window must preserve buffered records
+ * while making room for a deduplicated retirement marker. */
+static void test_staged_far_terminal_loss(void) {
+  moq_track_id_t track;
+  uint8_t alias;
+  media_sim_rig_t *rig =
+      sd_setup_track(19692, 1472, 0, true, false, false, MOQ_TRACK_DATA,
+                     "sd-staged-retirement", &track, &alias);
+  qlinq_reorder_t *r = &rig->reorder_storage;
+  transport_t *t = rig->ep[1].transport;
+  transport_conn_t *conn = rig->ep[1].conn;
+  uint8_t rec = 0x31;
+  sd_inject_whole(conn, alias, 0, 0, &rec, 1);
+  sd_inject_whole(conn, alias, 0, 2, &rec, 1);
+  sd_inject_whole(conn, alias, 1, 0, &rec, 1);
+  assert(qlinq_reorder_staged_const(r)->initialized);
+  transport_event_t retired = {.type = TRANSPORT_EVENT_OBJECT_LOST,
+                               .object = {.group_id = 1, .object_id = 4097},
+                               .loss_terminal = true};
+  for (unsigned i = 0; i < 2; i++)
+    assert(qlinq_reorder_object_lost(r, t, conn, &track, &retired) ==
+           QLINQ_REORDER_OK);
+  sd_inject_whole(conn, alias, 1, 4098, &rec, 1);
+  assert(qlinq_reorder_advance_fixedrate(r, t, conn, &track,
+                                         transport_now_ms(t) + 60000, false));
+  assert(rig->delivered_count == 4 && rig->reorder_lost == 4098);
+  assert(rig->delivered_gids[1] == 0 && rig->delivered_oids[1] == 2);
+  assert(rig->delivered_gids[2] == 1 && rig->delivered_oids[2] == 0);
+  assert(rig->delivered_gids[3] == 1 && rig->delivered_oids[3] == 4098);
+  media_rig_destroy(rig);
+}
+
+static void sd_checkpoint(transport_conn_t *conn, uint8_t alias,
+                          uint64_t group_id, uint64_t last) {
+  qlinq_wire_track_checkpoint_t checkpoint = {
+      .alias = alias, .group_id = group_id, .final_object_id = last};
+  assert(transport_recovery_checkpoint(conn, &checkpoint) == NULL);
+}
+
+/* Group 1 has no slot when its retirement arrives between groups 0 and 2.
+ * Checkpointed streams have no gap timer to unblock the reopened group. */
+static void test_reopened_retired_group(bool count_losses,
+                                        const unsigned order[5]) {
+  moq_track_id_t track;
+  uint8_t alias, rec = 0x25;
+  media_sim_rig_t *rig =
+      sd_setup_track(19325, 1472, 0, true, true, false, MOQ_TRACK_DATA,
+                     "sd-reopened-retirement", &track, &alias);
+  transport_conn_t *conn = rig->ep[1].conn;
+  qlinq_reorder_t *r = rig->reorder;
+  if (!count_losses) {
+    qlinq_reorder_destroy(r);
+    assert(qlinq_reorder_init(r, 256, 8U * 1024U * 1024U, true, false, true,
+                              media_on_reorder_emit, rig, NULL));
+  }
+  sd_inject_whole(conn, alias, 0, 0, &rec, 1);
+  sd_checkpoint(conn, alias, 0, 1);
+  sd_checkpoint(conn, alias, 1, 2);
+  static const struct {
+    bool retire;
+    uint64_t group_id, object_id;
+  } events[] = {
+      {true, 0, 1}, {true, 1, 1}, {false, 1, 0}, {false, 1, 2}, {false, 2, 0}};
+  for (size_t i = 0; i < 5; i++) {
+    unsigned e = order[i];
+    if (events[e].retire)
+      assert(transport_recovery_retire(conn, alias, events[e].group_id,
+                                       events[e].object_id));
+    else
+      sd_inject_whole(conn, alias, events[e].group_id, events[e].object_id,
+                      &rec, 1);
+    assert(qlinq_reorder_sync_baseline(r, conn, &track));
+  }
+  sd_checkpoint(conn, alias, 2, 0);
+  qlinq_wire_track_end_t end = {
+      .alias = alias, .group_id = 2, .final_object_id = 0};
+  assert(transport_recovery_finish(conn, &end) == NULL);
+  assert(qlinq_reorder_sync_baseline(r, conn, &track));
+
+  assert(transport_rx_history_settled_through(conn->transport, conn, &track, 2,
+                                              0));
+  assert(rig->lost_events == 2 &&
+         rig->reorder_lost == (count_losses ? 2U : 0U));
+  assert(qlinq_reorder_pending_records(r) == 0);
+  assert(rig->delivered_count == 4);
+  assert(rig->delivered_gids[0] == 0 && rig->delivered_oids[0] == 0);
+  assert(rig->delivered_gids[1] == 1 && rig->delivered_oids[1] == 0);
+  assert(rig->delivered_gids[2] == 1 && rig->delivered_oids[2] == 2);
+  assert(rig->delivered_gids[3] == 2 && rig->delivered_oids[3] == 0);
+  media_rig_destroy(rig);
+}
+
+/* Exercise all arrival orders with and without a statistics counter. */
+static void test_reopened_retired_permutations(unsigned order[5], size_t depth,
+                                               unsigned used) {
+  if (depth == 5) {
+    test_reopened_retired_group(true, order);
+    test_reopened_retired_group(false, order);
+    return;
+  }
+  for (unsigned e = 0; e < 5; e++) {
+    if (used & (1U << e))
+      continue;
+    order[depth] = e;
+    test_reopened_retired_permutations(order, depth + 1, used | (1U << e));
+  }
+}
 int main(void) {
+  unsigned order[5];
+  test_reopened_retired_permutations(order, 0, 0);
+  test_partial_object_timeout();
+  test_loss_between_buffered_groups(true, false, 0);
+  test_loss_between_buffered_groups(true, false, 1);
+  test_loss_between_buffered_groups(true, true, 1);
+  test_loss_between_buffered_groups(false, false, 1);
+  test_loss_between_buffered_groups(false, true, 1);
+  test_staged_far_terminal_loss();
   test_sparse_max_frontier();
   test_late_join_with_previous_tail_in_flight();
   test_early_systematic_and_ordering();

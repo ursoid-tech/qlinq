@@ -41,6 +41,7 @@ typedef bool (*qlinq_reorder_emit_fn)(void *ctx, uint64_t group_id,
 typedef enum {
   QLINQ_REORDER_OK = 0,
   QLINQ_REORDER_EMIT_FAILED,
+  QLINQ_REORDER_PRE_ADMIT_EMIT_FAILED,
   QLINQ_REORDER_LIMIT,
   QLINQ_REORDER_NO_MEMORY,
 } qlinq_reorder_result_t;
@@ -69,6 +70,10 @@ static inline void qlinq_reorder_count_loss(uint64_t *lost, uint64_t count) {
     *lost = count > UINT64_MAX - *lost ? UINT64_MAX : *lost + count;
 }
 
+typedef struct {
+  uint64_t group_id, first, last;
+} qlinq_reorder_loss_range_t;
+
 typedef struct qlinq_reorder {
   qlinq_reorder_group_t groups[QLINQ_REORDER_GROUP_SLOTS];
   uint8_t head_slot;
@@ -87,8 +92,13 @@ typedef struct qlinq_reorder {
   transport_t *last_transport;
   bool emitting_has_playout_deadline;
   uint64_t emitting_expires_ns;
+  bool has_end_bound;
+  uint64_t end_group_id;
+  uint64_t end_object_id;
   void *emit_ctx;
   uint64_t *objects_lost;
+  qlinq_reorder_loss_range_t *losses;
+  size_t loss_count;
 } qlinq_reorder_t;
 
 static inline qlinq_reorder_group_t *qlinq_reorder_head(qlinq_reorder_t *r) {
@@ -118,7 +128,10 @@ bool qlinq_reorder_init(qlinq_reorder_t *r, size_t capacity, size_t max_bytes,
 void qlinq_reorder_reset(qlinq_reorder_t *r);
 void qlinq_reorder_destroy(qlinq_reorder_t *r);
 bool qlinq_reorder_has_pending(const qlinq_reorder_t *r);
+bool qlinq_reorder_has_pending_through(const qlinq_reorder_t *r,
+                                       uint64_t group_id, uint64_t object_id);
 size_t qlinq_reorder_pending_records(const qlinq_reorder_t *r);
+size_t qlinq_reorder_pending_data_records(const qlinq_reorder_t *r);
 
 bool qlinq_reorder_sync_baseline(qlinq_reorder_t *r, transport_conn_t *conn,
                                  const moq_track_id_t *track);
@@ -132,16 +145,25 @@ bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, transport_t *t,
                                      const moq_track_id_t *track,
                                      int64_t now_ms, bool force_step);
 
-bool qlinq_reorder_flush(qlinq_reorder_t *r);
+bool qlinq_reorder_flush(qlinq_reorder_t *r, transport_conn_t *conn,
+                         const moq_track_id_t *track);
+bool qlinq_reorder_can_settle_flush(const qlinq_reorder_t *r,
+                                    transport_conn_t *conn,
+                                    const moq_track_id_t *track,
+                                    uint64_t group_id, uint64_t object_id);
+void qlinq_reorder_truncate_after(qlinq_reorder_t *r, uint64_t group_id,
+                                  uint64_t object_id);
 
 qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r, transport_t *t,
                                              transport_conn_t *conn,
                                              const moq_track_id_t *track,
                                              const transport_event_t *ev);
 
-bool qlinq_reorder_object_lost(qlinq_reorder_t *r, transport_t *t,
-                               transport_conn_t *conn,
-                               const moq_track_id_t *track,
-                               const transport_event_t *ev);
+/* Retire a terminal loss and account for it exactly once. */
+qlinq_reorder_result_t qlinq_reorder_object_lost(qlinq_reorder_t *r,
+                                                 transport_t *t,
+                                                 transport_conn_t *conn,
+                                                 const moq_track_id_t *track,
+                                                 const transport_event_t *ev);
 
 #endif

@@ -21,11 +21,9 @@ bool transport_can_trim_rs_parity(uint32_t peer_capabilities,
 
 uint16_t transport_sent_recipient_total(const sent_object_cache_t *object,
                                         uint32_t connection_id) {
-  if (object)
-    for (size_t i = 0; i < object->recipient_count; i++)
-      if (object->recipients[i].connection_id == connection_id)
-        return object->recipients[i].total_symbols;
-  return 0;
+  const transport_sent_recipient_t *rec = transport_sent_recipient_find(
+      (sent_object_cache_t *)object, connection_id);
+  return rec ? rec->total_symbols : 0;
 }
 
 bool transport_sent_recipient_reserve(sent_object_cache_t *object,
@@ -440,15 +438,13 @@ bool transport_sent_cache_release_object(transport_sent_cache_t *cache,
   return true;
 }
 
-size_t transport_sent_cache_release_through(transport_sent_cache_t *cache,
-                                            const moq_track_id_t *track,
-                                            uint64_t group_id,
-                                            uint64_t object_id) {
-  if (!cache || !track)
+static size_t release_matching_entries(transport_sent_cache_t *cache,
+                                       const moq_track_id_t *track,
+                                       bool filter_object, uint64_t group_id,
+                                       uint64_t object_id) {
+  if (!cache || !track || !cache->entries)
     return 0;
   size_t released = 0;
-  if (!cache->entries)
-    return 0;
   size_t capacity = cache_capacity(cache), remaining = cache->count;
   size_t index = cache->next_entry;
   for (size_t scanned = 0; remaining != 0 && scanned < capacity; scanned++) {
@@ -457,7 +453,8 @@ size_t transport_sent_cache_release_through(transport_sent_cache_t *cache,
     if (!entry->data)
       continue;
     remaining--;
-    if (entry->group_id == group_id && entry->object_id <= object_id &&
+    if ((!filter_object ||
+         (entry->group_id == group_id && entry->object_id <= object_id)) &&
         transport_track_id_equal(&entry->track_id, track)) {
       release_entry(cache, entry);
       released++;
@@ -467,28 +464,16 @@ size_t transport_sent_cache_release_through(transport_sent_cache_t *cache,
   return released;
 }
 
+size_t transport_sent_cache_release_through(transport_sent_cache_t *cache,
+                                            const moq_track_id_t *track,
+                                            uint64_t group_id,
+                                            uint64_t object_id) {
+  return release_matching_entries(cache, track, true, group_id, object_id);
+}
+
 size_t transport_sent_cache_release_track(transport_sent_cache_t *cache,
                                           const moq_track_id_t *track) {
-  if (!cache || !track)
-    return 0;
-  size_t released = 0;
-  if (!cache->entries)
-    return 0;
-  size_t capacity = cache_capacity(cache), remaining = cache->count;
-  size_t index = cache->next_entry;
-  for (size_t scanned = 0; remaining != 0 && scanned < capacity; scanned++) {
-    index = index != 0 ? index - 1U : capacity - 1U;
-    sent_object_cache_t *entry = &cache->entries[index];
-    if (!entry->data)
-      continue;
-    remaining--;
-    if (transport_track_id_equal(&entry->track_id, track)) {
-      release_entry(cache, entry);
-      released++;
-    }
-  }
-  assert(remaining == 0);
-  return released;
+  return release_matching_entries(cache, track, false, 0, 0);
 }
 
 void transport_sent_cache_destroy(transport_sent_cache_t *cache) {

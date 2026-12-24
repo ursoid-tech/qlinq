@@ -327,6 +327,51 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     fprintf(stderr, "remaining cohort was not rekeyed after unsubscribe\n");
     goto Fail;
   }
+  {
+    /* unsubscribed peer must be detached from quicly source session and
+     * unable to rejoin via a late or forged FC_STATE(JOIN) */
+    transport_flexicast_flow_t *sflow = NULL;
+    for (size_t i = 0; i < server->flexicast.capacity; i++) {
+      if (server->flexicast.flows[i].active &&
+          server->flexicast.flows[i].source) {
+        sflow = &server->flexicast.flows[i];
+        break;
+      }
+    }
+    if (!sflow || !sflow->source_session ||
+        quicly_flexicast_source_num_listening(sflow->source_session) != 1U) {
+      fprintf(stderr, "unsubscribed member still listening in flexicast\n");
+      goto Fail;
+    }
+    transport_conn_t *unsub_conn = NULL;
+    for (size_t i = 0; i < server->conn_count; i++) {
+      if (!transport_flexicast_member_is_listening(sflow, server->conns[i])) {
+        unsub_conn = server->conns[i];
+        break;
+      }
+    }
+    if (!unsub_conn) {
+      fprintf(stderr, "missing unsubscribed connection handle\n");
+      goto Fail;
+    }
+    quicly_flexicast_frame_t forged = {
+        .type = QUICLY_FRAME_TYPE_FC_STATE,
+        .data.state = {.flow_id = {.len = TRANSPORT_FLEXICAST_FLOW_ID_SIZE},
+                       .action = QUICLY_FLEXICAST_STATE_JOIN,
+                       .sequence = 1U}};
+    for (size_t b = 0; b < 8U; b++)
+      forged.data.state.flow_id.bytes[b] =
+          (uint8_t)(sflow->flow_id >> (56U - b * 8U));
+    quicly_flexicast_member_state_t st = QUICLY_FLEXICAST_MEMBER_LISTENING;
+    if (!transport_flexicast_receive_quic_frame(server, unsub_conn, &forged) ||
+        quicly_flexicast_source_num_listening(sflow->source_session) != 1U ||
+        quicly_flexicast_source_get_member_state(
+            sflow->source_session, unsub_conn->quic, &st, NULL) != 0 ||
+        st != QUICLY_FLEXICAST_MEMBER_OFFERED) {
+      fprintf(stderr, "forged JOIN from unsubscribed peer altered source\n");
+      goto Fail;
+    }
+  }
 
   static const uint8_t remaining_payload[] = "remaining subscriber";
   moq_object_t object = {.track_id = track,
@@ -448,8 +493,10 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
       fprintf(stderr, "unbound announce did not stage SSM membership\n");
       goto Fail;
     }
-    qlinq_wire_flexicast_bind_t late_bind = {
-        .alias = 9, .flow_id = UINT64_C(0xfeedbeef42), .key_epoch = 1};
+    qlinq_wire_flexicast_bind_t late_bind = {.alias = 9,
+                                             .flow_id = UINT64_C(0xfeedbeef42),
+                                             .key_epoch = 1,
+                                             .ack_path_id = 1};
     if (!transport_flexicast_receive_bind(client_a, client_a->client_conn,
                                           &late_bind) ||
         !transport_get_stats(client_a, &a_stats) ||
@@ -458,6 +505,92 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
       fprintf(stderr, "late BIND for retired alias leaked SSM membership\n");
       goto Fail;
     }
+
+    /* fresh offer must recover from an ACK-path credit timeout */
+    moq_track_id_t credit_track = {.type = MOQ_TRACK_VIDEO,
+                                   .name = "credit/recover"};
+    uint8_t credit_alias = 0;
+    if (!transport_subscribe(client_a, credit_track) ||
+        transport_subscriptions_find_alias(
+            &client_a->client_conn->receive_subscriptions, &credit_track,
+            &credit_alias) != 0) {
+      fprintf(stderr, "failed to stage credit recovery subscription\n");
+      goto Fail;
+    }
+    const uint64_t credit_flow_id = UINT64_C(0xfeedbeef43);
+    quicly_flexicast_frame_t credit_ann = {.type =
+                                               QUICLY_FRAME_TYPE_FC_ANNOUNCE};
+    credit_ann.data.announce.flow_id.len = TRANSPORT_FLEXICAST_FLOW_ID_SIZE;
+    quicly_encode64(credit_ann.data.announce.flow_id.bytes, credit_flow_id);
+    credit_ann.data.announce.sequence = 1;
+    credit_ann.data.announce.ip_version = 4;
+    credit_ann.data.announce.source_ip[0] = 127;
+    credit_ann.data.announce.source_ip[3] = 1;
+    credit_ann.data.announce.group_ip[0] = 232;
+    credit_ann.data.announce.group_ip[1] = 42;
+    credit_ann.data.announce.group_ip[2] = 42;
+    credit_ann.data.announce.group_ip[3] = 100;
+    credit_ann.data.announce.udp_port = 19960;
+    credit_ann.data.announce.ack_delay_msec = 25;
+    uint64_t max_pid =
+        quicly_get_remote_max_path_id(client_a->client_conn->quic);
+    qlinq_wire_flexicast_bind_t credit_bind = {.alias = credit_alias,
+                                               .flow_id = credit_flow_id,
+                                               .key_epoch = 1,
+                                               .ack_path_id =
+                                                   (uint32_t)(max_pid + 1U)};
+    if (!transport_flexicast_receive_quic_frame(client_a, client_a->client_conn,
+                                                &credit_ann) ||
+        !transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                          &credit_bind)) {
+      fprintf(stderr, "credit wait offer rejected\n");
+      goto Fail;
+    }
+    transport_flexicast_flow_t *cflow = NULL;
+    for (size_t i = 0; i < client_a->flexicast.capacity; i++) {
+      if (client_a->flexicast.flows[i].active &&
+          client_a->flexicast.flows[i].flow_id == credit_flow_id) {
+        cflow = &client_a->flexicast.flows[i];
+        break;
+      }
+    }
+    if (!cflow || cflow->join_sent || cflow->multicast_unavailable ||
+        cflow->ack_path_wait_deadline_ms <= 0) {
+      fprintf(stderr, "receiver did not enter ACK-path credit wait\n");
+      goto Fail;
+    }
+    cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
+    transport_flexicast_tick(client_a);
+    if (!cflow->multicast_unavailable || cflow->join_sent) {
+      fprintf(stderr, "expired ACK-path credit wait did not fall back\n");
+      goto Fail;
+    }
+    /* fresh announce resets wait deadline instead of immediately re-expiring */
+    credit_ann.data.announce.sequence = 2;
+    if (!transport_flexicast_receive_quic_frame(client_a, client_a->client_conn,
+                                                &credit_ann) ||
+        cflow->multicast_unavailable ||
+        cflow->ack_path_wait_deadline_ms <= transport_now_ms(client_a)) {
+      fprintf(stderr, "fresh announce did not reset credit wait deadline\n");
+      goto Fail;
+    }
+    cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
+    transport_flexicast_tick(client_a);
+    if (!cflow->multicast_unavailable) {
+      fprintf(stderr, "second credit wait expiration did not fall back\n");
+      goto Fail;
+    }
+    /* fresh BIND with available ack_path_id clears timeout and sends JOIN */
+    credit_bind.key_epoch = 2;
+    credit_bind.ack_path_id = (uint32_t)max_pid;
+    if (!transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                          &credit_bind) ||
+        cflow->multicast_unavailable || !cflow->join_sent ||
+        cflow->ack_path_wait_deadline_ms != 0) {
+      fprintf(stderr, "fresh BIND did not recover from ACK-path timeout\n");
+      goto Fail;
+    }
+    (void)transport_unsubscribe(client_a, credit_track);
   }
 
   printf(ipv6 ? "===FLEXICAST IPV6 UNSUBSCRIBE OK===\n"
@@ -1024,16 +1157,13 @@ int main(int argc, char **argv) {
       goto Fail;
     }
     /* verify 1x logical pacing deduction across 2-member replicated unicast */
-    flow->pacing_tokens = flow->pacing_burst_bytes;
-    flow->pacing_last_refill_ms = transport_now_ms(server);
-    uint64_t tokens_before = flow->pacing_tokens;
+    flow->pacer.tokens = flow->pacer.burst_bytes;
+    flow->pacer.last_refill_at = transport_now_ms(server);
+    uint64_t tokens_before = flow->pacer.tokens;
     static const uint8_t holdoff_payload[] = "nonblocking holdoff check";
     size_t wire_len = QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(holdoff_payload);
     size_t expected_cost =
         quicly_flexicast_datagram_size(flow->crypto, wire_len);
-    /* verify rekey holdoff does not stall active listening subscribers */
-    flow->rekey_pending = true;
-    flow->rekey_ready_at_ms = transport_now_ms(server) + 60000;
     client_a_state.received = false;
     client_b_state.received = false;
     moq_object_t holdoff_obj = {.track_id = track,
@@ -1047,8 +1177,8 @@ int main(int argc, char **argv) {
       fprintf(stderr, "holdoff publication failed\n");
       goto Fail;
     }
-    uint64_t spent = tokens_before >= flow->pacing_tokens
-                         ? tokens_before - flow->pacing_tokens
+    uint64_t spent = tokens_before >= flow->pacer.tokens
+                         ? tokens_before - flow->pacer.tokens
                          : UINT64_MAX;
     if (expected_cost == 0 || spent != expected_cost) {
       fprintf(stderr,
@@ -1062,10 +1192,31 @@ int main(int argc, char **argv) {
       drive(server, client_a, client_b);
       usleep(2000);
     }
-    flow->rekey_pending = false;
-    flow->rekey_ready_at_ms = 0;
     if (!client_a_state.received || !client_b_state.received) {
-      fprintf(stderr, "rekey_pending stalled active listening members\n");
+      fprintf(stderr, "replicated pacing check delivery failed\n");
+      goto Fail;
+    }
+    /* verify scheduled rekey holdoff does not stall remaining active listener
+     */
+    if (quicly_flexicast_source_evict(
+            flow->source_session, flow->members[1].conn->quic,
+            transport_now_ms(server)) != QUICLY_FLEXICAST_OK) {
+      fprintf(stderr, "failed to schedule rekey holdoff via eviction\n");
+      goto Fail;
+    }
+    client_a_state.received = false;
+    holdoff_obj.object_id = 13;
+    if (!transport_publish(server, &holdoff_obj)) {
+      fprintf(stderr, "publication during rekey holdoff failed\n");
+      goto Fail;
+    }
+    retries = 50;
+    while (retries-- > 0 && !client_a_state.received) {
+      drive(server, client_a, client_b);
+      usleep(2000);
+    }
+    if (!client_a_state.received) {
+      fprintf(stderr, "rekey holdoff stalled remaining listening member\n");
       goto Fail;
     }
   }
@@ -1215,6 +1366,55 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (ack_fallback) {
+    /* after feedback demotion (LEAVE), re-offering allocates a fresh
+     * ack_path_id and receiver re-joins cleanly without closing QUIC */
+    transport_flexicast_flow_t *sflow = NULL;
+    for (size_t i = 0; i < server->flexicast.capacity; i++) {
+      if (server->flexicast.flows[i].active &&
+          server->flexicast.flows[i].source &&
+          transport_track_id_equal(&server->flexicast.flows[i].track_id,
+                                   &track)) {
+        sflow = &server->flexicast.flows[i];
+        break;
+      }
+    }
+    if (!sflow) {
+      fprintf(stderr, "missing source flow after ack fallback\n");
+      goto Fail;
+    }
+    for (size_t i = 0; i < sflow->member_count; i++) {
+      if (!sflow->members[i].joined && !sflow->members[i].listening) {
+        quicly_flexicast_member_state_t mstate;
+        if (quicly_flexicast_source_get_member_state(
+                sflow->source_session, sflow->members[i].conn->quic, &mstate,
+                NULL) != QUICLY_FLEXICAST_OK ||
+            mstate != QUICLY_FLEXICAST_MEMBER_OFFERED) {
+          fprintf(stderr, "demoted member not in OFFERED state\n");
+          goto Fail;
+        }
+        if (!transport_flexicast_offer(server, sflow->members[i].conn, &track,
+                                       sflow->members[i].alias)) {
+          fprintf(stderr, "reoffer after demotion failed\n");
+          goto Fail;
+        }
+      }
+    }
+    client_b->simulated_flexicast_feedback_loss_rate = 0.0;
+    for (int i = 0; i < 600; i++) {
+      transport_tick(server);
+      transport_tick(client_a);
+      transport_tick(client_b);
+      if (transport_flexicast_listening_members(sflow) == 2)
+        break;
+      usleep(2000);
+    }
+    if (transport_flexicast_listening_members(sflow) != 2) {
+      fprintf(stderr, "demoted member failed to rejoin on fresh ack_path_id\n");
+      goto Fail;
+    }
+  }
+
   if (control_flood) {
     transport_flexicast_flow_t *flow = NULL;
     for (size_t i = 0; i < server->flexicast.capacity; i++) {
@@ -1234,15 +1434,10 @@ int main(int argc, char **argv) {
     quicly_flexicast_frame_t frame = {.type = QUICLY_FRAME_TYPE_FC_STATE};
     frame.data.state.flow_id.len = TRANSPORT_FLEXICAST_FLOW_ID_SIZE;
     quicly_encode64(frame.data.state.flow_id.bytes, flow->flow_id);
-    frame.data.state.sequence = flow->key_epoch;
+    uint64_t state_seq = 1000;
     for (size_t i = 0;
-         i < TRANSPORT_FLEXICAST_MEMBER_TRANSITIONS_PER_SECOND + 1U; i++) {
-      /* rotate pending epoch before flooding next transition */
-      if (!member->joined && flow->rekey_pending) {
-        flow->rekey_ready_at_ms = transport_get_time_ms();
-        transport_flexicast_tick(server);
-      }
-      frame.data.state.sequence = flow->key_epoch;
+         i < TRANSPORT_FLEXICAST_MEMBER_TRANSITIONS_PER_SECOND + 2U; i++) {
+      frame.data.state.sequence = ++state_seq;
       frame.data.state.action = member->joined ? QUICLY_FLEXICAST_STATE_LEAVE
                                                : QUICLY_FLEXICAST_STATE_JOIN;
       if (!transport_flexicast_receive_quic_frame(server, member->conn,

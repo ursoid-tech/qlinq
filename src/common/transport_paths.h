@@ -196,7 +196,7 @@ fp_t transport_path_probe_cap(const transport_path_measurement_t *measurement,
 
 typedef struct {
   fp_t debt, rate;
-  uint64_t at_ns;
+  uint64_t at_ns, drain_remainder;
 } transport_path_budget_t;
 
 /* Limit a path to about 50 ms of scheduler-visible work, while retaining a

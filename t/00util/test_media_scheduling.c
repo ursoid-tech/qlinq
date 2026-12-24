@@ -1,5 +1,6 @@
 /* deterministic multipath scheduling tests */
 #include "media_sim_fixture.h"
+#include "transport_publish.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -2300,6 +2301,557 @@ static void test_multipath_ecn_and_parity_row_congestion(void) {
   ms_destroy_rig(rig);
 }
 
+static struct {
+  unsigned clock_reads;
+  uint64_t collection_delay_ns;
+  uint64_t scheduler_budget_us;
+} retry_clock;
+
+static uint64_t admission_collection_clock(void *data) {
+  sim_node_t *node = data;
+  /* The fourth sample occurs during path collection, after admission time
+   * and path budget timestamps have already been captured. */
+  if (++retry_clock.clock_reads == 4)
+    node->network->now_ns += retry_clock.collection_delay_ns;
+  return node->network->now_ns;
+}
+
+static ms_rig_t *ms_scheduler_rig(size_t paths) {
+  const char *c_ips[2] = {"127.96.1.2", "127.96.2.2"};
+  ms_rig_t *rig = ms_create_rig(20502, "127.96.0.1", c_ips, paths, 0U, 64U, 0U);
+  ms_set_link(rig, 0U, 7U, 7U, UINT64_C(10000000));
+  if (paths > 1)
+    ms_set_link(rig, 1U, 12U, 7U, UINT64_C(10000000));
+  ms_warm_multipath_probes(rig, paths, 6U, 60U);
+  return rig;
+}
+
+static ms_rig_t *ms_retry_rig(moq_track_id_t *track) {
+  ms_rig_t *rig = ms_scheduler_rig(2);
+  *track = ms_sub_track(rig, MOQ_TRACK_VIDEO, 0, "retry", NULL, NULL);
+  return rig;
+}
+
+static size_t
+seed_path_debt(ms_rig_t *rig, uint64_t start, uint64_t stale_by_ns,
+               transport_publication_path_t paths[TRANSPORT_POLICY_PATHS]) {
+  transport_t *t = rig->ep[0].transport;
+  transport_conn_t *conn = rig->ep[0].conn;
+  size_t n = transport_publish_collect_paths(t, conn, 1200, 0, start, paths);
+  assert(n == 2);
+  for (size_t i = 0; i < n; i++) {
+    transport_conn_path_t *slot =
+        transport_conn_slot_for_native(conn, paths[i].physical, paths[i].quic);
+    slot->budget =
+        (transport_path_budget_t){.debt = FP_FROM_INT(stale_by_ns ? 50 : 64),
+                                  .rate = FP_FROM_INT(1000),
+                                  .at_ns = start + stale_by_ns};
+  }
+  return n;
+}
+
+static void test_collection_retry(uint64_t collection_delay_ns,
+                                  uint64_t stale_by_ns) {
+  moq_track_id_t track;
+  ms_rig_t *rig = ms_retry_rig(&track);
+  transport_conn_t *conn = rig->ep[0].conn;
+  transport_t *t = rig->ep[0].transport;
+  transport_publication_path_t paths[TRANSPORT_POLICY_PATHS];
+  uint64_t start = transport_now_ns(t);
+  size_t n = seed_path_debt(rig, start, stale_by_ns, paths);
+  uint8_t bytes[100] = {1};
+  moq_object_t obj = {.track_id = track,
+                      .data = bytes,
+                      .size = sizeof(bytes),
+                      .deadline_mode = QLINQ_DEADLINE_FINITE,
+                      .deadline_budget_us = 2000000};
+  retry_clock.clock_reads = 0;
+  retry_clock.collection_delay_ns = collection_delay_ns;
+  t->drive_host.monotonic_ns = admission_collection_clock;
+  assert(transport_publish_ex(t, &obj) == QLINQ_SEND_WOULD_BLOCK);
+
+  /* A stale sample preserves the newer timestamp and its outstanding debt.
+   * In both cases the wait starts at the budget timestamp. */
+  uint64_t expected_retry_ns = UINT64_MAX;
+  for (size_t i = 0; i < n; i++) {
+    const transport_path_budget_t *budget =
+        &transport_conn_slot_for_native(conn, paths[i].physical, paths[i].quic)
+             ->budget;
+    assert(budget->at_ns == start + stale_by_ns);
+    size_t burst = transport_path_budget_burst(budget->rate);
+    uint64_t due_ns =
+        budget->at_ns + transport_path_budget_wait(budget, burst, 1);
+    if (due_ns < expected_retry_ns)
+      expected_retry_ns = due_ns;
+  }
+  assert(conn->admission_retry_at_ns == expected_retry_ns);
+  assert(expected_retry_ns > start);
+  bool budget_ready = expected_retry_ns <= rig->net.now_ns;
+  assert(budget_ready == (collection_delay_ns != 0 && !stale_by_ns));
+  assert(transport_is_track_ready(t, &track) == budget_ready);
+  assert(transport_publish_ex(t, &obj) ==
+         (budget_ready ? QLINQ_SEND_SENT : QLINQ_SEND_WOULD_BLOCK));
+  if (stale_by_ns) {
+    assert(expected_retry_ns == start + stale_by_ns + MEDIA_MS);
+    rig->net.now_ns = expected_retry_ns;
+    assert(transport_is_track_ready(t, &track));
+    assert(transport_publish_ex(t, &obj) == QLINQ_SEND_SENT);
+  }
+  t->drive_host.monotonic_ns = NULL;
+  ms_destroy_rig(rig);
+}
+
+static qlinq_scheduler_result_t
+defer_publication(void *ctx, qlinq_endpoint_t *e,
+                  const qlinq_scheduler_datagram_input_t *in,
+                  qlinq_scheduler_datagram_plan_t *out) {
+  (void)ctx;
+  (void)e;
+  retry_clock.scheduler_budget_us = in->remaining_budget_us;
+  out->retry_after_ms = 1;
+  return QLINQ_SCHEDULER_DEFER;
+}
+
+static void test_scheduler_collection_time(uint64_t delay_ns, bool finite,
+                                           bool path_debt) {
+  moq_track_id_t track;
+  ms_rig_t *rig = ms_retry_rig(&track);
+  transport_conn_t *conn = rig->ep[0].conn;
+  transport_t *t = rig->ep[0].transport;
+  if (path_debt) {
+    /* Both paths suggest retries sooner than the scheduler's delay. */
+    transport_publication_path_t paths[TRANSPORT_POLICY_PATHS];
+    seed_path_debt(rig, rig->net.now_ns, 0, paths);
+  }
+  t->scheduler_ops =
+      (qlinq_scheduler_ops_t){.version = QLINQ_SCHEDULER_OPS_VERSION,
+                              .struct_size = sizeof(qlinq_scheduler_ops_t),
+                              .name = "defer",
+                              .capabilities = QLINQ_SCHEDULER_CAP_DATAGRAM,
+                              .plan_datagram = defer_publication};
+  t->has_scheduler_ops = true;
+  uint8_t bytes[100] = {1};
+  moq_object_t obj = {.track_id = track,
+                      .data = bytes,
+                      .size = sizeof(bytes),
+                      .deadline_mode =
+                          finite ? QLINQ_DEADLINE_FINITE : QLINQ_DEADLINE_NONE,
+                      .deadline_budget_us = 50000};
+  retry_clock.clock_reads = 0;
+  retry_clock.collection_delay_ns = delay_ns;
+  t->drive_host.monotonic_ns = admission_collection_clock;
+  uint64_t start = rig->net.now_ns;
+  retry_clock.scheduler_budget_us = UINT64_MAX;
+  assert(transport_publish_ex(t, &obj) == QLINQ_SEND_WOULD_BLOCK);
+  assert(rig->net.now_ns == start + delay_ns);
+  assert(retry_clock.scheduler_budget_us ==
+         (finite ? 50000 - delay_ns / 1000 : 0));
+  assert(transport_subscriptions_find(&conn->send_subscriptions, &track)
+             ->scheduler_defer_until_ns == rig->net.now_ns + MEDIA_MS);
+  assert(!transport_is_track_ready(t, &track));
+  rig->net.now_ns += MEDIA_MS;
+  assert(transport_is_track_ready(t, &track));
+  t->drive_host.monotonic_ns = NULL;
+  ms_destroy_rig(rig);
+}
+
+typedef struct {
+  ms_rig_t *rig;
+  bool fallback;
+  bool grouped;
+  unsigned calls;
+} slow_scheduler_t;
+
+static qlinq_scheduler_result_t
+slow_publication(void *ctx, qlinq_endpoint_t *endpoint,
+                 const qlinq_scheduler_datagram_input_t *in,
+                 qlinq_scheduler_datagram_plan_t *out) {
+  (void)endpoint;
+  slow_scheduler_t *scheduler = ctx;
+  scheduler->calls++;
+  assert(in->remaining_budget_us == (scheduler->grouped ? 40000 : 50000));
+  /* Leave less than one path latency for COMMIT, and expire completely
+   * before falling back to the built-in planner. */
+  scheduler->rig->net.now_ns += (scheduler->fallback ? 51 : 49) * MEDIA_MS;
+  out->source_symbols[0] = in->data_symbols;
+  out->path_tokens[0] = in->paths[0].path_token;
+  out->topology_generation = in->topology_generation;
+  return scheduler->fallback ? QLINQ_SCHEDULER_USE_DEFAULT
+                             : QLINQ_SCHEDULER_COMMIT;
+}
+
+static void test_scheduler_consumes_deadline(bool fallback, bool grouped) {
+  ms_rig_t *rig = ms_scheduler_rig(grouped ? 1 : 2);
+  moq_track_id_t track = ms_sub_track(
+      rig, grouped ? MOQ_TRACK_DATA : MOQ_TRACK_VIDEO,
+      grouped ? MOQ_TRACK_FLAG_FEC_ENABLED : 0, "slow", NULL, NULL);
+  transport_t *t = rig->ep[0].transport;
+  t->scheduler_ops =
+      (qlinq_scheduler_ops_t){.version = QLINQ_SCHEDULER_OPS_VERSION,
+                              .struct_size = sizeof(qlinq_scheduler_ops_t),
+                              .name = "slow",
+                              .capabilities = QLINQ_SCHEDULER_CAP_DATAGRAM |
+                                              QLINQ_SCHEDULER_CAP_FIXEDRATE,
+                              .plan_datagram = slow_publication};
+  t->has_scheduler_ops = true;
+  slow_scheduler_t scheduler = {
+      .rig = rig, .fallback = fallback, .grouped = grouped};
+  t->scheduler_user_data = &scheduler;
+  t->drive_host.monotonic_ns = media_sim_now_ns;
+  int rc = ms_publish_rec(rig, track, 0, 0, 0, 100, false, 1, 50000);
+  if (grouped) {
+    assert(rc == QLINQ_SEND_BUFFERED);
+    rig->net.now_ns += 10 * MEDIA_MS;
+    assert(transport_drive_tick(t, rig->net.now_ns));
+  } else {
+    assert(rc == QLINQ_SEND_WOULD_BLOCK);
+  }
+  assert(scheduler.calls == 1);
+  assert(t->stats.ep.scheduler_commits == 0);
+  assert(t->stats.ep.proactive_source_symbols_sent == 0);
+  assert(rig->ep[0].conn->dgram_stage_count == 0);
+  t->drive_host.monotonic_ns = NULL;
+  ms_destroy_rig(rig);
+}
+
+typedef struct {
+  unsigned calls;
+  unsigned delay_ms;
+} defer_once_t;
+
+static qlinq_scheduler_result_t
+defer_first_attempt(void *ctx, qlinq_endpoint_t *endpoint,
+                    const qlinq_scheduler_datagram_input_t *in,
+                    qlinq_scheduler_datagram_plan_t *out) {
+  (void)endpoint;
+  defer_once_t *scheduler = ctx;
+  if (!strcmp(in->stream_name, "retry") && ++scheduler->calls == 1) {
+    out->retry_after_ms = scheduler->delay_ms;
+    return QLINQ_SCHEDULER_DEFER;
+  }
+  return QLINQ_SCHEDULER_USE_DEFAULT;
+}
+
+static void test_scheduler_defer(size_t paths, bool grouped,
+                                 unsigned delay_ms) {
+  ms_rig_t *rig = ms_scheduler_rig(paths);
+  moq_track_id_t track = ms_sub_track(
+      rig, grouped ? MOQ_TRACK_DATA : MOQ_TRACK_VIDEO,
+      grouped ? MOQ_TRACK_FLAG_FEC_ENABLED : 0, "retry", NULL, NULL);
+  moq_track_id_t audio =
+      ms_sub_track(rig, MOQ_TRACK_AUDIO, 0, "audio", NULL, NULL);
+  moq_track_id_t other_group = {0};
+  if (grouped)
+    other_group = ms_sub_track(rig, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED,
+                               "other", NULL, NULL);
+  transport_t *t = rig->ep[0].transport;
+  defer_once_t scheduler = {.delay_ms = delay_ms};
+  t->scheduler_ops =
+      (qlinq_scheduler_ops_t){.version = QLINQ_SCHEDULER_OPS_VERSION,
+                              .struct_size = sizeof(qlinq_scheduler_ops_t),
+                              .name = "defer-once",
+                              .capabilities = QLINQ_SCHEDULER_CAP_DATAGRAM |
+                                              QLINQ_SCHEDULER_CAP_FIXEDRATE,
+                              .plan_datagram = defer_first_attempt};
+  t->has_scheduler_ops = true;
+  t->scheduler_user_data = &scheduler;
+  t->drive_host.monotonic_ns = media_sim_now_ns;
+  if (paths > 1) {
+    transport_publication_path_t candidates[TRANSPORT_POLICY_PATHS];
+    seed_path_debt(rig, rig->net.now_ns, 0, candidates);
+  }
+
+  uint64_t start = rig->net.now_ns;
+  int rc = ms_publish_rec(rig, track, 0, 0, 0, 100, false, 1,
+                          grouped ? 50000 : 500000);
+  if (grouped) {
+    assert(rc == QLINQ_SEND_BUFFERED);
+    rig->net.now_ns += 10 * MEDIA_MS;
+    assert(transport_drive_tick(t, rig->net.now_ns));
+  } else {
+    assert(rc == QLINQ_SEND_WOULD_BLOCK);
+  }
+  uint64_t retry = rig->net.now_ns + delay_ms * MEDIA_MS;
+  assert(scheduler.calls == 1);
+  assert(!transport_is_track_ready(t, &track));
+  rig->net.now_ns += 5 * MEDIA_MS;
+  assert(transport_is_track_ready(t, &audio));
+  assert(ms_publish_rec(rig, audio, 1, 0, 0, 100, false, 1, 50000) ==
+         QLINQ_SEND_SENT);
+  assert(!transport_is_track_ready(t, &track));
+  if (grouped) {
+    assert(transport_drive_tick(t, rig->net.now_ns));
+    assert(scheduler.calls == 1 && t->pending_groups[0].size);
+    /* deferred open groups must not spin on zero timeouts */
+    assert(transport_get_first_timeout(t) > transport_now_ms(t));
+    /* A different grouped track must first flush this same policy bucket. */
+    assert(!transport_is_track_ready(t, &other_group));
+    if (retry > start + 50 * MEDIA_MS) {
+      /* A long defer must not keep expired records buffered. */
+      rig->net.now_ns = start + 50 * MEDIA_MS;
+      assert(transport_drive_tick(t, rig->net.now_ns));
+      assert(scheduler.calls == 1 && !t->pending_groups[0].size);
+      assert(transport_is_track_ready(t, &other_group));
+    }
+  } else {
+    assert(ms_publish_rec(rig, track, 0, 0, 0, 100, false, 1, 500000) ==
+           QLINQ_SEND_WOULD_BLOCK);
+    assert(scheduler.calls == 1);
+  }
+  if (!grouped && paths == 1) {
+    /* explicit scheduler wakeup clears per-subscription datagram deferrals */
+    assert(transport_wake_scheduler(t));
+    assert(transport_is_track_ready(t, &track));
+    assert(ms_publish_rec(rig, track, 0, 0, 0, 100, false, 1, 500000) ==
+           QLINQ_SEND_SENT);
+    assert(scheduler.calls == 2);
+    t->drive_host.monotonic_ns = NULL;
+    ms_destroy_rig(rig);
+    return;
+  }
+  rig->net.now_ns = retry - 1;
+  assert(!transport_is_track_ready(t, &track));
+  rig->net.now_ns = retry;
+  assert(transport_get_first_timeout(t) <= transport_now_ms(t));
+  assert(transport_is_track_ready(t, &track));
+  if (grouped) {
+    assert(transport_drive_tick(t, rig->net.now_ns));
+    assert(!t->pending_groups[0].size);
+    assert(scheduler.calls == (retry > start + 50 * MEDIA_MS ? 1 : 2));
+  } else {
+    assert(ms_publish_rec(rig, track, 0, 0, 0, 100, false, 1, 500000) ==
+           QLINQ_SEND_SENT);
+    assert(scheduler.calls == 2);
+  }
+  t->drive_host.monotonic_ns = NULL;
+  ms_destroy_rig(rig);
+}
+
+typedef struct {
+  unsigned calls;
+  unsigned defer_calls;
+  unsigned retry_after_ms;
+  unsigned post_defer_advance_ms;
+  unsigned clock_arm;
+} subblock_defer_sched_t;
+
+static subblock_defer_sched_t *active_subblock_defer_sched;
+
+static uint64_t subblock_defer_clock_ns(void *data) {
+  sim_node_t *node = data;
+  subblock_defer_sched_t *st = active_subblock_defer_sched;
+  if (st && st->clock_arm == 1) {
+    st->clock_arm = 2;
+  } else if (st && st->clock_arm == 2) {
+    st->clock_arm = 0;
+    node->network->now_ns += st->post_defer_advance_ms * MEDIA_MS;
+  }
+  return node->network->now_ns;
+}
+
+static qlinq_scheduler_result_t
+defer_subblock_resume(void *ctx, qlinq_endpoint_t *endpoint,
+                      const qlinq_scheduler_datagram_input_t *in,
+                      qlinq_scheduler_datagram_plan_t *out) {
+  (void)endpoint;
+  (void)in;
+  subblock_defer_sched_t *st = ctx;
+  st->calls++;
+  if (st->calls == 2 || st->calls == 3) {
+    st->defer_calls++;
+    out->retry_after_ms = st->retry_after_ms;
+    if (st->calls == 3 && st->post_defer_advance_ms > 0)
+      st->clock_arm = 1;
+    return QLINQ_SCHEDULER_DEFER;
+  }
+  return QLINQ_SCHEDULER_USE_DEFAULT;
+}
+
+static void
+test_scheduler_defer_preserves_subblock_resume(unsigned retry_after_ms,
+                                               unsigned post_defer_advance_ms) {
+  ms_rig_t *rig = ms_scheduler_rig(1);
+  moq_track_id_t track = ms_sub_track(
+      rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "sb-defer", NULL, NULL);
+  transport_t *t = rig->ep[0].transport;
+  transport_conn_t *conn = rig->ep[0].conn;
+  subblock_defer_sched_t sched = {.retry_after_ms = retry_after_ms,
+                                  .post_defer_advance_ms =
+                                      post_defer_advance_ms};
+  active_subblock_defer_sched = &sched;
+  t->scheduler_ops =
+      (qlinq_scheduler_ops_t){.version = QLINQ_SCHEDULER_OPS_VERSION,
+                              .struct_size = sizeof(qlinq_scheduler_ops_t),
+                              .name = "sb-defer",
+                              .capabilities = QLINQ_SCHEDULER_CAP_DATAGRAM |
+                                              QLINQ_SCHEDULER_CAP_FIXEDRATE,
+                              .plan_datagram = defer_subblock_resume};
+  t->has_scheduler_ops = true;
+  t->scheduler_user_data = &sched;
+  t->drive_host.monotonic_ns = subblock_defer_clock_ns;
+
+  const size_t big_size = 84000U;
+  uint8_t *buf = malloc(big_size);
+  assert(buf != NULL);
+  memset(buf, 0x5a, big_size);
+  moq_object_t obj = {.track_id = track,
+                      .group_id = 1U,
+                      .object_id = 0U,
+                      .data = buf,
+                      .size = big_size,
+                      .is_keyframe = true,
+                      .priority = 2U,
+                      .deadline_mode = QLINQ_DEADLINE_FINITE,
+                      .deadline_budget_us = 500000U};
+
+  /* first subblock transmits; second subblock is deferred by 25 ms */
+  assert(transport_publish_ex(t, &obj) == QLINQ_SEND_WOULD_BLOCK);
+  assert(sched.calls == 2 && sched.defer_calls == 1);
+
+  /* drain first subblock out of stage and quicly queues over the 25 ms wait */
+  for (unsigned step = 0; step < 25U; step++) {
+    rig->net.now_ns += MEDIA_MS;
+    assert(transport_drive_tick(t, rig->net.now_ns));
+  }
+  assert(conn->dgram_stage_count == 0 && conn->admission_retry_at_ns == 0);
+  assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 0);
+
+  /* second deferral with ~475 ms left must keep resume state intact */
+  assert(transport_publish_ex(t, &obj) == QLINQ_SEND_WOULD_BLOCK);
+  assert(sched.calls == 3 && sched.defer_calls == 2);
+  const track_subscription_t *sub =
+      transport_subscriptions_find_const(&conn->send_subscriptions, &track);
+  assert(sub != NULL);
+  if (retry_after_ms == 0)
+    assert(sub->scheduler_defer_until_ns == 0);
+  if (post_defer_advance_ms > retry_after_ms)
+    assert(sub->scheduler_defer_until_ns > 0 &&
+           sub->scheduler_defer_until_ns < rig->net.now_ns);
+
+  /* finish remaining subblocks after the second deferral expires */
+  for (unsigned step = 0; step < 25U; step++) {
+    rig->net.now_ns += MEDIA_MS;
+    assert(transport_drive_tick(t, rig->net.now_ns));
+  }
+  qlinq_send_result_t rc = QLINQ_SEND_WOULD_BLOCK;
+  for (unsigned attempt = 0; attempt < 20U; attempt++) {
+    rc = transport_publish_ex(t, &obj);
+    if (rc == QLINQ_SEND_SENT)
+      break;
+    assert(rc == QLINQ_SEND_WOULD_BLOCK);
+    rig->net.now_ns += 5 * MEDIA_MS;
+    assert(transport_drive_tick(t, rig->net.now_ns));
+  }
+  assert(rc == QLINQ_SEND_SENT);
+
+  free(buf);
+  active_subblock_defer_sched = NULL;
+  t->drive_host.monotonic_ns = NULL;
+  ms_destroy_rig(rig);
+}
+
+typedef struct {
+  ms_rig_t *rig;
+  unsigned calls;
+} slow_default_sched_t;
+
+static qlinq_scheduler_result_t
+slow_default_after_rate_limit(void *ctx, qlinq_endpoint_t *endpoint,
+                              const qlinq_scheduler_datagram_input_t *in,
+                              qlinq_scheduler_datagram_plan_t *out) {
+  (void)endpoint;
+  (void)in;
+  slow_default_sched_t *st = ctx;
+  st->calls++;
+  if (st->calls == 2) {
+    out->retry_after_ms = 25;
+    return QLINQ_SCHEDULER_DEFER;
+  }
+  if (st->calls == 3) {
+    /* advance past the sub-millisecond uplink rate-limit retry timestamp */
+    st->rig->net.now_ns += MEDIA_MS;
+    return QLINQ_SCHEDULER_USE_DEFAULT;
+  }
+  return QLINQ_SCHEDULER_USE_DEFAULT;
+}
+
+static void test_elapsed_admission_retry_preserves_subblock_resume(void) {
+  ms_rig_t *rig = ms_scheduler_rig(1);
+  moq_track_id_t track = ms_sub_track(
+      rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "sb-rate", NULL, NULL);
+  transport_t *t = rig->ep[0].transport;
+  transport_conn_t *conn = rig->ep[0].conn;
+  slow_default_sched_t sched = {.rig = rig};
+  t->scheduler_ops =
+      (qlinq_scheduler_ops_t){.version = QLINQ_SCHEDULER_OPS_VERSION,
+                              .struct_size = sizeof(qlinq_scheduler_ops_t),
+                              .name = "sb-rate",
+                              .capabilities = QLINQ_SCHEDULER_CAP_DATAGRAM |
+                                              QLINQ_SCHEDULER_CAP_FIXEDRATE,
+                              .plan_datagram = slow_default_after_rate_limit};
+  t->has_scheduler_ops = true;
+  t->scheduler_user_data = &sched;
+  t->drive_host.monotonic_ns = media_sim_now_ns;
+
+  const size_t big_size = 84000U;
+  uint8_t *buf = malloc(big_size);
+  assert(buf != NULL);
+  memset(buf, 0x61, big_size);
+  moq_object_t obj = {.track_id = track,
+                      .group_id = 1U,
+                      .object_id = 0U,
+                      .data = buf,
+                      .size = big_size,
+                      .is_keyframe = true,
+                      .priority = 2U,
+                      .deadline_mode = QLINQ_DEADLINE_FINITE,
+                      .deadline_budget_us = 500000U};
+
+  /* send subblock 1, defer subblock 2, and drain subblock 1 completely */
+  assert(transport_publish_ex(t, &obj) == QLINQ_SEND_WOULD_BLOCK);
+  assert(sched.calls == 2);
+  for (unsigned step = 0; step < 25U; step++) {
+    rig->net.now_ns += MEDIA_MS;
+    assert(transport_drive_tick(t, rig->net.now_ns));
+  }
+  assert(conn->dgram_stage_count == 0 && conn->admission_retry_at_ns == 0);
+  assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == 0);
+
+  /* enforce a short (~150 us) uplink rate-limit delay that expires during the
+   * 1 ms scheduler callback on attempt 3 */
+  uint8_t uplink_id = t->sockets[0].uplink_id;
+  t->uplink_policies[uplink_id] =
+      (qlinq_uplink_policy_t){.max_bytes_per_second = 8000000ULL};
+  transport_egress_set_rate_limit(&t->sockets[0].egress, 8000000ULL, 2048U);
+  assert(t->sockets[0].egress.rate_bucket != NULL);
+  assert(transport_rate_bucket_can_send(t->sockets[0].egress.rate_bucket,
+                                        rig->net.now_ns, 2048U));
+  transport_rate_bucket_consume(t->sockets[0].egress.rate_bucket, 2048U);
+
+  assert(transport_publish_ex(t, &obj) == QLINQ_SEND_WOULD_BLOCK);
+  assert(sched.calls == 3);
+  assert(conn->admission_retry_at_ns > 0 &&
+         conn->admission_retry_at_ns < rig->net.now_ns);
+
+  /* lift the rate cap and verify resume finishes the frame cleanly */
+  t->uplink_policies[uplink_id] = (qlinq_uplink_policy_t){0};
+  transport_egress_set_rate_limit(&t->sockets[0].egress, 0, 0);
+  qlinq_send_result_t rc = QLINQ_SEND_WOULD_BLOCK;
+  for (unsigned attempt = 0; attempt < 20U; attempt++) {
+    rc = transport_publish_ex(t, &obj);
+    if (rc == QLINQ_SEND_SENT)
+      break;
+    assert(rc == QLINQ_SEND_WOULD_BLOCK);
+    rig->net.now_ns += 5 * MEDIA_MS;
+    assert(transport_drive_tick(t, rig->net.now_ns));
+  }
+  assert(rc == QLINQ_SEND_SENT);
+
+  free(buf);
+  t->drive_host.monotonic_ns = NULL;
+  ms_destroy_rig(rig);
+}
+
 int main(int argc, char **argv) {
   const char *group = argc == 2 ? argv[1] : NULL;
   bool importance = !group || !strcmp(group, "importance");
@@ -2315,6 +2867,26 @@ int main(int argc, char **argv) {
     test_repair_and_fairness();
   }
   if (publication) {
+    test_scheduler_consumes_deadline(false, false);
+    test_scheduler_consumes_deadline(true, false);
+    test_scheduler_consumes_deadline(false, true);
+    test_scheduler_consumes_deadline(true, true);
+    test_scheduler_defer(1, false, 25);
+    test_scheduler_defer(2, false, 250);
+    test_scheduler_defer(1, true, 25);
+    test_scheduler_defer(1, true, 250);
+    test_scheduler_defer_preserves_subblock_resume(25, 0);
+    test_scheduler_defer_preserves_subblock_resume(0, 0);
+    test_scheduler_defer_preserves_subblock_resume(1, 2);
+    test_elapsed_admission_retry_preserves_subblock_resume();
+    test_collection_retry(0, 0);
+    test_collection_retry(MEDIA_MS, 0);
+    test_collection_retry(0, 5 * MEDIA_MS);
+    test_collection_retry(2 * MEDIA_MS, 5 * MEDIA_MS);
+    test_scheduler_collection_time(2 * MEDIA_MS, true, false);
+    test_scheduler_collection_time(2 * MEDIA_MS, false, false);
+    test_scheduler_collection_time(2 * MEDIA_MS, true, true);
+    test_scheduler_collection_time(2 * MEDIA_MS, false, true);
     test_section2_pinning_vs_striping();
     test_subblock_regressions();
     test_asymmetric_multipath_gap_nack_timing();

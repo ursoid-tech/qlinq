@@ -45,6 +45,17 @@ static path_t estimate_with_rtt(float rtt_ms, const quicly_path_stats_t *stats,
   return sample;
 }
 
+static uint64_t rtt_ms_to_us(float ms) {
+  if (!isfinite(ms) || ms <= 0.0f)
+    return 0;
+  double us = (double)ms * 1000.0;
+  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+}
+
+static bool stats_has_rtt(const quicly_path_stats_t *stats) {
+  return stats && isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f;
+}
+
 uint32_t transport_path_rtt_ms(const quicly_path_stats_t *stats) {
   if (!stats || !isfinite(stats->rtt.smoothed) || stats->rtt.smoothed <= 0.0f)
     return 0;
@@ -54,32 +65,24 @@ uint32_t transport_path_rtt_ms(const quicly_path_stats_t *stats) {
 }
 
 uint64_t transport_path_min_rtt_us(const quicly_path_stats_t *stats) {
-  if (!stats || !(isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f))
+  if (!stats_has_rtt(stats))
     return 0;
   float ms = (isfinite(stats->rtt.minimum) && stats->rtt.minimum > 0.0f &&
               stats->rtt.minimum < 1.0e9f)
                  ? stats->rtt.minimum
                  : stats->rtt.smoothed;
-  if (!isfinite(ms) || ms <= 0.0f)
-    return 0;
-  double us = (double)ms * 1000.0;
-  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+  return rtt_ms_to_us(ms);
 }
 
 uint64_t transport_path_smoothed_rtt_us(const quicly_path_stats_t *stats) {
-  if (!stats || !(isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f) ||
-      !isfinite(stats->rtt.smoothed) || stats->rtt.smoothed <= 0.0f)
-    return 0;
-  double us = (double)stats->rtt.smoothed * 1000.0;
-  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+  return stats_has_rtt(stats) ? rtt_ms_to_us(stats->rtt.smoothed) : 0;
 }
 
 uint64_t transport_path_rtt_var_us(const quicly_path_stats_t *stats) {
-  if (!stats || !(isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f) ||
-      !isfinite(stats->rtt.variance) || stats->rtt.variance < 0.0f)
+  if (!stats_has_rtt(stats) || !isfinite(stats->rtt.variance) ||
+      stats->rtt.variance < 0.0f)
     return 0;
-  double us = (double)stats->rtt.variance * 1000.0;
-  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+  return rtt_ms_to_us(stats->rtt.variance);
 }
 
 uint64_t transport_path_rtt_inflation_ns(const quicly_path_stats_t *stats) {
@@ -87,11 +90,7 @@ uint64_t transport_path_rtt_inflation_ns(const quicly_path_stats_t *stats) {
   if (min_us == 0 || !stats)
     return 0;
   uint64_t srtt_us = transport_path_smoothed_rtt_us(stats);
-  uint64_t latest_us = 0;
-  if (isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f) {
-    double lus = (double)stats->rtt.latest * 1000.0;
-    latest_us = lus >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(lus + 0.5);
-  }
+  uint64_t latest_us = rtt_ms_to_us(stats->rtt.latest);
   uint64_t cur_us = latest_us > 0 ? latest_us : srtt_us;
   if (cur_us <= min_us)
     return 0;
@@ -754,34 +753,49 @@ size_t transport_path_budget_update(transport_path_budget_t *budget, fp_t rate,
                                     uint64_t now_ns) {
   if (!budget)
     return SIZE_MAX;
-  if (now_ns < budget->at_ns)
-    budget->debt = 0;
-  fp_wide_t drained = (fp_wide_t)budget->rate *
-                      (now_ns >= budget->at_ns ? now_ns - budget->at_ns : 0) /
-                      1000000000U;
-  budget->debt = drained >= budget->debt ? 0 : budget->debt - (fp_t)drained;
-  budget->at_ns = now_ns;
-  budget->rate = rate > 0 ? rate : 1;
-  return (size_t)((budget->debt + FP_ONE - 1) / FP_ONE);
+  /* stale clock observations cannot mint credit or erase previous debt; carry
+   * sub-fixed-point drainage across calls, even at very small time steps */
+  if (now_ns >= budget->at_ns) {
+    fp_wide_t numerator = (fp_wide_t)budget->rate * (now_ns - budget->at_ns) +
+                          budget->drain_remainder;
+    fp_wide_t drained = numerator / 1000000000U;
+    budget->drain_remainder = (uint64_t)(numerator % 1000000000U);
+    if (drained >= budget->debt) {
+      budget->debt = 0;
+      budget->drain_remainder = 0;
+    } else {
+      budget->debt -= (fp_t)drained;
+    }
+    budget->at_ns = now_ns;
+    budget->rate = rate > 0 ? rate : 1;
+  }
+  fp_wide_t whole = ((fp_wide_t)budget->debt + FP_ONE - 1) / FP_ONE;
+  return whole > (fp_wide_t)SIZE_MAX ? SIZE_MAX : (size_t)whole;
 }
 
 void transport_path_budget_charge(transport_path_budget_t *budget) {
   if (budget)
-    budget->debt += FP_ONE;
+    budget->debt = fp_clamp_wide((fp_wide_t)budget->debt + FP_ONE);
 }
 
 uint64_t transport_path_budget_wait(const transport_path_budget_t *budget,
                                     size_t burst, size_t symbols) {
   if (!budget || symbols > burst)
     return UINT64_MAX;
-  fp_t required = FP_FROM_INT(burst - symbols);
+  size_t headroom = burst - symbols;
+  if (headroom > (size_t)FP_MAX_WHOLE)
+    return 0;
+  fp_t required = FP_FROM_INT(headroom);
   if (budget->debt <= required)
     return 0;
   if (budget->rate <= 0)
     return UINT64_MAX;
-  fp_wide_t needed = budget->debt - required;
-  fp_wide_t ns = (needed * 1000000000U + budget->rate - 1) / budget->rate;
-  return ns > UINT64_MAX ? UINT64_MAX : (uint64_t)ns;
+  fp_wide_t needed = (fp_wide_t)budget->debt - required;
+  fp_wide_t num = needed * 1000000000U - budget->drain_remainder;
+  if (num <= 0)
+    return 0;
+  fp_wide_t ns = (num + budget->rate - 1) / budget->rate;
+  return ns <= 0 ? 0 : (ns > UINT64_MAX ? UINT64_MAX : (uint64_t)ns);
 }
 
 bool transport_path_matches_local(const quicly_path_stats_t *stats,

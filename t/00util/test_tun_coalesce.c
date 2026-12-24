@@ -2,10 +2,10 @@
 #include <assert.h>
 #include <stdio.h>
 #include "tun_tcp_fixture.h"
-static uint8_t packets[64][2048], scratch[65536], segment[2048];
-static tun_packet_view_t views[64];
+static uint8_t packets[72][2048], scratch[65536], segment[2048];
+static tun_packet_view_t views[72];
 static void setup(unsigned version, size_t payload, bool options) {
-  for (unsigned i = 0; i < 64; i++) {
+  for (unsigned i = 0; i < 72; i++) {
     size_t n =
         fixture_packet(packets[i], version, payload, 0xfffffff0U + i * payload,
                        (65530U + i) & 65535U, 0x10, options);
@@ -149,6 +149,10 @@ int main(void) {
     views[2] = views[1];
     assert(tun_coalesce(views, 4, scratch, sizeof(scratch), &o) &&
            o.count == 2);
+    /* contiguous scratch coalescing is not capped at 65 segments */
+    setup(v, 100, false);
+    assert(tun_coalesce(views, 70, scratch, sizeof(scratch), &o) &&
+           o.count == 70);
   }
   assert(!tun_coalesce(NULL, 0, scratch, sizeof(scratch), NULL));
   assert(!tun_coalesce_pair(NULL, views));

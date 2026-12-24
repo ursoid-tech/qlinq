@@ -15,6 +15,10 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <errno.h>
+#include <poll.h>
+#endif
 
 #define make_ep qlinq_test_endpoint_config
 #define make_fc_ep qlinq_test_fc_endpoint_config
@@ -146,6 +150,128 @@ static void open_raw_src(lossy_src_t *st, uint16_t port) {
   st->tp = transport_create(&cfg);
   assert(st->tp != NULL);
 }
+
+#ifdef __linux__
+static _Thread_local unsigned fail_poll_allocations;
+static _Thread_local bool fail_stream_allocation;
+static _Thread_local bool opening_stream;
+
+qlinq_stream_t *__real_qlinq_subscribe(qlinq_endpoint_t *,
+                                       const qlinq_stream_config_t *);
+qlinq_stream_t *__wrap_qlinq_subscribe(qlinq_endpoint_t *ep,
+                                       const qlinq_stream_config_t *cfg) {
+  opening_stream = true;
+  qlinq_stream_t *stream = __real_qlinq_subscribe(ep, cfg);
+  opening_stream = false;
+  return stream;
+}
+
+void *__real_calloc(size_t, size_t);
+void *__wrap_calloc(size_t n, size_t size) {
+  if (fail_stream_allocation && opening_stream) {
+    fail_stream_allocation = false;
+    errno = ENOMEM;
+    return NULL;
+  }
+  if (fail_poll_allocations && size == sizeof(struct pollfd) &&
+      n == 2 * TRANSPORT_MAX_POLL_FDS + 1) {
+    fail_poll_allocations--;
+    errno = ENOMEM;
+    return NULL;
+  }
+  return __real_calloc(n, size);
+}
+
+static _Thread_local bool fail_next_poll;
+static _Thread_local uint8_t blocked_command;
+static _Thread_local size_t admission_retries, blocking_polls;
+
+bool __real_transport_stream_write_track_frame(quicly_stream_t *, uint8_t,
+                                               uint8_t, const moq_track_id_t *);
+bool __wrap_transport_stream_write_track_frame(quicly_stream_t *stream,
+                                               uint8_t type, uint8_t alias,
+                                               const moq_track_id_t *track) {
+  if (type == blocked_command && (strcmp(track->name, "pressure/up") == 0 ||
+                                  strcmp(track->name, "loss/feed") == 0)) {
+    admission_retries++;
+    return false;
+  }
+  return __real_transport_stream_write_track_frame(stream, type, alias, track);
+}
+
+int __real_poll(struct pollfd *, nfds_t, int);
+int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout) {
+  if (fail_next_poll && count > 0) {
+    fail_next_poll = false;
+    errno = EIO;
+    return -1;
+  }
+  if (blocked_command && timeout > 0)
+    blocking_polls++;
+  return __real_poll(fds, count, timeout);
+}
+
+static void check_control_wait(qlinq_bridge_t *bridge) {
+  blocking_polls = 0;
+  for (int i = 0; i < 100 && !blocking_polls; i++)
+    assert(qlinq_bridge_service(bridge, 20) == QLINQ_STATUS_OK);
+  assert(blocking_polls != 0);
+}
+
+static void test_control_admission_retry(void) {
+  lossy_src_t src;
+  open_raw_src(&src, 19904);
+  qlinq_bridge_config_t cfg =
+      make_p2p_bridge_cfg(19904, 19905, "loss-test", QLINQ_DELIVERY_DATAGRAM,
+                          QLINQ_DELIVERY_DATAGRAM, "pressure/up");
+  cfg.downstream.stream.name = "pressure/down";
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
+  assert(bridge);
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx);
+  qlinq_stream_t *sub = open_p2p_rx(
+      ctx, 19905, "loss-test", QLINQ_DELIVERY_DATAGRAM, "pressure/down", NULL);
+  admission_retries = 0;
+  blocked_command = QLINQ_WIRE_SUBSCRIBE;
+  for (int i = 0; i < 400 && !admission_retries; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  assert(admission_retries != 0 && src.subscribers == 0);
+  qlinq_bridge_stats_t st;
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  assert(!st.upstream_subscribed && st.upstream_subscriptions == 0);
+  check_control_wait(bridge);
+  blocked_command = 0;
+  for (int i = 0; i < 400 && src.subscribers == 0; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  assert(src.subscribers == 1);
+
+  blocked_command = QLINQ_WIRE_UNSUBSCRIBE;
+  admission_retries = 0;
+  qlinq_stream_close(sub);
+  for (int i = 0; i < 400 && !admission_retries; i++)
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  assert(admission_retries != 0);
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  assert(st.upstream_subscribed && st.upstream_unsubscriptions == 0);
+  check_control_wait(bridge);
+  blocked_command = 0;
+  for (int i = 0; i < 400 && src.subscribers != 0; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  assert(src.subscribers == 0);
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  assert(!st.upstream_subscribed && st.upstream_subscriptions == 1 &&
+         st.upstream_unsubscriptions == 1);
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src.tp);
+}
+#endif
 
 typedef struct {
   transport_t *tp;
@@ -1368,7 +1494,18 @@ static void test_rateless_media_keyframe_and_reload(void) {
 
   /* matching downstream track keyframe request routes to listening publisher */
   moq_track_id_t right_track = {.type = MOQ_TRACK_VIDEO, .name = "cam/down"};
+  moq_track_id_t subscribed_track = right_track;
+  subscribed_track.flags = MOQ_TRACK_FLAG_FEC_RATELESS;
+  moq_track_id_t other_mode = right_track;
+  other_mode.flags = MOQ_TRACK_FLAG_FEC_ENABLED;
+  /* An unrelated subscription change in this batch must see the same demand
+   * that exists before the later unsubscribe. */
+  assert(transport_subscribe_conn(rx.tp, rx.conn, wrong_track));
+  assert(transport_request_keyframe(rx.tp, other_mode));
   assert(transport_request_keyframe(rx.tp, right_track));
+  /* Both commands arrive on the same control stream. The earlier request
+   * belongs to the subscription that is still active when it arrives. */
+  assert(transport_unsubscribe(rx.tp, subscribed_track));
   for (int i = 0; i < 100 && pub.keyframe_requests == 0; i++) {
     transport_tick(rx.tp);
     assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
@@ -1377,6 +1514,14 @@ static void test_rateless_media_keyframe_and_reload(void) {
   }
   assert(pub.keyframe_requests == 1);
   assert(strcmp(pub.last_keyframe_track, "cam/up") == 0);
+  assert(transport_subscribe_conn(rx.tp, rx.conn, subscribed_track));
+  assert(transport_request_keyframe(rx.tp, subscribed_track));
+  for (int i = 0; i < 100 && pub.keyframe_requests < 2; i++) {
+    transport_tick(rx.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    transport_tick(pub.tp);
+  }
+  assert(pub.keyframe_requests == 2);
 
   /* send 4 rateless video frames and verify record_limit completes cleanly */
   moq_track_id_t up_track = {.type = MOQ_TRACK_VIDEO,
@@ -2062,8 +2207,1179 @@ static void test_disconnect_flush_and_backpressure_wait(void) {
   transport_destroy(src_state.tp);
 }
 
+typedef struct {
+  size_t calls;
+  bool saw_non_null_endpoint;
+} bridge_iface_probe_t;
+
+static bool bridge_iface_probe(void *user_data, qlinq_endpoint_t *endpoint,
+                               const qlinq_interface_info_t *iface) {
+  (void)iface;
+  bridge_iface_probe_t *probe = user_data;
+  probe->calls++;
+  if (endpoint != NULL)
+    probe->saw_non_null_endpoint = true;
+  return false;
+}
+
+static void send_single_fec_group_obj(transport_conn_t *sconn, uint8_t alias,
+                                      uint64_t group_id, uint64_t oid,
+                                      const void *grp, size_t grp_sz) {
+  uint8_t pkt[256];
+  assert(QLINQ_WIRE_FEC_HEADER_SIZE + grp_sz <= sizeof(pkt));
+  qlinq_wire_fec_header_t hdr = {.alias = alias,
+                                 .group_id = group_id,
+                                 .object_id = oid,
+                                 .symbol_index = 0,
+                                 .total_symbols = 1,
+                                 .data_symbols = 1,
+                                 .symbol_size = (uint16_t)grp_sz,
+                                 .original_size = (uint32_t)grp_sz};
+  assert(qlinq_wire_encode_fec_header(pkt, QLINQ_WIRE_FEC_HEADER_SIZE + grp_sz,
+                                      &hdr) == QLINQ_WIRE_OK);
+  memcpy(pkt + QLINQ_WIRE_FEC_HEADER_SIZE, grp, grp_sz);
+  assert(transport_queue_datagram(
+      sconn, 0, ptls_iovec_init(pkt, QLINQ_WIRE_FEC_HEADER_SIZE + grp_sz)));
+}
+
+static void test_review_regressions(void) {
+  /* 1. disconnect flush finishes all buffered records before latching
+   * one-shot track completion */
+  {
+    lossy_src_t src_state;
+    open_raw_src(&src_state, 19950);
+
+    qlinq_bridge_config_t bcfg =
+        make_p2p_bridge_cfg(19950, 19951, "loss-test", QLINQ_DELIVERY_RATELESS,
+                            QLINQ_DELIVERY_RATELESS, "loss/feed");
+    bcfg.eager_subscribe = true;
+    bcfg.ordered_fec_data = true;
+    bcfg.propagate_track_end = true;
+    qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+    assert(bridge != NULL);
+
+    qlinq_context_t *ctx = qlinq_context_create(NULL);
+    assert(ctx != NULL);
+    qlinq_stream_t *sub = open_p2p_rx(
+        ctx, 19951, "loss-test", QLINQ_DELIVERY_RATELESS, "loss/feed", NULL);
+    wait_src_and_dn_sub(&src_state, ctx, bridge, 300);
+
+    moq_track_id_t track =
+        make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
+    transport_conn_t *sconn = NULL;
+    uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+
+    /* high-numbered objects hold in reorder awaiting baseline; a non-baseline
+     * checkpoint covering 5000..5001 settles transport rx history while both
+     * records remain buffered in reorder until disconnect flush */
+    uint64_t ids[2] = {5000, 5001};
+    for (size_t k = 0; k < 2; k++) {
+      uint8_t grp[6] = {0, 4, (uint8_t)(0x60U + k), 1, 2, 3};
+      send_single_fec_obj(sconn, alias, ids[k], grp, sizeof(grp));
+    }
+
+    qlinq_bridge_stats_t bstats = {0};
+    for (int i = 0; i < 60; i++) {
+      transport_tick(src_state.tp);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+      assert(qlinq_bridge_get_stats(bridge, &bstats));
+      if (bstats.upstream.datagrams_received >= 2)
+        break;
+    }
+    assert(bstats.upstream.datagrams_received >= 2);
+    assert(bstats.records_received == 0);
+
+    assert(transport_stream_write_track_checkpoint_frame(sconn->stream, alias,
+                                                         0, 5000, 5001, false));
+    assert(
+        transport_stream_write_track_end_frame(sconn->stream, alias, 0, 5001));
+    for (int i = 0; i < 60; i++) {
+      transport_tick(src_state.tp);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+      assert(qlinq_bridge_get_stats(bridge, &bstats));
+      if (bstats.track_ends_received == 1)
+        break;
+    }
+    assert(bstats.track_ends_received == 1);
+    assert(bstats.records_received == 0 && !bstats.completed);
+
+    transport_shutdown(src_state.tp, "publisher exit");
+    uint8_t got[32];
+    size_t off = 0, cnt = 0;
+    recv_records_loop(src_state.tp, NULL, ctx, bridge, sub, got, sizeof(got),
+                      &off, &cnt, 2, 200, false, 0);
+    assert(cnt == 2 && off == 8);
+    assert(got[0] == 0x60U && got[4] == 0x61U);
+    for (int i = 0; i < 80; i++) {
+      (void)qlinq_service(ctx, 2);
+      drain_other_events(ctx);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+      assert(qlinq_bridge_get_stats(bridge, &bstats));
+      if (bstats.completed)
+        break;
+    }
+    assert(bstats.completed && bstats.track_ends_forwarded == 1);
+
+    qlinq_context_destroy(ctx);
+    qlinq_bridge_close(bridge);
+    transport_destroy(src_state.tp);
+  }
+
+  /* 2. TRACK_END boundary is applied before baseline sync drains staged
+   * post-end records */
+  {
+    lossy_src_t src_state;
+    open_raw_src(&src_state, 19952);
+
+    qlinq_bridge_config_t bcfg =
+        make_p2p_bridge_cfg(19952, 19953, "loss-test", QLINQ_DELIVERY_RATELESS,
+                            QLINQ_DELIVERY_RATELESS, "loss/feed");
+    bcfg.eager_subscribe = true;
+    bcfg.ordered_fec_data = true;
+    bcfg.propagate_track_end = true;
+    qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+    assert(bridge != NULL);
+
+    wait_src_sub(&src_state, NULL, NULL, bridge, NULL, 300, 2, 0);
+    moq_track_id_t track =
+        make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
+    transport_conn_t *sconn = NULL;
+    uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+
+    /* buffer post-end objects 2 and 5 out of order, then send baseline 1 +
+     * TRACK_END at 1; truncating post-end slots prevents both delivery and
+     * spurious gap-loss counting on disconnect */
+    uint8_t grp2[6] = {0, 4, 0x22, 0x33, 0x44, 0x55};
+    uint8_t grp5[6] = {0, 4, 0x55, 0x66, 0x77, 0x88};
+    send_single_fec_obj(sconn, alias, 2, grp2, sizeof(grp2));
+    send_single_fec_obj(sconn, alias, 5, grp5, sizeof(grp5));
+    qlinq_bridge_stats_t bstats = {0};
+    for (int i = 0; i < 40; i++) {
+      transport_tick(src_state.tp);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+      assert(qlinq_bridge_get_stats(bridge, &bstats));
+      if (bstats.upstream.datagrams_received >= 2)
+        break;
+    }
+    assert(bstats.upstream.datagrams_received >= 2);
+    assert(bstats.records_received == 0);
+
+    assert(transport_stream_write_track_checkpoint_frame(sconn->stream, alias,
+                                                         0, 1, 1, true));
+    assert(transport_stream_write_track_end_frame(sconn->stream, alias, 0, 1));
+    for (int i = 0; i < 80; i++) {
+      transport_tick(src_state.tp);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+      assert(qlinq_bridge_get_stats(bridge, &bstats));
+      if (bstats.track_ends_received == 1)
+        break;
+    }
+    assert(bstats.track_ends_received == 1);
+    transport_shutdown(src_state.tp, "done");
+    for (int i = 0; i < 60; i++) {
+      transport_tick(src_state.tp);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+      assert(qlinq_bridge_get_stats(bridge, &bstats));
+      if (bstats.upstream_connections == 0)
+        break;
+    }
+    /* objects 2 and 5 are past TRACK_END (0, 1) and must not be accepted or
+     * produce post-end gap losses or drops */
+    assert(bstats.records_received == 0);
+    assert(bstats.upstream_objects_lost == 0);
+    assert(bstats.records_dropped == 0);
+
+    qlinq_bridge_close(bridge);
+    transport_destroy(src_state.tp);
+  }
+
+  /* 3. FIFO overflow during ordered drain counts remaining buffered reorder
+   * records as dropped */
+  {
+    lossy_src_t src_state;
+    open_raw_src(&src_state, 19954);
+
+    qlinq_bridge_config_t bcfg =
+        make_p2p_bridge_cfg(19954, 19955, "loss-test", QLINQ_DELIVERY_RATELESS,
+                            QLINQ_DELIVERY_RATELESS, "loss/feed");
+    bcfg.eager_subscribe = true;
+    bcfg.ordered_fec_data = true;
+    bcfg.max_queued_records = 1;
+    qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+    assert(bridge != NULL);
+
+    wait_src_sub(&src_state, NULL, NULL, bridge, NULL, 300, 2, 0);
+    moq_track_id_t track =
+        make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
+    transport_conn_t *sconn = NULL;
+    uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+
+    /* buffer objects 1, 2, 3 awaiting object 0 */
+    for (uint64_t oid = 1; oid <= 3; oid++) {
+      uint8_t grp[6] = {0, 4, (uint8_t)oid, 1, 2, 3};
+      send_single_fec_obj(sconn, alias, oid, grp, sizeof(grp));
+    }
+    qlinq_bridge_stats_t bstats = {0};
+    for (int i = 0; i < 60; i++) {
+      transport_tick(src_state.tp);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+      assert(qlinq_bridge_get_stats(bridge, &bstats));
+      if (bstats.upstream.datagrams_received >= 3)
+        break;
+    }
+    assert(bstats.upstream.datagrams_received >= 3 &&
+           bstats.records_received == 0);
+
+    /* object 0 fills the 1-record FIFO; object 1 overflows; objects 2 and 3
+     * buffered in the reorder queue must also be counted in records_dropped */
+    uint8_t grp0[6] = {0, 4, 0, 1, 2, 3};
+    send_single_fec_obj(sconn, alias, 0, grp0, sizeof(grp0));
+    qlinq_status_t st = QLINQ_STATUS_OK;
+    for (int i = 0; i < 100; i++) {
+      transport_tick(src_state.tp);
+      st = qlinq_bridge_service(bridge, 2);
+      if (st != QLINQ_STATUS_OK)
+        break;
+    }
+    assert(st == QLINQ_STATUS_RESOURCE_LIMIT);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    assert(bstats.records_received == 1);
+    assert(bstats.records_dropped == 3);
+
+    qlinq_bridge_close(bridge);
+    transport_destroy(src_state.tp);
+  }
+
+  /* 4. bridge leg interface filter receives NULL endpoint without requiring a
+   * second loopback address */
+  {
+    bridge_iface_probe_t probe = {0};
+    qlinq_bridge_config_t bcfg =
+        make_p2p_bridge_cfg(19956, 19957, "loss-test", QLINQ_DELIVERY_RATELESS,
+                            QLINQ_DELIVERY_RATELESS, "loss/feed");
+    bcfg.downstream.endpoint.bind_addresses[0] = "0.0.0.0";
+    bcfg.downstream.endpoint.multihome = true;
+    bcfg.downstream.endpoint.interface_callback = bridge_iface_probe;
+    bcfg.downstream.endpoint.interface_user_data = &probe;
+    qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+    assert(bridge != NULL);
+    for (int i = 0; i < 40 && probe.calls == 0; i++)
+      assert(qlinq_bridge_service(bridge, 5) == QLINQ_STATUS_OK);
+    assert(probe.calls > 0);
+    assert(!probe.saw_non_null_endpoint);
+    qlinq_bridge_close(bridge);
+  }
+
+  /* 5. pre-admission drain failure on group change counts the incoming record
+   * alongside buffered reorder records */
+  {
+    lossy_src_t src_state;
+    open_raw_src(&src_state, 19958);
+
+    qlinq_bridge_config_t bcfg =
+        make_p2p_bridge_cfg(19958, 19959, "loss-test", QLINQ_DELIVERY_FIXEDRATE,
+                            QLINQ_DELIVERY_RATELESS, "loss/feed");
+    bcfg.eager_subscribe = true;
+    bcfg.ordered_fec_data = true;
+    bcfg.max_queued_records = 1;
+    bcfg.upstream.endpoint.receive_object_timeout_ms = 5000;
+    qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+    assert(bridge != NULL);
+
+    wait_src_sub(&src_state, NULL, NULL, bridge, NULL, 300, 2, 0);
+    moq_track_id_t track =
+        make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "loss/feed");
+    transport_conn_t *sconn = NULL;
+    uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+
+    /* (0,0) fills the 1-record FIFO; (0,2) buffers in head; (1,0) stages */
+    uint8_t g00[6] = {0, 4, 0x10, 1, 2, 3};
+    uint8_t g02[6] = {0, 4, 0x12, 1, 2, 3};
+    uint8_t g10[6] = {0, 4, 0x20, 1, 2, 3};
+    send_single_fec_group_obj(sconn, alias, 0, 0, g00, sizeof(g00));
+    send_single_fec_group_obj(sconn, alias, 0, 2, g02, sizeof(g02));
+    send_single_fec_group_obj(sconn, alias, 1, 0, g10, sizeof(g10));
+
+    qlinq_bridge_stats_t bstats = {0};
+    for (int i = 0; i < 60; i++) {
+      transport_tick(src_state.tp);
+      assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+      assert(qlinq_bridge_get_stats(bridge, &bstats));
+      if (bstats.upstream.datagrams_received >= 3 &&
+          bstats.records_received == 1)
+        break;
+    }
+    assert(bstats.upstream.datagrams_received >= 3);
+    assert(bstats.records_received == 1 && bstats.queued_records == 1);
+
+    /* (2,0) forces slide_staged_to_head before admission: (0,2) overflows FIFO,
+     * staged (1,0) is discarded, and incoming (2,0) must also be counted */
+    uint8_t g20[6] = {0, 4, 0x30, 1, 2, 3};
+    send_single_fec_group_obj(sconn, alias, 2, 0, g20, sizeof(g20));
+    qlinq_status_t st = QLINQ_STATUS_OK;
+    for (int i = 0; i < 100; i++) {
+      transport_tick(src_state.tp);
+      st = qlinq_bridge_service(bridge, 2);
+      if (st != QLINQ_STATUS_OK)
+        break;
+    }
+    assert(st == QLINQ_STATUS_RESOURCE_LIMIT);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    assert(bstats.records_received == 1);
+    assert(bstats.records_dropped == 3);
+
+    qlinq_bridge_close(bridge);
+    transport_destroy(src_state.tp);
+  }
+}
+
+#ifdef __linux__
+static void test_subscription_allocation_failure(void) {
+  lossy_src_t src;
+  open_raw_src(&src, 21507);
+  qlinq_bridge_config_t cfg =
+      make_p2p_bridge_cfg(21507, 21508, "loss-test", QLINQ_DELIVERY_DATAGRAM,
+                          QLINQ_DELIVERY_DATAGRAM, "pressure/up");
+  cfg.eager_subscribe = true;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
+  assert(bridge);
+  fail_stream_allocation = true;
+  qlinq_status_t rc = QLINQ_STATUS_OK;
+  for (int i = 0; i < 120 && rc == QLINQ_STATUS_OK; i++) {
+    transport_tick(src.tp);
+    rc = qlinq_bridge_service(bridge, 2);
+  }
+  assert(!fail_stream_allocation && rc == QLINQ_STATUS_NO_MEMORY);
+  qlinq_bridge_stats_t stats;
+  assert(qlinq_bridge_get_stats(bridge, &stats));
+  assert(!stats.upstream_subscribed && stats.upstream_subscriptions == 0);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src.tp);
+}
+
+static void test_shutdown_poll_failure(void) {
+  qlinq_bridge_config_t cfg =
+      make_p2p_bridge_cfg(21509, 21510, "loss-test", QLINQ_DELIVERY_DATAGRAM,
+                          QLINQ_DELIVERY_DATAGRAM, "shutdown");
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
+  assert(bridge);
+  fail_next_poll = true;
+  qlinq_status_t rc = qlinq_bridge_shutdown(bridge, "test");
+  assert(!fail_next_poll);
+  assert(rc == QLINQ_STATUS_IO);
+  qlinq_bridge_close(bridge);
+
+  bridge = qlinq_bridge_open(&cfg);
+  assert(bridge);
+  fail_poll_allocations = 4;
+  assert(qlinq_bridge_shutdown(bridge, "test") == QLINQ_STATUS_NO_MEMORY);
+  for (unsigned i = 0; i < 3; i++)
+    assert(qlinq_bridge_service(bridge, 5) == QLINQ_STATUS_NO_MEMORY);
+  assert(fail_poll_allocations == 0);
+  assert(qlinq_bridge_service(bridge, 5) == QLINQ_STATUS_OK);
+  qlinq_bridge_close(bridge);
+}
+
+static void test_demand_falls_before_admission(void) {
+  lossy_src_t src;
+  open_raw_src(&src, 21507);
+  qlinq_bridge_config_t cfg =
+      make_p2p_bridge_cfg(21507, 21508, "loss-test", QLINQ_DELIVERY_DATAGRAM,
+                          QLINQ_DELIVERY_DATAGRAM, "pressure/up");
+  cfg.min_downstream_subscribers = 2;
+  cfg.downstream.stream.name = "pressure/down";
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(bridge && ctx);
+
+  admission_retries = 0;
+  blocked_command = QLINQ_WIRE_SUBSCRIBE;
+  qlinq_stream_t *first = open_p2p_rx(
+      ctx, 21508, "loss-test", QLINQ_DELIVERY_DATAGRAM, "pressure/down", NULL);
+  open_p2p_rx(ctx, 21508, "loss-test", QLINQ_DELIVERY_DATAGRAM, "pressure/down",
+              NULL);
+  for (int i = 0; i < 300 && !admission_retries; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  qlinq_bridge_stats_t st;
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  assert(admission_retries && st.downstream_subscribers == 2);
+  assert(!st.upstream_subscribed && src.subscribers == 0);
+
+  qlinq_stream_close(first);
+  for (int i = 0; i < 300 && st.downstream_subscribers != 1; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+    assert(qlinq_bridge_get_stats(bridge, &st));
+  }
+  assert(st.downstream_subscribers == 1);
+  blocked_command = 0;
+  for (int i = 0; i < 100 && !src.subscribers; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  assert(!st.upstream_subscribed && src.subscribers == 0);
+
+  /* New demand should still activate the subscription. */
+  open_p2p_rx(ctx, 21508, "loss-test", QLINQ_DELIVERY_DATAGRAM, "pressure/down",
+              NULL);
+  for (int i = 0; i < 300 && !src.subscribers; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  assert(src.subscribers == 1);
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src.tp);
+}
+#endif
+
+static void test_completed_bridge_reconnect(bool block_unsubscribe) {
+  lossy_src_t src;
+  open_raw_src(&src, 21505);
+  qlinq_bridge_config_t cfg =
+      make_p2p_bridge_cfg(21505, 21506, "loss-test", QLINQ_DELIVERY_RATELESS,
+                          QLINQ_DELIVERY_RELIABLE, "loss/feed");
+  cfg.ordered_fec_data = true;
+  cfg.propagate_track_end = true;
+  cfg.upstream.endpoint.reconnect_enabled = true;
+  cfg.upstream.endpoint.reconnect_initial_delay_ms = 5;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(bridge && ctx);
+  open_p2p_rx(ctx, 21506, "loss-test", QLINQ_DELIVERY_RELIABLE, "loss/feed",
+              NULL);
+  wait_src_and_dn_sub(&src, ctx, bridge, 300);
+  moq_track_id_t track =
+      make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
+  uint8_t value[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+  moq_object_t obj = {.track_id = track, .data = value, .size = sizeof(value)};
+  assert(transport_publish_ex(src.tp, &obj) != QLINQ_SEND_FAILED);
+#ifdef __linux__
+  admission_retries = 0;
+  if (block_unsubscribe)
+    blocked_command = QLINQ_WIRE_UNSUBSCRIBE;
+#else
+  (void)block_unsubscribe;
+#endif
+  assert(transport_finish_track(src.tp, track));
+  qlinq_bridge_stats_t st = {0};
+  for (int i = 0; i < 300 && !st.completed; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+    assert(qlinq_bridge_get_stats(bridge, &st));
+  }
+  assert(st.completed && st.records_forwarded == 1);
+#ifdef __linux__
+  if (block_unsubscribe) {
+    assert(admission_retries > 0);
+    assert(st.upstream_subscribed && st.upstream_unsubscriptions == 0);
+  } else {
+    assert(!st.upstream_subscribed && st.upstream_unsubscriptions == 1);
+  }
+#endif
+
+  /* Keep the downstream subscriber connected while replacing the publisher. */
+  transport_shutdown(src.tp, "publisher exit");
+  for (int i = 0; i < 300 && st.upstream_connections; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+    assert(qlinq_bridge_get_stats(bridge, &st));
+  }
+  assert(st.upstream_connections == 0);
+  transport_destroy(src.tp);
+  open_raw_src(&src, 21505);
+#ifdef __linux__
+  blocked_command = QLINQ_WIRE_SUBSCRIBE;
+  admission_retries = 0;
+#endif
+  for (int i = 0; i < 300; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  assert(st.completed && st.downstream_subscribers == 1);
+  assert(src.subscribers == 0 && st.upstream_connections == 1);
+  assert(!st.upstream_subscribed && st.upstream_subscriptions == 1);
+#ifdef __linux__
+  assert(admission_retries == 0);
+  blocked_command = 0;
+#endif
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src.tp);
+}
+
+static void test_limit_end_disconnect(void) {
+  lossy_src_t src;
+  open_raw_src(&src, 21944);
+  qlinq_bridge_config_t cfg =
+      make_p2p_bridge_cfg(21944, 21945, "loss-test", QLINQ_DELIVERY_RATELESS,
+                          QLINQ_DELIVERY_RELIABLE, "loss/feed");
+  cfg.ordered_fec_data = true;
+  cfg.propagate_track_end = true;
+  cfg.record_limit = 1;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(bridge && ctx);
+  open_p2p_rx(ctx, 21945, "loss-test", QLINQ_DELIVERY_RELIABLE, "loss/feed",
+              NULL);
+  wait_src_and_dn_sub(&src, ctx, bridge, 300);
+  moq_track_id_t track =
+      make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
+  transport_conn_t *sconn;
+  uint8_t alias = find_send_alias(src.tp, &track, &sconn);
+  assert(transport_stream_write_track_end_frame(sconn->stream, alias, 0, 1));
+  qlinq_bridge_stats_t st = {0};
+  for (int i = 0; i < 300 && !st.track_ends_received; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+    assert(qlinq_bridge_get_stats(bridge, &st));
+  }
+  uint8_t grp0[6] = {0, 4, 0, 1, 2, 3};
+  send_single_fec_obj(sconn, alias, 0, grp0, sizeof(grp0));
+  for (int i = 0; i < 300 && !st.completed; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+    assert(qlinq_bridge_get_stats(bridge, &st));
+  }
+  assert(st.completed && st.records_forwarded == 1 &&
+         st.track_ends_received == 1);
+  send_single_fec_obj(sconn, alias, 1, grp0, sizeof(grp0));
+  for (int i = 0; i < 40; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+    assert(qlinq_bridge_get_stats(bridge, &st));
+  }
+  transport_shutdown(src.tp, "publisher exit");
+  qlinq_status_t rc = 0;
+  for (int i = 0; i < 300 && st.upstream_connections && !rc; i++) {
+    transport_tick(src.tp);
+    qlinq_service(ctx, 2);
+    drain_other_events(ctx);
+    rc = qlinq_bridge_service(bridge, 2);
+    assert(qlinq_bridge_get_stats(bridge, &st));
+  }
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src.tp);
+  assert(rc == QLINQ_STATUS_OK && st.upstream_connections == 0);
+}
+
+static void run_retirement_case(int start_id, int incomplete, int next_id,
+                                int port) {
+  lossy_src_t src;
+  open_raw_src(&src, port);
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t ep_cfg = make_ep(false, port, "loss-test");
+  ep_cfg.receive_object_timeout_ms = 20;
+  qlinq_stream_config_t st_cfg =
+      make_stream(QLINQ_CONTENT_DATA, QLINQ_DELIVERY_FIXEDRATE, "loss/feed");
+  st_cfg.ordered_delivery = true;
+  qlinq_endpoint_t *ep;
+  qlinq_stream_t *sub = open_ctx_sub(ctx, &ep_cfg, &st_cfg, &ep);
+  for (int i = 0; i < 200 && !src.subscribers; i++) {
+    transport_tick(src.tp);
+    assert(qlinq_service(ctx, 2) == QLINQ_STATUS_OK);
+    drain_other_events(ctx);
+  }
+  moq_track_id_t track =
+      make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "loss/feed");
+  transport_conn_t *sconn = NULL;
+  uint8_t alias = find_send_alias(src.tp, &track, &sconn);
+  uint8_t grp[8] = {0, 4, 1, 2, 3, 4, 5, 6};
+  for (unsigned phase = 0; phase < 3; phase++) {
+    if (phase == 1)
+      assert(send_raw_fec_sym(sconn, alias, incomplete, 0, 2, 4, 8, grp, 4));
+    else
+      send_single_fec_obj(sconn, alias, phase == 0 ? start_id : next_id, grp,
+                          6);
+    for (int i = 0; i < 60; i++) {
+      transport_tick(src.tp);
+      assert(qlinq_service(ctx, 2) == QLINQ_STATUS_OK);
+      drain_other_events(ctx);
+    }
+    qlinq_stream_stats_t stats;
+    qlinq_endpoint_stats_t ep_stats;
+    assert(qlinq_stream_get_stats(sub, &stats));
+    assert(qlinq_endpoint_get_stats(ep, &ep_stats));
+    if (phase == 2) {
+      assert(ep_stats.fec_objects_lost == 1);
+      assert(stats.records_received == 2);
+      assert(stats.objects_lost == (uint64_t)(next_id - start_id - 1));
+    }
+  }
+  qlinq_context_destroy(ctx);
+  transport_destroy(src.tp);
+}
+
+static void test_far_terminal_retirement(void) {
+  run_retirement_case(0, 4096, 4097, 22348);
+  run_retirement_case(0, 4097, 4098, 22349);
+}
+
+#ifdef __linux__
+static size_t retry_joins, retry_leaves;
+static void count_retry_events(void *user_data, const transport_event_t *ev) {
+  if (ev->type == TRANSPORT_EVENT_SUBSCRIBE)
+    retry_joins++;
+  if (ev->type == TRANSPORT_EVENT_UNSUBSCRIBE)
+    retry_leaves++;
+  on_lossy_src(user_data, ev);
+}
+static void test_same_tick_subscription_accounting(void) {
+  admission_retries = 0;
+  retry_joins = retry_leaves = 0;
+  lossy_src_t src = {0};
+  transport_config_t raw =
+      make_raw_tp_cfg(true, 24501, count_retry_events, &src);
+  src.tp = transport_create(&raw);
+  assert(src.tp);
+  qlinq_bridge_config_t cfg =
+      make_p2p_bridge_cfg(24501, 24502, "loss-test", QLINQ_DELIVERY_DATAGRAM,
+                          QLINQ_DELIVERY_DATAGRAM, "pressure/up");
+  cfg.downstream.stream.name = "pressure/down";
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
+  assert(bridge);
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx);
+  qlinq_stream_t *sub = open_p2p_rx(
+      ctx, 24502, "loss-test", QLINQ_DELIVERY_DATAGRAM, "pressure/down", NULL);
+  admission_retries = 0;
+  blocked_command = QLINQ_WIRE_SUBSCRIBE;
+  for (int i = 0; i < 400 && !admission_retries; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  assert(admission_retries != 0 && src.subscribers == 0);
+  qlinq_bridge_stats_t st;
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  assert(!st.upstream_subscribed && st.upstream_subscriptions == 0);
+  for (int i = 0; i < 16; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  qlinq_stream_close(sub);
+  assert(transport_send_unicast(src.tp, transport_connection_at(src.tp, 0), "p",
+                                1));
+  for (int i = 0; i < 4; i++) {
+    transport_tick(src.tp);
+    qlinq_service(ctx, 1);
+    drain_other_events(ctx);
+  }
+  blocked_command = 0;
+  for (int i = 0; i < 30; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 1, true);
+  }
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src.tp);
+  assert(retry_joins == 1 && retry_leaves == 1);
+  assert(retry_joins == st.upstream_subscriptions);
+  assert(retry_leaves == st.upstream_unsubscriptions);
+  admission_retries = 0;
+}
+
+#endif
+
+static void test_loss_burst_end(uint64_t count) {
+  lossy_src_t src = {0};
+  transport_config_t raw = make_raw_tp_cfg(true, 24944, on_lossy_src, &src);
+  raw.ep.initial_cwnd_packets = 64;
+  src.tp = transport_create(&raw);
+  assert(src.tp);
+  qlinq_bridge_config_t cfg =
+      make_p2p_bridge_cfg(24944, 24945, "loss-test", QLINQ_DELIVERY_RATELESS,
+                          QLINQ_DELIVERY_RELIABLE, "loss/feed");
+  cfg.eager_subscribe = true;
+  cfg.propagate_track_end = true;
+  cfg.ordered_fec_data = true;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
+  assert(bridge);
+  wait_src_sub(&src, NULL, NULL, bridge, NULL, 300, 2, 0);
+  moq_track_id_t track =
+      make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
+  transport_conn_t *conn;
+  uint8_t alias = find_send_alias(src.tp, &track, &conn);
+  transport_checkpoint_ack_state_t *ack = transport_checkpoint_ack(conn, alias);
+  ack->participating = true;
+  ack->sent_initialized = true;
+  ack->sent_group_id = 0;
+  ack->sent_object_id = count - 1;
+  for (uint64_t i = 0; i < count; i++) {
+    if (i % TRANSPORT_RECOVERY_WINDOW_OBJECTS == 0) {
+      uint64_t end = i + TRANSPORT_RECOVERY_WINDOW_OBJECTS - 1;
+      assert(transport_stream_write_track_checkpoint_frame(
+          conn->stream, alias, 0, i, end < count ? end : count - 1, false));
+    }
+    assert(transport_recovery_send_retire(conn, alias, 0, i));
+  }
+  assert(transport_stream_write_track_end_frame(conn->stream, alias, 0,
+                                                count - 1));
+  qlinq_bridge_stats_t stats = {0};
+  for (int i = 0; i < 30; i++) {
+    transport_tick(src.tp);
+    int rc = qlinq_bridge_service(bridge, 2);
+    assert(qlinq_bridge_get_stats(bridge, &stats));
+    assert(rc == QLINQ_STATUS_OK || rc == QLINQ_STATUS_AGAIN);
+    if (stats.completed)
+      break;
+  }
+  assert(stats.upstream_objects_lost == count);
+  assert(stats.queued_records == 0 && stats.peak_queued_records == 0);
+  assert(stats.track_ends_received == 1 && stats.completed);
+  assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src.tp);
+}
+
+static void test_unsettled_reorder_gap_disconnect(void) {
+  lossy_src_t src_state;
+  open_raw_src(&src_state, 19956);
+
+  qlinq_bridge_config_t bcfg =
+      make_p2p_bridge_cfg(19956, 19957, "loss-test", QLINQ_DELIVERY_RATELESS,
+                          QLINQ_DELIVERY_RATELESS, "loss/feed");
+  bcfg.eager_subscribe = true;
+  bcfg.ordered_fec_data = true;
+  bcfg.propagate_track_end = true;
+  bcfg.upstream.endpoint.receive_object_timeout_ms = 5000;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx != NULL);
+  qlinq_stream_t *sub = open_p2p_rx(ctx, 19957, "loss-test",
+                                    QLINQ_DELIVERY_RATELESS, "loss/feed", NULL);
+  wait_src_and_dn_sub(&src_state, ctx, bridge, 300);
+
+  moq_track_id_t track =
+      make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
+  transport_conn_t *sconn = NULL;
+  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+
+  /* send objects 0 and 2 (1 missing) plus TRACK_END at 2 with no checkpoint
+   * window so only the reorder buffer knows object 1 is missing */
+  uint8_t g0[6] = {0, 4, 0x11, 1, 2, 3};
+  uint8_t g2[6] = {0, 4, 0x22, 1, 2, 3};
+  send_single_fec_obj(sconn, alias, 0, g0, sizeof(g0));
+  send_single_fec_obj(sconn, alias, 2, g2, sizeof(g2));
+  assert(transport_stream_write_track_end_frame(sconn->stream, alias, 0, 2));
+
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 60; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.track_ends_received == 1 &&
+        bstats.upstream.datagrams_received >= 2)
+      break;
+  }
+  assert(bstats.track_ends_received == 1 && !bstats.completed);
+
+  transport_shutdown(src_state.tp, "publisher exit");
+  qlinq_status_t st = QLINQ_STATUS_OK;
+  for (int i = 0; i < 200; i++) {
+    transport_tick(src_state.tp);
+    st = qlinq_bridge_service(bridge, 2);
+    if (st != QLINQ_STATUS_OK)
+      break;
+  }
+  assert(st == QLINQ_STATUS_IO);
+  assert(qlinq_bridge_get_stats(bridge, &bstats));
+  assert(!bstats.completed && bstats.track_ends_forwarded == 0 &&
+         bstats.upstream_objects_lost == 0);
+
+  qlinq_stream_close(sub);
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src_state.tp);
+}
+
+/* verify downstream subscribe during internal pass unblocks queued records
+ * without sleeping in the next poll */
+static void test_bridge_subscriber_unblocks_queued_record(void) {
+  qlinq_context_t *src_ctx = qlinq_context_create(NULL);
+  qlinq_context_t *rx_ctx = qlinq_context_create(NULL);
+  assert(src_ctx && rx_ctx);
+
+  qlinq_endpoint_config_t up_cfg = make_ep(true, 19896, "unblock-test");
+  qlinq_endpoint_t *src_ep = qlinq_listen(src_ctx, &up_cfg);
+  assert(src_ep);
+  qlinq_stream_config_t st_cfg =
+      make_stream(QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "unblock/feed");
+  qlinq_stream_t *pub = qlinq_publish(src_ep, &st_cfg);
+  assert(pub);
+
+  qlinq_bridge_config_t bcfg =
+      make_p2p_bridge_cfg(19896, 19897, "unblock-test", QLINQ_DELIVERY_RELIABLE,
+                          QLINQ_DELIVERY_RELIABLE, "unblock/feed");
+  bcfg.eager_subscribe = true;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge);
+
+  qlinq_endpoint_config_t rx_cfg = make_ep(false, 19897, "unblock-test");
+  qlinq_endpoint_t *rx_ep = qlinq_connect(rx_ctx, &rx_cfg);
+  assert(rx_ep);
+
+  /* wait for upstream subscription on publisher and downstream connection */
+  qlinq_bridge_stats_t bstats = {0};
+  qlinq_stream_stats_t pub_stats = {0};
+  for (int i = 0; i < 300; i++) {
+    (void)qlinq_service(src_ctx, 2);
+    drain_other_events(src_ctx);
+    (void)qlinq_service(rx_ctx, 2);
+    drain_other_events(rx_ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    assert(qlinq_stream_get_stats(pub, &pub_stats));
+    if (bstats.upstream_subscribed && pub_stats.subscribers == 1 &&
+        bstats.downstream_connections == 1)
+      break;
+  }
+  assert(bstats.upstream_subscribed && pub_stats.subscribers == 1 &&
+         bstats.downstream_connections == 1);
+
+  /* queue first record with zero downstream subscribers */
+  const uint8_t msg1[] = "queued-before-sub-1";
+  qlinq_record_t rec1 = {.sequence = 0, .data = msg1, .size = sizeof(msg1)};
+  qlinq_send_result_t s1 = qlinq_stream_send(pub, &rec1);
+  assert(s1 == QLINQ_SEND_SENT || s1 == QLINQ_SEND_BUFFERED);
+  (void)qlinq_endpoint_flush(src_ep);
+  for (int i = 0; i < 200; i++) {
+    (void)qlinq_service(src_ctx, 2);
+    drain_other_events(src_ctx);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.queued_records == 1)
+      break;
+  }
+  assert(bstats.queued_records == 1 && bstats.records_forwarded == 0);
+
+  /* send a second upstream record and subscribe downstream concurrently */
+  const uint8_t msg2[] = "queued-before-sub-2";
+  qlinq_record_t rec2 = {.sequence = 1, .data = msg2, .size = sizeof(msg2)};
+  assert(qlinq_stream_send(pub, &rec2) != QLINQ_SEND_INVALID);
+  (void)qlinq_endpoint_flush(src_ep);
+  (void)qlinq_service(src_ctx, 0);
+
+  qlinq_stream_t *sub = qlinq_subscribe(rx_ep, &st_cfg);
+  assert(sub);
+  (void)qlinq_service(rx_ctx, 0);
+  usleep(5000);
+
+  int64_t t0 = transport_get_time_ms();
+  assert(qlinq_bridge_service(bridge, 200) == QLINQ_STATUS_OK);
+  assert(qlinq_bridge_get_stats(bridge, &bstats));
+  if (bstats.records_forwarded < 2) {
+    assert(qlinq_bridge_service(bridge, 200) == QLINQ_STATUS_OK);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+  }
+  int64_t elapsed = transport_get_time_ms() - t0;
+  assert(bstats.records_forwarded == 2 && bstats.queued_records == 0);
+  assert(elapsed < 100);
+
+  qlinq_stream_close(sub);
+  qlinq_context_destroy(rx_ctx);
+  qlinq_context_destroy(src_ctx);
+  qlinq_bridge_close(bridge);
+}
+
+/* verify a single-record open-block rateless stream settles on disconnect even
+ * when symbol 0 arrived before the closing frontier established final_k */
+static void test_open_block_single_rateless_disconnect(void) {
+  lossy_src_t src_state;
+  open_raw_src(&src_state, 19898);
+
+  qlinq_bridge_config_t bcfg =
+      make_p2p_bridge_cfg(19898, 19899, "loss-test", QLINQ_DELIVERY_RATELESS,
+                          QLINQ_DELIVERY_RATELESS, "loss/feed");
+  bcfg.eager_subscribe = true;
+  bcfg.ordered_fec_data = true;
+  bcfg.propagate_track_end = true;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  wait_src_sub(&src_state, NULL, NULL, bridge, NULL, 300, 2, 0);
+
+  moq_track_id_t track =
+      make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
+  uint8_t expected[64];
+  memset(expected, 0x6b, sizeof(expected));
+  moq_object_t obj = {.track_id = track,
+                      .object_id = 0,
+                      .data = expected,
+                      .size = sizeof(expected)};
+  assert(transport_publish_ex(src_state.tp, &obj) != QLINQ_SEND_FAILED);
+
+  /* deliver the open-block systematic symbol before closing the block */
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 60; i++) {
+    pump_tp_bridge(src_state.tp, bridge, 1, 1);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream.datagrams_received >= 1)
+      break;
+  }
+  assert(bstats.upstream.datagrams_received >= 1);
+
+  assert(transport_finish_track(src_state.tp, track));
+  for (int i = 0; i < 120; i++) {
+    pump_tp_bridge(src_state.tp, bridge, 2, 1);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.track_ends_received == 1)
+      break;
+  }
+  assert(bstats.track_ends_received == 1);
+
+  transport_shutdown(src_state.tp, "single done");
+  for (int i = 0; i < 200; i++) {
+    pump_tp_bridge(src_state.tp, bridge, 2, 1);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream_connections == 0)
+      break;
+  }
+  assert(bstats.upstream_connections == 0);
+  assert(bstats.records_received == 1 && bstats.queued_records == 1);
+  assert(bstats.upstream_objects_lost == 0);
+  transport_destroy(src_state.tp);
+  src_state.tp = NULL;
+
+  raw_rx_t rx_state;
+  open_raw_rx(&rx_state, 19899, false);
+  wait_raw_rx_done(NULL, &rx_state, bridge, 1, 1, 400, 1000, &bstats);
+  assert(bstats.completed && bstats.track_ends_forwarded == 1);
+  assert(bstats.upstream_objects_lost == 0);
+  assert(rx_state.records == 1 && rx_state.track_ends >= 1);
+  assert(memcmp(rx_state.buf, expected, sizeof(expected)) == 0);
+
+  transport_destroy(rx_state.tp);
+  qlinq_bridge_close(bridge);
+}
+
+/* verify unused upstream control notifications do not exhaust the bridge event
+ * queue */
+static void test_bridge_ignores_upstream_control_events(void) {
+  lossy_src_t src_state;
+  open_raw_src(&src_state, 19900);
+
+  qlinq_bridge_config_t bcfg =
+      make_p2p_bridge_cfg(19900, 19901, "loss-test", QLINQ_DELIVERY_RELIABLE,
+                          QLINQ_DELIVERY_RELIABLE, "ctrl/feed");
+  bcfg.eager_subscribe = true;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  wait_src_sub(&src_state, NULL, NULL, bridge, NULL, 300, 2, 0);
+
+  moq_track_id_t track = make_data_track(MOQ_TRACK_FLAG_RELIABLE, "ctrl/feed");
+  transport_conn_t *sconn = NULL;
+  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+
+  /* flood more upstream keyframe requests than the default 1024 event limit */
+  for (size_t i = 0; i < 1200; i++) {
+    while (!transport_stream_write_track_frame(
+        sconn->stream, QLINQ_WIRE_KEYFRAME_REQUEST, alias, &track)) {
+      transport_tick(src_state.tp);
+      assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
+    }
+  }
+  for (int i = 0; i < 60; i++) {
+    transport_tick(src_state.tp);
+    assert(qlinq_bridge_service(bridge, 1) == QLINQ_STATUS_OK);
+  }
+
+  /* verify the bridge stays healthy and forwards a subsequent record */
+  uint8_t payload[32];
+  memset(payload, 0x3c, sizeof(payload));
+  moq_object_t obj = {.track_id = track,
+                      .object_id = 0,
+                      .data = payload,
+                      .size = sizeof(payload)};
+  assert(transport_publish_ex(src_state.tp, &obj) == QLINQ_SEND_SENT);
+
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 100; i++) {
+    pump_tp_bridge(src_state.tp, bridge, 2, 1);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.records_received == 1)
+      break;
+  }
+  assert(bstats.records_received == 1);
+
+  qlinq_bridge_close(bridge);
+  transport_destroy(src_state.tp);
+}
+
+/* verify same-tick closing frontier + disconnect on an already-emitted open
+ * block (without TRACK_END) does not count the delivered record as lost */
+static void test_open_block_same_tick_close_disconnect_no_loss(void) {
+  lossy_src_t src_state;
+  open_raw_src(&src_state, 19906);
+
+  qlinq_bridge_config_t bcfg =
+      make_p2p_bridge_cfg(19906, 19907, "loss-test", QLINQ_DELIVERY_RATELESS,
+                          QLINQ_DELIVERY_RATELESS, "loss/feed");
+  bcfg.eager_subscribe = true;
+  bcfg.ordered_fec_data = true;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  wait_src_sub(&src_state, NULL, NULL, bridge, NULL, 300, 2, 0);
+
+  moq_track_id_t track =
+      make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
+  transport_conn_t *sconn = NULL;
+  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+
+  /* publish and close record 0 first so the rateless baseline is established */
+  uint8_t payload0[64];
+  memset(payload0, 0x71, sizeof(payload0));
+  moq_object_t obj0 = {.track_id = track,
+                       .object_id = 0,
+                       .data = payload0,
+                       .size = sizeof(payload0)};
+  assert(transport_publish_ex(src_state.tp, &obj0) != QLINQ_SEND_FAILED);
+  assert(transport_publish_flush(src_state.tp));
+
+  qlinq_bridge_stats_t bstats = {0};
+  for (int i = 0; i < 100; i++) {
+    pump_tp_bridge(src_state.tp, bridge, 2, 1);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.records_received == 1)
+      break;
+  }
+  assert(bstats.records_received == 1 && bstats.upstream_objects_lost == 0);
+
+  /* deliver record 1 as an open block so it emits immediately while leaving
+   * head->active_count == 0 and head->next_object_id == 1 */
+  uint8_t payload1[64];
+  memset(payload1, 0x7a, sizeof(payload1));
+  moq_object_t obj1 = {.track_id = track,
+                       .object_id = 1,
+                       .data = payload1,
+                       .size = sizeof(payload1)};
+  assert(transport_publish_ex(src_state.tp, &obj1) != QLINQ_SEND_FAILED);
+
+  for (int i = 0; i < 60; i++) {
+    pump_tp_bridge(src_state.tp, bridge, 1, 1);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.records_received == 2)
+      break;
+  }
+  assert(bstats.records_received == 2 && bstats.upstream_objects_lost == 0);
+
+  /* send closing frontier for object 1 and disconnect together with no
+   * TRACK_END so only flush_head_group drains the now-terminal open block */
+  assert(transport_stream_write_block_frontier_frame(sconn->stream, alias, 0, 1,
+                                                     1, false, 0, 0));
+  transport_tick(src_state.tp);
+  transport_shutdown(src_state.tp, "same-tick close");
+  transport_tick(src_state.tp);
+
+  for (int i = 0; i < 200; i++) {
+    pump_tp_bridge(src_state.tp, bridge, 2, 1);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream_connections == 0)
+      break;
+  }
+  assert(bstats.upstream_connections == 0);
+  assert(bstats.records_received == 2);
+  assert(bstats.upstream_objects_lost == 0);
+
+  qlinq_bridge_close(bridge);
+  transport_destroy(src_state.tp);
+}
+
+/* verify a post-end group_end frontier does not inflate upstream loss stats
+ * when flushing on disconnect */
+static void test_post_end_frontier_does_not_inflate_loss(void) {
+  lossy_src_t src_state;
+  open_raw_src(&src_state, 19908);
+
+  qlinq_bridge_config_t bcfg =
+      make_p2p_bridge_cfg(19908, 19909, "loss-test", QLINQ_DELIVERY_RATELESS,
+                          QLINQ_DELIVERY_RATELESS, "loss/feed");
+  bcfg.eager_subscribe = true;
+  bcfg.ordered_fec_data = true;
+  bcfg.propagate_track_end = true;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  assert(bridge != NULL);
+
+  wait_src_sub(&src_state, NULL, NULL, bridge, NULL, 300, 2, 0);
+
+  moq_track_id_t track =
+      make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
+  transport_conn_t *sconn = NULL;
+  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+
+  /* publish and close records 0 and 1 */
+  qlinq_bridge_stats_t bstats = {0};
+  uint8_t payload[64];
+  for (uint64_t oid = 0; oid < 2; oid++) {
+    memset(payload, (int)(0x71 + oid), sizeof(payload));
+    moq_object_t obj = {.track_id = track,
+                        .object_id = oid,
+                        .data = payload,
+                        .size = sizeof(payload)};
+    assert(transport_publish_ex(src_state.tp, &obj) != QLINQ_SEND_FAILED);
+    assert(transport_publish_flush(src_state.tp));
+    for (int i = 0; i < 120; i++) {
+      pump_tp_bridge(src_state.tp, bridge, 2, 1);
+      assert(qlinq_bridge_get_stats(bridge, &bstats));
+      if (bstats.records_received == oid + 1)
+        break;
+    }
+    assert(bstats.records_received == oid + 1);
+  }
+  assert(bstats.records_received == 2 && bstats.upstream_objects_lost == 0);
+
+  /* send a post-end closing frontier at object 2 with group_end=true alongside
+   * TRACK_END at object 1 and disconnect in the same tick */
+  assert(transport_stream_write_block_frontier_frame(sconn->stream, alias, 0, 2,
+                                                     1, true, 0, 0));
+  assert(transport_stream_write_track_end_frame(sconn->stream, alias, 0, 1));
+  transport_tick(src_state.tp);
+  transport_shutdown(src_state.tp, "post-end close");
+  transport_tick(src_state.tp);
+
+  for (int i = 0; i < 200; i++) {
+    pump_tp_bridge(src_state.tp, bridge, 2, 1);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (bstats.upstream_connections == 0)
+      break;
+  }
+  assert(bstats.upstream_connections == 0);
+  assert(bstats.records_received == 2 && bstats.track_ends_received == 1);
+  assert(bstats.upstream_objects_lost == 0);
+
+  qlinq_bridge_close(bridge);
+  transport_destroy(src_state.tp);
+}
+
 int main(void) {
+  test_loss_burst_end(1024);
+  test_loss_burst_end(1025);
+  test_limit_end_disconnect();
+  test_far_terminal_retirement();
+#ifdef __linux__
+  test_same_tick_subscription_accounting();
+#endif
+
   test_config_validation();
+#ifdef __linux__
+  test_control_admission_retry();
+  test_demand_falls_before_admission();
+  test_subscription_allocation_failure();
+  test_shutdown_poll_failure();
+#endif
+  test_completed_bridge_reconnect(false);
+#ifdef __linux__
+  test_completed_bridge_reconnect(true);
+#endif
 #if QUICLY_HAVE_FLEXICAST
   test_p2p_to_flexicast_demand_gate();
   test_mesh_chain_and_eager_subscribe();
@@ -2085,6 +3401,13 @@ int main(void) {
   test_pre_first_object_retire_and_unnamed_alias();
   test_fixedrate_byte_pressure_incoming_bound();
   test_disconnect_flush_and_backpressure_wait();
+  test_review_regressions();
+  test_unsettled_reorder_gap_disconnect();
+  test_bridge_subscriber_unblocks_queued_record();
+  test_open_block_single_rateless_disconnect();
+  test_bridge_ignores_upstream_control_events();
+  test_open_block_same_tick_close_disconnect_no_loss();
+  test_post_end_frontier_does_not_inflate_loss();
   printf("===QLINQ BRIDGE OK===\n");
   return 0;
 }

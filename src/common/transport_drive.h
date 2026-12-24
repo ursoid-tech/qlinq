@@ -41,7 +41,8 @@ typedef struct transport_drive_host {
                   size_t count);
   /* host-buffered input (such as UDP GRO slices) needs an immediate turn */
   bool (*input_pending)(void *context);
-  /* optional monotonic clock for compatibility APIs between turns */
+  /* optional monotonic clock for calls between turns and scheduler budget
+   * checks during a turn */
   uint64_t (*monotonic_ns)(void *context);
   /* optional TLS wall clock and entropy callbacks */
   uint64_t (*wall_time_ms)(void *context);

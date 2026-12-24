@@ -78,8 +78,8 @@ static void fixture_init_addresses(ifmon_fixture_t *f, const char *bind_address,
   f->host.custom_iface_filter = callback || allow_name != NULL;
   f->accept_candidates = true;
   assert(pipe(f->host.ifmon_pipe) == 0);
-  assert(set_fd_nonblocking(f->host.ifmon_pipe[0]));
-  assert(set_fd_nonblocking(f->host.ifmon_pipe[1]));
+  assert(set_pipe_nonblocking(f->host.ifmon_pipe[0]));
+  assert(set_pipe_nonblocking(f->host.ifmon_pipe[1]));
   transport_drive_host_t adapter = {.context = f,
                                     .initial_time_ns = 1000000000U,
                                     .open = fixture_open,
@@ -463,8 +463,8 @@ static void stable_uplink_identity_and_incarnation(void) {
   f.host.custom_iface_filter = true;
   f.accept_candidates = true;
   assert(pipe(f.host.ifmon_pipe) == 0);
-  assert(set_fd_nonblocking(f.host.ifmon_pipe[0]));
-  assert(set_fd_nonblocking(f.host.ifmon_pipe[1]));
+  assert(set_pipe_nonblocking(f.host.ifmon_pipe[0]));
+  assert(set_pipe_nonblocking(f.host.ifmon_pipe[1]));
   transport_drive_host_t adapter = {.context = &f,
                                     .initial_time_ns = 1000000000U,
                                     .open = fixture_open,

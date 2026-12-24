@@ -13,18 +13,23 @@ int64_t transport_get_time_ms(void) {
   return (int64_t)(transport_get_monotonic_ns() / 1000000U);
 }
 
-uint64_t transport_now_ns(const transport_t *t) {
+uint64_t transport_sample_now_ns(const transport_t *t) {
   if (!t)
     return 0;
-  if (t->turn_active || !t->drive_host.monotonic_ns)
+  if (!t->drive_host.monotonic_ns)
     return t->drive_now_ns;
   transport_t *mutable = (transport_t *)t;
   bool active = mutable->host_callback_active;
   mutable->host_callback_active = true;
   uint64_t now = t->drive_host.monotonic_ns(t->drive_host.context);
   mutable->host_callback_active = active;
-  return now;
+  return t->turn_active && now < t->drive_now_ns ? t->drive_now_ns : now;
 }
+
+uint64_t transport_now_ns(const transport_t *t) {
+  return t && t->turn_active ? t->drive_now_ns : transport_sample_now_ns(t);
+}
+
 int64_t transport_now_ms(const transport_t *t) {
   return (int64_t)(transport_now_ns(t) / 1000000U);
 }

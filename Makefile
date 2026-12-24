@@ -125,8 +125,13 @@ ENGINE_CORE_OBJS = src/common/transport_scheduler.o \
                    src/common/transport_paths.o \
                    src/common/transport_probe.o \
                    src/common/transport_protocol.o \
+                   src/common/transport_protocol_rx.o \
                    src/common/transport_publish.o \
+                   src/common/transport_publish_plan.o \
+                   src/common/transport_publish_checkpoint.o \
+                   src/common/transport_publish_group.o \
                    src/common/transport_recovery.o \
+                   src/common/transport_rx_history.o \
                    src/common/transport_repair.o \
                    src/common/transport_stream.o \
                    src/common/transport_subscriptions.o \
@@ -136,6 +141,9 @@ ENGINE_CORE_OBJS = src/common/transport_scheduler.o \
                    src/common/transport_tracks.o \
                    src/common/transport_wire.o \
                    src/common/transport_drive.o src/common/transport_quicly.o \
+                   src/common/transport_quicly_dgram.o \
+                   src/common/transport_quicly_sched.o \
+                   src/common/transport_quicly_api.o \
                    src/common/fec.o \
                    deps/nanors/rs.o \
                    $(QUICLY_OBJS) \
@@ -148,7 +156,8 @@ FLEXICAST_OBJS = src/common/transport_flexicast.o \
                  src/common/transport_flexicast_dispatch.o \
                  src/common/transport_flexicast_host.o \
                  deps/quicly/lib/flexicast.o \
-                 deps/quicly/lib/flexicast_cc_multicast.o
+                 deps/quicly/lib/flexicast_cc_multicast.o \
+                 deps/quicly/lib/flexicast_session.o
 FC_STUB_OBJS = src/common/qlinq_fc_stub.o
 FLEXICAST_CHECK_BINARIES = t/00util/test_flexicast_transport
 CHECK_TESTS = $(wildcard t/*.t)
@@ -308,7 +317,12 @@ t/00util/test_tun_policy: t/00util/test_tun_policy.o src/host/linux/tun_policy.o
 t/00util/test_tun_receive_batch: t/00util/test_tun_receive_batch.o src/host/linux/tun_receive_batch.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-check-tun-tool: qlinq-tun t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_policy t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST)
+TUN_UNIT_TESTS = t/00util/test_tun_json t/00util/test_tun_names \
+	t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_policy \
+	t/00util/test_tun_receive_batch t/00util/test_tun_segment \
+	t/00util/test_tun_coalesce $(TUN_VNET_TEST)
+
+check-tun-tool: qlinq-tun $(TUN_UNIT_TESTS)
 	./t/00util/test_tun_packet
 	./t/00util/test_tun_policy
 	./t/00util/test_tun_segment
@@ -394,7 +408,7 @@ ifeq ($(UNAME_S),Linux)
 QUICLY_INTEGRATION_TEST = t/00util/test_quicly_integration
 TRANSPORT_TESTS += $(QUICLY_INTEGRATION_TEST)
 t/00util/test_quicly_integration: t/00util/test_quicly_integration.o $(COMMON_OBJS)
-	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=quicly_send,--wrap=quicly_receive,--wrap=quicly_close,--wrap=quicly_bbr_packet_sent
+	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=quicly_send,--wrap=quicly_receive,--wrap=quicly_close,--wrap=quicly_bbr_record_packet
 endif
 
 $(filter-out $(QUICLY_INTEGRATION_TEST) t/00util/test_multipath_failover t/00util/test_multipath_feedback t/00util/test_publication_limits t/00util/test_interleaved_receive,$(TRANSPORT_TESTS)): %: %.o $(COMMON_OBJS)
@@ -407,6 +421,10 @@ API_TESTS = t/00util/test_qlinq_policy \
 	t/00util/test_qlinq_reconnect \
 	t/00util/test_qlinq_delivery \
 	t/00util/test_qlinq_event_ownership
+
+ifeq ($(UNAME_S),Linux)
+t/00util/test_qlinq_bridge: private override LDFLAGS += -Wl,--wrap=transport_stream_write_track_frame,--wrap=poll,--wrap=calloc,--wrap=qlinq_subscribe
+endif
 
 $(API_TESTS): %: %.o libqlinq.a
 	$(CC) -o $@ $< libqlinq.a $(LDFLAGS)
@@ -490,32 +508,29 @@ t/00util/test_recovery_latency: t/00util/test_recovery_latency.o $(ENGINE_OBJS)
 t/00util/test_publication_deadlines: t/00util/test_publication_deadlines.o $(ENGINE_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS)
 
-CHECK_BINARIES = $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) t/00util/test_tls_groups t/00util/test_recovery_latency t/00util/test_transport_engine t/00util/test_transport_drive $(QUICLY_INTEGRATION_TEST) t/00util/test_repair_policy t/00util/test_xfer_file t/00util/test_xfer_protocol t/00util/test_fec t/00util/test_tun_json t/00util/test_tun_names t/00util/test_tun_queue t/00util/test_tun_packet t/00util/test_tun_policy t/00util/test_tun_receive_batch t/00util/test_tun_segment t/00util/test_tun_coalesce $(TUN_VNET_TEST) \
-	$(TUN_PBR_OBSERVER) \
-	t/00util/test_publication_deadlines \
-	t/00util/test_datagram_mtu \
-	t/00util/test_media_deadlines \
-	t/00util/test_media_scheduling \
-	t/00util/test_path_probe \
-	t/00util/test_crypto_backend \
-	t/00util/test_qlinq_policy \
-	t/00util/test_qlinq_bridge \
-	t/00util/test_egress_errors t/00util/test_transport_bind t/00util/test_transport_poll t/00util/test_transport_ifmon \
-	t/00util/test_interleaved_receive t/00util/test_publication_limits \
-	t/00util/test_directional_subscriptions \
-	t/00util/test_qlinq_event_overflow t/00util/test_qlinq_compat \
-	t/00util/test_qlinq_reconnect t/00util/test_qlinq_delivery \
-	t/00util/test_qlinq_event_ownership t/00util/test_generic_ports \
-	t/00util/test_stream_budget t/00util/test_transport \
-	t/00util/test_reliable_bidirectional \
-	t/00util/test_transport_wire \
-	t/00util/test_transport_components t/00util/test_udp_gso_prefix t/00util/test_udp_receive t/00util/test_udp_gro t/00util/test_ifmon \
-	t/00util/test_multipath t/00util/test_multipath_failover \
-	t/00util/test_multipath_feedback \
-	t/00util/test_multipath_publication \
-	t/00util/test_uplink_policy \
-	t/00util/test_multipath_nack t/00util/test_operational \
-	t/00util/test_systematic_delivery t/00util/test_rs_baseline t/00util/test_tls
+CHECK_BINARIES = $(TRANSPORT_TESTS) $(API_TESTS) $(TUN_UNIT_TESTS) \
+	$(TUN_PBR_OBSERVER) $(FLEXICAST_CHECK_BINARIES) $(TLS_BARRIER_TEST) \
+	t/00util/test_tls_groups t/00util/test_recovery_latency \
+	t/00util/test_transport_engine t/00util/test_transport_drive \
+	t/00util/test_repair_policy t/00util/test_xfer_file \
+	t/00util/test_xfer_protocol t/00util/test_fec \
+	t/00util/test_publication_deadlines t/00util/test_egress_errors \
+	t/00util/test_transport_ifmon t/00util/test_transport_wire \
+	t/00util/test_udp_gso_prefix t/00util/test_udp_receive \
+	t/00util/test_udp_gro t/00util/test_ifmon
+
+# Compile the real policy code without hybrid references, even on modern hosts.
+t/00util/transport_tls_groups_legacy.o: src/common/transport_tls_groups.c t/00util/tls_groups_legacy.h .build-config
+	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) -include t/00util/tls_groups_legacy.h -c $< -o $@
+
+t/00util/test_tls_groups: t/00util/test_tls_groups.o t/00util/transport_tls_groups_legacy.o $(COMMON_OBJS)
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+t/00util/test_tls_barrier: t/00util/test_tls_barrier.o $(COMMON_OBJS)
+	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=ptls_handshake_is_complete,--wrap=ptls_get_negotiated_group,--wrap=ptls_is_psk_handshake,--wrap=transport_stream_write_frame,--wrap=quicly_receive
+
+t/00util/test_flexicast_transport: t/00util/test_flexicast_transport.o libqlinq.a
+	$(CC) -o $@ $< libqlinq.a $(LDFLAGS)
 
 t/00util/test_multipath_failover: t/00util/test_multipath_failover.o $(filter-out src/common/transport_udp.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
@@ -529,36 +544,36 @@ t/00util/test_publication_limits: t/00util/test_publication_limits.o t/00util/tr
 
 # The feedback fixture delegates native operations except during its explicit
 # scheduler checks. Keep the production library and native dependency intact.
-t/00util/transport_quicly_feedback.o: src/common/transport_quicly.c Makefile .build-config
+t/00util/transport_quicly_feedback.o: src/common/transport_quicly_sched.c Makefile .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) \
 		-Dquicly_get_path_stats=test_quicly_get_path_stats \
 		-Dquicly_is_path_available=test_quicly_is_path_available \
 		-Dquicly_send_on_path=test_quicly_send_on_path -c $< -o $@
 
-t/00util/test_multipath_feedback: t/00util/test_multipath_feedback.o t/00util/transport_quicly_feedback.o $(filter-out src/common/transport_quicly.o,$(COMMON_OBJS))
+t/00util/test_multipath_feedback: t/00util/test_multipath_feedback.o t/00util/transport_quicly_feedback.o $(filter-out src/common/transport_quicly_sched.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 # Redirect only the lazy receive-state allocation for portable failure/retry
 # coverage while retaining the production protocol object in the library.
-t/00util/transport_protocol_receive_alloc.o: src/common/transport_protocol.c Makefile .build-config
+t/00util/transport_protocol_receive_alloc.o: src/common/transport_protocol_rx.c Makefile .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) \
 		-Dcalloc=test_receive_calloc -c $< -o $@
 
-t/00util/test_interleaved_receive: t/00util/test_interleaved_receive.o t/00util/transport_protocol_receive_alloc.o $(filter-out src/common/transport_protocol.o,$(COMMON_OBJS))
+t/00util/test_interleaved_receive: t/00util/test_interleaved_receive.o t/00util/transport_protocol_receive_alloc.o $(filter-out src/common/transport_protocol_rx.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 check: all $(CHECK_BINARIES) gencerts check-reports
 	WITH_FLEXICAST=$(WITH_FLEXICAST) prove -I. -v $(CHECK_TESTS)
 
 clean:
-	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp libqlinq_unicast.a libqlinq_unicast.a.tmp libqlinq_flexicast.a libqlinq_flexicast.a.tmp .build-config .build-config.tmp tmp/fusion-config
-	rm -f $(CHECK_BINARIES) $(TRANSPORT_TESTS) $(API_TESTS)
+	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp libqlinq_unicast.a libqlinq_unicast.a.tmp .build-config .build-config.tmp
+	rm -f $(CHECK_BINARIES) t/00util/test_flexicast_transport
 	rm -f t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel t/00util/fuzz_transport_wire
 	rm -f t/00util/test_transport_engine.map t/00util/test_recovery_latency.map
 	rm -f examples/transit_benchmark examples/transit_udp_calibration
 	find src deps t examples -name "*.o" -delete
 	find src t examples -name "*.d" -delete
-	rm -f $(QUICLY_OBJS:.o=.d) deps/quicly/lib/flexicast.d deps/quicly/lib/flexicast_cc_multicast.d $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
+	rm -f $(QUICLY_OBJS:.o=.d) deps/quicly/deps/picotls/lib/fusion.d deps/quicly/lib/flexicast.d deps/quicly/lib/flexicast_cc_multicast.d deps/quicly/lib/flexicast_session.d $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
 
 # Check certificate lifetime on every invocation, including existing fixtures.
 # Grouped targets keep each certificate/key pair together under parallel make.
@@ -598,23 +613,9 @@ indent:
 	clang-format -style=file -i $(FORMAT_SOURCES)
 
 .PHONY: all clean check fuzz-wire check-submodules FORCE \
-	check-reports check-examples check-transit-reports check-transit-smoke check-sanitize soak release-check indent gencerts
-
-.PHONY: install-tun check-tun-tool check-tun-real package-tun
+	check-reports check-examples check-transit-reports check-transit-smoke \
+	check-sanitize soak release-check indent gencerts \
+	install-tun check-tun-tool check-tun-real check-tun-offloads package-tun
 
 -include $(shell find src t examples -name "*.d" -print 2>/dev/null) \
          $(QUICLY_OBJS:.o=.d) $(FLEXICAST_OBJS:.o=.d) $(NANORQ_CODEC_OBJS:.o=.d) deps/nanors/rs.d
-
-# Compile the real policy code without hybrid references, even on modern hosts.
-t/00util/transport_tls_groups_legacy.o: src/common/transport_tls_groups.c t/00util/tls_groups_legacy.h .build-config
-	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) -include t/00util/tls_groups_legacy.h -c $< -o $@
-
-t/00util/test_tls_groups: t/00util/test_tls_groups.o t/00util/transport_tls_groups_legacy.o $(COMMON_OBJS)
-	$(CC) -o $@ $^ $(LDFLAGS)
-
-t/00util/test_tls_barrier: t/00util/test_tls_barrier.o $(COMMON_OBJS)
-	$(CC) -o $@ $^ $(LDFLAGS) -Wl,--wrap=ptls_handshake_is_complete,--wrap=ptls_get_negotiated_group,--wrap=ptls_is_psk_handshake,--wrap=transport_stream_write_frame,--wrap=quicly_receive
-.PHONY: check-tun-offloads
-
-t/00util/test_flexicast_transport: t/00util/test_flexicast_transport.o libqlinq.a
-	$(CC) -o $@ $< libqlinq.a $(LDFLAGS)

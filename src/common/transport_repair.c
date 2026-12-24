@@ -221,6 +221,40 @@ bool transport_repair_build_for_recipient(
                                 missing_count, batch);
 }
 
+static bool build_sequential_repair(transport_fec_cache_t *fec_cache,
+                                    sent_object_cache_t *object,
+                                    size_t requested, uint16_t start,
+                                    size_t limit, uint16_t wrap_mod,
+                                    transport_repair_batch_t *batch) {
+  size_t count = requested;
+  if (count > TRANSPORT_REPAIR_MAX_SYMBOLS)
+    count = TRANSPORT_REPAIR_MAX_SYMBOLS;
+  if (count > limit)
+    count = limit;
+  if (count == 0)
+    return false;
+  uint16_t indices[TRANSPORT_REPAIR_MAX_SYMBOLS];
+  for (size_t i = 0; i < count; i++)
+    indices[i] =
+        wrap_mod ? (uint16_t)((start + i) % wrap_mod) : (uint16_t)(start + i);
+  return transport_repair_build(fec_cache, object, false, indices, count,
+                                batch);
+}
+
+static bool commit_sequential_repair(const transport_repair_batch_t *batch,
+                                     size_t admitted, uint16_t *cursor,
+                                     uint16_t wrap_mod) {
+  for (size_t i = 0; i < admitted; i++) {
+    uint16_t expected = wrap_mod ? (uint16_t)((*cursor + i) % wrap_mod)
+                                 : (uint16_t)(*cursor + i);
+    if (batch->indices[i] != expected)
+      return false;
+  }
+  *cursor = wrap_mod ? (uint16_t)((*cursor + admitted) % wrap_mod)
+                     : (uint16_t)(*cursor + admitted);
+  return true;
+}
+
 bool transport_repair_build_rateless(transport_fec_cache_t *fec_cache,
                                      sent_object_cache_t *object,
                                      size_t requested,
@@ -230,19 +264,9 @@ bool transport_repair_build_rateless(transport_fec_cache_t *fec_cache,
       requested == 0 || object->next_repair_symbol < object->data_symbols ||
       object->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS)
     return false;
-  size_t available = QLINQ_FEC_MAX_TOTAL_SYMBOLS - object->next_repair_symbol;
-  size_t count = requested;
-  if (count > TRANSPORT_REPAIR_MAX_SYMBOLS)
-    count = TRANSPORT_REPAIR_MAX_SYMBOLS;
-  if (count > available)
-    count = available;
-  if (count == 0)
-    return false;
-  uint16_t indices[TRANSPORT_REPAIR_MAX_SYMBOLS];
-  for (size_t i = 0; i < count; i++)
-    indices[i] = (uint16_t)(object->next_repair_symbol + i);
-  return transport_repair_build(fec_cache, object, false, indices, count,
-                                batch);
+  return build_sequential_repair(
+      fec_cache, object, requested, object->next_repair_symbol,
+      QLINQ_FEC_MAX_TOTAL_SYMBOLS - object->next_repair_symbol, 0, batch);
 }
 
 bool transport_repair_commit_rateless(sent_object_cache_t *object,
@@ -252,12 +276,8 @@ bool transport_repair_commit_rateless(sent_object_cache_t *object,
       object->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS ||
       admitted > QLINQ_FEC_MAX_TOTAL_SYMBOLS - object->next_repair_symbol)
     return false;
-  for (size_t i = 0; i < admitted; i++)
-    if (batch->indices[i] != object->next_repair_symbol + i)
-      return false;
-  object->next_repair_symbol =
-      (uint16_t)(object->next_repair_symbol + admitted);
-  return true;
+  return commit_sequential_repair(batch, admitted, &object->next_repair_symbol,
+                                  0);
 }
 
 bool transport_repair_build_systematic_fallback(
@@ -269,17 +289,9 @@ bool transport_repair_build_systematic_fallback(
       object->data_symbols == 0 ||
       object->next_systematic_repair_symbol >= object->data_symbols)
     return false;
-  size_t count = requested;
-  if (count > TRANSPORT_REPAIR_MAX_SYMBOLS)
-    count = TRANSPORT_REPAIR_MAX_SYMBOLS;
-  if (count > object->data_symbols)
-    count = object->data_symbols;
-  uint16_t indices[TRANSPORT_REPAIR_MAX_SYMBOLS];
-  for (size_t i = 0; i < count; i++)
-    indices[i] = (uint16_t)((object->next_systematic_repair_symbol + i) %
-                            object->data_symbols);
-  return transport_repair_build(fec_cache, object, false, indices, count,
-                                batch);
+  return build_sequential_repair(
+      fec_cache, object, requested, object->next_systematic_repair_symbol,
+      object->data_symbols, object->data_symbols, batch);
 }
 
 bool transport_repair_commit_systematic_fallback(
@@ -289,12 +301,7 @@ bool transport_repair_commit_systematic_fallback(
       object->data_symbols == 0 ||
       object->next_systematic_repair_symbol >= object->data_symbols)
     return false;
-  for (size_t i = 0; i < admitted; i++)
-    if (batch->indices[i] !=
-        (object->next_systematic_repair_symbol + i) % object->data_symbols)
-      return false;
-  object->next_systematic_repair_symbol =
-      (uint16_t)((object->next_systematic_repair_symbol + admitted) %
-                 object->data_symbols);
-  return true;
+  return commit_sequential_repair(batch, admitted,
+                                  &object->next_systematic_repair_symbol,
+                                  object->data_symbols);
 }

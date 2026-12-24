@@ -5,11 +5,9 @@
 #include <errno.h>
 #include <stdio.h>
 
-#define transport_udp_send_batch_ecn real_udp_send_batch_ecn
 #define transport_udp_send_batch_pktinfo real_udp_send_batch_pktinfo
 #include "../../src/common/transport_udp.c"
 #undef transport_udp_send_batch_pktinfo
-#undef transport_udp_send_batch_ecn
 
 /* Replace only the socket send boundary. Both real QLINQ schedulers and
  * encrypted QUIC recovery run unchanged; a dropped send still succeeds. */
@@ -41,16 +39,6 @@ static quicly_error_t force_path(quicly_path_scheduler_t *scheduler,
 }
 
 static quicly_path_scheduler_t forced_scheduler = {.do_send = force_path};
-
-ssize_t transport_udp_send_batch_ecn(int fd, const struct sockaddr *destination,
-                                     socklen_t destination_len,
-                                     const struct iovec *datagrams,
-                                     size_t count, size_t max_gso_segments,
-                                     uint8_t ecn) {
-  return transport_udp_send_batch_pktinfo(fd, destination, destination_len,
-                                          NULL, 0, datagrams, count,
-                                          max_gso_segments, ecn);
-}
 
 ssize_t transport_udp_send_batch_pktinfo(
     int fd, const struct sockaddr *destination, socklen_t destination_len,

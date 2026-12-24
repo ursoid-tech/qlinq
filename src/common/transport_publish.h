@@ -73,6 +73,8 @@ int64_t transport_publish_idle_frontier_deadline(const transport_t *t);
 void transport_publish_flush_idle_frontiers(transport_t *t, int64_t now_ms);
 bool transport_publish_frontier_ready(transport_t *t,
                                       const transport_fec_track_state_t *track);
+bool transport_publish_group_defers_open_emit(
+    const transport_t *t, const transport_pending_group_t *group);
 void transport_publish_service_open_blocks(transport_t *t);
 bool transport_publish_flush_group_bucket(transport_t *t, size_t bucket_index);
 bool transport_publish_finish_grouped(transport_t *t,

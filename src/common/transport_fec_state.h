@@ -26,8 +26,12 @@ typedef struct {
   uint32_t connection_id;
   uint16_t total_symbols;
   uint16_t rack_losses;
+  uint16_t rack_repaired_count;
+  uint16_t rateless_repaired_count;
+  uint16_t rateless_rack_suppressed;
   uint64_t last_rack_repair_ns;
   uint64_t last_nack_repair_ns;
+  uint64_t last_rateless_repair_ns;
   uint64_t rack_repaired_mask;
   uint64_t nack_repaired_mask;
   uint64_t rack_suppressed_mask;

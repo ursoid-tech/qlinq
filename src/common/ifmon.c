@@ -730,6 +730,20 @@ static void watcher_refresh(ifmon_watcher_t *w) {
   w->curr_list = (ifmon_list_t){0};
 }
 
+static void watcher_emit_initial(ifmon_watcher_t *w, ifmon_callback_t cb,
+                                 void *userdata) {
+  w->cb = cb;
+  w->userdata = userdata;
+  w->initial_pending = 1;
+  if (ifmon_list_get(&w->prev_list, w->scratchpad, sizeof(w->scratchpad)) ==
+      0) {
+    w->initial_pending = 0;
+    generate_update(NULL, &w->prev_list, 1, &w->update);
+    cb(&w->update, userdata);
+    ifmon_update_dispose(&w->update);
+  }
+}
+
 #ifndef _WIN32
 static int open_event_socket(void) {
   int fd = -1;
@@ -800,20 +814,10 @@ int ifmon_watch_start(ifmon_watcher_t *w, ifmon_callback_t cb, void *userdata) {
   if (!w || !cb)
     return -1;
   memset(w, 0, sizeof(ifmon_watcher_t));
-  w->cb = cb;
-  w->userdata = userdata;
-  w->initial_pending = 1;
   w->event_fd = -1;
   w->stop_pipe[0] = -1;
   w->stop_pipe[1] = -1;
-
-  if (ifmon_list_get(&w->prev_list, w->scratchpad, sizeof(w->scratchpad)) ==
-      0) {
-    w->initial_pending = 0;
-    generate_update(NULL, &w->prev_list, 1, &w->update);
-    cb(&w->update, userdata);
-    ifmon_update_dispose(&w->update);
-  }
+  watcher_emit_initial(w, cb, userdata);
 
   if (pipe(w->stop_pipe) < 0)
     goto fail;
@@ -871,20 +875,10 @@ int ifmon_watch_start(ifmon_watcher_t *w, ifmon_callback_t cb, void *userdata) {
   if (!w || !cb)
     return -1;
   memset(w, 0, sizeof(ifmon_watcher_t));
-  w->cb = cb;
-  w->userdata = userdata;
-  w->initial_pending = 1;
   w->notify_handle = INVALID_HANDLE_VALUE;
   InitializeCriticalSection(&w->lock);
   w->lock_initialized = 1;
-
-  if (ifmon_list_get(&w->prev_list, w->scratchpad, sizeof(w->scratchpad)) ==
-      0) {
-    w->initial_pending = 0;
-    generate_update(NULL, &w->prev_list, 1, &w->update);
-    cb(&w->update, userdata);
-    ifmon_update_dispose(&w->update);
-  }
+  watcher_emit_initial(w, cb, userdata);
 
   DWORD res = NotifyUnicastIpAddressChange(AF_UNSPEC, windows_callback, w,
                                            FALSE, &w->notify_handle);

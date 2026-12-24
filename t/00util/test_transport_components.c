@@ -754,6 +754,36 @@ static int test_path_pacing_inputs(void) {
   CHECK(transport_path_budget_update(&budget, FP_FROM_INT(100), 1010000000) ==
             7,
         "paced budget releases work at the measured rate");
+  CHECK(transport_path_budget_update(&budget, FP_FROM_INT(100), 1009999999) ==
+                7 &&
+            budget.at_ns == 1010000000 && budget.debt == FP_FROM_INT(7),
+        "stale timestamp cannot erase debt");
+  budget = (transport_path_budget_t){.rate = FP_ONE, .debt = FP_ONE};
+  for (uint64_t ns = 1000; ns <= 2000000; ns += 1000)
+    (void)transport_path_budget_update(&budget, FP_ONE, ns);
+  CHECK(budget.debt ==
+            FP_ONE - (fp_t)((fp_wide_t)FP_ONE * 2000000 / 1000000000),
+        "sub-unit drainage survives repeated short updates");
+
+  budget = (transport_path_budget_t){
+      .rate = FP_ONE, .debt = FP_FROM_INT(8), .at_ns = 1000000000};
+  (void)transport_path_budget_update(&budget, FP_FROM_INT(1000), 999999999);
+  CHECK(transport_path_budget_update(&budget, FP_ONE, 1010000000) == 8,
+        "a stale high rate cannot drain the next interval");
+
+  budget = (transport_path_budget_t){.rate = FP_ONE, .debt = FP_ONE};
+  (void)transport_path_budget_update(&budget, FP_ONE, 999999999);
+  CHECK(transport_path_budget_wait(&budget, 8, 8) == 1,
+        "wait accounts for the carried drain remainder");
+  CHECK(transport_path_budget_update(&budget, FP_ONE, 1000000000) == 0,
+        "one more nanosecond drains the last symbol");
+
+#if SIZE_MAX > UINT32_MAX
+  budget = (transport_path_budget_t){.rate = FP_ONE, .debt = FP_MAX - 1};
+  transport_path_budget_charge(&budget);
+  CHECK(transport_path_budget_update(&budget, FP_ONE, 0) == FP_MAX_WHOLE + 1,
+        "rounding saturated path debt does not overflow");
+#endif
   return 0;
 }
 
@@ -1732,6 +1762,50 @@ int main(void) {
   CHECK(!pooled_asm.pooled && !pooled_asm.buffer_storage &&
             pool_transport.assembler_memory_bytes == 0,
         "released assembler frees pooled storage");
+
+  /* gap pending deadlines update even when no recovery windows are active */
+  transport_subscription_state_t gap_sub = {0};
+  transport_group_gap_slot_t *gslot = &gap_sub.object_gap.groups[0];
+  gslot->active = true;
+  gslot->group_id = 3;
+  gslot->pending_base = 10;
+  gslot->pending.mask = 1U << 2;
+  transport_recovery_note_object_deadline(&gap_sub, 3, 12, false, 999000U);
+  CHECK((gslot->pending.has_deadline_mask & (1U << 2)) != 0 &&
+            gslot->pending.expires_at_ns[2] == 999000U,
+        "gap pending slot records object deadline with no active windows");
+
+  /* pending frontier nack blocks intermediate-group settlement skip */
+  transport_t fr_t = {0};
+  transport_conn_t fr_conn = {.transport = &fr_t};
+  moq_track_id_t fr_track = {.type = MOQ_TRACK_DATA,
+                             .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                             .name = "frontier-pending"};
+  CHECK(transport_subscriptions_init(&fr_conn.receive_subscriptions, 4),
+        "init subscription table for frontier pending check");
+  CHECK(transport_subscriptions_add(&fr_conn.receive_subscriptions,
+                                    fr_track.type, fr_track.flags,
+                                    fr_track.name, 1U),
+        "add subscription for frontier pending check");
+  transport_subscription_state_t *fr_st =
+      transport_subscriptions_get_state(&fr_conn.receive_subscriptions, 1U);
+  CHECK(fr_st != NULL, "fetch subscription state for frontier pending check");
+  fr_st->pending_frontier_nacks[0] = (transport_pending_frontier_nack_t){
+      .active = true, .group_id = 5, .object_id = 0};
+  fr_st->pending_frontier_nack_mask = 1U;
+  CHECK(transport_rx_history_pending_between(&fr_t, &fr_conn, &fr_track, 4, 6),
+        "pending frontier nack blocks group jump between 4 and 6");
+  CHECK(!transport_rx_history_pending_between(&fr_t, &fr_conn, &fr_track, 5, 7),
+        "pending frontier nack outside range does not block");
+  transport_subscriptions_destroy(&fr_conn.receive_subscriptions);
+
+  /* path budget wait clamps negative numerator without wrapping */
+  transport_path_budget_t unnorm = {.debt = FP_FROM_INT(2),
+                                    .rate = FP_FROM_INT(10),
+                                    .drain_remainder =
+                                        (uint64_t)FP_FROM_INT(5) * 1000000000U};
+  CHECK(transport_path_budget_wait(&unnorm, 2, 1) == 0,
+        "unnormalized drain remainder clamps wait to zero");
 
   printf("===TRANSPORT COMPONENTS OK===\n");
   return 0;

@@ -13,17 +13,19 @@ static quicly_error_t last_error;
 static transport_conn_t *fail_bbr_commit;
 static int64_t deficit_at_failed_commit;
 
-int __real_quicly_bbr_packet_sent(quicly_cc_t *, quicly_bbr_packet_t *,
-                                  uint16_t, uint32_t, uint64_t, double);
-int __wrap_quicly_bbr_packet_sent(quicly_cc_t *cc, quicly_bbr_packet_t *pkt,
-                                  uint16_t bytes, uint32_t inflight,
-                                  uint64_t pn, double now) {
+quicly_error_t __real_quicly_bbr_record_packet(quicly_cc_t *,
+                                               quicly_sentmap_t *, uint16_t,
+                                               uint64_t, double, int);
+quicly_error_t __wrap_quicly_bbr_record_packet(quicly_cc_t *cc,
+                                               quicly_sentmap_t *map,
+                                               uint16_t bytes, uint64_t pn,
+                                               double now, int app_blocked) {
   if (fail_bbr_commit) {
     deficit_at_failed_commit = fail_bbr_commit->dgram_drr_deficit;
     fail_bbr_commit = NULL;
-    return 0;
+    return QUICLY_TRANSPORT_ERROR_INTERNAL;
   }
-  return __real_quicly_bbr_packet_sent(cc, pkt, bytes, inflight, pn, now);
+  return __real_quicly_bbr_record_packet(cc, map, bytes, pn, now, app_blocked);
 }
 
 quicly_error_t __real_quicly_send(quicly_conn_t *, quicly_address_t *,

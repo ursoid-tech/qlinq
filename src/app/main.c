@@ -866,6 +866,10 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       options->verbose = true;
       continue;
     }
+    if (strcmp(arg, "--multihome") == 0) {
+      options->multihome = true;
+      continue;
+    }
     if (++i >= argc)
       goto invalid;
     const char *value = argv[i];
@@ -934,8 +938,6 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       if (!cli_parse_u64(value, QLINQ_MAX_PATHS, &parsed) || parsed == 0)
         goto invalid;
       options->stripes = (size_t)parsed;
-    } else if (strcmp(arg, "--multihome") == 0) {
-      options->multihome = true;
     } else if (strcmp(arg, "--cc") == 0) {
       options->experimental_cuback = false;
       if (strcmp(value, "cubic") == 0)
