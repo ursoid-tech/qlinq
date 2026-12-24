@@ -2805,13 +2805,13 @@ static void test_compact_audio_socket_retry(void) {
       ptls_iovec_init(row->data, row->len), 0, QLINQ_SCHEDULER_REASON_INITIAL,
       NULL, (transport_deadline_meta_t){.has_finite_record = true}));
 
-  size_t slot = conn->rack_ring_cursor;
+  size_t slot = (size_t)(row->token & (TRANSPORT_RACK_RING_CAP - 1U));
   assert(transport_drive_tick(tx, origin));
   assert(conn->rack_ring[slot].active && conn->rack_ring[slot].object_id == 7);
   media_rig_step_ms(rig, 7);
   rig->nodes[0].blocked = false;
   media_rig_step_ms(rig, 10);
-  assert(!conn->rack_ring[slot].active);
+  assert(!conn->rack_ring[slot].active && conn->rack_ring_active_count == 0);
   assert(obs.count == 1 && obs.seen_send_ns[0] >= origin + 7U * MEDIA_MS);
   assert(obs.seen_send_ns[0] + obs.seen_budgets[0] * MEDIA_US ==
          origin + 40U * MEDIA_MS);

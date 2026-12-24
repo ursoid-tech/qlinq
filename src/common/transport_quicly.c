@@ -181,7 +181,7 @@ static int restage_retained_fec(void *context,
     if (!writable)
       return 0;
   }
-  if (meta->fec_data) {
+  if (conn->rack_ring_active_count != 0 && meta->fec_data) {
     qlinq_wire_fec_header_t hdr;
     if (qlinq_wire_decode_fec_header(meta->fec_data, meta->fec_size, &hdr) ==
         QLINQ_WIRE_OK) {
@@ -192,7 +192,7 @@ static int restage_retained_fec(void *context,
             slot->group_id == hdr.group_id &&
             slot->object_id == hdr.object_id &&
             slot->symbol_index == hdr.symbol_index) {
-          slot->active = false;
+          tq_rack_ring_erase_at(conn, k);
           break;
         }
       }
