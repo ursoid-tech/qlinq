@@ -41,6 +41,7 @@ typedef struct qlinq_context qlinq_context_t;
 typedef struct qlinq_endpoint qlinq_endpoint_t;
 typedef struct qlinq_stream qlinq_stream_t;
 typedef struct qlinq_event qlinq_event_t;
+struct pollfd;
 
 typedef enum {
   QLINQ_STATUS_OK = 0,
@@ -250,6 +251,25 @@ typedef bool (*qlinq_interface_callback_t)(void *user_data,
                                            qlinq_endpoint_t *endpoint,
                                            const qlinq_interface_info_t *iface);
 
+typedef struct {
+  int fd;
+  int address_family;
+  uint32_t interface_index;
+  const char *interface_name; /* may be "" for wildcard primary */
+  bool is_primary;
+} qlinq_socket_info_t;
+
+/* synchronous owner-thread hook invoked after socket() and before bind().
+ * return true to continue opening the path, or false to abort it.
+ * if the callback already confined the socket to the target interface (e.g.
+ * Android android_setsocknetwork), set *egress_confined_out = true so the
+ * poll host skips SO_BINDTODEVICE/IP_BOUND_IF.
+ * the callback must not call QLINQ through the delivering context. */
+typedef bool (*qlinq_socket_callback_t)(void *user_data,
+                                        qlinq_endpoint_t *endpoint,
+                                        const qlinq_socket_info_t *sock,
+                                        bool *egress_confined_out);
+
 #include "qlinq_scheduler.h"
 
 typedef struct {
@@ -308,6 +328,9 @@ typedef struct {
    * virtual/loopback exclusion when set */
   qlinq_interface_callback_t interface_callback;
   void *interface_user_data;
+  /* optional hook invoked after socket() and before bind() on each UDP path */
+  qlinq_socket_callback_t socket_callback;
+  void *socket_user_data;
   /* default repair policy for FEC streams on this endpoint */
   qlinq_repair_policy_t repair_policy;
   /* test-only packet loss simulation percentage (0..100; 0 disables) */
@@ -365,6 +388,9 @@ typedef struct {
   /* local to grouped FEC sends; equal classes may share a block */
   uint8_t fec_bucket_class;
   bool flush_fec_block; /* close this class's block after this record */
+  /* populated on received QLINQ_EVENT_RECORD when a playout deadline exists */
+  bool has_playout_deadline;
+  uint64_t playout_expires_ns; /* CLOCK_MONOTONIC nanoseconds */
 } qlinq_record_t;
 
 typedef enum {
@@ -637,6 +663,7 @@ typedef struct {
   bool closing;
   /* Setup observations; ready remains the authenticated application barrier. */
   bool quic_ready;
+  bool multipath_negotiated;
   bool protocol_ready;
   bool authenticated;
   qlinq_tls_info_t tls;
@@ -681,6 +708,7 @@ typedef enum {
 typedef struct {
   char interface_name[64];
   char local_address[64];
+  uint16_t local_port;
   qlinq_path_state_t state;
   uint64_t bytes_sent;
   uint64_t bytes_received;
@@ -702,6 +730,9 @@ typedef struct {
 
 bool qlinq_endpoint_get_path(qlinq_endpoint_t *endpoint, size_t path_index,
                              qlinq_path_info_t *info);
+/* current common datagram/FEC symbol payload capacity across usable native
+ * paths; returns 0 when no path can currently accept a datagram */
+size_t qlinq_endpoint_get_datagram_symbol_size(qlinq_endpoint_t *endpoint);
 /* flushes buffered grouped records and pending recovery checkpoints */
 qlinq_status_t qlinq_endpoint_flush(qlinq_endpoint_t *endpoint);
 /* Starts an orderly close while leaving the endpoint serviceable until its
@@ -715,6 +746,17 @@ bool qlinq_endpoint_is_drained(qlinq_endpoint_t *endpoint);
 qlinq_status_t qlinq_endpoint_disconnect_peer(qlinq_endpoint_t *endpoint,
                                               uint32_t peer_id,
                                               const char *reason);
+/* like qlinq_endpoint_disconnect_peer(), but sends a caller-defined QUIC
+ * application error code (0..((1ULL << 62) - 1); 0 sends QUIC NO_ERROR) */
+qlinq_status_t qlinq_endpoint_disconnect_peer_with_error(
+    qlinq_endpoint_t *endpoint, uint32_t peer_id, uint64_t app_error_code,
+    const char *reason);
+/* inspect a closing/draining outgoing connection, including failures before
+ * QLINQ_EVENT_PEER_READY; pass reason_buf != NULL with reason_cap > 0 to copy
+ * reason, or NULL with 0 for a pointer valid until the next QLINQ call */
+bool qlinq_endpoint_get_client_close(qlinq_endpoint_t *endpoint,
+                                     qlinq_disconnect_t *info, char *reason_buf,
+                                     size_t reason_cap);
 /* Replaces the identity used for future handshakes. Existing sessions retain
  * their current TLS state. Failure leaves the previous identity installed. */
 qlinq_status_t qlinq_endpoint_reload_credentials(qlinq_endpoint_t *endpoint,
@@ -779,6 +821,12 @@ qlinq_status_t qlinq_service(qlinq_context_t *context, int timeout_ms);
  * cause an immediate return with zero revents. pass fd=-1 to omit it. */
 qlinq_status_t qlinq_service_fd(qlinq_context_t *context, int timeout_ms,
                                 int fd, short events, short *revents);
+
+/* like qlinq_service_fd(), but polls an arbitrary array of caller pollfds
+ * alongside qlinq's internal sockets and interface monitor; caller reads
+ * revents directly from fds[0..nfds-1]. */
+qlinq_status_t qlinq_service_fds(qlinq_context_t *context, int timeout_ms,
+                                 struct pollfd *fds, size_t nfds);
 
 /* Pops one event, transferring its allocation to the caller and releasing
  * queue capacity. Record bytes and strings survive context destruction until

@@ -51,6 +51,38 @@ bool transport_udp_enable_recv_pktinfo(int fd, int family) {
   return false;
 }
 
+bool transport_udp_enable_df(int fd, int family) {
+#if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)
+  if (family == AF_INET) {
+    int value = IP_PMTUDISC_DO;
+    return setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &value, sizeof(value)) ==
+           0;
+  }
+#elif defined(IP_DONTFRAG)
+  if (family == AF_INET) {
+    int enabled = 1;
+    return setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &enabled, sizeof(enabled)) ==
+           0;
+  }
+#endif
+#if defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DO)
+  if (family == AF_INET6) {
+    int value = IPV6_PMTUDISC_DO;
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &value,
+                      sizeof(value)) == 0;
+  }
+#elif defined(IPV6_DONTFRAG)
+  if (family == AF_INET6) {
+    int enabled = 1;
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &enabled,
+                      sizeof(enabled)) == 0;
+  }
+#endif
+  (void)fd;
+  (void)family;
+  return false;
+}
+
 uint8_t transport_udp_message_ecn(const struct msghdr *message) {
   if (!message || (message->msg_flags & MSG_CTRUNC))
     return 0;

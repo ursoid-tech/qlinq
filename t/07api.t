@@ -8,7 +8,8 @@ for my $test (['qlinq_policy', 'QLINQ POLICY'],
               ['qlinq_event_ownership', 'QLINQ EVENT OWNERSHIP'],
               ['qlinq_event_overflow', 'QLINQ EVENT OVERFLOW'],
               ['qlinq_compat', 'QLINQ COMPATIBILITY'],
-              ['qlinq_reconnect', 'QLINQ RECONNECT']) {
+              ['qlinq_reconnect', 'QLINQ RECONNECT'],
+              ['qlinq_vpn_api', 'QLINQ VPN API']) {
   my ($stderr, $stdout) = run_prog("./t/00util/test_$test->[0]");
   like($stdout, qr/===$test->[1] OK===/, $test->[1]) or diag($stderr);
 }

@@ -43,6 +43,7 @@ t/assets/
 /t/00util/test_qlinq_event_ownership
 /t/00util/test_qlinq_policy
 /t/00util/test_qlinq_reconnect
+/t/00util/test_qlinq_vpn_api
 /t/00util/test_quicly_flexicast
 /t/00util/test_quicly_integration
 /t/00util/test_recovery_latency

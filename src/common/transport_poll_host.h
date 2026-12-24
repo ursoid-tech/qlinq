@@ -9,6 +9,7 @@ typedef struct {
   int fd;
   transport_udp_gro_t *gro;
   bool receive_backlog;
+  bool callback_confined;
 } transport_poll_socket_t;
 typedef struct transport_interface_batch transport_interface_batch_t;
 typedef struct {
@@ -22,6 +23,8 @@ typedef struct {
   bool custom_iface_filter;
   qlinq_log_callback_t log_callback;
   void *log_user_data;
+  transport_socket_callback_t socket_callback;
+  void *socket_user_data;
 } transport_poll_host_t;
 transport_drive_host_t transport_poll_host_adapter(transport_poll_host_t *host);
 static inline transport_poll_host_t *transport_poll_host(transport_t *t) {

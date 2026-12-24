@@ -252,6 +252,7 @@ static int open_unicast_socket(int family, bool *pktinfo_ok) {
     }
   }
   if (fd >= 0) {
+    (void)transport_udp_enable_df(fd, family);
     (void)transport_udp_enable_recv_ecn(fd, family);
     bool enabled = transport_udp_enable_recv_pktinfo(fd, family);
     if (pktinfo_ok)
@@ -388,6 +389,26 @@ static bool host_open(void *context, transport_drive_path_t *path) {
   int fd = open_unicast_socket(path->local.ss_family, &pktinfo_ok);
   if (fd < 0)
     return false;
+  /* resolve interface before socket callback and bind so initial and hot-add
+   * paths expose consistent metadata */
+  resolve_interface(path);
+  bool callback_confined = false;
+  if (host->socket_callback) {
+    qlinq_socket_info_t info = {
+        .fd = fd,
+        .address_family = path->local.ss_family,
+        .interface_index = path->interface_index,
+        .interface_name = path->interface_name,
+        .is_primary = host->socket_count == 0,
+    };
+    errno = 0;
+    if (!host->socket_callback(host->socket_user_data, &info,
+                               &callback_confined)) {
+      if (!errno)
+        errno = EACCES;
+      goto Fail;
+    }
+  }
   if (bind(fd, (struct sockaddr *)&path->local, path->local_len))
     goto Fail;
   socklen_t len = sizeof(path->local);
@@ -396,11 +417,9 @@ static bool host_open(void *context, transport_drive_path_t *path) {
   configure_socket_buffers(host, fd);
   if (!portable_socket_set_nonblocking(fd))
     goto Fail;
-  /* resolve interface before device binding so initial and hot-add match */
-  resolve_interface(path);
-  bool device_bound = false;
+  bool device_bound = callback_confined;
   int bind_err = ENODEV;
-  if (path->interface_index && path->interface_name[0]) {
+  if (!callback_confined && path->interface_index && path->interface_name[0]) {
     device_bound = bind_to_device(fd, path->local.ss_family,
                                   path->interface_index, path->interface_name);
     if (!device_bound)
@@ -425,8 +444,10 @@ static bool host_open(void *context, transport_drive_path_t *path) {
     goto Fail;
   }
   transport_poll_socket_t *socket = &host->sockets[host->socket_count++];
-  *socket = (transport_poll_socket_t){
-      .path = *path, .fd = fd, .gro = transport_udp_gro_create(fd)};
+  *socket = (transport_poll_socket_t){.path = *path,
+                                      .fd = fd,
+                                      .gro = transport_udp_gro_create(fd),
+                                      .callback_confined = callback_confined};
   return true;
 Fail: {
   int error = errno;
@@ -495,22 +516,28 @@ static ssize_t host_send(void *context, const transport_drive_path_t *path,
         errno = ENETUNREACH;
         return -1;
       }
+      bool local_wildcard = transport_address_is_wildcard(
+          (const struct sockaddr *)&installed->local);
+      bool allow_wildcard_source =
+          host->sockets[i].callback_confined && local_wildcard;
       if (installed->egress_confined &&
-          (effective_ifindex != installed->interface_index ||
+          (((!allow_wildcard_source || installed->interface_index != 0) &&
+            effective_ifindex != installed->interface_index) ||
            effective_source->sa_family != installed->local.ss_family ||
-           transport_address_is_wildcard(effective_source) ||
-           (!transport_address_is_wildcard(
-                (const struct sockaddr *)&installed->local) &&
+           (!allow_wildcard_source &&
+            transport_address_is_wildcard(effective_source)) ||
+           (!local_wildcard &&
             !transport_address_equal((const struct sockaddr *)&installed->local,
                                      effective_source)))) {
         errno = ENETUNREACH;
         return -1;
       }
       int fd = host->sockets[i].fd;
-      if ((installed->egress_confined && effective_ifindex != 0) ||
-          (transport_address_is_wildcard(
-               (const struct sockaddr *)&installed->local) &&
-           effective_source && effective_source->sa_family != AF_UNSPEC))
+      if ((installed->egress_confined && effective_ifindex != 0 &&
+           !transport_address_is_wildcard(effective_source)) ||
+          (local_wildcard && effective_source &&
+           effective_source->sa_family != AF_UNSPEC &&
+           !transport_address_is_wildcard(effective_source)))
         return transport_udp_send_batch_pktinfo(
             fd, destination, len, effective_source, effective_ifindex,
             datagrams, count, gso, ecn);
@@ -580,6 +607,8 @@ transport_t *transport_create(const transport_config_t *config) {
       config->interface_callback != NULL || config->ep.path_interface_count > 0;
   host->log_callback = config->log_callback;
   host->log_user_data = config->log_user_data;
+  host->socket_callback = config->socket_callback;
+  host->socket_user_data = config->socket_user_data;
   /* capture interface changes during TLS and path construction */
   if (pipe(host->ifmon_pipe) == 0) {
     if (set_pipe_nonblocking(host->ifmon_pipe[0]) &&
