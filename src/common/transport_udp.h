@@ -33,6 +33,7 @@ static inline ssize_t transport_udp_send_batch(
 }
 bool transport_udp_enable_recv_ecn(int fd, int family);
 bool transport_udp_enable_recv_pktinfo(int fd, int family);
+bool transport_udp_enable_df(int fd, int family);
 uint8_t transport_udp_message_ecn(const struct msghdr *message);
 void transport_udp_message_pktinfo(const struct msghdr *message,
                                    struct sockaddr_storage *destination,

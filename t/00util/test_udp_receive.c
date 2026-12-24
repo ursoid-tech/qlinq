@@ -24,6 +24,7 @@ static ssize_t interrupted_recvmsg(int fd, struct msghdr *message, int flags) {
 #define transport_udp_send_batch_pktinfo portable_send_batch_pktinfo
 #define transport_udp_enable_recv_ecn portable_enable_recv_ecn
 #define transport_udp_enable_recv_pktinfo portable_enable_recv_pktinfo
+#define transport_udp_enable_df portable_enable_df
 #define transport_udp_message_ecn portable_message_ecn
 #define transport_udp_message_pktinfo portable_message_pktinfo
 #define transport_udp_gro_create portable_gro_create
@@ -37,6 +38,7 @@ static ssize_t interrupted_recvmsg(int fd, struct msghdr *message, int flags) {
 #undef transport_udp_gro_receive
 #undef transport_udp_message_pktinfo
 #undef transport_udp_message_ecn
+#undef transport_udp_enable_df
 #undef transport_udp_enable_recv_pktinfo
 #undef transport_udp_enable_recv_ecn
 #undef transport_udp_send_batch_pktinfo

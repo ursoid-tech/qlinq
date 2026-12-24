@@ -32,8 +32,6 @@ typedef enum {
 typedef struct qlinq_event_node {
   struct qlinq_event_node *next;
   size_t allocation_size;
-  bool has_playout_deadline;
-  uint64_t playout_expires_ns;
   qlinq_event_t event;
   uint8_t storage[];
 } qlinq_event_node_t;
@@ -98,6 +96,8 @@ struct qlinq_endpoint {
   uint64_t record_callbacks_rejected;
   qlinq_interface_callback_t interface_callback;
   void *interface_user_data;
+  qlinq_socket_callback_t socket_callback;
+  void *socket_user_data;
   bool service_pending;
   bool listener;
   bool bridge_leg;
@@ -118,6 +118,7 @@ struct qlinq_context {
   bool in_record_callback;
   bool in_admission_callback;
   bool in_interface_callback;
+  bool in_socket_callback;
   bool writable_pending;
   bool in_scheduler_callback;
   qlinq_endpoint_t *endpoints;
@@ -137,6 +138,7 @@ struct qlinq_context {
   struct pollfd *poll_fds;
   qlinq_endpoint_poll_t *endpoint_polls;
   size_t poll_endpoint_capacity;
+  size_t poll_fd_capacity;
 };
 
 _Static_assert(TRANSPORT_MAX_PATHS == QLINQ_MAX_PATHS,
@@ -146,7 +148,7 @@ static bool context_access(const qlinq_context_t *context) {
   return context && pthread_equal(context->owner_thread, pthread_self()) &&
          !context->in_log && !context->in_record_callback &&
          !context->in_admission_callback && !context->in_interface_callback &&
-         !context->in_scheduler_callback;
+         !context->in_socket_callback && !context->in_scheduler_callback;
 }
 
 static bool endpoint_access(const qlinq_endpoint_t *endpoint) {
@@ -266,6 +268,24 @@ static bool on_transport_interface(void *user_data,
       &endpoint->context->in_interface_callback, source, !endpoint->bridge_leg);
 }
 
+static bool on_transport_socket(void *user_data,
+                                const qlinq_socket_info_t *source,
+                                bool *egress_confined_out) {
+  qlinq_endpoint_t *endpoint = user_data;
+  if (!endpoint || !endpoint->context || !endpoint->socket_callback || !source)
+    return true;
+  bool ignored_confined = false;
+  bool *confined_out =
+      egress_confined_out ? egress_confined_out : &ignored_confined;
+  qlinq_context_t *context = endpoint->context;
+  context->in_socket_callback = true;
+  bool allowed = endpoint->socket_callback(
+      endpoint->socket_user_data, endpoint->bridge_leg ? NULL : endpoint,
+      source, confined_out);
+  context->in_socket_callback = false;
+  return allowed;
+}
+
 static bool queue_event(qlinq_context_t *context, const qlinq_event_t *source,
                         const void *payload, size_t payload_size,
                         const char *message) {
@@ -304,7 +324,6 @@ static bool queue_event(qlinq_context_t *context, const qlinq_event_t *source,
   }
   node->next = NULL;
   node->allocation_size = allocation_size;
-  node->playout_expires_ns = 0;
   node->event = *source;
   node->event._private = node;
   node->event.record.data = NULL;
@@ -474,16 +493,19 @@ static bool deliver_record(qlinq_endpoint_t *endpoint, transport_conn_t *conn,
   qlinq_stream_t *stream = find_stream(endpoint, track, QLINQ_STREAM_SUBSCRIBE);
   if (!stream)
     return true;
-  qlinq_event_t event = {.type = QLINQ_EVENT_RECORD,
-                         .endpoint = endpoint,
-                         .peer_id = peer_id(endpoint, conn),
-                         .record = {.group_id = object->group_id,
-                                    .sequence = object->object_id,
-                                    .data = data,
-                                    .size = size,
-                                    .keyframe = object->is_keyframe,
-                                    .priority = object->priority},
-                         .status = QLINQ_STATUS_OK};
+  qlinq_event_t event = {
+      .type = QLINQ_EVENT_RECORD,
+      .endpoint = endpoint,
+      .peer_id = peer_id(endpoint, conn),
+      .record = {.group_id = object->group_id,
+                 .sequence = object->object_id,
+                 .data = data,
+                 .size = size,
+                 .keyframe = object->is_keyframe,
+                 .priority = object->priority,
+                 .has_playout_deadline = has_playout_deadline,
+                 .playout_expires_ns = has_playout_deadline ? expires_ns : 0},
+      .status = QLINQ_STATUS_OK};
   fill_event_stream(&event, track, stream);
 
   qlinq_context_t *context = endpoint->context;
@@ -500,9 +522,6 @@ static bool deliver_record(qlinq_endpoint_t *endpoint, transport_conn_t *conn,
     if (!queue_event(context, &event, event.record.data, event.record.size,
                      NULL))
       return false;
-    context->event_tail->has_playout_deadline = has_playout_deadline;
-    context->event_tail->playout_expires_ns =
-        has_playout_deadline ? expires_ns : 0;
     increment_counter(&endpoint->record_events_queued);
     add_counter(&endpoint->record_payload_bytes_copied, event.record.size);
   }
@@ -1134,6 +1153,8 @@ open_endpoint_internal(qlinq_context_t *context,
   endpoint->route_policy = config->route_policy;
   endpoint->interface_callback = config->interface_callback;
   endpoint->interface_user_data = config->interface_user_data;
+  endpoint->socket_callback = config->socket_callback;
+  endpoint->socket_user_data = config->socket_user_data;
   if (!qlinq_secret_copy(&endpoint->secret, config->security.shared_secret,
                          config->security.shared_secret_size)) {
     free(endpoint);
@@ -1151,6 +1172,9 @@ open_endpoint_internal(qlinq_context_t *context,
   transport_config.interface_callback =
       config->interface_callback ? on_transport_interface : NULL;
   transport_config.interface_user_data = endpoint;
+  transport_config.socket_callback =
+      config->socket_callback ? on_transport_socket : NULL;
+  transport_config.socket_user_data = endpoint;
   transport_config.scheduler_endpoint = bridge_leg ? NULL : endpoint;
   transport_config.scheduler_external_active = &context->in_scheduler_callback;
 
@@ -1305,6 +1329,12 @@ bool qlinq_endpoint_get_path(qlinq_endpoint_t *endpoint, size_t path_index,
          transport_get_path_stats(endpoint->transport, path_index, info);
 }
 
+size_t qlinq_endpoint_get_datagram_symbol_size(qlinq_endpoint_t *endpoint) {
+  if (!endpoint_access(endpoint) || !endpoint->active || !endpoint->transport)
+    return 0;
+  return transport_get_datagram_symbol_size(endpoint->transport);
+}
+
 qlinq_status_t qlinq_endpoint_flush(qlinq_endpoint_t *endpoint) {
   if (!endpoint_access(endpoint))
     return QLINQ_STATUS_STATE;
@@ -1335,15 +1365,17 @@ qlinq_status_t qlinq_endpoint_shutdown(qlinq_endpoint_t *endpoint,
   return QLINQ_STATUS_OK;
 }
 
-qlinq_status_t qlinq_endpoint_disconnect_peer(qlinq_endpoint_t *endpoint,
-                                              uint32_t id, const char *reason) {
+qlinq_status_t
+qlinq_endpoint_disconnect_peer_with_error(qlinq_endpoint_t *endpoint,
+                                          uint32_t id, uint64_t app_error_code,
+                                          const char *reason) {
   if (!endpoint_access(endpoint))
     return QLINQ_STATUS_STATE;
   if (!endpoint->active || !endpoint->transport) {
     set_status(endpoint->context, QLINQ_STATUS_STATE);
     return QLINQ_STATUS_STATE;
   }
-  if (id == 0) {
+  if (id == 0 || app_error_code > ((UINT64_C(1) << 62) - 1U)) {
     set_status(endpoint->context, QLINQ_STATUS_INVALID);
     return QLINQ_STATUS_INVALID;
   }
@@ -1354,7 +1386,11 @@ qlinq_status_t qlinq_endpoint_disconnect_peer(qlinq_endpoint_t *endpoint,
       set_status(endpoint->context, QLINQ_STATUS_STATE);
       return QLINQ_STATUS_STATE;
     }
-    transport_close_conn_with_error(endpoint->transport, peer->connection, 0,
+    quicly_error_t err =
+        app_error_code == 0
+            ? 0
+            : QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(app_error_code);
+    transport_close_conn_with_error(endpoint->transport, peer->connection, err,
                                     reason);
     endpoint->service_pending = true;
     set_status(endpoint->context, QLINQ_STATUS_OK);
@@ -1362,6 +1398,37 @@ qlinq_status_t qlinq_endpoint_disconnect_peer(qlinq_endpoint_t *endpoint,
   }
   set_status(endpoint->context, QLINQ_STATUS_INVALID);
   return QLINQ_STATUS_INVALID;
+}
+
+qlinq_status_t qlinq_endpoint_disconnect_peer(qlinq_endpoint_t *endpoint,
+                                              uint32_t id, const char *reason) {
+  return qlinq_endpoint_disconnect_peer_with_error(endpoint, id, 0, reason);
+}
+
+bool qlinq_endpoint_get_client_close(qlinq_endpoint_t *endpoint,
+                                     qlinq_disconnect_t *info, char *reason_buf,
+                                     size_t reason_cap) {
+  if (!endpoint_access(endpoint) || !endpoint->active || !endpoint->transport ||
+      !info || (reason_buf == NULL) != (reason_cap == 0))
+    return false;
+  if (reason_buf)
+    reason_buf[0] = '\0';
+  transport_disconnect_t td = {0};
+  if (!transport_get_client_close(endpoint->transport, &td))
+    return false;
+  *info = td.info;
+  qlinq_peer_state_t *peer =
+      find_peer(endpoint, endpoint->transport->client_conn);
+  info->was_ready = peer && peer->ready;
+  info->outgoing = !endpoint->listener;
+  const char *reason = td.info.reason ? td.info.reason : "";
+  if (reason_buf) {
+    snprintf(reason_buf, reason_cap, "%s", reason);
+    info->reason = reason_buf;
+  } else {
+    info->reason = reason;
+  }
+  return true;
 }
 
 bool qlinq_endpoint_is_drained(qlinq_endpoint_t *endpoint) {
@@ -1805,29 +1872,40 @@ static size_t count_active_endpoints(qlinq_context_t *context) {
 
 static qlinq_status_t poll_endpoints(qlinq_context_t *context,
                                      size_t endpoint_count, int timeout_ms,
-                                     int fd, short events, short *revents) {
+                                     struct pollfd *app_fds, size_t app_nfds) {
   if (endpoint_count > SIZE_MAX / sizeof(qlinq_endpoint_poll_t) ||
-      endpoint_count > SIZE_MAX / TRANSPORT_MAX_POLL_FDS ||
-      endpoint_count * TRANSPORT_MAX_POLL_FDS >
-          SIZE_MAX / sizeof(struct pollfd) - 1U) {
+      endpoint_count > SIZE_MAX / TRANSPORT_MAX_POLL_FDS) {
     set_status(context, QLINQ_STATUS_RESOURCE_LIMIT);
     return QLINQ_STATUS_RESOURCE_LIMIT;
   }
-  size_t capacity = endpoint_count * TRANSPORT_MAX_POLL_FDS + 1U;
+  size_t transport_cap = endpoint_count * TRANSPORT_MAX_POLL_FDS;
+  size_t app_cap = app_nfds > 0 ? app_nfds : 1U;
+  if (app_cap > SIZE_MAX - transport_cap ||
+      transport_cap + app_cap > SIZE_MAX / sizeof(struct pollfd) ||
+      transport_cap + app_cap > (size_t)INT_MAX) {
+    set_status(context, QLINQ_STATUS_RESOURCE_LIMIT);
+    return QLINQ_STATUS_RESOURCE_LIMIT;
+  }
+  size_t fd_capacity = transport_cap + app_cap;
   if (endpoint_count > context->poll_endpoint_capacity) {
-    struct pollfd *fds = calloc(capacity, sizeof(*fds));
     qlinq_endpoint_poll_t *polls = calloc(endpoint_count, sizeof(*polls));
-    if (!fds || !polls) {
-      free(fds);
-      free(polls);
+    if (!polls) {
+      set_status(context, QLINQ_STATUS_NO_MEMORY);
+      return QLINQ_STATUS_NO_MEMORY;
+    }
+    free(context->endpoint_polls);
+    context->endpoint_polls = polls;
+    context->poll_endpoint_capacity = endpoint_count;
+  }
+  if (fd_capacity > context->poll_fd_capacity) {
+    struct pollfd *fds = calloc(fd_capacity, sizeof(*fds));
+    if (!fds) {
       set_status(context, QLINQ_STATUS_NO_MEMORY);
       return QLINQ_STATUS_NO_MEMORY;
     }
     free(context->poll_fds);
-    free(context->endpoint_polls);
     context->poll_fds = fds;
-    context->endpoint_polls = polls;
-    context->poll_endpoint_capacity = endpoint_count;
+    context->poll_fd_capacity = fd_capacity;
   }
   struct pollfd *fds = context->poll_fds;
   qlinq_endpoint_poll_t *polls = context->endpoint_polls;
@@ -1842,7 +1920,7 @@ static qlinq_status_t poll_endpoints(qlinq_context_t *context,
     entry->endpoint = endpoint;
     entry->first = count;
     entry->count = transport_get_poll_fds(endpoint->transport, fds + count,
-                                          capacity - count);
+                                          transport_cap - count);
     count += entry->count;
     /* API mutations require a tick even without readable transport fds. Poll
      * once without waiting so the same tick can consume any queued replies.
@@ -1876,12 +1954,15 @@ static qlinq_status_t poll_endpoints(qlinq_context_t *context,
   }
 
   size_t app_index = count;
-  if (fd >= 0)
-    fds[count++] = (struct pollfd){.fd = fd, .events = events};
+  for (size_t i = 0; i < app_nfds; i++)
+    fds[count++] =
+        (struct pollfd){.fd = app_fds[i].fd, .events = app_fds[i].events};
   int result = poll(fds, count, wait_ms);
   uint64_t poll_done_ns = transport_get_monotonic_ns();
-  if (result >= 0 && fd >= 0 && revents)
-    *revents = fds[app_index].revents;
+  if (result >= 0) {
+    for (size_t i = 0; i < app_nfds; i++)
+      app_fds[i].revents = fds[app_index + i].revents;
+  }
   if (result < 0 && SOCKET_ERROR_CODE != SOCKET_EINTR) {
     set_status(context, QLINQ_STATUS_IO);
     return QLINQ_STATUS_IO;
@@ -1913,17 +1994,32 @@ static qlinq_status_t poll_endpoints(qlinq_context_t *context,
 }
 
 qlinq_status_t qlinq_service(qlinq_context_t *context, int timeout_ms) {
-  return qlinq_service_fd(context, timeout_ms, -1, 0, NULL);
+  return qlinq_service_fds(context, timeout_ms, NULL, 0);
 }
 
 qlinq_status_t qlinq_service_fd(qlinq_context_t *context, int timeout_ms,
                                 int fd, short events, short *revents) {
   if (revents)
     *revents = 0;
+  if (fd < 0)
+    return qlinq_service_fds(context, timeout_ms, NULL, 0);
+  struct pollfd app = {.fd = fd, .events = events, .revents = 0};
+  qlinq_status_t status = qlinq_service_fds(context, timeout_ms, &app, 1);
+  if (revents)
+    *revents = app.revents;
+  return status;
+}
+
+qlinq_status_t qlinq_service_fds(qlinq_context_t *context, int timeout_ms,
+                                 struct pollfd *fds, size_t nfds) {
+  if (fds) {
+    for (size_t i = 0; i < nfds; i++)
+      fds[i].revents = 0;
+  }
   if (!context_access(context))
     return QLINQ_STATUS_STATE;
 
-  if (timeout_ms < -1) {
+  if (timeout_ms < -1 || (nfds > 0 && !fds)) {
     set_status(context, QLINQ_STATUS_INVALID);
     return QLINQ_STATUS_INVALID;
   }
@@ -1942,9 +2038,9 @@ qlinq_status_t qlinq_service_fd(qlinq_context_t *context, int timeout_ms,
 
   /* Enqueue writable notifications only after input is serviced so a writable
    * event never occupies the last slot ahead of an incoming record. */
-  qlinq_status_t status = poll_endpoints(
-      context, endpoint_count, context->writable_pending ? 0 : timeout_ms, fd,
-      events, revents);
+  qlinq_status_t status =
+      poll_endpoints(context, endpoint_count,
+                     context->writable_pending ? 0 : timeout_ms, fds, nfds);
   if (status != QLINQ_STATUS_OK)
     return status;
   refresh_writable_events(context);
@@ -1969,10 +2065,11 @@ bool qlinq_next_event(qlinq_context_t *context, qlinq_event_t *event) {
   context->service_status = QLINQ_STATUS_OK;
   node->next = NULL;
   *event = node->event;
-  if (event->type == QLINQ_EVENT_RECORD && node->has_playout_deadline) {
+  if (event->type == QLINQ_EVENT_RECORD && event->record.has_playout_deadline) {
     transport_t *transport =
         event->endpoint ? event->endpoint->transport : NULL;
-    if (transport && transport_now_ns(transport) >= node->playout_expires_ns) {
+    if (transport &&
+        transport_now_ns(transport) >= event->record.playout_expires_ns) {
       event->type = QLINQ_EVENT_RECORD_EXPIRED;
       event->record.data = NULL;
       event->record.size = 0;
@@ -2238,7 +2335,7 @@ bool qlinq_context_in_callback(const qlinq_context_t *context) {
   return context &&
          (context->in_log || context->in_record_callback ||
           context->in_admission_callback || context->in_interface_callback ||
-          context->in_scheduler_callback);
+          context->in_socket_callback || context->in_scheduler_callback);
 }
 
 void qlinq_stream_set_bridge_hooks(qlinq_stream_t *stream,

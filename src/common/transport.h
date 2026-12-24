@@ -123,6 +123,9 @@ typedef void (*transport_callback_t)(void *user_data,
  * when they return after an interface change. */
 typedef bool (*transport_interface_callback_t)(
     void *user_data, const qlinq_interface_info_t *iface);
+typedef bool (*transport_socket_callback_t)(void *user_data,
+                                            const qlinq_socket_info_t *sock,
+                                            bool *egress_confined_out);
 
 #define TRANSPORT_MAX_PATHS QLINQ_MAX_PATHS
 #define TRANSPORT_MAX_POLL_FDS (TRANSPORT_MAX_PATHS + 3U)
@@ -186,6 +189,9 @@ typedef struct {
    * virtual/loopback exclusion when set */
   transport_interface_callback_t interface_callback;
   void *interface_user_data;
+  /* optional hook invoked after socket() and before bind() on each UDP path */
+  transport_socket_callback_t socket_callback;
+  void *socket_user_data;
   /* optional scheduler extension callbacks */
   qlinq_endpoint_t *scheduler_endpoint;
   bool *scheduler_external_active;

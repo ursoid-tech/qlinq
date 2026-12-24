@@ -455,6 +455,7 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
       !conn->quic || quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING;
   stats->peer.quic_ready = conn->quic_ready;
   stats->multipath_negotiated = quicly_is_multipath(conn->quic) != 0;
+  stats->peer.multipath_negotiated = stats->multipath_negotiated;
   stats->peer.protocol_ready = conn->protocol_ready;
   stats->peer.authenticated = conn->authenticated;
   transport_tls_get_info(conn, &stats->peer.tls);
@@ -539,12 +540,17 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
   tq_copy_interface_name(stats->interface_name,
                          t->sockets[path_idx].interface_name);
   const void *address = NULL;
-  if (t->sockets[path_idx].local_addr.ss_family == AF_INET)
-    address = &((const struct sockaddr_in *)&t->sockets[path_idx].local_addr)
-                   ->sin_addr;
-  else if (t->sockets[path_idx].local_addr.ss_family == AF_INET6)
-    address = &((const struct sockaddr_in6 *)&t->sockets[path_idx].local_addr)
-                   ->sin6_addr;
+  if (t->sockets[path_idx].local_addr.ss_family == AF_INET) {
+    const struct sockaddr_in *sin =
+        (const struct sockaddr_in *)&t->sockets[path_idx].local_addr;
+    address = &sin->sin_addr;
+    stats->local_port = ntohs(sin->sin_port);
+  } else if (t->sockets[path_idx].local_addr.ss_family == AF_INET6) {
+    const struct sockaddr_in6 *sin6 =
+        (const struct sockaddr_in6 *)&t->sockets[path_idx].local_addr;
+    address = &sin6->sin6_addr;
+    stats->local_port = ntohs(sin6->sin6_port);
+  }
   if (address)
     (void)inet_ntop(t->sockets[path_idx].local_addr.ss_family, address,
                     stats->local_address, sizeof(stats->local_address));
