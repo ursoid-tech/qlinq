@@ -3292,7 +3292,61 @@ static void test_rack_retransmit_and_tail_nack_edge_cases(void) {
   }
 }
 
+static uint64_t fanout_clock(void *context) {
+  return sim_node_time_ns(context);
+}
+
+static qlinq_scheduler_result_t
+fanout_default_plan(void *user_data, qlinq_endpoint_t *endpoint,
+                    const qlinq_scheduler_datagram_input_t *input,
+                    qlinq_scheduler_datagram_plan_t *plan) {
+  (void)user_data;
+  (void)endpoint;
+  (void)input;
+  (void)plan;
+  return QLINQ_SCHEDULER_USE_DEFAULT;
+}
+
+static void delay_fanout_commit(void *user_data, qlinq_endpoint_t *endpoint,
+                                const qlinq_scheduler_outcome_t *outcome) {
+  (void)endpoint;
+  media_sim_rig_t *rig = *(media_sim_rig_t **)user_data;
+  if (rig && outcome->kind == QLINQ_SCHEDULER_OUTCOME_COMMITTED)
+    rig->net.now_ns += 30U * MEDIA_MS;
+}
+
+static void test_expiry_between_subscribers(void) {
+  media_sim_rig_t *rig = NULL;
+  qlinq_scheduler_ops_t ops = {.version = QLINQ_SCHEDULER_OPS_VERSION,
+                               .struct_size = sizeof(ops),
+                               .name = "delayed commit",
+                               .capabilities = QLINQ_SCHEDULER_CAP_DATAGRAM,
+                               .plan_datagram = fanout_default_plan,
+                               .on_outcome = delay_fanout_commit};
+  rig = media_rig_create_path(19939, 1472, 0, false, false, 0, 0, &ops, &rig);
+  moq_track_id_t track = transport_test_track(MOQ_TRACK_VIDEO, 0, "fanout");
+  dl_subscribe(rig, track);
+  fixture_endpoint_t *second =
+      media_rig_add_client(rig, "127.0.0.3", 1472, &track);
+  assert(transport_subscribe(second->transport, track));
+  media_rig_step_ms(rig, 100);
+  assert(rig->ep[0].subscriptions == 2);
+
+  transport_t *tx = rig->ep[0].transport;
+  tx->drive_host.monotonic_ns = fanout_clock;
+  const uint8_t record[80] = {0};
+  uint64_t start = rig->net.now_ns;
+  uint64_t expired = tx->stats.ep.publish_expired_before_wire;
+  assert(media_pub_ex_deadline(tx, track, 1, 1, record, sizeof(record),
+                               QLINQ_DEADLINE_FINITE,
+                               QLINQ_DEADLINE_MS(20)) == QLINQ_SEND_PARTIAL);
+  assert(rig->net.now_ns == start + 30U * MEDIA_MS);
+  assert(tx->stats.ep.publish_expired_before_wire == expired + 1U);
+  media_rig_destroy(rig);
+}
+
 int main(void) {
+  test_expiry_between_subscribers();
   test_fec_deadline_after_delay(false);
   test_fec_deadline_after_delay(true);
   test_compact_audio_socket_retry();

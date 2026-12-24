@@ -168,7 +168,7 @@ qlinq_send_result_t tp_publish_datagram_to_conn(
     size_t estimate_symbol_size, size_t data_symbols, uint16_t retained_total,
     publication_symbols_t *cached, size_t *cached_total_symbols,
     uint16_t *sent_total_symbols, const publication_frame_meta_t *meta,
-    const transport_pending_group_t *group);
+    const transport_pending_group_t *group, uint64_t now_ns);
 bool tp_fec_track_is_reclaimable(transport_t *t,
                                  const transport_fec_track_state_t *state);
 transport_fec_track_state_t *
