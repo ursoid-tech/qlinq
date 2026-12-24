@@ -564,11 +564,11 @@ static void retired_gap_reobservation(bool receiver_disabled) {
     gslot->pending_base = object_id;
     gslot->pending.mask = 1U | (1U << (3U - object_id));
     *window =
-        (transport_recovery_window_t){.active = true,
-                                      .group_id = gslot->group_id,
+        (transport_recovery_window_t){.group_id = gslot->group_id,
                                       .first_object_id = object_id,
                                       .final_object_id = 3,
                                       .missing.mask = gslot->pending.mask};
+    transport_gap_window_set_active(gap, 0);
     assert(transport_recovery_retire(conn, sub->alias, gslot->group_id,
                                      object_id));
     assert(gslot->pending.mask == (1U << (3U - object_id)));
@@ -581,7 +581,7 @@ static void retired_gap_reobservation(bool receiver_disabled) {
          !transport_recovery_was_delivered(gap, 1));
   assert(transport_recovery_was_delivered(gap, 2) &&
          !transport_recovery_was_retired(gap, 2));
-  memset(window, 0, sizeof(*window));
+  transport_gap_window_clear(gap, 0);
   gslot->pending_base = pending_base;
   gslot->pending.mask = 0;
   destroy(f);
@@ -704,13 +704,14 @@ static void beyond_history_and_group_advance(void) {
   gslot->delivered.mask[0] = 1U;
   gap->checkpoint_initialized = true;
   gap->last_checkpoint_object_id = 31;
-  gap->recovery_windows[0] = (transport_recovery_window_t){
-      .active = true,
+  const size_t slot = QLINQ_RECOVERY_MAX_WINDOWS - 1;
+  gap->recovery_windows[slot] = (transport_recovery_window_t){
       .group_id = 0,
       .first_object_id = 0,
       .final_object_id = 31,
       .missing.mask = 1U,
       .created_at_ms = transport_now_ms(receiver)};
+  transport_gap_window_set_active(gap, slot);
   assert(!transport_recovery_was_delivered(gap, 0));
   assert(!transport_recovery_was_retired(gap, 0));
   assert(!transport_recovery_is_terminal(gap, 0, 0));
@@ -734,7 +735,7 @@ static void beyond_history_and_group_advance(void) {
   memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, record_buf, sizeof(record_buf));
   receiver->receive_datagram.cb(&receiver->receive_datagram, conn->quic,
                                 ptls_iovec_init(datagram, sizeof(datagram)));
-  assert(f->seen[0] && !gap->recovery_windows[0].active);
+  assert(f->seen[0] && !transport_gap_has_active_windows(gap));
   assert(receiver->stats.ep.recovery_checkpoint_acks_sent == 1);
   /* once cumulatively ACKed, ancient duplicates before watermark are dropped */
   assert(transport_recovery_is_terminal(gap, 0, 0));

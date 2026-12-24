@@ -91,9 +91,7 @@ typedef struct {
 
 static inline bool
 transport_gap_has_active_windows(const transport_object_gap_state_t *state) {
-  return state &&
-         ((state->active_window_mask[0] | state->active_window_mask[1]) != 0 ||
-          state->recovery_windows[0].active);
+  return state && (state->active_window_mask[0] | state->active_window_mask[1]);
 }
 
 static inline void

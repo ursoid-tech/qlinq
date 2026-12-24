@@ -484,9 +484,11 @@ struct transport_t {
   size_t recovery_conn_cursor;
   uint32_t fec_assembler_timeout_ms;
   uint16_t subblock_max_source_symbols;
+  uint16_t fec_track_high_water;
   uint64_t next_subblock_cohort_id;
   uint8_t simulated_loss_rate;
   uint8_t simulated_flexicast_feedback_loss_rate;
+  uint16_t track_policy_count[TRANSPORT_TRACK_DIRECTIONS];
   arena_t arena;
   uint8_t send_buffer[64 * 1500];
 
@@ -1206,5 +1208,11 @@ void transport_clear_directional_track_route_policy(
 bool transport_get_directional_track_route_policy(
     const transport_t *t, const moq_track_id_t *track_id,
     qlinq_route_policy_t *effective, transport_track_direction_t direction);
+
+static inline size_t transport_fec_track_scan_limit(const transport_t *t) {
+  if (t->fec_track_high_water != 0)
+    return t->fec_track_high_water;
+  return t->fec_tracks[0].active ? TRANSPORT_HARD_MAX_SUBSCRIPTIONS : 0;
+}
 
 #endif

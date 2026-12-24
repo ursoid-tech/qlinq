@@ -29,12 +29,7 @@ void transport_subscriptions_destroy(transport_subscription_table_t *table) {
 
 size_t
 transport_subscriptions_count(const transport_subscription_table_t *table) {
-  if (!table)
-    return 0;
-  size_t count = 0;
-  for (size_t i = 0; i < table->capacity; i++)
-    count += table->entries[i].active ? 1U : 0U;
-  return count;
+  return table ? table->active_count : 0;
 }
 
 static bool track_matches(const moq_track_id_t *track, moq_track_type_t type,
@@ -44,7 +39,7 @@ static bool track_matches(const moq_track_id_t *track, moq_track_type_t type,
 
 static size_t find_track_index(const transport_subscription_table_t *table,
                                const moq_track_id_t *track) {
-  if (!table || !track)
+  if (!table || !track || table->active_count == 0)
     return SIZE_MAX;
   for (size_t i = 0; i < table->capacity; i++) {
     const track_subscription_t *entry = &table->entries[i];
@@ -60,10 +55,11 @@ int transport_subscriptions_find_by_alias(
     moq_track_id_t *out_track) {
   if (!table || !out_track)
     return -1;
-  memset(out_track, 0, sizeof(*out_track));
   uint16_t slot = table->alias_entry[alias];
-  if (slot == 0)
+  if (slot == 0) {
+    memset(out_track, 0, sizeof(*out_track));
     return -1;
+  }
   *out_track = table->entries[slot - 1U].track_id;
   return 0;
 }
@@ -168,6 +164,7 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
       entry->track_id.flags = flags;
       memcpy(entry->track_id.name, name, name_len + 1U);
       entry->active = true;
+      table->active_count++;
       entry->sub_seq = ++table->next_cmd_seq;
       bind_subscription_alias(table, i, alias);
       return true;
@@ -209,6 +206,8 @@ void transport_subscriptions_remove(transport_subscription_table_t *table,
     track_subscription_t *entry = &table->entries[i];
     if (entry->active && track_matches(&entry->track_id, type, name)) {
       entry->active = false;
+      if (table->active_count > 0)
+        table->active_count--;
       entry->scheduler_deferred = false;
       entry->scheduler_defer_until_ns = 0;
       table->alias_entry[entry->alias] = 0;

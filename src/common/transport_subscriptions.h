@@ -27,6 +27,7 @@ typedef struct {
   bool retired_alias[UINT8_MAX + 1U];
   uint8_t retired_type[UINT8_MAX + 1U];
   uint8_t retired_flags[UINT8_MAX + 1U];
+  uint16_t active_count;
   uint64_t retired_seq[UINT8_MAX + 1U];
   transport_subscription_state_t *states[UINT8_MAX + 1U];
 } transport_subscription_table_t;

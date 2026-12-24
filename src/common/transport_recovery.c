@@ -1072,7 +1072,8 @@ void transport_recovery_sync_gap_deadlines(
 
 void transport_recovery_flush_acks(transport_conn_t *conn) {
   if (!conn || !conn->authenticated || !conn->stream ||
-      quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+      quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING ||
+      conn->receive_subscriptions.active_count == 0)
     return;
   for (size_t i = 0; i < conn->receive_subscriptions.capacity; i++) {
     const track_subscription_t *sub = &conn->receive_subscriptions.entries[i];
@@ -2723,16 +2724,20 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
     if (!conn || !conn->quic ||
         quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
       continue;
-    transport_recovery_flush_acks(conn);
-    for (size_t s = 0; s < conn->receive_subscriptions.capacity; s++) {
-      const track_subscription_t *sub = &conn->receive_subscriptions.entries[s];
-      if (!sub->active)
-        continue;
-      if (transport_get_receive_track_profile(t, &sub->track_id)
-              .checkpoint_recovery)
-        transport_recovery_refill_frontier_gaps(conn, sub->alias, now_nack_ms);
+    if (conn->receive_subscriptions.active_count != 0) {
+      transport_recovery_flush_acks(conn);
+      for (size_t s = 0; s < conn->receive_subscriptions.capacity; s++) {
+        const track_subscription_t *sub =
+            &conn->receive_subscriptions.entries[s];
+        if (!sub->active)
+          continue;
+        if (transport_get_receive_track_profile(t, &sub->track_id)
+                .checkpoint_recovery)
+          transport_recovery_refill_frontier_gaps(conn, sub->alias,
+                                                  now_nack_ms);
+      }
+      retire_due_objects(conn, now_nack_ms, now_ns, &retirement_budget);
     }
-    retire_due_objects(conn, now_nack_ms, now_ns, &retirement_budget);
     for (size_t i = transport_next_assembler(conn, 0);
          i < t->limits.max_active_receive_objects_per_peer;
          i = transport_next_assembler(conn, i + 1U)) {
@@ -2767,6 +2772,8 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
         quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
       continue;
 
+    if (conn->receive_subscriptions.active_count == 0)
+      continue;
     for (size_t slot = 0;
          slot < conn->receive_subscriptions.capacity && object_nack_budget > 0;
          slot++) {
@@ -2948,11 +2955,14 @@ deadline_for_gap_and_windows(const transport_conn_t *conn, uint8_t alias,
   }
 }
 
-int64_t transport_recovery_deadline(const transport_conn_t *conn) {
+int64_t transport_recovery_deadline_at(const transport_conn_t *conn,
+                                       uint64_t now_ns, int64_t now) {
   const transport_t *t = conn->transport;
+  bool has_assemblers = conn->receive && conn->receive->assembler_count > 0;
+  bool has_subs = conn->receive_subscriptions.active_count > 0;
+  if (!has_assemblers && !has_subs)
+    return INT64_MAX;
   int64_t first_timeout = INT64_MAX;
-  int64_t now = transport_now_ms(t);
-  uint64_t now_ns = transport_now_ns(t);
   bool retirement_ready = transport_stream_can_accept(
       conn->stream,
       QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_OBJECT_RETIRE_SIZE, false);
@@ -2962,8 +2972,11 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
       false);
   bool nack_stream_ready = transport_stream_can_accept(
       conn->stream, QLINQ_WIRE_FRAME_HEADER_SIZE + 20U, true);
-  deadline_for_assemblers(conn, now, now_ns, retirement_ready,
-                          nack_stream_ready, &first_timeout);
+  if (has_assemblers)
+    deadline_for_assemblers(conn, now, now_ns, retirement_ready,
+                            nack_stream_ready, &first_timeout);
+  if (!has_subs)
+    return first_timeout;
   bool has_retirement_cap =
       (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) != 0;
   for (size_t i = 0; i < conn->receive_subscriptions.capacity; i++) {
@@ -3019,4 +3032,12 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
                                  &first_timeout);
   }
   return first_timeout;
+}
+
+int64_t transport_recovery_deadline(const transport_conn_t *conn) {
+  if (!conn || !conn->transport)
+    return INT64_MAX;
+  const transport_t *t = conn->transport;
+  return transport_recovery_deadline_at(conn, transport_now_ns(t),
+                                        transport_now_ms(t));
 }

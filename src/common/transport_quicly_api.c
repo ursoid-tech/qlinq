@@ -850,7 +850,7 @@ int64_t transport_get_first_timeout(transport_t *t) {
       return 0;
     needs_measurement_tick = true;
   }
-  for (size_t f = 0; f < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; f++) {
+  for (size_t f = 0; f < transport_fec_track_scan_limit(t); f++) {
     const transport_fec_track_state_t *track = &t->fec_tracks[f];
     if (!track->active || track->pending_frontier_count == 0)
       continue;
@@ -884,8 +884,22 @@ int64_t transport_get_first_timeout(transport_t *t) {
   }
   for (size_t c = 0; c < active_conns; c++) {
     transport_conn_t *conn = transport_connection_at(t, c);
-    if (!conn || !conn->quic ||
-        quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+    if (!conn || !conn->quic)
+      continue;
+    int64_t quic_deadline = quicly_get_first_timeout(conn->quic);
+    if (conn->rate_retry_at_ns > egress_now &&
+        quic_deadline <= egress_timer_now) {
+      uint64_t delta = conn->rate_retry_at_ns - egress_now;
+      uint64_t delay_ms = delta / 1000000U + (delta % 1000000U != 0);
+      int64_t floor_ms = delay_ms > (uint64_t)(INT64_MAX - egress_timer_now)
+                             ? INT64_MAX
+                             : egress_timer_now + (int64_t)delay_ms;
+      if (quic_deadline < floor_ms)
+        quic_deadline = floor_ms;
+    }
+    if (quic_deadline < first_timeout)
+      first_timeout = quic_deadline;
+    if (quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
       continue;
     if (!conn->quic_ready || conn->admission_retry_at_ns != 0 ||
         quicly_has_datagram_frames(conn->quic))
@@ -936,20 +950,20 @@ int64_t transport_get_first_timeout(transport_t *t) {
     }
     if (conn->scheduler_retry_pending &&
         conn->scheduler_retry_at_ms != INT64_MAX) {
-      int64_t timer_now = transport_now_ms(t);
-      if (conn->scheduler_retry_at_ms <= timer_now) {
+      if (conn->scheduler_retry_at_ms <= egress_timer_now) {
         conn->scheduler_retry_pending = false;
         conn->scheduler_retry_at_ms = 0;
-        if (timer_now < first_timeout)
-          first_timeout = timer_now;
+        if (egress_timer_now < first_timeout)
+          first_timeout = egress_timer_now;
       } else if (conn->scheduler_retry_at_ms < first_timeout) {
         first_timeout = conn->scheduler_retry_at_ms;
       }
     }
-    int64_t recovery_at = transport_recovery_deadline(conn);
+    int64_t recovery_at =
+        transport_recovery_deadline_at(conn, egress_now, egress_timer_now);
     if (recovery_at < first_timeout)
       first_timeout = recovery_at;
-    int64_t probe_at = transport_probe_deadline(conn, transport_now_ms(t));
+    int64_t probe_at = transport_probe_deadline(conn, egress_timer_now);
     if (probe_at < first_timeout)
       first_timeout = probe_at;
   }
@@ -975,24 +989,6 @@ int64_t transport_get_first_timeout(transport_t *t) {
           t->sockets[i].open_retry_at_ms <= (uint64_t)INT64_MAX &&
           (int64_t)t->sockets[i].open_retry_at_ms < first_timeout)
         first_timeout = (int64_t)t->sockets[i].open_retry_at_ms;
-    }
-  }
-
-  for (size_t i = 0; i < active_conns; i++) {
-    transport_conn_t *conn = transport_connection_at(t, i);
-    if (conn && conn->quic) {
-      int64_t deadline = quicly_get_first_timeout(conn->quic);
-      if (conn->rate_retry_at_ns > egress_now && deadline <= egress_timer_now) {
-        uint64_t delta = conn->rate_retry_at_ns - egress_now;
-        uint64_t delay_ms = delta / 1000000U + (delta % 1000000U != 0);
-        int64_t floor_ms = delay_ms > (uint64_t)(INT64_MAX - egress_timer_now)
-                               ? INT64_MAX
-                               : egress_timer_now + (int64_t)delay_ms;
-        if (deadline < floor_ms)
-          deadline = floor_ms;
-      }
-      if (deadline < first_timeout)
-        first_timeout = deadline;
     }
   }
 
@@ -1061,6 +1057,8 @@ bool transport_set_repair_policy(transport_t *t,
 static transport_track_policy_t *
 find_track_policy_slot(const transport_t *t, const moq_track_id_t *track_id,
                        size_t direction) {
+  if (t->track_policy_count[direction] == 0)
+    return NULL;
   for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
     transport_track_policy_t *entry =
         (transport_track_policy_t *)&t->track_policies[direction][i];
@@ -1068,6 +1066,21 @@ find_track_policy_slot(const transport_t *t, const moq_track_id_t *track_id,
       return entry;
   }
   return NULL;
+}
+
+static void activate_track_policy_slot(transport_t *t, size_t direction,
+                                       transport_track_policy_t *slot) {
+  if (!slot->active) {
+    slot->active = true;
+    t->track_policy_count[direction]++;
+  }
+}
+
+static void release_track_policy_slot(transport_t *t, size_t direction,
+                                      transport_track_policy_t *slot) {
+  if (slot->active && t->track_policy_count[direction] > 0)
+    t->track_policy_count[direction]--;
+  memset(slot, 0, sizeof(*slot));
 }
 
 static bool reserve_track_policy_slots(
@@ -1099,20 +1112,22 @@ static bool reserve_track_policy_slots(
   return true;
 }
 
-static void clear_track_repair_slot(transport_track_policy_t *slot) {
+static void clear_track_repair_slot(transport_t *t, size_t direction,
+                                    transport_track_policy_t *slot) {
   slot->config = (qlinq_repair_policy_t){0};
   slot->effective = (qlinq_effective_repair_policy_t){0};
   slot->repair_active = false;
   if (!slot->route_active)
-    memset(slot, 0, sizeof(*slot));
+    release_track_policy_slot(t, direction, slot);
 }
 
-static void clear_track_route_slot(transport_track_policy_t *slot) {
+static void clear_track_route_slot(transport_t *t, size_t direction,
+                                   transport_track_policy_t *slot) {
   slot->route_config = (qlinq_route_policy_t){0};
   slot->route_effective = (qlinq_route_policy_t){0};
   slot->route_active = false;
   if (!slot->repair_active)
-    memset(slot, 0, sizeof(*slot));
+    release_track_policy_slot(t, direction, slot);
 }
 
 static bool set_track_repair_policy(transport_t *t,
@@ -1142,13 +1157,13 @@ static bool set_track_repair_policy(transport_t *t,
     if (!slot)
       continue;
     if (policy->present == 0) {
-      clear_track_repair_slot(slot);
+      clear_track_repair_slot(t, direction, slot);
     } else {
       slot->track_id = *track_id;
       slot->config = *policy;
       slot->effective = effective;
       slot->repair_active = true;
-      slot->active = true;
+      activate_track_policy_slot(t, direction, slot);
     }
   }
   return true;
@@ -1180,7 +1195,7 @@ void transport_clear_directional_track_repair_policy(
       find_track_policy_slot(t, track_id, direction);
   if (!entry)
     return;
-  clear_track_repair_slot(entry);
+  clear_track_repair_slot(t, direction, entry);
 }
 
 bool transport_set_route_policy(transport_t *t,
@@ -1233,13 +1248,13 @@ static bool set_track_route_policy(transport_t *t,
     if (!slot)
       continue;
     if (!has_override) {
-      clear_track_route_slot(slot);
+      clear_track_route_slot(t, direction, slot);
     } else {
       slot->track_id = *track_id;
       slot->route_config = *policy;
       slot->route_effective = effective;
       slot->route_active = true;
-      slot->active = true;
+      activate_track_policy_slot(t, direction, slot);
     }
   }
   tq_wake_deferred_schedulers_on_state_change(t);
@@ -1271,7 +1286,7 @@ void transport_clear_directional_track_route_policy(
       find_track_policy_slot(t, track_id, direction);
   if (!entry)
     return;
-  clear_track_route_slot(entry);
+  clear_track_route_slot(t, direction, entry);
   tq_wake_deferred_schedulers_on_state_change(t);
 }
 

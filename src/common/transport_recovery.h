@@ -100,6 +100,8 @@ void transport_recovery_cancel_frontier_nack(
     uint64_t object_id);
 void transport_recovery_tick(transport_t *t, int64_t now_ms);
 int64_t transport_recovery_deadline(const transport_conn_t *conn);
+int64_t transport_recovery_deadline_at(const transport_conn_t *conn,
+                                       uint64_t now_ns, int64_t now_ms);
 int64_t transport_recovery_fast_gap_delay_ms(const transport_conn_t *conn,
                                              uint8_t alias);
 bool transport_recovery_deadline_rem_us_viable(const transport_conn_t *conn,

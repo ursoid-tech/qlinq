@@ -1323,12 +1323,12 @@ static int checkpoint_repair_batch(size_t peer_limit, size_t aggregate_limit) {
   transport_object_gap_state_t *gap = transport_object_gap(conn, 7);
   for (size_t n = 0; n < 2; n++) {
     gap->recovery_windows[n] =
-        (transport_recovery_window_t){.active = true,
-                                      .group_id = 3,
+        (transport_recovery_window_t){.group_id = 3,
                                       .first_object_id = 32 * n,
                                       .final_object_id = 32 * n + 31,
                                       .missing.mask = UINT32_MAX,
                                       .missing.cursor = 13};
+    transport_gap_window_set_active(gap, n);
   }
   size_t expected = peer_limit < aggregate_limit ? peer_limit : aggregate_limit;
   if (expected > 32)
@@ -1374,11 +1374,11 @@ static int checkpoint_ack_pressure(void) {
   /* Deliberately reverse physical slots: ACK order is by object ID. */
   for (size_t i = 0; i < 5; i++) {
     gap->recovery_windows[4 - i] = (transport_recovery_window_t){
-        .active = true,
         .group_id = 3,
         .first_object_id = 32 * i,
         .final_object_id = 32 * i + 31,
         .missing.mask = (i == 0 || i == 3) ? 1U : 0U};
+    transport_gap_window_set_active(gap, 4 - i);
   }
   gap->recovery_windows[0].group_id = 4; /* Must never merge distinct groups. */
   const size_t frame_size =
