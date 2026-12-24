@@ -147,6 +147,7 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
         table->states[alias]->generation = ++table->next_generation;
         entry->sub_seq = ++table->next_cmd_seq;
         entry->subblock_cohort_id = 0;
+        entry->scheduler_deferred = false;
         entry->scheduler_defer_until_ns = 0;
       }
       table->alias_entry[entry->alias] = 0;
@@ -208,6 +209,7 @@ void transport_subscriptions_remove(transport_subscription_table_t *table,
     track_subscription_t *entry = &table->entries[i];
     if (entry->active && track_matches(&entry->track_id, type, name)) {
       entry->active = false;
+      entry->scheduler_deferred = false;
       entry->scheduler_defer_until_ns = 0;
       table->alias_entry[entry->alias] = 0;
       free(table->states[entry->alias]);

@@ -81,8 +81,10 @@ bool transport_wake_scheduler(transport_t *t) {
     conn->scheduler_retry_at_ms = 0;
     conn->scheduler_retry_pending = false;
     for (size_t si = 0; si < conn->send_subscriptions.capacity; si++) {
-      if (conn->send_subscriptions.entries[si].active)
+      if (conn->send_subscriptions.entries[si].active) {
+        conn->send_subscriptions.entries[si].scheduler_deferred = false;
         conn->send_subscriptions.entries[si].scheduler_defer_until_ns = 0;
+      }
     }
   }
   for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {

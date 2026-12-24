@@ -92,6 +92,9 @@ typedef struct qlinq_reorder {
   transport_t *last_transport;
   bool emitting_has_playout_deadline;
   uint64_t emitting_expires_ns;
+  bool has_end_bound;
+  uint64_t end_group_id;
+  uint64_t end_object_id;
   void *emit_ctx;
   uint64_t *objects_lost;
   qlinq_reorder_loss_range_t *losses;
@@ -142,9 +145,12 @@ bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, transport_t *t,
                                      const moq_track_id_t *track,
                                      int64_t now_ms, bool force_step);
 
-bool qlinq_reorder_flush(qlinq_reorder_t *r);
-bool qlinq_reorder_can_settle_flush(const qlinq_reorder_t *r, uint64_t group_id,
-                                    uint64_t object_id);
+bool qlinq_reorder_flush(qlinq_reorder_t *r, transport_conn_t *conn,
+                         const moq_track_id_t *track);
+bool qlinq_reorder_can_settle_flush(const qlinq_reorder_t *r,
+                                    transport_conn_t *conn,
+                                    const moq_track_id_t *track,
+                                    uint64_t group_id, uint64_t object_id);
 void qlinq_reorder_truncate_after(qlinq_reorder_t *r, uint64_t group_id,
                                   uint64_t object_id);
 

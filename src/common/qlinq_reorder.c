@@ -457,8 +457,10 @@ static bool flush_head_group(qlinq_reorder_t *r, transport_conn_t *conn,
     head->startup = false;
     r->awaiting_baseline = false;
   }
+  if (!drain_head_only(r, conn, track))
+    return false;
   while (head->active_count != 0) {
-    if (!drain_head_only(r, NULL, NULL))
+    if (!drain_head_only(r, conn, track))
       return false;
     if (head->active_count == 0)
       break;
@@ -478,12 +480,16 @@ static bool flush_head_group(qlinq_reorder_t *r, transport_conn_t *conn,
   }
 
   /* account for unreceived tail objects known from the group frontier */
-  if (conn && track && r->objects_lost) {
+  if (conn && track && r->objects_lost &&
+      (!r->has_end_bound || head->group_id <= r->end_group_id)) {
     bool has_max = false, closed = false;
     uint64_t max_oid = 0, final_oid = 0;
     if (transport_rx_history_group_status(conn, track, head->group_id, &has_max,
                                           &max_oid, &closed, &final_oid)) {
       uint64_t bound = closed ? final_oid : (has_max ? max_oid : 0);
+      if (r->has_end_bound && head->group_id == r->end_group_id &&
+          bound > r->end_object_id)
+        bound = r->end_object_id;
       if ((closed || has_max) && !qlinq_reorder_group_past(head, bound)) {
         skip_empty_before(r, head, bound);
         const qlinq_reorder_slot_t *last = &head->slots[bound % r->capacity];
@@ -1026,11 +1032,13 @@ bool qlinq_reorder_advance_fixedrate(qlinq_reorder_t *r, transport_t *t,
 }
 
 static bool group_slot_ready_for_settle(const qlinq_reorder_t *r,
+                                        transport_conn_t *conn,
+                                        const moq_track_id_t *track,
                                         const qlinq_reorder_group_t *g,
                                         uint64_t object_id) {
   const qlinq_reorder_slot_t *s = &g->slots[object_id % r->capacity];
   if (!s->active || s->object_id != object_id)
-    return false;
+    return loss_recorded(r, g->group_id, object_id);
   if (s->retired)
     return true;
   if (!s->symbol_framed)
@@ -1043,7 +1051,10 @@ static bool group_slot_ready_for_settle(const qlinq_reorder_t *r,
       return false;
     next_sym += rec->symbol_span;
   }
-  return s->data_symbols > 0 && next_sym >= s->data_symbols;
+  if (s->data_symbols > 0)
+    return next_sym >= s->data_symbols;
+  return next_sym > 0 && transport_rx_history_object_is_terminal(
+                             conn, track, g->group_id, object_id);
 }
 
 static uint64_t group_settle_start_id(const qlinq_reorder_t *r,
@@ -1059,6 +1070,8 @@ static uint64_t group_settle_start_id(const qlinq_reorder_t *r,
 }
 
 static bool group_contiguous_through(const qlinq_reorder_t *r,
+                                     transport_conn_t *conn,
+                                     const moq_track_id_t *track,
                                      const qlinq_reorder_group_t *g,
                                      bool is_head, uint64_t end_object_id) {
   if (!g || !g->initialized)
@@ -1071,7 +1084,7 @@ static bool group_contiguous_through(const qlinq_reorder_t *r,
   if (start > end_object_id || end_object_id - start >= r->capacity)
     return false;
   for (uint64_t oid = start;; oid++) {
-    if (!group_slot_ready_for_settle(r, g, oid))
+    if (!group_slot_ready_for_settle(r, conn, track, g, oid))
       return false;
     if (oid == end_object_id)
       return true;
@@ -1079,6 +1092,8 @@ static bool group_contiguous_through(const qlinq_reorder_t *r,
 }
 
 static bool group_has_no_internal_gaps(const qlinq_reorder_t *r,
+                                       transport_conn_t *conn,
+                                       const moq_track_id_t *track,
                                        const qlinq_reorder_group_t *g,
                                        bool is_head) {
   if (!g || !g->initialized || g->active_count == 0)
@@ -1096,11 +1111,14 @@ static bool group_has_no_internal_gaps(const qlinq_reorder_t *r,
       found = true;
     }
   }
-  return !found || group_contiguous_through(r, g, is_head, max_oid);
+  return !found ||
+         group_contiguous_through(r, conn, track, g, is_head, max_oid);
 }
 
-bool qlinq_reorder_can_settle_flush(const qlinq_reorder_t *r, uint64_t group_id,
-                                    uint64_t object_id) {
+bool qlinq_reorder_can_settle_flush(const qlinq_reorder_t *r,
+                                    transport_conn_t *conn,
+                                    const moq_track_id_t *track,
+                                    uint64_t group_id, uint64_t object_id) {
   if (!r)
     return true;
   const qlinq_reorder_group_t *head = qlinq_reorder_head_const(r);
@@ -1111,26 +1129,27 @@ bool qlinq_reorder_can_settle_flush(const qlinq_reorder_t *r, uint64_t group_id,
   if (head->group_id > group_id)
     return true;
   if (head->group_id == group_id)
-    return group_contiguous_through(r, head, true, object_id);
+    return group_contiguous_through(r, conn, track, head, true, object_id);
   const qlinq_reorder_group_t *staged = qlinq_reorder_staged_const(r);
-  if (!group_has_no_internal_gaps(r, head, true))
+  if (!group_has_no_internal_gaps(r, conn, track, head, true))
     return false;
   if (!staged || !staged->initialized || staged->group_id < group_id)
     return false;
   if (staged->group_id > group_id)
     return true;
-  return group_contiguous_through(r, staged, false, object_id);
+  return group_contiguous_through(r, conn, track, staged, false, object_id);
 }
 
-bool qlinq_reorder_flush(qlinq_reorder_t *r) {
+bool qlinq_reorder_flush(qlinq_reorder_t *r, transport_conn_t *conn,
+                         const moq_track_id_t *track) {
   const qlinq_reorder_group_t *head = qlinq_reorder_head_const(r);
   if (!head || !head->slots || !head->initialized)
     return true;
-  if (!flush_head_group(r, NULL, NULL))
+  if (!flush_head_group(r, conn, track))
     return false;
   if (qlinq_reorder_staged_const(r)->initialized) {
     promote_staged_group(r);
-    if (!flush_head_group(r, NULL, NULL))
+    if (!flush_head_group(r, conn, track))
       return false;
   }
   qlinq_reorder_reset(r);
@@ -1141,6 +1160,9 @@ void qlinq_reorder_truncate_after(qlinq_reorder_t *r, uint64_t group_id,
                                   uint64_t object_id) {
   if (!r)
     return;
+  r->has_end_bound = true;
+  r->end_group_id = group_id;
+  r->end_object_id = object_id;
   qlinq_reorder_group_t *staged = qlinq_reorder_staged(r);
   if (staged->initialized) {
     if (staged->group_id > group_id) {

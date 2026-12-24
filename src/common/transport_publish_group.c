@@ -366,20 +366,25 @@ bool tp_track_has_listening_flexicast(const transport_t *t,
   return false;
 }
 
-/* emit sealed systematic symbols immediately as OPEN_BLOCK datagrams */
-static void emit_open_systematic_symbols(transport_t *t,
-                                         transport_pending_group_t *group) {
-  /* Wait for the closed block's final geometry before requesting a custom
-   * placement. */
+bool transport_publish_group_defers_open_emit(
+    const transport_t *t, const transport_pending_group_t *group) {
+  if (!t || !group)
+    return false;
   if (t->has_scheduler_ops &&
       transport_scheduler_supports_track(
           &t->scheduler_ops, transport_track_delivery(group->track_id.flags)))
-    return;
-  if (group->size == 0 || group->sealed_symbols == 0 || group->pending ||
-      group->retiring)
-    return;
+    return true;
   if (!group->route_policy.enabled &&
       tp_track_has_listening_flexicast(t, &group->track_id))
+    return true;
+  return false;
+}
+
+/* emit sealed systematic symbols immediately as OPEN_BLOCK datagrams */
+static void emit_open_systematic_symbols(transport_t *t,
+                                         transport_pending_group_t *group) {
+  if (group->size == 0 || group->sealed_symbols == 0 || group->pending ||
+      group->retiring || transport_publish_group_defers_open_emit(t, group))
     return;
 
   transport_fec_track_state_t *track_state =

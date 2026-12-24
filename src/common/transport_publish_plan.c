@@ -1496,13 +1496,16 @@ static qlinq_send_result_t plan_datagrams_external(
   }
   if (res == QLINQ_SCHEDULER_DEFER) {
     t->stats.ep.scheduler_defers++;
-    if (subscription && out_plan.retry_after_ms > 0) {
-      uint64_t wait_ns = (uint64_t)out_plan.retry_after_ms * 1000000ULL;
-      uint64_t defer_now = transport_sample_now_ns(t);
-      /* Other streams can refresh connection-wide capacity estimates
-       * without changing this subscription's explicit delay. */
-      subscription->scheduler_defer_until_ns =
-          wait_ns > UINT64_MAX - defer_now ? UINT64_MAX : defer_now + wait_ns;
+    if (subscription) {
+      subscription->scheduler_deferred = true;
+      if (out_plan.retry_after_ms > 0) {
+        uint64_t wait_ns = (uint64_t)out_plan.retry_after_ms * 1000000ULL;
+        uint64_t defer_now = transport_sample_now_ns(t);
+        /* other streams can refresh connection-wide capacity estimates
+         * without changing this subscription's explicit delay */
+        subscription->scheduler_defer_until_ns =
+            wait_ns > UINT64_MAX - defer_now ? UINT64_MAX : defer_now + wait_ns;
+      }
     }
     return QLINQ_SEND_WOULD_BLOCK;
   }
@@ -1658,10 +1661,13 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   if (t->has_scheduler_ops) {
     subscription =
         transport_subscriptions_find(&conn->send_subscriptions, &obj->track_id);
-    if (subscription && subscription->scheduler_defer_until_ns) {
-      if (subscription->scheduler_defer_until_ns > admission_now)
-        return QLINQ_SEND_WOULD_BLOCK;
-      subscription->scheduler_defer_until_ns = 0;
+    if (subscription) {
+      if (subscription->scheduler_defer_until_ns) {
+        if (subscription->scheduler_defer_until_ns > admission_now)
+          return QLINQ_SEND_WOULD_BLOCK;
+        subscription->scheduler_defer_until_ns = 0;
+      }
+      subscription->scheduler_deferred = false;
     }
   }
   size_t symbol_size = plan->symbol_size;

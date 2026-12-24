@@ -699,7 +699,10 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
     bridge->service_pending = false;
     qlinq_status_t rc2 = qlinq_service(bridge->ctx, 0);
     process_events(bridge);
-    if (service_poll_failed(rc2))
+    if (bridge->failed && !bridge->shutting_down)
+      return bridge->failure_status;
+    if (rc2 != QLINQ_STATUS_OK &&
+        (!bridge->shutting_down || service_poll_failed(rc2)))
       return rc2;
     if (!bridge->shutting_down && !bridge->downstream_blocked &&
         bridge->queued_records != 0 &&

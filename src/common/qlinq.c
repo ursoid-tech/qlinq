@@ -623,6 +623,9 @@ get_or_create_stream_reorder(qlinq_stream_t *stream, transport_conn_t *conn) {
     return NULL;
   }
   entry->reorder.expired = on_stream_expired;
+  if (stream->has_end_bound)
+    qlinq_reorder_truncate_after(&entry->reorder, stream->end_group_id,
+                                 stream->end_object_id);
   entry->next = stream->reorders;
   stream->reorders = entry;
   return entry;
@@ -635,7 +638,8 @@ static bool remove_stream_reorder(qlinq_stream_t *stream,
     return true;
   /* keep entry linked while flushing so settlement checks see pending records
    */
-  bool ok = !flush || qlinq_reorder_flush(&entry->reorder);
+  bool ok =
+      !flush || qlinq_reorder_flush(&entry->reorder, conn, &stream->track);
   if (!ok)
     drop_bridge_reorder_pending(stream, &entry->reorder, 0);
   qlinq_stream_reorder_t **cursor = &stream->reorders;
@@ -770,9 +774,9 @@ static bool stream_end_bound_can_settle_on_disconnect(qlinq_stream_t *stream,
   if (!stream->ordered)
     return true;
   const qlinq_stream_reorder_t *entry = find_stream_reorder(stream, conn);
-  return !entry ||
-         qlinq_reorder_can_settle_flush(&entry->reorder, stream->end_group_id,
-                                        stream->end_object_id);
+  return !entry || qlinq_reorder_can_settle_flush(
+                       &entry->reorder, conn, &stream->track,
+                       stream->end_group_id, stream->end_object_id);
 }
 
 static void failover_single_publisher(qlinq_endpoint_t *endpoint,
@@ -966,7 +970,7 @@ static void on_transport_event(void *user_data,
     if (endpoint->bridge_control_callback)
       endpoint->bridge_control_callback(endpoint->bridge_control_user_data,
                                         &event);
-    else
+    else if (!endpoint->bridge_leg)
       (void)queue_event(endpoint->context, &event, NULL, 0, NULL);
     break;
   }

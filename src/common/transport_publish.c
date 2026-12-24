@@ -321,7 +321,7 @@ static size_t resolve_resumed_subblock_symbol_size(
 
 static bool subblock_deadline_terminally_unsendable(
     transport_t *t, const moq_object_t *track_obj, uint64_t cohort_id,
-    uint64_t expires_at_ns) {
+    uint64_t expires_at_ns, uint64_t attempt_now_ns) {
   if (expires_at_ns == 0)
     return false;
   uint64_t now_ns = transport_now_ns(t);
@@ -359,7 +359,16 @@ static bool subblock_deadline_terminally_unsendable(
     if (transport_stream_control_pending(conn->stream) ||
         conn->dgram_stage_count != 0)
       return false;
-    if (conn->admission_retry_at_ns > now_ns &&
+    if (t->has_scheduler_ops) {
+      const track_subscription_t *sub = transport_subscriptions_find_const(
+          &conn->send_subscriptions, &track_obj->track_id);
+      if (sub && sub->scheduler_deferred) {
+        if (sub->scheduler_defer_until_ns < expires_at_ns)
+          return false;
+        continue;
+      }
+    }
+    if (conn->admission_retry_at_ns > attempt_now_ns &&
         conn->admission_retry_at_ns < expires_at_ns)
       return false;
     for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
@@ -580,6 +589,7 @@ static qlinq_send_result_t publish_subblocked_object(
                                          .row_stride = use_symbol_size,
                                          .subblock_cohort_id = cohort_id,
                                          .prev_block_k = 0};
+    uint64_t attempt_now_ns = transport_now_ns(t);
     qlinq_send_result_t last_res =
         tp_publish_object_ex(t, &sub_obj, fec_limit, &sub_meta, NULL);
     if (last_res == QLINQ_SEND_SENT || last_res == QLINQ_SEND_PARTIAL) {
@@ -601,8 +611,8 @@ static qlinq_send_result_t publish_subblocked_object(
         track_state->idle_frontier_pending = saved_idle_pending;
         return QLINQ_SEND_WOULD_BLOCK;
       }
-      if (subblock_deadline_terminally_unsendable(t, &sub_obj, cohort_id,
-                                                  frame.expires_at_ns)) {
+      if (subblock_deadline_terminally_unsendable(
+              t, &sub_obj, cohort_id, frame.expires_at_ns, attempt_now_ns)) {
         memset(&track_state->subblock_resume, 0,
                sizeof(track_state->subblock_resume));
         return QLINQ_SEND_PARTIAL;

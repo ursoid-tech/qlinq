@@ -842,9 +842,11 @@ int64_t transport_get_first_timeout(transport_t *t) {
     const transport_pending_group_t *group = &t->pending_groups[b];
     if (!group->size)
       continue;
-    /* Seal a new row on the next service turn, even while its group is open. */
+    /* seal a new row on the next service turn when open-block emission is
+     * active for this group */
     if (!group->pending && !group->retiring &&
-        group->sealed_symbols < group->symbol_count)
+        group->sealed_symbols < group->symbol_count &&
+        !transport_publish_group_defers_open_emit(t, group))
       return 0;
     needs_measurement_tick = true;
   }
