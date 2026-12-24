@@ -12,6 +12,7 @@ typedef struct {
   bool active;
   uint64_t sub_seq;
   uint64_t subblock_cohort_id;
+  uint64_t scheduler_defer_until_ns;
   quicly_stream_t *stream; /* egress stream for publishing */
 } track_subscription_t;
 

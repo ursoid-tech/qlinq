@@ -754,6 +754,36 @@ static int test_path_pacing_inputs(void) {
   CHECK(transport_path_budget_update(&budget, FP_FROM_INT(100), 1010000000) ==
             7,
         "paced budget releases work at the measured rate");
+  CHECK(transport_path_budget_update(&budget, FP_FROM_INT(100), 1009999999) ==
+                7 &&
+            budget.at_ns == 1010000000 && budget.debt == FP_FROM_INT(7),
+        "stale timestamp cannot erase debt");
+  budget = (transport_path_budget_t){.rate = FP_ONE, .debt = FP_ONE};
+  for (uint64_t ns = 1000; ns <= 2000000; ns += 1000)
+    (void)transport_path_budget_update(&budget, FP_ONE, ns);
+  CHECK(budget.debt ==
+            FP_ONE - (fp_t)((fp_wide_t)FP_ONE * 2000000 / 1000000000),
+        "sub-unit drainage survives repeated short updates");
+
+  budget = (transport_path_budget_t){
+      .rate = FP_ONE, .debt = FP_FROM_INT(8), .at_ns = 1000000000};
+  (void)transport_path_budget_update(&budget, FP_FROM_INT(1000), 999999999);
+  CHECK(transport_path_budget_update(&budget, FP_ONE, 1010000000) == 8,
+        "a stale high rate cannot drain the next interval");
+
+  budget = (transport_path_budget_t){.rate = FP_ONE, .debt = FP_ONE};
+  (void)transport_path_budget_update(&budget, FP_ONE, 999999999);
+  CHECK(transport_path_budget_wait(&budget, 8, 8) == 1,
+        "wait accounts for the carried drain remainder");
+  CHECK(transport_path_budget_update(&budget, FP_ONE, 1000000000) == 0,
+        "one more nanosecond drains the last symbol");
+
+#if SIZE_MAX > UINT32_MAX
+  budget = (transport_path_budget_t){.rate = FP_ONE, .debt = FP_MAX - 1};
+  transport_path_budget_charge(&budget);
+  CHECK(transport_path_budget_update(&budget, FP_ONE, 0) == FP_MAX_WHOLE + 1,
+        "rounding saturated path debt does not overflow");
+#endif
   return 0;
 }
 

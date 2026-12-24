@@ -56,10 +56,11 @@ uint64_t qlinq_stream_reorder_records_dropped(const qlinq_stream_t *stream);
 bool qlinq_stream_recovery_settled(const qlinq_stream_t *stream,
                                    uint32_t peer_id, uint64_t group_id,
                                    uint64_t object_id);
+void qlinq_stream_stop_subscription(qlinq_stream_t *stream);
 bool qlinq_stream_has_active_publisher(const qlinq_stream_t *stream);
 void qlinq_endpoint_reclaim_closed_streams(qlinq_endpoint_t *endpoint);
-void qlinq_endpoint_mark_bridge_leg(qlinq_endpoint_t *endpoint,
-                                    qlinq_bridge_control_cb_t control_callback,
-                                    void *user_data);
+qlinq_endpoint_t *qlinq_open_bridge_endpoint(
+    qlinq_context_t *context, const qlinq_endpoint_config_t *config,
+    bool listener, qlinq_bridge_control_cb_t control_callback, void *user_data);
 
 #endif

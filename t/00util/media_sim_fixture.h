@@ -21,6 +21,11 @@
 #define MEDIA_COPY_RECORDS 1024U
 #define MEDIA_MAX_PKT 2048U
 
+/* Expose simulated time changes within a synchronous publication call. */
+static inline uint64_t media_sim_now_ns(void *ctx) {
+  return sim_node_time_ns(ctx);
+}
+
 typedef struct media_capture media_capture_t;
 typedef struct media_sim_rig media_sim_rig_t;
 
@@ -163,7 +168,7 @@ static inline void media_on_rig_event(void *user_data,
     rig->last_loss_terminal = ev->loss_terminal;
     if (rig->reorder && (!rig->use_reorder || ev->loss_terminal)) {
       assert(qlinq_reorder_object_lost(rig->reorder, ep->transport, ev->conn,
-                                       trk, ev));
+                                       trk, ev) == QLINQ_REORDER_OK);
     }
     return;
   }

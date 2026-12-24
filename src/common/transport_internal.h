@@ -941,6 +941,7 @@ bool transport_drive_input_pending(transport_t *t);
 bool transport_engine_begin_turn(transport_t *t);
 void transport_engine_end_turn(transport_t *t);
 uint64_t transport_now_ns(const transport_t *t);
+uint64_t transport_sample_now_ns(const transport_t *t);
 int64_t transport_now_ms(const transport_t *t);
 static inline void transport_conn_path_latency_us(
     const transport_t *t, transport_conn_t *conn, size_t physical,

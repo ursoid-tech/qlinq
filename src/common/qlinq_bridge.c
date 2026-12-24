@@ -86,6 +86,10 @@ struct qlinq_bridge {
   uint64_t track_ends_forwarded;
 };
 
+static uint64_t add_saturated_u64(uint64_t base, uint64_t delta) {
+  return delta > UINT64_MAX - base ? UINT64_MAX : base + delta;
+}
+
 static bool bridge_access(const qlinq_bridge_t *bridge) {
   return bridge && pthread_equal(bridge->owner_thread, pthread_self()) &&
          !qlinq_context_in_callback(bridge->ctx);
@@ -276,15 +280,30 @@ static void bridge_on_track_end(void *user_data, uint64_t group_id,
 static void bridge_on_pre_disconnect(void *user_data, uint32_t peer_id) {
   (void)peer_id;
   qlinq_bridge_t *bridge = user_data;
-  if (bridge && !bridge->shutting_down)
+  if (bridge && !bridge->shutting_down && !bridge->failed)
     maybe_latch_upstream_end(bridge);
+}
+
+static void refresh_upstream_subscription(qlinq_bridge_t *bridge) {
+  bool subscribed = qlinq_stream_has_active_publisher(bridge->upstream_stream);
+  if (subscribed && !bridge->upstream_subscribed) {
+    bridge->upstream_subscriptions++;
+    bridge->service_pending = true;
+  }
+  bridge->upstream_subscribed = subscribed;
 }
 
 static bool close_upstream_stream(qlinq_bridge_t *bridge, bool count_unsub) {
   if (!bridge->upstream_stream)
     return true;
-  count_unsub =
-      count_unsub && qlinq_stream_has_active_publisher(bridge->upstream_stream);
+  /* A retry may have admitted SUBSCRIBE since the last reconciliation. */
+  refresh_upstream_subscription(bridge);
+  /* Terminal streams must not fail over while UNSUBSCRIBE waits for admission.
+   */
+  if (bridge->completed ||
+      (bridge->propagate_track_end && bridge->upstream_end_settled))
+    qlinq_stream_stop_subscription(bridge->upstream_stream);
+  count_unsub = count_unsub && bridge->upstream_subscribed;
   if (count_unsub) {
     transport_t *up = qlinq_endpoint_transport(bridge->upstream_ep);
     if (up && !transport_unsubscribe(up, bridge->upstream_track))
@@ -292,7 +311,8 @@ static bool close_upstream_stream(qlinq_bridge_t *bridge, bool count_unsub) {
   }
   qlinq_stream_stats_t st = {0};
   if (qlinq_stream_get_stats(bridge->upstream_stream, &st))
-    bridge->upstream_objects_lost += st.objects_lost;
+    bridge->upstream_objects_lost =
+        add_saturated_u64(bridge->upstream_objects_lost, st.objects_lost);
   bridge->records_dropped +=
       qlinq_stream_reorder_records_dropped(bridge->upstream_stream);
   qlinq_stream_set_bridge_hooks(bridge->upstream_stream, NULL, NULL, NULL);
@@ -308,15 +328,25 @@ static bool close_upstream_stream(qlinq_bridge_t *bridge, bool count_unsub) {
 static void open_upstream_stream(qlinq_bridge_t *bridge) {
   bridge->upstream_stream =
       qlinq_subscribe(bridge->upstream_ep, &bridge->upstream_stream_cfg);
-  if (bridge->upstream_stream)
-    qlinq_stream_set_bridge_hooks(bridge->upstream_stream, bridge_on_track_end,
-                                  bridge_on_pre_disconnect, bridge);
+  /* Wire backpressure leaves a live stream with a pending subscription. */
+  if (!bridge->upstream_stream) {
+    bridge->failed = true;
+    bridge->failure_status = qlinq_context_last_status(bridge->ctx);
+    return;
+  }
+  qlinq_stream_set_bridge_hooks(bridge->upstream_stream, bridge_on_track_end,
+                                bridge_on_pre_disconnect, bridge);
 }
 
 static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
-  if (!bridge->upstream_ep || !bridge->downstream_ep || bridge->completed ||
-      bridge->shutting_down)
+  if (!bridge->upstream_ep || !bridge->downstream_ep || bridge->shutting_down ||
+      bridge->failed)
     return;
+
+  if (bridge->completed) {
+    close_upstream_stream(bridge, true);
+    return;
+  }
 
   if (!qlinq_endpoint_has_ready_peer(bridge->upstream_ep)) {
     close_upstream_stream(bridge, false);
@@ -343,7 +373,10 @@ static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
       bridge->upstream_end_settled = false;
       bridge->upstream_end_peer_id = 0;
       open_upstream_stream(bridge);
-    } else if (bridge->upstream_stream && subs == 0 && !settling_end) {
+    } else if (bridge->upstream_stream && !settling_end &&
+               (finished_one_shot || subs == 0 ||
+                (!qlinq_stream_has_active_publisher(bridge->upstream_stream) &&
+                 subs < bridge->subscriber_threshold))) {
       if (close_upstream_stream(bridge, true) && !bridge->propagate_track_end) {
         bridge->upstream_end_received = false;
         bridge->upstream_end_settled = false;
@@ -352,12 +385,7 @@ static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
     }
   }
 
-  bool subscribed = qlinq_stream_has_active_publisher(bridge->upstream_stream);
-  if (subscribed && !bridge->upstream_subscribed) {
-    bridge->upstream_subscriptions++;
-    bridge->service_pending = true;
-  }
-  bridge->upstream_subscribed = subscribed;
+  refresh_upstream_subscription(bridge);
 }
 
 static void bridge_on_downstream_control(void *user_data,
@@ -402,7 +430,8 @@ static void process_events(qlinq_bridge_t *bridge) {
         if (ev.peer_id != 0 && ev.peer_id == bridge->upstream_end_peer_id) {
           bridge->upstream_end_peer_id = 0;
           if (bridge->propagate_track_end && bridge->upstream_end_received &&
-              !bridge->upstream_end_settled && !bridge->failed) {
+              !bridge->upstream_end_settled && !bridge->completed &&
+              !bridge->failed) {
             bridge->failed = true;
             bridge->failure_status = QLINQ_STATUS_IO;
             close_upstream_stream(bridge, false);
@@ -411,13 +440,6 @@ static void process_events(qlinq_bridge_t *bridge) {
         }
       }
       reconcile_subscriptions(bridge);
-      break;
-    case QLINQ_EVENT_RECORD_LOST:
-      if (ev.stream == bridge->upstream_stream &&
-          !ignored_after_one_shot_end(bridge, ev.record.group_id,
-                                      ev.record.sequence) &&
-          !bridge->failed)
-        maybe_latch_upstream_end(bridge);
       break;
     case QLINQ_EVENT_ERROR:
       if (!bridge->failed) {
@@ -527,6 +549,7 @@ static void maybe_complete_downstream(qlinq_bridge_t *bridge) {
 
   bridge->downstream_finish_sent = true;
   bridge->completed = true;
+  close_upstream_stream(bridge, true);
   bridge->service_pending = true;
 }
 
@@ -584,13 +607,11 @@ qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config) {
   qlinq_endpoint_config_t down_cfg = config->downstream.endpoint;
   down_cfg.reconnect_enabled =
       !config->downstream.listen && down_cfg.reconnect_enabled;
-  bridge->downstream_ep = config->downstream.listen
-                              ? qlinq_listen(bridge->ctx, &down_cfg)
-                              : qlinq_connect(bridge->ctx, &down_cfg);
+  bridge->downstream_ep = qlinq_open_bridge_endpoint(
+      bridge->ctx, &down_cfg, config->downstream.listen,
+      bridge_on_downstream_control, bridge);
   if (!bridge->downstream_ep)
     goto fail;
-  qlinq_endpoint_mark_bridge_leg(bridge->downstream_ep,
-                                 bridge_on_downstream_control, bridge);
 
   bridge->downstream_stream =
       qlinq_publish(bridge->downstream_ep, &config->downstream.stream);
@@ -602,12 +623,10 @@ qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config) {
       !config->upstream.listen && up_cfg.reconnect_enabled;
   if (config->upstream.listen && up_cfg.limits.max_connections == 0)
     up_cfg.limits.max_connections = 1;
-  bridge->upstream_ep = config->upstream.listen
-                            ? qlinq_listen(bridge->ctx, &up_cfg)
-                            : qlinq_connect(bridge->ctx, &up_cfg);
+  bridge->upstream_ep = qlinq_open_bridge_endpoint(
+      bridge->ctx, &up_cfg, config->upstream.listen, NULL, NULL);
   if (!bridge->upstream_ep)
     goto fail;
-  qlinq_endpoint_mark_bridge_leg(bridge->upstream_ep, NULL, NULL);
 
   bridge->service_pending = true;
   return bridge;
@@ -615,6 +634,11 @@ qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config) {
 fail:
   qlinq_bridge_close(bridge);
   return NULL;
+}
+
+/* A failed poll or allocation prevents progress even during shutdown. */
+static bool service_poll_failed(qlinq_status_t status) {
+  return status == QLINQ_STATUS_IO || status == QLINQ_STATUS_NO_MEMORY;
 }
 
 qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
@@ -653,7 +677,7 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
   if (bridge->failed && !bridge->shutting_down)
     return bridge->failure_status;
   if (rc != QLINQ_STATUS_OK &&
-      (!bridge->shutting_down || rc == QLINQ_STATUS_IO))
+      (!bridge->shutting_down || service_poll_failed(rc)))
     return rc;
   if (!bridge->shutting_down) {
     maybe_latch_upstream_end(bridge);
@@ -665,7 +689,7 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
     qlinq_status_t rc2 = qlinq_service(bridge->ctx, 0);
     process_events(bridge);
     bridge->service_pending = false;
-    if (rc2 == QLINQ_STATUS_IO)
+    if (service_poll_failed(rc2))
       return rc2;
   }
 
@@ -712,9 +736,9 @@ qlinq_status_t qlinq_bridge_shutdown(qlinq_bridge_t *bridge,
   bridge->shutting_down = true;
   (void)qlinq_endpoint_shutdown(bridge->upstream_ep, reason);
   (void)qlinq_endpoint_shutdown(bridge->downstream_ep, reason);
-  (void)qlinq_service(bridge->ctx, 0);
+  qlinq_status_t rc = qlinq_service(bridge->ctx, 0);
   bridge->service_pending = true;
-  return QLINQ_STATUS_OK;
+  return service_poll_failed(rc) ? rc : QLINQ_STATUS_OK;
 }
 
 bool qlinq_bridge_is_drained(const qlinq_bridge_t *bridge) {
@@ -751,7 +775,8 @@ bool qlinq_bridge_get_stats(qlinq_bridge_t *bridge,
     if (qlinq_stream_get_stats(bridge->upstream_stream, &up_st))
       live_lost = up_st.objects_lost;
   }
-  stats->upstream_objects_lost = bridge->upstream_objects_lost + live_lost;
+  stats->upstream_objects_lost =
+      add_saturated_u64(bridge->upstream_objects_lost, live_lost);
   stats->downstream_backpressure = bridge->downstream_backpressure;
   stats->upstream_subscriptions = bridge->upstream_subscriptions;
   stats->upstream_unsubscriptions = bridge->upstream_unsubscriptions;

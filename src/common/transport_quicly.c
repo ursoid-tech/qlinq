@@ -1963,7 +1963,7 @@ static int64_t group_bucket_flush_deadline(const transport_t *t,
     uint64_t slowest_owd_us = 0;
     for (size_t i = 0; i < transport_connection_count(t); i++) {
       transport_conn_t *conn = transport_connection_at((transport_t *)t, i);
-      if (!conn || !conn->quic ||
+      if (!conn || !conn->quic || conn->fec_groups_delivered[bucket_index] ||
           !transport_publish_recipient_eligible(t, conn, &group->track_id))
         continue;
       for (size_t path = 0; path < TRANSPORT_MAX_SEND_PATHS; path++) {
@@ -1999,6 +1999,33 @@ static int64_t group_bucket_flush_deadline(const transport_t *t,
           t->stats.ep.recovery_cache_releases &&
       group->flush_retry_at_ms > deadline)
     deadline = group->flush_retry_at_ms;
+  /* A deferred recipient cannot delay an eligible peer. Bound scheduler
+   * delays by expiry so a finite group can still retire. Keep the ordinary
+   * resource backoff above if retirement itself needs to retry. */
+  if (t->has_scheduler_ops && !group->retiring) {
+    uint64_t earliest = UINT64_MAX;
+    for (size_t i = 0; i < transport_connection_count(t); i++) {
+      const transport_conn_t *conn =
+          transport_connection_at((transport_t *)t, i);
+      if (!transport_publish_recipient_eligible(t, conn, &group->track_id) ||
+          conn->fec_groups_delivered[bucket_index])
+        continue;
+      const track_subscription_t *sub = transport_subscriptions_find_const(
+          &conn->send_subscriptions, &group->track_id);
+      if (sub->scheduler_defer_until_ns < earliest)
+        earliest = sub->scheduler_defer_until_ns;
+      if (!earliest)
+        break;
+    }
+    if (earliest != UINT64_MAX) {
+      if (!group->has_unlimited_record && group->max_expires_ns &&
+          group->max_expires_ns < earliest)
+        earliest = group->max_expires_ns;
+      int64_t due = (int64_t)(earliest / 1000000U + (earliest % 1000000U != 0));
+      if (due > deadline)
+        deadline = due;
+    }
+  }
   return deadline;
 }
 

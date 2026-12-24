@@ -162,6 +162,11 @@ bool transport_rx_history_group_status(const transport_conn_t *conn,
                                        uint64_t *max_object_id,
                                        bool *group_closed,
                                        uint64_t *final_object_id);
+bool transport_rx_history_pending_between(const transport_t *t,
+                                          const transport_conn_t *conn,
+                                          const moq_track_id_t *track,
+                                          uint64_t after, uint64_t before);
+
 bool transport_rx_history_group_settled(const transport_t *t,
                                         const transport_conn_t *conn,
                                         const moq_track_id_t *track,

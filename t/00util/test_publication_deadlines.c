@@ -383,7 +383,88 @@ static void test_partitioned_bucket_expiry(void) {
   destroy_fixture(f);
 }
 
+static size_t deadline_clock_reads;
+static uint64_t advancing_deadline_clock(void *data) {
+  sim_node_t *node = data;
+  if (++deadline_clock_reads == 4)
+    node->network->now_ns += 50000000ULL;
+  return node->network->now_ns;
+}
+static void test_expiry_during_path_collection(void) {
+  /* Advance the mock clock during native path collection, after the initial
+   * deadline and admission samples. */
+  deadline_fixture_t *f = create_fixture(2);
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO, .name = "deadline"};
+  subscribe(f, track);
+  transport_t *t = f->nodes[0].transport;
+  assert(transport_mock_path_state(t, 0, 100000, 5, 0));
+  uint8_t bytes[100] = {42};
+  moq_object_t obj = {.track_id = track,
+                      .data = bytes,
+                      .size = sizeof(bytes),
+                      .deadline_mode = QLINQ_DEADLINE_FINITE,
+                      .deadline_budget_us = 25000};
+  deadline_clock_reads = 0;
+  t->drive_host.monotonic_ns = advancing_deadline_clock;
+  int rc = transport_publish_ex(t, &obj);
+  t->drive_host.monotonic_ns = NULL;
+  assert(rc == QLINQ_SEND_WOULD_BLOCK);
+  assert(t->stats.ep.publish_expired_before_wire == 1);
+  assert(t->conns[0]->dgram_stage_count == 0);
+  destroy_fixture(f);
+}
+
+static void quiet_publication_log(void *data, const qlinq_log_event_t *ev) {
+  (void)data;
+  (void)ev;
+}
+
+/* Logging must not change admission or mistake rate debt for queue pressure. */
+static void test_rate_limited_admission(bool high_loss) {
+  int result[2];
+  uint64_t blocks[2];
+  for (int logging = 0; logging <= 1; logging++) {
+    deadline_fixture_t *f = create_fixture(2);
+    moq_track_id_t track = {.type = MOQ_TRACK_VIDEO, .name = "blocked"};
+    subscribe(f, track);
+    transport_t *t = f->nodes[0].transport;
+    t->log_callback = logging ? quiet_publication_log : NULL;
+    uint8_t uplink = t->sockets[0].uplink_id;
+    assert(uplink < TRANSPORT_MAX_PATHS);
+    uint64_t rate = high_loss ? 1 : 1000;
+    t->uplink_policies[uplink] =
+        (qlinq_uplink_policy_t){.priority = 0, .max_bytes_per_second = rate};
+    transport_rate_bucket_t *rb = t->sockets[0].egress.rate_bucket;
+    transport_rate_bucket_set(rb, rate, 0);
+    rb->initialized = true;
+    rb->last_ns = transport_now_ns(t);
+    rb->tokens_bytes = high_loss ? rb->burst_bytes : 0;
+    if (high_loss) {
+      transport_conn_path_t *slot =
+          transport_conn_slot_for_native(t->conns[0], 0, 0);
+      slot->state.initialized = true;
+      slot->state.b_ewma = FP_FROM_INT(20000);
+      slot->state.l_ewma = FP_FROM_FLOAT(0.005f);
+      slot->state.p_ewma = FP_FROM_FLOAT(0.995f);
+    }
+    uint8_t bytes[100] = {42};
+    moq_object_t obj = {.track_id = track,
+                        .data = bytes,
+                        .size = sizeof(bytes),
+                        .deadline_mode = QLINQ_DEADLINE_NONE};
+    result[logging] = transport_publish_ex(t, &obj);
+    blocks[logging] = t->stats.ep.publish_blocked_quic_datagram_queue;
+    destroy_fixture(f);
+  }
+  assert(result[0] == result[1]);
+  assert(result[0] == (high_loss ? QLINQ_SEND_FAILED : QLINQ_SEND_WOULD_BLOCK));
+  assert(blocks[0] == 0 && blocks[1] == 0);
+}
+
 int main(void) {
+  test_expiry_during_path_collection();
+  test_rate_limited_admission(true);
+  test_rate_limited_admission(false);
   test_unsent_expiry(false, false);
   test_unsent_expiry(true, true);
   test_partial_expiry();

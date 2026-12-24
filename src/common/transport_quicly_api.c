@@ -700,6 +700,7 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
   transport_track_profile_t profile = transport_get_track_profile(t, track_id);
 
   transport_publication_geometry_path_t geometry[TRANSPORT_MAX_SEND_PATHS];
+  uint64_t readiness_now = profile.reliable ? 0 : transport_now_ns(t);
 
   /* A partially published group keeps its encoding on retries and blocks new
    * grouped data tracks in the same policy bucket until its remaining
@@ -707,7 +708,7 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
   if (profile.grouped_records) {
     for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
       const transport_pending_group_t *group = &t->pending_groups[b];
-      if (group->size == 0 || group->symbol_size == 0)
+      if (group->size == 0 || (!group->symbol_size && !t->has_scheduler_ops))
         continue;
       if (!transport_group_matches_bucket(group, &profile.route_policy, 0))
         continue;
@@ -721,6 +722,14 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
         transport_conn_t *conn = transport_connection_at(t, c);
         if (!transport_publish_recipient_eligible(t, conn, &group->track_id) ||
             conn->fec_groups_delivered[b])
+          continue;
+        if (t->has_scheduler_ops) {
+          const track_subscription_t *sub = transport_subscriptions_find_const(
+              &conn->send_subscriptions, &group->track_id);
+          if (sub->scheduler_defer_until_ns > readiness_now)
+            return false;
+        }
+        if (!group->symbol_size)
           continue;
         transport_path_mask_t paths = transport_publication_geometry_paths(
             conn, &group->route_policy, importance, false,
@@ -784,7 +793,10 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
       transport_path_mask_t paths = transport_publication_geometry_paths(
           conn, &profile.route_policy, importance, false,
           QLINQ_WIRE_FEC_HEADER_SIZE + 1, geometry);
-      if (conn->admission_retry_at_ns > transport_now_ns(t) &&
+      if (subscription &&
+          subscription->scheduler_defer_until_ns > readiness_now)
+        return false;
+      if (conn->admission_retry_at_ns > readiness_now &&
           transport_path_mask_has_multiple(&paths))
         return false;
       bool ready = false;
@@ -894,22 +906,28 @@ int64_t transport_get_first_timeout(transport_t *t) {
         break;
       }
     }
-    if (conn->admission_retry_at_ns) {
-      uint64_t monotonic_now = transport_now_ns(t);
-      int64_t timer_now = transport_now_ms(t);
-      if (conn->admission_retry_at_ns <= monotonic_now) {
-        conn->admission_retry_at_ns = 0;
-        if (timer_now < first_timeout)
-          first_timeout = timer_now;
-      } else {
-        uint64_t delta = conn->admission_retry_at_ns - monotonic_now;
-        uint64_t delay_ms = delta / 1000000U + (delta % 1000000U != 0);
-        int64_t retry_at = delay_ms > (uint64_t)(INT64_MAX - timer_now)
-                               ? INT64_MAX
-                               : timer_now + (int64_t)delay_ms;
-        if (retry_at < first_timeout)
-          first_timeout = retry_at;
+    uint64_t retry_ns = conn->admission_retry_at_ns;
+    if (retry_ns && retry_ns <= egress_now)
+      conn->admission_retry_at_ns = 0;
+    if (t->has_scheduler_ops) {
+      for (size_t si = 0; si < conn->send_subscriptions.capacity; si++) {
+        track_subscription_t *sub = &conn->send_subscriptions.entries[si];
+        if (!sub->active || !sub->scheduler_defer_until_ns)
+          continue;
+        if (!retry_ns || sub->scheduler_defer_until_ns < retry_ns)
+          retry_ns = sub->scheduler_defer_until_ns;
+        if (sub->scheduler_defer_until_ns <= egress_now)
+          sub->scheduler_defer_until_ns = 0;
       }
+    }
+    if (retry_ns) {
+      uint64_t delta = retry_ns > egress_now ? retry_ns - egress_now : 0;
+      uint64_t delay_ms = delta / 1000000U + (delta % 1000000U != 0);
+      int64_t due = delay_ms > (uint64_t)(INT64_MAX - egress_timer_now)
+                        ? INT64_MAX
+                        : egress_timer_now + (int64_t)delay_ms;
+      if (due < first_timeout)
+        first_timeout = due;
     }
     if (conn->scheduler_retry_pending &&
         conn->scheduler_retry_at_ms != INT64_MAX) {

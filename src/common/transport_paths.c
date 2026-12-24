@@ -753,20 +753,28 @@ size_t transport_path_budget_update(transport_path_budget_t *budget, fp_t rate,
                                     uint64_t now_ns) {
   if (!budget)
     return SIZE_MAX;
-  if (now_ns < budget->at_ns)
-    budget->debt = 0;
-  fp_wide_t drained = (fp_wide_t)budget->rate *
-                      (now_ns >= budget->at_ns ? now_ns - budget->at_ns : 0) /
-                      1000000000U;
-  budget->debt = drained >= budget->debt ? 0 : budget->debt - (fp_t)drained;
-  budget->at_ns = now_ns;
-  budget->rate = rate > 0 ? rate : 1;
-  return (size_t)((budget->debt + FP_ONE - 1) / FP_ONE);
+  /* stale clock observations cannot mint credit or erase previous debt; carry
+   * sub-fixed-point drainage across calls, even at very small time steps */
+  if (now_ns >= budget->at_ns) {
+    fp_wide_t numerator = (fp_wide_t)budget->rate * (now_ns - budget->at_ns) +
+                          budget->drain_remainder;
+    fp_wide_t drained = numerator / 1000000000U;
+    budget->drain_remainder = (uint64_t)(numerator % 1000000000U);
+    if (drained >= budget->debt) {
+      budget->debt = 0;
+      budget->drain_remainder = 0;
+    } else {
+      budget->debt -= (fp_t)drained;
+    }
+    budget->at_ns = now_ns;
+    budget->rate = rate > 0 ? rate : 1;
+  }
+  return (size_t)(((fp_wide_t)budget->debt + FP_ONE - 1) / FP_ONE);
 }
 
 void transport_path_budget_charge(transport_path_budget_t *budget) {
   if (budget)
-    budget->debt += FP_ONE;
+    budget->debt = fp_clamp_wide((fp_wide_t)budget->debt + FP_ONE);
 }
 
 uint64_t transport_path_budget_wait(const transport_path_budget_t *budget,
@@ -779,7 +787,9 @@ uint64_t transport_path_budget_wait(const transport_path_budget_t *budget,
   if (budget->rate <= 0)
     return UINT64_MAX;
   fp_wide_t needed = budget->debt - required;
-  fp_wide_t ns = (needed * 1000000000U + budget->rate - 1) / budget->rate;
+  fp_wide_t ns =
+      (needed * 1000000000U - budget->drain_remainder + budget->rate - 1) /
+      budget->rate;
   return ns > UINT64_MAX ? UINT64_MAX : (uint64_t)ns;
 }
 

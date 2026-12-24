@@ -773,24 +773,25 @@ static bool missing_set_blocks_settlement(uint32_t mask, uint64_t set_group_id,
            mask32_has_bit_at_or_before(mask, base_object_id, object_id)));
 }
 
-bool transport_rx_history_settled_through(const transport_t *t,
-                                          const transport_conn_t *conn,
-                                          const moq_track_id_t *track,
-                                          uint64_t group_id,
-                                          uint64_t object_id) {
+static bool rx_history_settled_range(const transport_t *t,
+                                     const transport_conn_t *conn,
+                                     const moq_track_id_t *track,
+                                     uint64_t group_id, uint64_t object_id,
+                                     bool bounded, uint64_t after) {
   if (!t || !conn || !track)
     return false;
   const track_subscription_t *sub =
       transport_subscriptions_find_const(&conn->receive_subscriptions, track);
   if (!sub)
-    return false;
+    return bounded;
   const transport_subscription_state_t *st = transport_subscriptions_get_state(
       &conn->receive_subscriptions, sub->alias);
   if (!st)
-    return false;
+    return bounded;
   for (size_t i = 0; i < QLINQ_GAP_GROUP_SLOTS; i++) {
     const transport_group_gap_slot_t *g = &st->object_gap.groups[i];
-    if (missing_set_blocks_settlement(g->pending.mask, g->group_id,
+    if ((!bounded || g->group_id > after) &&
+        missing_set_blocks_settlement(g->pending.mask, g->group_id,
                                       g->pending_base, group_id, object_id))
       return false;
   }
@@ -798,9 +799,10 @@ bool transport_rx_history_settled_through(const transport_t *t,
     for (size_t w = 0; w < QLINQ_RECOVERY_MAX_WINDOWS; w++) {
       const transport_recovery_window_t *win =
           &st->object_gap.recovery_windows[w];
-      if (win->active && missing_set_blocks_settlement(
-                             win->missing.mask, win->group_id,
-                             win->first_object_id, group_id, object_id))
+      if (win->active && (!bounded || win->group_id > after) &&
+          missing_set_blocks_settlement(win->missing.mask, win->group_id,
+                                        win->first_object_id, group_id,
+                                        object_id))
         return false;
     }
   }
@@ -810,12 +812,33 @@ bool transport_rx_history_settled_through(const transport_t *t,
          a = transport_next_assembler(conn, a + 1U)) {
       const frame_assembler_t *slot = &conn->receive->assemblers[a];
       if (slot->total_symbols != 0 && slot->track_id == sub->alias &&
+          (!bounded || slot->group_id > after) &&
           (slot->group_id < group_id ||
            (slot->group_id == group_id && slot->object_id <= object_id)))
         return false;
     }
   }
   return true;
+}
+
+/* Only observed work blocks a jump; absent group IDs are legal. */
+bool transport_rx_history_pending_between(const transport_t *t,
+                                          const transport_conn_t *conn,
+                                          const moq_track_id_t *track,
+                                          uint64_t after, uint64_t before) {
+  if (before <= after || before - after <= 1 || !t || !conn || !track)
+    return false;
+  return !rx_history_settled_range(t, conn, track, before - 1, UINT64_MAX, true,
+                                   after);
+}
+
+bool transport_rx_history_settled_through(const transport_t *t,
+                                          const transport_conn_t *conn,
+                                          const moq_track_id_t *track,
+                                          uint64_t group_id,
+                                          uint64_t object_id) {
+  return rx_history_settled_range(t, conn, track, group_id, object_id, false,
+                                  0);
 }
 
 bool transport_rx_history_remember_frontier(

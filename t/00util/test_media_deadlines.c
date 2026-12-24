@@ -2873,7 +2873,70 @@ static void test_retained_deadline_socket_incarnation(void) {
   media_rig_destroy(rig);
 }
 
+static unsigned collection_reads;
+
+static uint64_t fec_collection_clock(void *p) {
+  sim_node_t *node = p;
+  /* The sixth clock read falls inside path collection for this FEC frame. */
+  if (++collection_reads == 6)
+    node->network->now_ns += MEDIA_MS;
+  return node->network->now_ns;
+}
+
+static qlinq_scheduler_result_t
+delayed_use_default(void *ctx, qlinq_endpoint_t *e,
+                    const qlinq_scheduler_datagram_input_t *in,
+                    qlinq_scheduler_datagram_plan_t *out) {
+  (void)e;
+  (void)out;
+  assert(in->remaining_budget_us == 47000);
+  ((media_sim_rig_t *)ctx)->net.now_ns += MEDIA_MS;
+  return QLINQ_SCHEDULER_USE_DEFAULT;
+}
+
+static void test_fec_deadline_after_delay(bool scheduler_delay) {
+  moq_track_id_t track;
+  media_sim_rig_t *rig =
+      dl_setup_track(19717, 15U, NULL, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_RATELESS, "rl-tight", &track);
+  transport_t *t = rig->ep[0].transport;
+  assert(transport_mock_path_state(t, 0, 200000, 15.0f, 0.15f));
+  uint8_t frame[3000];
+  media_fill_pattern(frame, sizeof(frame), 501U);
+  media_drop_sym_filter_t fctx;
+  dl_arm_drop_sym0(rig, &fctx, true, false);
+  collection_reads = 0;
+  /* At 46 ms remaining, a repair round trip would miss the deadline. */
+  uint64_t start = rig->net.now_ns;
+  if (scheduler_delay) {
+    t->scheduler_ops =
+        (qlinq_scheduler_ops_t){.version = QLINQ_SCHEDULER_OPS_VERSION,
+                                .struct_size = sizeof(qlinq_scheduler_ops_t),
+                                .name = "fallback",
+                                .capabilities = QLINQ_SCHEDULER_CAP_RATELESS,
+                                .plan_datagram = delayed_use_default};
+    t->has_scheduler_ops = true;
+    t->scheduler_user_data = rig;
+    t->drive_host.monotonic_ns = media_sim_now_ns;
+  } else {
+    t->drive_host.monotonic_ns = fec_collection_clock;
+  }
+  int rc = media_pub_ex_deadline(t, track, 0, 0, frame, sizeof(frame),
+                                 QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(47));
+  t->drive_host.monotonic_ns = NULL;
+  transport_stats_t tx;
+  assert(transport_get_stats(t, &tx));
+  assert(rc == QLINQ_SEND_SENT);
+  assert(rig->net.now_ns == start + MEDIA_MS);
+  assert(tx.ep.proactive_parity_symbols_sent >= 2);
+  media_rig_step_ms(rig, 46);
+  assert(rig->delivered_count == 1 && fctx.dropped);
+  media_rig_destroy(rig);
+}
+
 int main(void) {
+  test_fec_deadline_after_delay(false);
+  test_fec_deadline_after_delay(true);
   test_compact_audio_socket_retry();
   test_retained_deadline_socket_incarnation();
   test_playable_below_owd_and_gates1_3();
