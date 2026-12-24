@@ -80,6 +80,7 @@ typedef struct {
 #define QLINQ_RS_SUBBLOCK_MAX_SYMBOLS 48U
 #define QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES 36U
 #define QLINQ_DEFERRED_RETIRE_SLOTS 64U
+#define QLINQ_MAX_DEFERRED_REPAIRS 64U
 #define QLINQ_MAX_COALESCED_SUBRECORDS 16U
 #define QLINQ_PENDING_FRONTIER_SLOTS 64U
 #define QLINQ_TRACK_GROUP_HISTORY 2U
@@ -565,7 +566,21 @@ typedef struct {
   bool in_flight_pkt;
   bool is_fec;
   bool has_sub_generation;
+  bool no_gso;
 } transport_staged_dgram_t;
+
+typedef struct {
+  bool rateless;
+  bool whole_object;
+  bool from_rack;
+  bool exhausted_counted;
+  uint8_t alias;
+  uint64_t sub_generation;
+  uint64_t group_id;
+  uint64_t object_id;
+  uint16_t missing_count;
+  uint16_t missing[TRANSPORT_REPAIR_MAX_SYMBOLS];
+} transport_deferred_repair_t;
 
 typedef struct {
   transport_owd_min_filter_t owd_filter;
@@ -765,6 +780,9 @@ struct transport_conn_t {
   uint16_t rack_ring_active_count;
   /* entries away from their hash slot; zero permits constant-time erase */
   uint16_t rack_ring_displaced_count;
+  transport_deferred_repair_t *deferred_repairs;
+  size_t deferred_repair_count;
+  bool batch_disable_gso;
 #if QUICLY_HAVE_FLEXICAST
   quicly_flexicast_receiver_t *fc_receiver;
 #endif
@@ -1028,6 +1046,7 @@ const char *transport_engine_open_path(transport_t *, transport_local_path_t *);
 bool transport_drive_input_pending(transport_t *t);
 bool transport_engine_begin_turn(transport_t *t);
 void transport_engine_end_turn(transport_t *t);
+bool transport_pump_tx(transport_t *t);
 uint64_t transport_now_ns(const transport_t *t);
 uint64_t transport_sample_now_ns(const transport_t *t);
 int64_t transport_now_ms(const transport_t *t);
@@ -1194,6 +1213,7 @@ bool transport_limits_resolve(const qlinq_limits_t *configured,
 void transport_probe_tick(transport_conn_t *conn, int64_t now_ms);
 int64_t transport_probe_deadline(transport_conn_t *conn, int64_t now_ms);
 void transport_protocol_resume_deferred(transport_conn_t *conn);
+void transport_protocol_drain_deferred_repairs(transport_conn_t *conn);
 void transport_protocol_receive_datagram(transport_conn_t *conn,
                                          ptls_iovec_t datagram,
                                          bool received_via_flexicast);

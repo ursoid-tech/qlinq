@@ -973,7 +973,8 @@ static int repair_queue_preflight(size_t queued, uint16_t first_esi) {
           t->stats.ep.repair_rateless_symbols_sent == admitted &&
           t->stats.ep.repair_rateless_exhausted ==
               (fallback ? request + 1 : 0) &&
-          t->stats.ep.repair_queue_failures == request + 1 &&
+          t->stats.ep.repair_queue_failures == 0 &&
+          conn->deferred_repair_count == 1 &&
           t->stats.ep.repair_cache_misses == 0 &&
           t->stats.ep.repair_build_failures == 0 &&
           t->stats.ep.repair_requests_throttled == 0 &&
@@ -992,6 +993,23 @@ static int repair_queue_preflight(size_t queued, uint16_t first_esi) {
     /* second request after partial admission does not re-encode */
     CHECK(fec_contexts == (!fallback && admitted == 1 ? 1U : 0U));
   }
+  /* while deferred repairs wait on a full queue, source tracks yield and
+   * repeated drain attempts do not double-count exhaustion */
+  uint64_t exhausted_before = t->stats.ep.repair_rateless_exhausted;
+  CHECK(!transport_is_track_ready(t, &object.track_id));
+  transport_protocol_drain_deferred_repairs(conn);
+  CHECK(conn->deferred_repair_count == 1 &&
+        t->stats.ep.repair_rateless_exhausted == exhausted_before);
+  /* freeing the datagram queue lets deferred repairs drain without loss or
+   * double-counting exhaustion */
+  quicly_discard_datagram_frames(conn->quic, 0);
+  transport_protocol_drain_deferred_repairs(conn);
+  CHECK(conn->deferred_repair_count == 0 &&
+        t->stats.ep.repair_symbols_sent >= 24 &&
+        t->stats.ep.repair_rateless_symbols_sent ==
+            t->stats.ep.repair_symbols_sent &&
+        t->stats.ep.repair_rateless_exhausted == exhausted_before &&
+        t->stats.ep.repair_queue_failures == 0);
 cleanup:
   if (!dispose(t))
     failed = 1;
@@ -1459,6 +1477,72 @@ cleanup:
   return failed;
 }
 
+static int deferred_repair_bounds_and_prune(void) {
+  int failed = 0;
+  transport_t *server = NULL;
+  transport_t *t = repair_fixture(&server);
+  CHECK(t && t->client_conn && t->client_conn->stream);
+  transport_conn_t *conn = t->client_conn;
+  conn->authenticated = conn->protocol_ready = conn->hello_received = true;
+  conn->negotiated_limits = t->limits;
+  conn->peer_capabilities |= QLINQ_WIRE_CAP_RATELESS_REPAIR;
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                          .name = "deferred-bounds"};
+  CHECK(transport_subscriptions_add(&conn->send_subscriptions, track.type,
+                                    track.flags, track.name, 9));
+  /* fill the native datagram queue so NACKs defer instead of sending */
+  const uint8_t filler = 0;
+  for (size_t i = 0; i < QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY; i++)
+    CHECK(transport_queue_datagram(conn, 0, ptls_iovec_init(&filler, 1)));
+
+  uint8_t data[1024] = {0x5a};
+  for (uint64_t oid = 0; oid <= QLINQ_MAX_DEFERRED_REPAIRS; oid++) {
+    moq_object_t obj = {.track_id = track,
+                        .group_id = 1,
+                        .object_id = oid,
+                        .data = data,
+                        .size = sizeof(data)};
+    CHECK(transport_sent_cache_store(&t->sent_cache, &obj, 1, 1, 1024, false));
+    int64_t now = transport_get_time_ms();
+    conn->repair_request_limiter = (transport_repair_limiter_t){
+        t->limits.max_repair_requests_per_second * 1000U, now, true};
+    t->aggregate_repair_limiter = (transport_repair_limiter_t){
+        t->limits.max_aggregate_repair_requests_per_second * 1000U, now, true};
+    uint8_t payload[32];
+    size_t payload_size = 0;
+    CHECK(qlinq_wire_encode_nack(
+              payload, sizeof(payload), 9,
+              QLINQ_WIRE_NACK_RATELESS | QLINQ_WIRE_NACK_WHOLE_OBJECT, 1, oid,
+              NULL, 0, &payload_size) == QLINQ_WIRE_OK);
+    CHECK(
+        receive_control(conn->stream, QLINQ_WIRE_NACK, payload, payload_size));
+  }
+  /* first QLINQ_MAX_DEFERRED_REPAIRS defer cleanly; overflow increments qfail
+   */
+  CHECK(conn->deferred_repair_count == QLINQ_MAX_DEFERRED_REPAIRS &&
+        t->stats.ep.repair_queue_failures == 1);
+
+  /* advancing checkpoint_ack prunes obsolete deferred repairs without sending
+   */
+  transport_subscription_state_t *sub =
+      transport_subscriptions_get_state(&conn->send_subscriptions, 9);
+  CHECK(sub);
+  sub->checkpoint_ack.acked_initialized = true;
+  sub->checkpoint_ack.acked_group_id = 1;
+  sub->checkpoint_ack.acked_object_id = QLINQ_MAX_DEFERRED_REPAIRS - 2U;
+  quicly_discard_datagram_frames(conn->quic, 0);
+  transport_protocol_drain_deferred_repairs(conn);
+  CHECK(conn->deferred_repair_count == 0 &&
+        t->stats.ep.repair_symbols_sent == 1 &&
+        t->stats.ep.repair_queue_failures == 1);
+cleanup:
+  if (!dispose(t))
+    failed = 1;
+  transport_destroy(server);
+  return failed;
+}
+
 int main(void) {
   int failed =
       stream_emission_cursor() || ingress_compaction() ||
@@ -1468,6 +1552,7 @@ int main(void) {
       repair_queue_preflight(64, 1000) || repair_queue_preflight(63, 24) ||
       repair_queue_preflight(64, QLINQ_FEC_MAX_TOTAL_SYMBOLS) ||
       repair_queue_preflight(63, QLINQ_FEC_MAX_TOTAL_SYMBOLS) ||
+      deferred_repair_bounds_and_prune() ||
       checkpoint_repair_batch(1024, 1024) || checkpoint_repair_batch(2, 1024) ||
       checkpoint_repair_batch(1024, 3) || entry_limit_and_control_failure() ||
       byte_limits_and_recovery() || endpoint_vector_limit() ||

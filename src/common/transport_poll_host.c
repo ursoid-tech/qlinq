@@ -447,7 +447,8 @@ static bool host_open(void *context, transport_drive_path_t *path) {
   *socket = (transport_poll_socket_t){.path = *path,
                                       .fd = fd,
                                       .gro = transport_udp_gro_create(fd),
-                                      .callback_confined = callback_confined};
+                                      .callback_confined = callback_confined,
+                                      .device_bound = device_bound};
   return true;
 Fail: {
   int error = errno;
@@ -533,7 +534,8 @@ static ssize_t host_send(void *context, const transport_drive_path_t *path,
         return -1;
       }
       int fd = host->sockets[i].fd;
-      if ((installed->egress_confined && effective_ifindex != 0 &&
+      if ((!host->sockets[i].device_bound && installed->egress_confined &&
+           effective_ifindex != 0 &&
            !transport_address_is_wildcard(effective_source)) ||
           (local_wildcard && effective_source &&
            effective_source->sa_family != AF_UNSPEC &&
@@ -653,6 +655,12 @@ static void dispatch_received_datagram(
                           ecn);
 }
 
+static void refresh_turn_now(transport_t *t, transport_poll_host_t *host) {
+  uint64_t now_ns = host_now(host);
+  if (now_ns > t->drive_now_ns)
+    t->drive_now_ns = now_ns;
+}
+
 static void receive_packets(transport_t *t, const struct pollfd *fds,
                             size_t count) {
   transport_poll_host_t *host = transport_poll_host(t);
@@ -664,6 +672,7 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
     if (t->flexicast_fds[slot] < 0 ||
         !socket_receive_ready(t->flexicast_fds[slot], fds, count))
       continue;
+    size_t fc_received = 0;
     while (t->flexicast_fds[slot] >= 0 && multicast_budget) {
       uint8_t packet[2048];
       transport_conn_t *source = NULL;
@@ -678,6 +687,8 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
           continue;
         break;
       }
+      if ((fc_received++ % TRANSPORT_UDP_RECEIVE_BATCH) == 0)
+        refresh_turn_now(t, host);
       --receive_budget;
       --multicast_budget;
       if (source && payload.base) {
@@ -721,6 +732,8 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
         transport_udp_view_t views[TRANSPORT_UDP_RECEIVE_BATCH];
         received = transport_udp_gro_receive(socket->gro, socket->fd, views,
                                              batch, &more);
+        if (received > 0)
+          refresh_turn_now(t, host);
         for (ssize_t i = 0; i < received; i++) {
           if (!views[i].dropped)
             dispatch_received_datagram(t, socket, views[i].data, views[i].size,
@@ -730,6 +743,8 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
       } else {
         transport_udp_datagram_t datagrams[TRANSPORT_UDP_RECEIVE_BATCH];
         received = transport_udp_receive_batch(socket->fd, datagrams, batch);
+        if (received > 0)
+          refresh_turn_now(t, host);
         for (ssize_t i = 0; i < received; i++) {
           /* preserve recvfrom/recvmmsg copied-prefix dispatch */
           dispatch_received_datagram(t, socket, datagrams[i].data,
@@ -822,30 +837,30 @@ void transport_tick_ready(transport_t *t, const struct pollfd *fds,
     }
   }
   uint64_t rx_now_ns = transport_now_ns(t);
+  uint64_t stall_ns = 0;
   if (had_backlog) {
-    t->rx_stall_ns =
-        (t->rx_last_drain_ns != 0 && rx_now_ns > t->rx_last_drain_ns)
-            ? (rx_now_ns - t->rx_last_drain_ns)
-            : 0;
+    stall_ns = (t->rx_last_drain_ns != 0 && rx_now_ns > t->rx_last_drain_ns)
+                   ? (rx_now_ns - t->rx_last_drain_ns)
+                   : 0;
   } else if (t->rx_poll_enter_ns != 0 && rx_now_ns >= t->rx_poll_enter_ns) {
     uint64_t poll_end_ns = (t->rx_poll_return_ns >= t->rx_poll_enter_ns &&
                             t->rx_poll_return_ns <= rx_now_ns)
                                ? t->rx_poll_return_ns
                                : rx_now_ns;
     if (poll_end_ns - t->rx_poll_enter_ns < UINT64_C(200000)) {
-      t->rx_stall_ns = (t->rx_last_drain_ns != 0 &&
-                        t->rx_poll_enter_ns > t->rx_last_drain_ns)
-                           ? (t->rx_poll_enter_ns - t->rx_last_drain_ns)
-                           : 0;
-    } else {
-      t->rx_stall_ns = 0;
+      stall_ns = (t->rx_last_drain_ns != 0 &&
+                  t->rx_poll_enter_ns > t->rx_last_drain_ns)
+                     ? (t->rx_poll_enter_ns - t->rx_last_drain_ns)
+                     : 0;
     }
   } else {
-    t->rx_stall_ns =
-        (t->rx_last_drain_ns != 0 && rx_now_ns > t->rx_last_drain_ns)
-            ? (rx_now_ns - t->rx_last_drain_ns)
-            : 0;
+    stall_ns = (t->rx_last_drain_ns != 0 && rx_now_ns > t->rx_last_drain_ns)
+                   ? (rx_now_ns - t->rx_last_drain_ns)
+                   : 0;
   }
+  /* only suppress multi-ms host stalls so normal turn latency does not blind
+   * adaptive reorder learning */
+  t->rx_stall_ns = stall_ns >= UINT64_C(2000000) ? stall_ns : 0;
   t->rx_poll_enter_ns = 0;
   t->rx_poll_return_ns = 0;
   receive_packets(t, fds, count);

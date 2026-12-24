@@ -828,6 +828,8 @@ static void qlinq_dgram_commit(quicly_datagram_scheduler_t *sched,
     if (offset == SIZE_MAX || !tq_staged_at(conn, offset)->in_flight_pkt)
       continue;
     transport_staged_dgram_t *d = tq_staged_at(conn, offset);
+    if (d->no_gso)
+      conn->batch_disable_gso = true;
     if (d->is_fec && d->has_sub_generation && d->data) {
       qlinq_wire_fec_header_t hdr;
       if (qlinq_wire_decode_fec_header(d->data, d->len, &hdr) ==
@@ -1221,7 +1223,9 @@ bool tq_stage_datagram(transport_conn_t *conn, size_t path_index,
     conn->next_dgram_token++;
   uint64_t sub_generation = 0;
   bool has_sub_generation = false;
+  bool no_gso = false;
   if (is_fec) {
+    no_gso = deadline.is_parity || deadline.is_repair;
     moq_track_id_t track;
     if (transport_subscriptions_find_by_alias(&conn->send_subscriptions,
                                               header.alias, &track) == 0) {
@@ -1235,6 +1239,29 @@ bool tq_stage_datagram(transport_conn_t *conn, size_t path_index,
         sub_generation = sub->generation;
         has_sub_generation = true;
       }
+      /* disable UDP_SEGMENT GSO for proactive fixedrate blocks and for
+       * rateless blocks once loss is observed so one SKB drop cannot erase
+       * multiple symbols of the same block */
+      if (profile.fec_enabled && profile.proactive_fec) {
+        no_gso = true;
+      } else if (profile.fec_rateless && !no_gso &&
+                 path_index < TRANSPORT_MAX_SEND_PATHS) {
+        const transport_local_path_t *psock =
+            tq_native_path_socket(conn, path_index);
+        size_t physical =
+            psock ? (size_t)(psock - conn->transport->sockets) : SIZE_MAX;
+        const transport_conn_path_t *pslot =
+            physical < conn->transport->socket_count
+                ? transport_conn_slot_for_native(conn, physical, path_index)
+                : NULL;
+        if (pslot &&
+            (pslot->state_overridden
+                 ? pslot->state.p_ewma > 0
+                 : (pslot->measurement.initialized &&
+                    pslot->measurement.quic_path == path_index &&
+                    transport_path_ewma_loss(&pslot->measurement) > 0)))
+          no_gso = true;
+      }
     }
   }
   *tq_staged_at(conn, conn->dgram_stage_count) =
@@ -1243,6 +1270,7 @@ bool tq_stage_datagram(transport_conn_t *conn, size_t path_index,
                                  .deadline = deadline,
                                  .is_fec = is_fec,
                                  .has_sub_generation = has_sub_generation,
+                                 .no_gso = no_gso,
                                  .data = copy,
                                  .meta = meta,
                                  .quic_path = path_index,

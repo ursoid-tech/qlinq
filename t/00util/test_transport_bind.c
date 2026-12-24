@@ -1,5 +1,6 @@
 #include "portable_sockets.h"
 #include "transport_fixture.h"
+#include "transport_poll_host.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -364,6 +365,20 @@ static int run_egress_confinement_checks(void) {
   bad_open.restrict_egress = true;
   if (listener->drive_host.open(listener->drive_host.context, &bad_open)) {
     listener->drive_host.close(listener->drive_host.context, &bad_open);
+    transport_destroy(listener);
+    return 1;
+  }
+  /* when callback_confined is set on a concrete bind, device_bound is true */
+  transport_poll_host_t *host = transport_poll_host(listener);
+  if (!host || host->socket_count != 1) {
+    transport_destroy(listener);
+    return 1;
+  }
+  if (host->sockets[0].device_bound &&
+      listener->drive_host.send(listener->drive_host.context, &path,
+                                (const struct sockaddr *)&path.local,
+                                (const struct sockaddr *)&dest, sizeof(dest),
+                                path.interface_index, 0, 1, &iov, 1) != 1) {
     transport_destroy(listener);
     return 1;
   }

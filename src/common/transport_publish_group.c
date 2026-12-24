@@ -68,15 +68,16 @@ transport_path_mask_t transport_publication_geometry_paths(
   return transport_sched_select_paths(t, conn, &eligible, transport_now_ms(t));
 }
 
-size_t transport_publication_symbol_size(transport_conn_t *conn,
-                                         const qlinq_route_policy_t *route,
-                                         uint8_t importance_class) {
+static size_t publication_symbol_size_mode(transport_conn_t *conn,
+                                           const qlinq_route_policy_t *route,
+                                           uint8_t importance_class,
+                                           bool empty_queue) {
   if (!conn || !conn->quic)
     return 0;
   transport_publication_geometry_path_t paths[TRANSPORT_MAX_SEND_PATHS];
   transport_path_mask_t selected = transport_publication_geometry_paths(
-      conn, route, importance_class, false, QLINQ_WIRE_FEC_HEADER_SIZE + 1U,
-      paths);
+      conn, route, importance_class, empty_queue,
+      QLINQ_WIRE_FEC_HEADER_SIZE + 1U, paths);
   size_t smallest = 0;
   for (size_t n = 0; n < TRANSPORT_MAX_SEND_PATHS; ++n) {
     if (!transport_path_mask_test(&selected, n))
@@ -87,6 +88,12 @@ size_t transport_publication_symbol_size(transport_conn_t *conn,
   }
   return smallest > QLINQ_FEC_MAX_SYMBOL_SIZE ? QLINQ_FEC_MAX_SYMBOL_SIZE
                                               : smallest;
+}
+
+size_t transport_publication_symbol_size(transport_conn_t *conn,
+                                         const qlinq_route_policy_t *route,
+                                         uint8_t importance_class) {
+  return publication_symbol_size_mode(conn, route, importance_class, false);
 }
 
 static size_t resolve_group_symbol_capacity(transport_t *t,
@@ -106,7 +113,11 @@ static size_t resolve_group_symbol_capacity(transport_t *t,
         transport_publication_symbol_size(conn, route, importance_class);
     if (limit == 0) {
       ready_all = false;
-      continue;
+      /* read real path MTU under momentary queue backpressure before falling
+       * back to 1200 */
+      limit = publication_symbol_size_mode(conn, route, importance_class, true);
+      if (limit == 0)
+        continue;
     }
     if (min_limit == 0 || limit < min_limit)
       min_limit = limit;

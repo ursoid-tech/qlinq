@@ -158,6 +158,10 @@ size_t transport_publish_collect_native_paths(
     transport_t *t, transport_conn_t *conn, size_t estimate_symbol_size,
     size_t payload_bytes, uint64_t admission_now, uint8_t importance_class,
     transport_publication_path_t paths[TRANSPORT_MAX_SEND_PATHS]) {
+  if (conn->deferred_repair_count != 0 &&
+      importance_class < TRANSPORT_DGRAM_URGENT_REPAIR &&
+      t->socket_count <= 1 && !quicly_is_multipath(conn->quic))
+    return 0;
   size_t active_paths = 0;
   bool use_probe_cap = t->socket_count > 1 || quicly_is_multipath(conn->quic);
   transport_path_mask_t native_seen = {0};
@@ -855,7 +859,7 @@ static publication_credit_t prepare_parity_credit(
   const qlinq_effective_repair_policy_t *policy = &profile->policy;
   bool same = account && account->valid && account->last_gid == obj->group_id &&
               account->last_oid == obj->object_id;
-  if (!account || !profile->fec_enabled || profile->fec_rateless ||
+  if (!account || !(profile->fec_enabled || profile->fec_rateless) ||
       !profile->proactive_fec || !policy->enabled ||
       !(policy->present & QLINQ_REPAIR_MAX_INITIAL_EXTRA) ||
       (policy->present & QLINQ_REPAIR_MIN_INITIAL) ||
@@ -1097,23 +1101,30 @@ static bool adjust_publication_parity(const transport_track_profile_t *profile,
       target = parity_cap;
   } else {
     size_t demand = 0, room = 0;
-    fp_t floor_loss = transport_path_default_sample().p;
+    fp_t floor_loss =
+        profile->fec_rateless ? 0 : transport_path_default_sample().p;
+    fp_t max_loss = 0;
     for (size_t i = 0; i < active_paths; i++) {
       const path_t *path = &schedule->paths[i];
       if (!path->m)
         continue;
       fp_t loss = path->p > floor_loss ? path->p : floor_loss;
-      size_t requested = transport_policy_estimate_parity(
-          path->m, loss, profile->policy.proactive_confidence);
-      if (requested != SIZE_MAX)
-        demand += requested;
+      if (loss > max_loss)
+        max_loss = loss;
+      if (loss > 0) {
+        size_t requested = transport_policy_estimate_parity(
+            path->m, loss, profile->policy.proactive_confidence);
+        if (requested != SIZE_MAX)
+          demand += requested;
+      }
       if (caps && caps[i] > path->m)
         room += caps[i] - path->m;
     }
-    /* cross-object byte credit explicitly budgets fractional proactive parity
-     * across tiny blocks whose single-block loss risk alone may fall below the
-     * per-block threshold */
-    if (demand == 0)
+    /* cross-object byte credit budgets fractional proactive parity across tiny
+     * blocks; for rateless tracks require >= 0.5% observed loss so clean or
+     * near-clean links do not spend the full initial parity cap */
+    if (demand == 0 &&
+        (!profile->fec_rateless || max_loss >= FP_FROM_FLOAT(0.005f)))
       demand = 1U;
     target = credit->budget < demand ? credit->budget : demand;
     if (target > max_total - data_symbols)
@@ -1640,7 +1651,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       transport_can_trim_rs_parity(conn->peer_capabilities, &obj->track_id,
                                    candidate_total))
     plan->trimmed_parity_size = max_row;
-  if (profile->fec_enabled && !profile->fec_rateless &&
+  if ((profile->fec_enabled || profile->fec_rateless) &&
       profile->proactive_fec && profile->policy.enabled) {
     plan->credit = prepare_parity_credit(
         connection_parity_credit(conn, &obj->track_id), obj, profile,

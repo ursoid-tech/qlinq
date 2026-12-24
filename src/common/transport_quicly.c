@@ -1218,6 +1218,7 @@ static void destroy_connection(transport_conn_t *conn) {
     free(conn->receive);
   }
   destroy_connection_subscriptions(conn);
+  free(conn->deferred_repairs);
   free(conn);
 }
 
@@ -1743,6 +1744,11 @@ static void service_connections(transport_t *t, uint64_t now) {
           ? 0
           : t->limits.max_packets_per_service / active_count +
                 (t->limits.max_packets_per_service % active_count != 0);
+  for (size_t i = 0; i < active_count; ++i) {
+    transport_conn_t *conn = transport_connection_at(t, i);
+    if (conn && conn->deferred_repair_count != 0)
+      transport_protocol_drain_deferred_repairs(conn);
+  }
   transport_publish_service_open_blocks(t);
   for (size_t i = 0; i < active_count; ++i) {
     transport_conn_t *conn = transport_connection_at(t, i);
@@ -1754,6 +1760,7 @@ static void service_connections(transport_t *t, uint64_t now) {
     }
     transport_tls_observe(conn);
     transport_protocol_resume_deferred(conn);
+    transport_protocol_drain_deferred_repairs(conn);
     if (conn->abandoned_interface_generation != t->interface_generation) {
       tq_abandon_removed_paths(conn);
       conn->abandoned_interface_generation = t->interface_generation;
@@ -1818,6 +1825,7 @@ static void service_connections(transport_t *t, uint64_t now) {
        * native batch size; retained egress must carry the same limit. */
       conn->pending_send_meta = (transport_egress_meta_t){
           .peer_id = conn->id, .uplink_id = UINT8_MAX};
+      conn->batch_disable_gso = false;
       conn->packet_meta = packet_meta;
       conn->packet_meta_count = num_dgrams;
       quicly_error_t send_res =
@@ -1884,10 +1892,12 @@ static void service_connections(transport_t *t, uint64_t now) {
         }
 
         uint8_t gso_segments =
-            stream_only_multipath
-                ? QLINQ_STREAM_MULTIPATH_GSO_SEGMENTS
-                : (quicly_is_multipath(conn->quic) ? 0
-                                                   : QLINQ_STREAM_GSO_SEGMENTS);
+            conn->batch_disable_gso
+                ? 1U
+                : (stream_only_multipath ? QLINQ_STREAM_MULTIPATH_GSO_SEGMENTS
+                                         : (quicly_is_multipath(conn->quic)
+                                                ? 0
+                                                : QLINQ_STREAM_GSO_SEGMENTS));
 
         const struct sockaddr *egress_source = NULL;
         uint32_t egress_ifindex = 0;
@@ -1922,6 +1932,9 @@ static void service_connections(transport_t *t, uint64_t now) {
                         "egress queue exhausted");
         for (size_t k = 0; k < num_dgrams; k++)
           transport_slab_pool_free(&t->dgram_pool, packet_meta[k].fec_data);
+        /* refill freed datagram slots with deferred repairs in the same turn */
+        if (conn->deferred_repair_count != 0)
+          transport_protocol_drain_deferred_repairs(conn);
       } else {
         for (size_t k = 0; k < 64U; k++)
           transport_slab_pool_free(&t->dgram_pool, packet_meta[k].fec_data);
@@ -1947,8 +1960,10 @@ static void service_connections(transport_t *t, uint64_t now) {
         break;
       }
     }
-    if (conn_alive && conn->quic)
+    if (conn_alive && conn->quic) {
+      transport_protocol_drain_deferred_repairs(conn);
       transport_sched_refresh_paths(t, conn, now, false);
+    }
   }
 }
 
@@ -2094,8 +2109,6 @@ bool transport_engine_begin_turn(transport_t *t) {
     }
   }
 
-  transport_recovery_tick(t, now_nack_ms);
-
   flush_group_on_timer(t);
 
   t->tick_active = false;
@@ -2122,7 +2135,37 @@ void transport_engine_end_turn(transport_t *t) {
     fc->tick(t);
   uint64_t now = transport_now_ms(t);
   tq_update_path_measurements(t, now);
+  transport_recovery_tick(t, (int64_t)now);
   service_connections(t, now);
   t->tick_active = false;
   t->turn_active = false;
+}
+
+bool transport_pump_tx(transport_t *t) {
+  if (!transport_owner_ok(t))
+    return false;
+  if (t->tick_active || t->turn_active || t->callback_depth) {
+    t->stats.recursive_tick_rejections++;
+    return false;
+  }
+  uint64_t now_ns = transport_sample_now_ns(t);
+  if (now_ns > t->drive_now_ns)
+    t->drive_now_ns = now_ns;
+  t->turn_active = t->tick_active = true;
+  for (size_t i = 0; i < t->socket_count; i++) {
+    transport_local_path_t *socket = &t->sockets[i];
+    transport_egress_expire(&socket->egress, socket->egress_id,
+                            transport_now_ns(t));
+    (void)transport_egress_flush(&socket->egress, socket->egress_id);
+  }
+  flush_group_on_timer(t);
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->tick(t);
+  uint64_t now = transport_now_ms(t);
+  tq_update_path_measurements(t, now);
+  service_connections(t, now);
+  t->tick_active = false;
+  t->turn_active = false;
+  return true;
 }

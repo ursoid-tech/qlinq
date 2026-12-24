@@ -2634,6 +2634,170 @@ static void test_reopened_retired_group(bool count_losses,
   media_rig_destroy(rig);
 }
 
+static void test_rateless_proactive_parity_credit(void) {
+  moq_track_id_t track;
+  uint8_t alias = 0;
+  media_sim_rig_t *rig =
+      sd_setup_track(19720, 1460, 0, false, true, false, MOQ_TRACK_DATA,
+                     "sd-rl-credit", &track, &alias);
+  transport_t *tx = rig->ep[0].transport;
+  transport_conn_t *tx_conn = rig->ep[0].conn;
+  qlinq_repair_policy_t pol;
+  qlinq_repair_policy_init(&pol);
+  pol.present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_REACTIVE |
+                QLINQ_REPAIR_MAX_INITIAL_EXTRA;
+  pol.proactive_confidence = 95.0;
+  pol.reactive_repair = true;
+  pol.max_initial_extra_percent = 15U;
+  assert(transport_set_track_repair_policy(tx, &track, &pol));
+  assert(transport_set_track_repair_policy(rig->ep[1].transport, &track, &pol));
+
+  uint8_t rec[1100];
+  /* clean link (0% loss): 0 proactive parity across 10 small K=3 blocks */
+  transport_stats_t st0, st1;
+  assert(transport_get_stats(tx, &st0));
+  for (uint64_t blk = 0; blk < 10U; blk++) {
+    for (uint64_t s = 0; s < 3U; s++) {
+      media_fill_pattern(rec, sizeof(rec), (unsigned)(blk * 10U + s));
+      qlinq_send_result_t r =
+          media_pub_ex(tx, track, 0, blk * 3U + s, rec, sizeof(rec));
+      assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+    }
+    sd_flush_all(rig, &track);
+    media_rig_step_ms_track(rig, 15, &track);
+  }
+  assert(transport_get_stats(tx, &st1));
+  assert(st1.ep.proactive_parity_symbols_sent ==
+         st0.ep.proactive_parity_symbols_sent);
+
+  /* tiny sporadic loss (0.1% < 0.5% threshold): still 0 proactive parity */
+  assert(transport_mock_native_path_state(tx, tx_conn, 0, 50000, 20, 0.001));
+  assert(transport_get_stats(tx, &st0));
+  for (uint64_t blk = 10U; blk < 20U; blk++) {
+    for (uint64_t s = 0; s < 3U; s++) {
+      media_fill_pattern(rec, sizeof(rec), (unsigned)(blk * 10U + s));
+      qlinq_send_result_t r =
+          media_pub_ex(tx, track, 0, blk * 3U + s, rec, sizeof(rec));
+      assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+    }
+    sd_flush_all(rig, &track);
+    media_rig_step_ms_track(rig, 15, &track);
+  }
+  assert(transport_get_stats(tx, &st1));
+  assert(st1.ep.proactive_parity_symbols_sent ==
+         st0.ep.proactive_parity_symbols_sent);
+
+  /* 1% WAN loss on small K=3 blocks: cross-object credit emits proactive parity
+   */
+  assert(transport_mock_native_path_state(tx, tx_conn, 0, 50000, 20, 0.01));
+  assert(tx_conn->native_paths[0].state.p_ewma > 0);
+  assert(transport_get_stats(tx, &st0));
+  for (uint64_t blk = 20U; blk < 35U; blk++) {
+    for (uint64_t s = 0; s < 3U; s++) {
+      media_fill_pattern(rec, sizeof(rec), (unsigned)(blk * 10U + s));
+      qlinq_send_result_t r =
+          media_pub_ex(tx, track, 0, blk * 3U + s, rec, sizeof(rec));
+      assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+    }
+    sd_flush_all(rig, &track);
+    media_rig_step_ms_track(rig, 15, &track);
+  }
+  assert(transport_get_stats(tx, &st1));
+  assert(st1.ep.proactive_parity_symbols_sent >
+         st0.ep.proactive_parity_symbols_sent);
+  media_rig_destroy(rig);
+}
+
+static void test_group_mtu_under_backpressure(void) {
+  moq_track_id_t track;
+  uint8_t alias = 0;
+  media_sim_rig_t *rig =
+      sd_setup_track(19721, 1472, 0, true, false, false, MOQ_TRACK_DATA,
+                     "sd-mtu-bp", &track, &alias);
+  transport_t *tx = rig->ep[0].transport;
+  transport_conn_t *tx_conn = rig->ep[0].conn;
+  /* fill datagram stage to 64/64 so transport_publication_symbol_size() == 0 */
+  const uint8_t filler = 0;
+  for (size_t i = 0; i < QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY; i++)
+    assert(transport_queue_datagram(tx_conn, 0, ptls_iovec_init(&filler, 1)));
+  qlinq_route_policy_t route = {0};
+  assert(transport_publication_symbol_size(tx_conn, &route,
+                                           TRANSPORT_DGRAM_STANDARD) == 0);
+  /* publishing a 1228 B record must read real path MTU (> 1237), not 1200 */
+  uint8_t rec[1228];
+  media_fill_pattern(rec, sizeof(rec), 42U);
+  qlinq_send_result_t r = media_pub_ex(tx, track, 1, 0, rec, sizeof(rec));
+  assert(r == QLINQ_SEND_BUFFERED);
+  bool found = false;
+  for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
+    if (tx->pending_groups[b].size != 0) {
+      found = true;
+      assert(tx->pending_groups[b].row_stride >
+             sizeof(rec) + QLINQ_WIRE_SYMBOL_FRAME_SIZE);
+      assert(tx->pending_groups[b].symbol_count == 1U);
+    }
+  }
+  assert(found);
+  media_rig_destroy(rig);
+}
+
+static void test_fec_gso_no_fate_sharing(void) {
+  /* fixedrate proactive FEC disables UDP_SEGMENT GSO (gso == 1) */
+  moq_track_id_t fr_track;
+  uint8_t alias = 0;
+  media_sim_rig_t *fr =
+      sd_setup_track(19722, 1460, 0, true, false, false, MOQ_TRACK_DATA,
+                     "sd-fr-gso", &fr_track, &alias);
+  transport_t *tx = fr->ep[0].transport;
+  transport_conn_t *tx_conn = fr->ep[0].conn;
+  uint8_t rec[1100];
+  media_fill_pattern(rec, sizeof(rec), 1U);
+  for (uint64_t i = 0; i < 3U; i++) {
+    qlinq_send_result_t r = media_pub_ex(tx, fr_track, 1, i, rec, sizeof(rec));
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+  }
+  assert(transport_publish_flush(tx));
+  assert(tx_conn->dgram_stage_count > 0);
+  for (size_t i = 0; i < tx_conn->dgram_stage_count; i++) {
+    size_t idx = (tx_conn->dgram_stage_head + i) % QLINQ_DGRAM_STAGE_CAPACITY;
+    assert(tx_conn->dgram_stage[idx].no_gso);
+  }
+  media_rig_destroy(fr);
+
+  /* rateless keeps GSO on clean links (0% loss) and disables GSO once loss is
+   * observed */
+  moq_track_id_t rl_track;
+  media_sim_rig_t *rl =
+      sd_setup_track(19723, 1460, 0, false, true, false, MOQ_TRACK_DATA,
+                     "sd-rl-gso", &rl_track, &alias);
+  tx = rl->ep[0].transport;
+  tx_conn = rl->ep[0].conn;
+  for (uint64_t i = 0; i < 3U; i++) {
+    qlinq_send_result_t r = media_pub_ex(tx, rl_track, 1, i, rec, sizeof(rec));
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+  }
+  assert(transport_publish_flush(tx));
+  assert(tx_conn->dgram_stage_count > 0);
+  for (size_t i = 0; i < tx_conn->dgram_stage_count; i++) {
+    size_t idx = (tx_conn->dgram_stage_head + i) % QLINQ_DGRAM_STAGE_CAPACITY;
+    assert(!tx_conn->dgram_stage[idx].no_gso);
+  }
+  media_rig_step_ms_track(rl, 15, &rl_track);
+
+  assert(transport_mock_native_path_state(tx, tx_conn, 0, 50000, 20, 0.01));
+  for (uint64_t i = 3U; i < 6U; i++) {
+    qlinq_send_result_t r = media_pub_ex(tx, rl_track, 1, i, rec, sizeof(rec));
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+  }
+  assert(transport_publish_flush(tx));
+  assert(tx_conn->dgram_stage_count > 0);
+  for (size_t i = 0; i < tx_conn->dgram_stage_count; i++) {
+    size_t idx = (tx_conn->dgram_stage_head + i) % QLINQ_DGRAM_STAGE_CAPACITY;
+    assert(tx_conn->dgram_stage[idx].no_gso);
+  }
+  media_rig_destroy(rl);
+}
+
 /* Exercise all arrival orders with and without a statistics counter. */
 static void test_reopened_retired_permutations(unsigned order[5], size_t depth,
                                                unsigned used) {
@@ -2690,6 +2854,9 @@ int main(void) {
   test_video_retry_sendable_on_loss_change();
   test_group_lifetime_uint64_max_no_overflow();
   test_in_progress_video_frame_smaller_mtu_subscriber_join();
+  test_rateless_proactive_parity_credit();
+  test_group_mtu_under_backpressure();
+  test_fec_gso_no_fate_sharing();
   puts("===SYSTEMATIC DELIVERY OK===");
   return 0;
 }
