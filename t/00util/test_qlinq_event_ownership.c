@@ -159,10 +159,15 @@ static int writable_notifications(void) {
   CHECK(!qlinq_next_event(context, &event));
 
   /* A record can exceed the cache budget while the general readiness query
-   * still allows smaller records. Failed send admission must rearm the edge. */
+   * still allows smaller records. Failed send admission must rearm the edge
+   * without setting service_pending, and must not arm writable_pending when
+   * the track itself is not writable. */
   qlinq_record_t record = {.data = "ab", .size = 2};
+  endpoint.service_pending = false;
+  context->writable_pending = false;
   CHECK(qlinq_stream_is_writable(&stream));
   CHECK(qlinq_stream_send(&stream, &record) == QLINQ_SEND_WOULD_BLOCK);
+  CHECK(!endpoint.service_pending && context->writable_pending);
   CHECK(qlinq_stream_is_writable(&stream));
   refresh_writable_events(context);
   CHECK(qlinq_next_event(context, &event));
@@ -170,6 +175,16 @@ static int writable_notifications(void) {
   qlinq_event_release(&event);
   refresh_writable_events(context);
   CHECK(!qlinq_next_event(context, &event));
+
+  /* Backpressure on an unready track must not force wait_ms=0 busy-spins. */
+  transport.sockets[0].egress.count = 3;
+  endpoint.service_pending = false;
+  context->writable_pending = false;
+  CHECK(!qlinq_stream_is_writable(&stream));
+  CHECK(qlinq_stream_send(&stream, &record) == QLINQ_SEND_WOULD_BLOCK);
+  CHECK(!endpoint.service_pending && !context->writable_pending &&
+        !stream.writable_announced);
+  transport.sockets[0].egress.count = 0;
 cleanup:
   if (context)
     context->endpoints =
@@ -353,9 +368,15 @@ static int service_progress(void) {
   CHECK(qlinq_service(fixture.contexts[0], -1) == QLINQ_STATUS_RESOURCE_LIMIT);
   CHECK(!fixture.publishers[0]->writable_announced &&
         fixture.contexts[0]->queued_events == 1);
-  /* Existing queued events retain the public API's priority over more work. */
+  /* Existing queued events retain the public API's priority over more work.
+   * WOULD_BLOCK does not set service_pending, while a real API mutation like
+   * flush keeps service_pending set until queued events are drained. */
   CHECK(qlinq_stream_send(fixture.publishers[0], &record) ==
         QLINQ_SEND_WOULD_BLOCK);
+  CHECK(!fixture.endpoints[0]->service_pending &&
+        fixture.contexts[0]->writable_pending);
+  CHECK(qlinq_endpoint_flush(fixture.endpoints[0]) == QLINQ_STATUS_OK &&
+        fixture.endpoints[0]->service_pending);
   CHECK(qlinq_service(fixture.contexts[0], -1) == QLINQ_STATUS_RESOURCE_LIMIT &&
         fixture.endpoints[0]->service_pending);
   CHECK(qlinq_next_event(fixture.contexts[0], &event) &&

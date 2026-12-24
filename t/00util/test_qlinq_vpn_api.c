@@ -710,6 +710,123 @@ static int run_playout_deadline_case(bool use_callback, uint16_t port) {
   return 0;
 }
 
+typedef struct {
+  bool peer_ready;
+  bool subscriber_joined;
+  bool record_before_ready;
+  bool record_before_joined;
+  bool reentrant_rejected;
+  size_t event_count;
+  size_t record_count;
+  qlinq_endpoint_t *endpoint;
+} sync_order_state_t;
+
+static void on_sync_control_event(void *user_data, const qlinq_event_t *event) {
+  sync_order_state_t *st = user_data;
+  st->event_count++;
+  if (event->type == QLINQ_EVENT_PEER_READY)
+    st->peer_ready = true;
+  else if (event->type == QLINQ_EVENT_SUBSCRIBER_JOINED)
+    st->subscriber_joined = true;
+  /* re-entrant QLINQ calls inside event_callback must fail closed */
+  if (st->endpoint &&
+      qlinq_endpoint_pump_tx(st->endpoint) == QLINQ_STATUS_STATE)
+    st->reentrant_rejected = true;
+}
+
+static bool on_sync_record_event(void *user_data, const qlinq_event_t *event) {
+  sync_order_state_t *st = user_data;
+  if (event->type == QLINQ_EVENT_RECORD) {
+    if (!st->peer_ready)
+      st->record_before_ready = true;
+    if (!st->subscriber_joined)
+      st->record_before_joined = true;
+    st->record_count++;
+  }
+  return true;
+}
+
+static int test_pump_tx_and_event_callback(void) {
+  static const char secret[] = "vpn-api-pump-cb";
+  const uint16_t port = 19146;
+  sync_order_state_t srv_st = {0};
+  sync_order_state_t cli_st = {0};
+  qlinq_context_config_t sctx_cfg = {.record_callback = on_sync_record_event,
+                                     .record_user_data = &srv_st,
+                                     .event_callback = on_sync_control_event,
+                                     .event_user_data = &srv_st};
+  qlinq_context_config_t cctx_cfg = {.record_callback = on_sync_record_event,
+                                     .record_user_data = &cli_st,
+                                     .event_callback = on_sync_control_event,
+                                     .event_user_data = &cli_st};
+  qlinq_context_t *sctx = qlinq_context_create(&sctx_cfg);
+  qlinq_context_t *cctx = qlinq_context_create(&cctx_cfg);
+  CHECK(sctx && cctx, "create contexts for pump_tx and event_callback");
+
+  qlinq_endpoint_config_t lcfg = qlinq_test_endpoint_config(true, port, secret);
+  qlinq_endpoint_config_t ccfg =
+      qlinq_test_endpoint_config(false, port, secret);
+  qlinq_endpoint_t *listener = qlinq_listen(sctx, &lcfg);
+  qlinq_endpoint_t *client = qlinq_connect(cctx, &ccfg);
+  CHECK(listener && client, "create endpoints for pump_tx and event_callback");
+  srv_st.endpoint = listener;
+  cli_st.endpoint = client;
+
+  qlinq_stream_config_t scfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "vpn/sync");
+  qlinq_stream_t *spub = qlinq_publish(listener, &scfg);
+  qlinq_stream_t *ssub = qlinq_subscribe(listener, &scfg);
+  qlinq_stream_t *cpub = qlinq_publish(client, &scfg);
+  qlinq_stream_t *csub = qlinq_subscribe(client, &scfg);
+  CHECK(spub && ssub && cpub && csub, "create bidirectional streams");
+
+  /* handshake completes with synchronous event_callback delivering readiness */
+  for (size_t i = 0;
+       i < 500 && !(srv_st.peer_ready && cli_st.peer_ready &&
+                    srv_st.subscriber_joined && cli_st.subscriber_joined);
+       i++) {
+    CHECK(qlinq_service(sctx, 5) >= QLINQ_STATUS_OK &&
+              qlinq_service(cctx, 5) >= QLINQ_STATUS_OK,
+          "service sync callback handshake");
+  }
+  CHECK(srv_st.peer_ready && srv_st.subscriber_joined &&
+            srv_st.reentrant_rejected,
+        "server received synchronous PEER_READY and SUBSCRIBER_JOINED");
+  CHECK(cli_st.peer_ready && cli_st.subscriber_joined &&
+            cli_st.reentrant_rejected,
+        "client received synchronous PEER_READY and SUBSCRIBER_JOINED");
+  qlinq_event_t ev;
+  CHECK(!qlinq_next_event(sctx, &ev) && !qlinq_next_event(cctx, &ev),
+        "event_callback does not duplicate events into queue");
+
+  /* send from client using only qlinq_endpoint_pump_tx() on client side */
+  static const uint8_t payload[] = "pumped-tx-payload";
+  qlinq_record_t rec = {
+      .group_id = 1, .sequence = 1, .data = payload, .size = sizeof(payload)};
+  CHECK(qlinq_test_send_ok(qlinq_stream_send(cpub, &rec)),
+        "send record for pump_tx");
+  CHECK(qlinq_endpoint_pump_tx(client) == QLINQ_STATUS_OK,
+        "qlinq_endpoint_pump_tx flushes TX without poll()");
+
+  for (size_t i = 0; i < 200 && srv_st.record_count == 0; i++) {
+    CHECK(qlinq_service(sctx, 5) >= QLINQ_STATUS_OK,
+          "service server to receive pumped TX record");
+    CHECK(qlinq_endpoint_pump_tx(client) == QLINQ_STATUS_OK,
+          "repeat pump_tx on client");
+  }
+  CHECK(srv_st.record_count == 1 && !srv_st.record_before_ready &&
+            !srv_st.record_before_joined,
+        "pumped record arrived strictly after sync PEER_READY and "
+        "SUBSCRIBER_JOINED");
+
+  qlinq_endpoint_close(client);
+  CHECK(qlinq_endpoint_pump_tx(client) == QLINQ_STATUS_STATE,
+        "pump_tx rejects closed endpoint");
+  qlinq_context_destroy(cctx);
+  qlinq_context_destroy(sctx);
+  return 0;
+}
+
 int main(void) {
   if (portable_socket_init() != 0)
     return 1;
@@ -717,7 +834,8 @@ int main(void) {
            test_symbol_size_info_and_disconnect_error() ||
            test_client_close_pre_ready_tls() ||
            run_playout_deadline_case(false, 19144) ||
-           run_playout_deadline_case(true, 19145);
+           run_playout_deadline_case(true, 19145) ||
+           test_pump_tx_and_event_callback();
   portable_socket_cleanup();
   if (!rc)
     printf("===QLINQ VPN API OK===\n");

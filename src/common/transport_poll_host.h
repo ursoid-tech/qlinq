@@ -10,6 +10,7 @@ typedef struct {
   transport_udp_gro_t *gro;
   bool receive_backlog;
   bool callback_confined;
+  bool device_bound;
 } transport_poll_socket_t;
 typedef struct transport_interface_batch transport_interface_batch_t;
 typedef struct {

@@ -623,6 +623,393 @@ static void record_repair_dedup_mask(uint64_t *mask, uint64_t *last_ns,
   }
 }
 
+static bool repair_has_viable_path(transport_conn_t *conn,
+                                   const qlinq_route_policy_t *route_policy,
+                                   size_t packet_len) {
+  transport_publication_geometry_path_t paths[TRANSPORT_MAX_SEND_PATHS];
+  transport_path_mask_t selected = transport_publication_geometry_paths(
+      conn, route_policy, TRANSPORT_DGRAM_URGENT_REPAIR, true, packet_len,
+      paths);
+  return !transport_path_mask_empty(&selected);
+}
+
+static bool enqueue_deferred_repair(transport_conn_t *conn, uint8_t alias,
+                                    uint64_t sub_generation, uint64_t group_id,
+                                    uint64_t object_id, bool rateless,
+                                    bool whole_object, bool from_rack,
+                                    bool exhausted_counted,
+                                    const uint16_t *missing,
+                                    size_t missing_count) {
+  if (!conn || (!rateless && !whole_object && (!missing || !missing_count)))
+    return false;
+  if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
+    missing_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
+  if (!conn->deferred_repairs) {
+    conn->deferred_repairs =
+        calloc(QLINQ_MAX_DEFERRED_REPAIRS, sizeof(*conn->deferred_repairs));
+    if (!conn->deferred_repairs)
+      return false;
+  }
+  /* coalesce repeated requests for the same object and mode */
+  for (size_t i = 0; i < conn->deferred_repair_count; i++) {
+    transport_deferred_repair_t *e = &conn->deferred_repairs[i];
+    if (e->alias != alias || e->sub_generation != sub_generation ||
+        e->group_id != group_id || e->object_id != object_id ||
+        e->rateless != rateless)
+      continue;
+    e->from_rack = e->from_rack && from_rack;
+    e->exhausted_counted = e->exhausted_counted || exhausted_counted;
+    if (rateless) {
+      e->whole_object |= whole_object;
+      if (missing_count > e->missing_count)
+        e->missing_count = (uint16_t)missing_count;
+      return true;
+    }
+    if (whole_object || e->whole_object) {
+      e->whole_object = true;
+      e->missing_count = 0;
+      return true;
+    }
+    for (size_t j = 0; j < missing_count; j++) {
+      bool dup = false;
+      for (size_t k = 0; k < e->missing_count; k++) {
+        if (e->missing[k] == missing[j]) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup && e->missing_count < TRANSPORT_REPAIR_MAX_SYMBOLS)
+        e->missing[e->missing_count++] = missing[j];
+    }
+    return true;
+  }
+  if (conn->deferred_repair_count >= QLINQ_MAX_DEFERRED_REPAIRS)
+    return false;
+  transport_deferred_repair_t *slot =
+      &conn->deferred_repairs[conn->deferred_repair_count++];
+  *slot =
+      (transport_deferred_repair_t){.rateless = rateless,
+                                    .whole_object = whole_object,
+                                    .from_rack = from_rack,
+                                    .exhausted_counted = exhausted_counted,
+                                    .alias = alias,
+                                    .sub_generation = sub_generation,
+                                    .group_id = group_id,
+                                    .object_id = object_id,
+                                    .missing_count = (uint16_t)missing_count};
+  if (!rateless && !whole_object && missing && missing_count)
+    memcpy(slot->missing, missing, missing_count * sizeof(slot->missing[0]));
+  return true;
+}
+
+static void erase_deferred_repair(transport_conn_t *conn, size_t index) {
+  if (!conn || index >= conn->deferred_repair_count)
+    return;
+  if (index + 1U < conn->deferred_repair_count)
+    memmove(&conn->deferred_repairs[index], &conn->deferred_repairs[index + 1U],
+            (conn->deferred_repair_count - index - 1U) *
+                sizeof(conn->deferred_repairs[0]));
+  conn->deferred_repair_count--;
+}
+
+static bool dispatch_nack_repair(
+    transport_t *t, transport_conn_t *conn, uint8_t alias,
+    const moq_track_id_t *track, const transport_track_profile_t *profile,
+    bool rateless, bool whole_object, bool from_rack, bool allow_defer,
+    bool exhausted_counted, sent_object_cache_t *cached,
+    transport_sent_recipient_t *rec, const uint16_t *missing,
+    size_t missing_count, bool indices_valid, uint64_t now_ns,
+    uint64_t dedup_ns, uint64_t sub_generation, bool *still_full_out,
+    size_t *queued_out, size_t *built_out, uint16_t *rem_indices_out,
+    size_t *rem_count_out) {
+  if (still_full_out)
+    *still_full_out = false;
+  if (queued_out)
+    *queued_out = 0;
+  if (built_out)
+    *built_out = 0;
+  if (rem_count_out)
+    *rem_count_out = 0;
+
+  uint64_t cached_exp_ns = transport_sent_cache_expires_ns(cached);
+  uint16_t parity_len = 0;
+  if (cached->max_framed_row_len &&
+      transport_can_trim_rs_parity(
+          conn->peer_capabilities, &cached->track_id,
+          transport_sent_recipient_total(cached, conn->id)))
+    parity_len = cached->max_framed_row_len;
+  size_t packet_len = QLINQ_WIRE_FEC_HEADER_SIZE +
+                      (parity_len ? parity_len : cached->symbol_size);
+  fp_t horizon = transport_policy_remaining_horizon_ns(
+      cached_exp_ns, now_ns, QLINQ_DEADLINE_DECODE_MARGIN_US);
+  repair_placement_t plan;
+  collect_repair_paths(conn, &cached->route_policy, packet_len, horizon, &plan);
+  bool can_queue =
+      horizon > 0 && select_repair_path(&plan, horizon) != SIZE_MAX;
+  bool mtu_systematic_only = false;
+  size_t check_packet_len = packet_len;
+  if (!can_queue && horizon > 0 && !parity_len &&
+      cached->max_framed_row_len > 0 &&
+      cached->max_framed_row_len < cached->symbol_size) {
+    check_packet_len = QLINQ_WIRE_FEC_HEADER_SIZE + cached->max_framed_row_len;
+    collect_repair_paths(conn, &cached->route_policy, check_packet_len, horizon,
+                         &plan);
+    can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
+    mtu_systematic_only = can_queue;
+  }
+  plan.parity_len = parity_len;
+  if (indices_valid && missing_count != 0 && !can_queue) {
+    bool deadline_blocked = false;
+    if (horizon != FP_MAX) {
+      deadline_blocked = horizon <= 0;
+      if (!deadline_blocked) {
+        repair_placement_t unb_plan;
+        collect_repair_paths(conn, &cached->route_policy, check_packet_len,
+                             FP_MAX, &unb_plan);
+        deadline_blocked = select_repair_path(&unb_plan, FP_MAX) != SIZE_MAX;
+      }
+      if (deadline_blocked)
+        t->stats.ep.repairs_suppressed_by_deadline++;
+    }
+    bool viable =
+        !deadline_blocked && horizon > 0 &&
+        repair_has_viable_path(conn, &cached->route_policy, check_packet_len);
+    bool is_exhausted =
+        rateless && cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS;
+    if (is_exhausted && !exhausted_counted && (allow_defer || !viable)) {
+      t->stats.ep.repair_rateless_exhausted++;
+      exhausted_counted = true;
+    }
+    if (viable) {
+      if (allow_defer) {
+        if (enqueue_deferred_repair(conn, alias, sub_generation,
+                                    cached->group_id, cached->object_id,
+                                    rateless, whole_object, from_rack,
+                                    exhausted_counted, missing, missing_count))
+          return true;
+      } else {
+        if (still_full_out)
+          *still_full_out = true;
+        return false;
+      }
+    }
+    if (!from_rack)
+      t->stats.ep.repair_queue_failures++;
+    return true;
+  }
+
+  transport_repair_batch_t repair;
+  bool systematic_fallback = false;
+  bool built = false;
+  if (indices_valid && mtu_systematic_only && rateless &&
+      cached->data_symbols > 0 &&
+      cached->next_systematic_repair_symbol < cached->data_symbols) {
+    size_t sys_count = cached->data_symbols;
+    if (sys_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
+      sys_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
+    if (sys_count > cached->remaining_repair_symbols)
+      sys_count = cached->remaining_repair_symbols;
+    uint16_t sys_indices[TRANSPORT_REPAIR_MAX_SYMBOLS];
+    for (size_t i = 0; i < sys_count; i++)
+      sys_indices[i] = (uint16_t)((cached->next_systematic_repair_symbol + i) %
+                                  cached->data_symbols);
+    built = sys_count > 0 &&
+            transport_repair_build(&t->fec_cache, cached, false, sys_indices,
+                                   sys_count, &repair);
+    systematic_fallback = built;
+  } else {
+    built = indices_valid &&
+            (rateless ? transport_repair_build_rateless(&t->fec_cache, cached,
+                                                        missing_count, &repair)
+                      : transport_repair_build_for_recipient(
+                            &t->fec_cache, cached, conn->id, whole_object,
+                            missing, missing_count, &repair));
+  }
+  if (!built && indices_valid && rateless &&
+      cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS) {
+    if (!exhausted_counted) {
+      t->stats.ep.repair_rateless_exhausted++;
+      exhausted_counted = true;
+    }
+    built = transport_repair_build_systematic_fallback(&t->fec_cache, cached,
+                                                       missing_count, &repair);
+    systematic_fallback = built;
+  }
+  if (!built) {
+    if (!from_rack)
+      t->stats.ep.repair_build_failures++;
+    return true;
+  }
+  if (repair.count > cached->remaining_repair_symbols)
+    repair.count = cached->remaining_repair_symbols;
+
+  size_t queued = dispatch_repair_batch(conn, alias, track, profile, rateless,
+                                        cached, &repair, &plan, horizon);
+  bool external_sched =
+      t->has_scheduler_ops && t->scheduler_ops.plan_datagram &&
+      (t->scheduler_ops.capabilities & QLINQ_SCHEDULER_CAP_REPAIR);
+  if (queued_out)
+    *queued_out = queued;
+  if (built_out)
+    *built_out = repair.count;
+  if (queued < repair.count) {
+    size_t rem = repair.count - queued;
+    if (allow_defer && !external_sched) {
+      bool deferred = enqueue_deferred_repair(
+          conn, alias, sub_generation, cached->group_id, cached->object_id,
+          rateless, false, from_rack, exhausted_counted,
+          rateless ? NULL : repair.indices + queued, rem);
+      if (!deferred && !from_rack)
+        t->stats.ep.repair_queue_failures++;
+    } else if (!external_sched) {
+      if (still_full_out)
+        *still_full_out = true;
+      if (rem_count_out)
+        *rem_count_out = rem;
+      if (!rateless && rem_indices_out)
+        memcpy(rem_indices_out, repair.indices + queued,
+               rem * sizeof(rem_indices_out[0]));
+    } else if (!from_rack) {
+      t->stats.ep.repair_queue_failures++;
+    }
+  }
+  if (queued != 0 && rateless) {
+    bool committed =
+        systematic_fallback
+            ? transport_repair_commit_systematic_fallback(cached, &repair,
+                                                          queued)
+            : transport_repair_commit_rateless(cached, &repair, queued);
+    if (!committed)
+      t->stats.ep.protocol_errors++;
+  }
+  if (queued != 0 && rec) {
+    if (rateless) {
+      if (rec->last_rateless_repair_ns != 0 &&
+          now_ns >= rec->last_rateless_repair_ns &&
+          now_ns - rec->last_rateless_repair_ns >= dedup_ns) {
+        rec->rateless_repaired_count = 0;
+        rec->rateless_rack_suppressed = 0;
+      }
+      rec->last_rateless_repair_ns = now_ns;
+      size_t total_rl = (size_t)rec->rateless_repaired_count + queued;
+      rec->rateless_repaired_count =
+          total_rl > UINT16_MAX ? UINT16_MAX : (uint16_t)total_rl;
+    } else {
+      size_t n = queued < repair.count ? queued : repair.count;
+      if (from_rack) {
+        if (rec->last_rack_repair_ns != 0 &&
+            now_ns >= rec->last_rack_repair_ns &&
+            now_ns - rec->last_rack_repair_ns >= dedup_ns)
+          rec->rack_repaired_count = 0;
+        record_repair_dedup_mask(&rec->rack_repaired_mask,
+                                 &rec->last_rack_repair_ns, now_ns, dedup_ns,
+                                 repair.indices, n);
+        size_t total_rack = (size_t)rec->rack_repaired_count + n;
+        rec->rack_repaired_count =
+            total_rack > UINT16_MAX ? UINT16_MAX : (uint16_t)total_rack;
+      } else {
+        record_repair_dedup_mask(&rec->nack_repaired_mask,
+                                 &rec->last_nack_repair_ns, now_ns, dedup_ns,
+                                 repair.indices, n);
+      }
+    }
+  }
+  if (rateless)
+    t->stats.ep.repair_rateless_symbols_sent += queued;
+  transport_repair_batch_destroy(&repair);
+  return queued >= repair.count;
+}
+
+void transport_protocol_drain_deferred_repairs(transport_conn_t *conn) {
+  if (!conn || !conn->transport || !conn->deferred_repair_count ||
+      !conn->quic || !conn->authenticated ||
+      quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+    return;
+  transport_t *t = conn->transport;
+  uint64_t now_ns = transport_now_ns(t);
+  uint64_t dedup_ns = conn_repair_dedup_window_ns(conn);
+  size_t i = 0;
+  while (i < conn->deferred_repair_count) {
+    transport_deferred_repair_t entry = conn->deferred_repairs[i];
+    moq_track_id_t track;
+    if (transport_subscriptions_find_by_alias(&conn->send_subscriptions,
+                                              entry.alias, &track) != 0) {
+      erase_deferred_repair(conn, i);
+      continue;
+    }
+    const transport_subscription_state_t *sub =
+        transport_subscriptions_get_state(&conn->send_subscriptions,
+                                          entry.alias);
+    if (!sub || sub->generation != entry.sub_generation) {
+      erase_deferred_repair(conn, i);
+      continue;
+    }
+    const transport_checkpoint_ack_state_t *ack = &sub->checkpoint_ack;
+    if (ack->acked_initialized && (ack->acked_group_id > entry.group_id ||
+                                   (ack->acked_group_id == entry.group_id &&
+                                    ack->acked_object_id >= entry.object_id))) {
+      erase_deferred_repair(conn, i);
+      continue;
+    }
+    transport_track_profile_t profile = transport_get_track_profile(t, &track);
+    sent_object_cache_t *cached = transport_sent_cache_find(
+        &t->sent_cache, &track, entry.group_id, entry.object_id);
+    uint64_t cached_exp_ns = transport_sent_cache_expires_ns(cached);
+    bool cached_expired =
+        cached && cached_exp_ns != 0 && now_ns >= cached_exp_ns;
+    if (!profile.reactive_repair || !cached || cached_expired ||
+        cached->remaining_repair_symbols == 0) {
+      if (cached_expired)
+        t->stats.ep.repairs_suppressed_by_deadline++;
+      erase_deferred_repair(conn, i);
+      continue;
+    }
+    size_t missing_count = entry.missing_count;
+    if (entry.rateless && entry.whole_object) {
+      missing_count = cached->data_symbols;
+      if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
+        missing_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
+    }
+    if (missing_count > cached->remaining_repair_symbols)
+      missing_count = cached->remaining_repair_symbols;
+    if (missing_count == 0 && !entry.whole_object) {
+      erase_deferred_repair(conn, i);
+      continue;
+    }
+    transport_sent_recipient_t *rec =
+        transport_sent_recipient_find(cached, conn->id);
+    bool still_full = false;
+    size_t queued = 0, built = 0, rem_count = 0;
+    uint16_t rem_indices[TRANSPORT_REPAIR_MAX_SYMBOLS];
+    bool done = dispatch_nack_repair(
+        t, conn, entry.alias, &track, &profile, entry.rateless,
+        entry.whole_object, entry.from_rack, false, entry.exhausted_counted,
+        cached, rec, entry.missing, missing_count, true, now_ns, dedup_ns,
+        entry.sub_generation, &still_full, &queued, &built, rem_indices,
+        &rem_count);
+    if (done) {
+      erase_deferred_repair(conn, i);
+      continue;
+    }
+    if (still_full) {
+      if (queued > 0 && rem_count > 0) {
+        transport_deferred_repair_t *cur = &conn->deferred_repairs[i];
+        cur->whole_object = false;
+        cur->missing_count = (uint16_t)rem_count;
+        if (!cur->rateless)
+          memcpy(cur->missing, rem_indices,
+                 rem_count * sizeof(cur->missing[0]));
+      }
+      /* avoid head-of-line blocking other uplinks on multipath connections */
+      if (t->socket_count <= 1 && !quicly_is_multipath(conn->quic))
+        break;
+      i++;
+      continue;
+    }
+    erase_deferred_repair(conn, i);
+  }
+}
+
 static bool receive_nack(transport_t *t, transport_conn_t *conn,
                          ptls_iovec_t input) {
   qlinq_wire_nack_t nack;
@@ -762,127 +1149,13 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
     return true;
   }
   /* charge the request, but avoid encoding when no eligible path can deliver */
-  uint16_t parity_len = 0;
-  if (cached->max_framed_row_len &&
-      transport_can_trim_rs_parity(
-          conn->peer_capabilities, &cached->track_id,
-          transport_sent_recipient_total(cached, conn->id)))
-    parity_len = cached->max_framed_row_len;
-  size_t packet_len = QLINQ_WIRE_FEC_HEADER_SIZE +
-                      (parity_len ? parity_len : cached->symbol_size);
-  fp_t horizon = transport_policy_remaining_horizon_ns(
-      cached_exp_ns, now_ns, QLINQ_DEADLINE_DECODE_MARGIN_US);
-  repair_placement_t plan;
-  collect_repair_paths(conn, &cached->route_policy, packet_len, horizon, &plan);
-  bool can_queue =
-      horizon > 0 && select_repair_path(&plan, horizon) != SIZE_MAX;
-  bool mtu_systematic_only = false;
-  size_t check_packet_len = packet_len;
-  if (!can_queue && horizon > 0 && !parity_len &&
-      cached->max_framed_row_len > 0 &&
-      cached->max_framed_row_len < cached->symbol_size) {
-    check_packet_len = QLINQ_WIRE_FEC_HEADER_SIZE + cached->max_framed_row_len;
-    collect_repair_paths(conn, &cached->route_policy, check_packet_len, horizon,
-                         &plan);
-    can_queue = select_repair_path(&plan, horizon) != SIZE_MAX;
-    mtu_systematic_only = can_queue;
-  }
-  plan.parity_len = parity_len;
-  if (indices_valid && missing_count != 0 && !can_queue) {
-    if (horizon != FP_MAX) {
-      bool deadline_blocked = horizon <= 0;
-      if (!deadline_blocked) {
-        repair_placement_t unb_plan;
-        collect_repair_paths(conn, &cached->route_policy, check_packet_len,
-                             FP_MAX, &unb_plan);
-        deadline_blocked = select_repair_path(&unb_plan, FP_MAX) != SIZE_MAX;
-      }
-      if (deadline_blocked)
-        t->stats.ep.repairs_suppressed_by_deadline++;
-    }
-    if (rateless && cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS)
-      t->stats.ep.repair_rateless_exhausted++;
-    t->stats.ep.repair_queue_failures++;
-    return true;
-  }
-
-  transport_repair_batch_t repair;
-  bool systematic_fallback = false;
-  bool built = false;
-  if (indices_valid && mtu_systematic_only && rateless &&
-      cached->data_symbols > 0 &&
-      cached->next_systematic_repair_symbol < cached->data_symbols) {
-    size_t sys_count = cached->data_symbols;
-    if (sys_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
-      sys_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
-    if (sys_count > cached->remaining_repair_symbols)
-      sys_count = cached->remaining_repair_symbols;
-    uint16_t sys_indices[TRANSPORT_REPAIR_MAX_SYMBOLS];
-    for (size_t i = 0; i < sys_count; i++)
-      sys_indices[i] = (uint16_t)((cached->next_systematic_repair_symbol + i) %
-                                  cached->data_symbols);
-    built = sys_count > 0 &&
-            transport_repair_build(&t->fec_cache, cached, false, sys_indices,
-                                   sys_count, &repair);
-    systematic_fallback = built;
-  } else {
-    built = indices_valid &&
-            (rateless ? transport_repair_build_rateless(&t->fec_cache, cached,
-                                                        missing_count, &repair)
-                      : transport_repair_build_for_recipient(
-                            &t->fec_cache, cached, conn->id, whole_object,
-                            missing, missing_count, &repair));
-  }
-  if (!built && indices_valid && rateless &&
-      cached->next_repair_symbol >= QLINQ_FEC_MAX_TOTAL_SYMBOLS) {
-    t->stats.ep.repair_rateless_exhausted++;
-    built = transport_repair_build_systematic_fallback(&t->fec_cache, cached,
-                                                       missing_count, &repair);
-    systematic_fallback = built;
-  }
-  if (!built) {
-    t->stats.ep.repair_build_failures++;
-    return true;
-  }
-  if (repair.count > cached->remaining_repair_symbols)
-    repair.count = cached->remaining_repair_symbols;
-
-  size_t queued =
-      dispatch_repair_batch(conn, nack.alias, &track, &profile, rateless,
-                            cached, &repair, &plan, horizon);
-  if (queued < repair.count)
-    t->stats.ep.repair_queue_failures++;
-  if (queued != 0 && rateless) {
-    bool committed =
-        systematic_fallback
-            ? transport_repair_commit_systematic_fallback(cached, &repair,
-                                                          queued)
-            : transport_repair_commit_rateless(cached, &repair, queued);
-    if (!committed)
-      t->stats.ep.protocol_errors++;
-  }
-  if (queued != 0 && rec) {
-    if (rateless) {
-      if (rec->last_rateless_repair_ns != 0 &&
-          now_ns >= rec->last_rateless_repair_ns &&
-          now_ns - rec->last_rateless_repair_ns >= dedup_ns) {
-        rec->rateless_repaired_count = 0;
-        rec->rateless_rack_suppressed = 0;
-      }
-      rec->last_rateless_repair_ns = now_ns;
-      size_t total_rl = (size_t)rec->rateless_repaired_count + queued;
-      rec->rateless_repaired_count =
-          total_rl > UINT16_MAX ? UINT16_MAX : (uint16_t)total_rl;
-    } else {
-      size_t n = queued < repair.count ? queued : repair.count;
-      record_repair_dedup_mask(&rec->nack_repaired_mask,
-                               &rec->last_nack_repair_ns, now_ns, dedup_ns,
-                               repair.indices, n);
-    }
-  }
-  if (rateless)
-    t->stats.ep.repair_rateless_symbols_sent += queued;
-  transport_repair_batch_destroy(&repair);
+  const transport_subscription_state_t *sub =
+      transport_subscriptions_get_state(&conn->send_subscriptions, nack.alias);
+  uint64_t sub_generation = sub ? sub->generation : 0;
+  (void)dispatch_nack_repair(
+      t, conn, nack.alias, &track, &profile, rateless, whole_object, false,
+      true, false, cached, rec, missing, missing_count, indices_valid, now_ns,
+      dedup_ns, sub_generation, NULL, NULL, NULL, NULL, NULL);
   return true;
 }
 
@@ -996,6 +1269,10 @@ void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
   repair_placement_t plan;
   collect_repair_paths(conn, &cached->route_policy, packet_len, horizon, &plan);
   if (select_repair_path(&plan, horizon) == SIZE_MAX) {
+    if (repair_has_viable_path(conn, &cached->route_policy, packet_len))
+      (void)enqueue_deferred_repair(conn, alias, sub->generation, group_id,
+                                    object_id, false, false, true, false,
+                                    &symbol_index, 1U);
     transport_repair_batch_destroy(&repair);
     return;
   }

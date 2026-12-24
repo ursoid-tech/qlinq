@@ -121,6 +121,15 @@ typedef void (*qlinq_log_callback_t)(void *user_data,
 typedef bool (*qlinq_record_callback_t)(void *user_data,
                                         const qlinq_event_t *event);
 
+/* Optional synchronous control and lifecycle event delivery. When set,
+ * non-record events are delivered synchronously on the owner thread in causal
+ * order before any subsequent record_callback invocation instead of being
+ * queued for qlinq_next_event(). The event and borrowed strings are valid only
+ * for this call; the callback must not release the event and must not call
+ * QLINQ. */
+typedef void (*qlinq_event_callback_t)(void *user_data,
+                                       const qlinq_event_t *event);
+
 typedef struct {
   /* Zero selects the documented transport default for every limit. */
   size_t max_connections;
@@ -356,6 +365,9 @@ typedef struct {
   /* Experimental opt-in alternative to queued QLINQ_EVENT_RECORD events. */
   qlinq_record_callback_t record_callback;
   void *record_user_data;
+  /* Optional opt-in synchronous alternative to queued non-record events. */
+  qlinq_event_callback_t event_callback;
+  void *event_user_data;
 } qlinq_context_config_t;
 
 typedef struct {
@@ -735,6 +747,10 @@ bool qlinq_endpoint_get_path(qlinq_endpoint_t *endpoint, size_t path_index,
 size_t qlinq_endpoint_get_datagram_symbol_size(qlinq_endpoint_t *endpoint);
 /* flushes buffered grouped records and pending recovery checkpoints */
 qlinq_status_t qlinq_endpoint_flush(qlinq_endpoint_t *endpoint);
+/* lightweight TX-only egress pump: advances clock, flushes egress and due
+ * groups, and drives QUIC sends without poll(), recvmmsg(), or recovery NACK
+ * timers */
+qlinq_status_t qlinq_endpoint_pump_tx(qlinq_endpoint_t *endpoint);
 /* Starts an orderly close while leaving the endpoint serviceable until its
  * QUIC close packets and socket queues drain. Automatic reconnect is stopped.
  */

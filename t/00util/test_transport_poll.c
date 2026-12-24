@@ -366,8 +366,32 @@ static void interface_invalidation(void) {
 }
 #endif
 
+static void rx_stall_threshold_and_clock_refresh(void) {
+  fixture_t f;
+  init_fixture(&f);
+  transport_t *t = &f.transport;
+  t->limits.max_packets_per_service = 128;
+
+  /* sub-2ms gap between drain and next poll must not set rx_stall_ns */
+  uint64_t now_ns = transport_get_monotonic_ns();
+  t->rx_last_drain_ns = now_ns - UINT64_C(500000);
+  t->rx_poll_enter_ns = now_ns - UINT64_C(10000);
+  t->rx_poll_return_ns = now_ns - UINT64_C(5000);
+  enqueue(&f, 0, 1);
+  transport_tick(t);
+  assert(t->rx_stall_ns == 0 && t->sockets[0].bytes_received == 1);
+
+  /* multi-batch receive advances drive_now_ns monotonically */
+  uint64_t before_ns = t->drive_now_ns;
+  enqueue(&f, 0, 40);
+  transport_tick(t);
+  assert(t->sockets[0].bytes_received == 41 && t->drive_now_ns >= before_ns);
+  destroy_fixture(&f);
+}
+
 int main(void) {
   ready_filter();
+  rx_stall_threshold_and_clock_refresh();
 #ifdef __linux__
   gro_buffered_input();
   gro_interface_compaction();

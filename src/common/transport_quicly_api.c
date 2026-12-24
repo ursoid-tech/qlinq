@@ -775,6 +775,10 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
       continue;
     matched_subscription = true;
 
+    if (!profile.reliable && conn->deferred_repair_count != 0 &&
+        (!profile.route_policy.enabled ||
+         (t->socket_count <= 1 && !quicly_is_multipath(conn->quic))))
+      return false;
     if (profile.reliable) {
       quicly_stream_t *stream = subscription ? subscription->stream : NULL;
       if (stream) {
@@ -908,6 +912,7 @@ int64_t transport_get_first_timeout(transport_t *t) {
     if (quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
       continue;
     if (!conn->quic_ready || conn->admission_retry_at_ns != 0 ||
+        conn->deferred_repair_count != 0 ||
         quicly_has_datagram_frames(conn->quic))
       needs_measurement_tick = true;
     for (size_t path = transport_path_mask_next(&conn->scheduler_paths, 0);
