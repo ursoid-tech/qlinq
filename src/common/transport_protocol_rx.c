@@ -691,10 +691,18 @@ static bool scan_and_deliver_framed_symbols(
 }
 
 static inline void assembler_open_gap(frame_assembler_t *asm_slot,
-                                      int64_t now_ms) {
+                                      int64_t now_ms, uint64_t now_ns,
+                                      uint64_t send_ns, size_t rx_path,
+                                      bool forced) {
+  if (forced)
+    asm_slot->gap_forced = true;
   if (!asm_slot->gap_opened) {
     asm_slot->gap_opened = true;
     asm_slot->gap_opened_at_ms = now_ms;
+    asm_slot->gap_opened_at_ns = now_ns;
+    asm_slot->gap_opened_send_ns = send_ns;
+    asm_slot->gap_opened_path =
+        rx_path < TRANSPORT_MAX_QUIC_PATHS ? (uint8_t)rx_path : UINT8_MAX;
   }
 }
 
@@ -777,7 +785,8 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
               : QLINQ_FEC_MAX_TOTAL_SYMBOLS;
       if (needed > asm_slot->ir_slack)
         asm_slot->ir_slack = needed;
-      assembler_open_gap(asm_slot, transport_now_ms(t));
+      assembler_open_gap(asm_slot, transport_now_ms(t), transport_now_ns(t), 0,
+                         SIZE_MAX, true);
     }
     return true;
   }
@@ -1010,7 +1019,8 @@ bool transport_protocol_receive_block_frontier(transport_t *t,
                                         frontier.object_id);
     if (asm_slot && asm_slot->total_symbols > 0 && asm_slot->k_known &&
         asm_slot->received_count < asm_slot->data_symbols)
-      assembler_open_gap(asm_slot, transport_now_ms(t));
+      assembler_open_gap(asm_slot, transport_now_ms(t), f_now_ns,
+                         frontier.send_time_ns, f_rx_path, true);
   }
 
   bool terminal_now = transport_rx_history_is_terminal(
@@ -1330,11 +1340,24 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       owd_filter, hdr.send_time_ns, now_ns, rx_rtt_min_us, rx_rtt_inf_ns,
       owd_mode, &rx_rel_owd_us);
   if (rx_path < TRANSPORT_MAX_QUIC_PATHS) {
-    tconn->rx_telemetry[rx_path].latest_rel_owd_us = rx_rel_owd_us;
+    transport_rx_path_telemetry_t *rx_tel = &tconn->rx_telemetry[rx_path];
+    rx_tel->latest_rel_owd_us = rx_rel_owd_us;
     if (hdr.send_time_ns != 0 && now_ns != 0) {
-      tconn->rx_telemetry[rx_path].latest_rx_delta_ns =
-          (int64_t)(now_ns - hdr.send_time_ns);
-      tconn->rx_telemetry[rx_path].latest_rx_delta_at_ns = now_ns;
+      rx_tel->latest_rx_delta_ns = (int64_t)(now_ns - hdr.send_time_ns);
+      rx_tel->latest_rx_delta_at_ns = now_ns;
+      /* learn single-path reordering from out-of-order send timestamps */
+      if (hdr.send_time_ns > rx_tel->reorder_max_send_ns) {
+        rx_tel->reorder_max_send_ns = hdr.send_time_ns;
+        rx_tel->reorder_max_send_recv_ns = now_ns;
+      } else if (hdr.send_time_ns < rx_tel->reorder_max_send_ns) {
+        uint64_t obs_ns = transport_rx_reorder_obs_ns(t, now_ns);
+        if (obs_ns > rx_tel->reorder_max_send_recv_ns) {
+          uint64_t delay_us =
+              (obs_ns - rx_tel->reorder_max_send_recv_ns) / UINT64_C(1000);
+          if (delay_us <= QLINQ_FEC_REORDER_MAX_DELAY_US)
+            transport_rx_reorder_observe(rx_tel, delay_us, now_ns);
+        }
+      }
     }
   }
   transport_subscription_state_t *subscription_state =
@@ -1409,7 +1432,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     if (older->total_symbols != 0 && older->track_id == track_id &&
         (older->group_id < group_id ||
          (older->group_id == group_id && older->object_id < object_id))) {
-      assembler_open_gap(older, rx_now_ms);
+      assembler_open_gap(older, rx_now_ms, now_ns, hdr.send_time_ns, rx_path,
+                         true);
     }
   }
 
@@ -1546,10 +1570,18 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     asm_slot->priority = hdr.priority;
     asm_slot->is_keyframe = (is_keyframe != 0);
     asm_slot->received_count = 0;
+    asm_slot->max_received_symbol = 0;
     asm_slot->ir_slack = 0;
     asm_slot->nack_sent = false;
+    asm_slot->prefix_nack_only = false;
     asm_slot->gap_opened = false;
+    asm_slot->gap_forced = false;
+    asm_slot->gap_opened_path = UINT8_MAX;
     asm_slot->gap_opened_at_ms = 0;
+    asm_slot->gap_opened_at_ns = 0;
+    asm_slot->gap_opened_send_ns = 0;
+    asm_slot->last_nack_time_ms = 0;
+    asm_slot->last_nack_time_ns = 0;
     asm_slot->nack_deadline_suppressed = false;
     asm_slot->first_symbol_time_ms = transport_now_ms(t);
     asm_slot->first_symbol_time_ns = now_ns;
@@ -1633,29 +1665,78 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     return;
 
   if (!asm_slot->received_mask[symbol_index]) {
+    /* learn within-block reordering on the same path, including identical
+     * send_time_ns bursts and original symbols arriving before a NACK reply */
+    bool is_orig_sym =
+        (hdr.flags & QLINQ_WIRE_FEC_FLAG_PARITY) == 0 &&
+        (!asm_slot->k_known || symbol_index < asm_slot->data_symbols);
+    if (is_orig_sym && asm_slot->gap_opened && asm_slot->received_count > 0 &&
+        symbol_index < asm_slot->max_received_symbol &&
+        rx_path < TRANSPORT_MAX_QUIC_PATHS &&
+        rx_path == asm_slot->gap_opened_path &&
+        now_ns > asm_slot->gap_opened_at_ns) {
+      bool before_repair;
+      if (hdr.send_time_ns != 0 && asm_slot->gap_opened_send_ns != 0) {
+        before_repair = hdr.send_time_ns <=
+                        asm_slot->gap_opened_send_ns + UINT64_C(2000000);
+      } else {
+        before_repair =
+            !asm_slot->nack_sent ||
+            (rx_rtt_min_us > 0 && now_ns >= asm_slot->last_nack_time_ns &&
+             now_ns - asm_slot->last_nack_time_ns <
+                 rx_rtt_min_us * UINT64_C(500));
+      }
+      uint64_t obs_ns = transport_rx_reorder_obs_ns(t, now_ns);
+      if (before_repair && obs_ns > asm_slot->gap_opened_at_ns) {
+        uint64_t delay_us =
+            (obs_ns - asm_slot->gap_opened_at_ns) / UINT64_C(1000);
+        if (delay_us <= QLINQ_FEC_REORDER_MAX_DELAY_US)
+          transport_rx_reorder_observe(&tconn->rx_telemetry[rx_path], delay_us,
+                                       now_ns);
+      }
+    }
     memcpy(asm_slot->buffers[symbol_index], payload.base + header_size,
            payload_size);
     /* zero any omitted source tail before FEC decoding */
     memset(asm_slot->buffers[symbol_index] + payload_size, 0,
            asm_slot->symbol_size - payload_size);
     asm_slot->received_mask[symbol_index] = true;
+    if (is_orig_sym && (asm_slot->received_count == 0 ||
+                        symbol_index > asm_slot->max_received_symbol))
+      asm_slot->max_received_symbol = symbol_index;
+    if (asm_slot->prefix_nack_only && asm_slot->k_known &&
+        asm_slot->max_received_symbol + 1U >= asm_slot->data_symbols)
+      asm_slot->prefix_nack_only = false;
     asm_slot->received_count++;
     asm_slot->last_activity_time_ms = transport_now_ms(t);
-    uint16_t check_hi = symbol_index;
+    uint16_t check_hi = asm_slot->max_received_symbol;
     if (asm_slot->k_known && check_hi > asm_slot->data_symbols)
       check_hi = asm_slot->data_symbols;
+    bool has_prefix_hole = false;
     for (uint16_t gs = 0; gs < check_hi; gs++) {
       if (!asm_slot->received_mask[gs]) {
-        assembler_open_gap(asm_slot, asm_slot->last_activity_time_ms);
+        has_prefix_hole = true;
         break;
       }
     }
-    if (!asm_slot->gap_opened && asm_slot->k_known &&
+    if (has_prefix_hole) {
+      assembler_open_gap(asm_slot, asm_slot->last_activity_time_ms, now_ns,
+                         hdr.send_time_ns, rx_path, false);
+    } else if (asm_slot->gap_opened && !asm_slot->gap_forced) {
+      /* prefix hole closed before EOB; clear stale gap timer */
+      asm_slot->gap_opened = false;
+      asm_slot->gap_opened_at_ms = 0;
+      asm_slot->gap_opened_at_ns = 0;
+      asm_slot->gap_opened_send_ns = 0;
+      asm_slot->gap_opened_path = UINT8_MAX;
+    }
+    if (asm_slot->k_known &&
         ((hdr.flags & (QLINQ_WIRE_FEC_FLAG_EOB | QLINQ_WIRE_FEC_FLAG_PARITY)) !=
              0 ||
          symbol_index >= asm_slot->data_symbols) &&
         asm_slot->received_count < asm_slot->data_symbols) {
-      assembler_open_gap(asm_slot, asm_slot->last_activity_time_ms);
+      assembler_open_gap(asm_slot, asm_slot->last_activity_time_ms, now_ns,
+                         hdr.send_time_ns, rx_path, true);
     }
   }
 

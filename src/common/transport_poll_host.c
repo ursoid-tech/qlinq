@@ -784,7 +784,52 @@ void transport_tick_ready(transport_t *t, const struct pollfd *fds,
   if (socket_receive_ready(host->ifmon_pipe[0], fds, count) &&
       service_interfaces(t))
     fds = NULL;
+  /* exclude unmonitored host stalls from RX reordering lag observations */
+  bool had_backlog = false;
+  for (size_t i = 0; i < t->socket_count; i++) {
+    if (host->sockets[i].receive_backlog) {
+      had_backlog = true;
+      break;
+    }
+  }
+  uint64_t rx_now_ns = transport_now_ns(t);
+  if (had_backlog) {
+    t->rx_stall_ns =
+        (t->rx_last_drain_ns != 0 && rx_now_ns > t->rx_last_drain_ns)
+            ? (rx_now_ns - t->rx_last_drain_ns)
+            : 0;
+  } else if (t->rx_poll_enter_ns != 0 && rx_now_ns >= t->rx_poll_enter_ns) {
+    uint64_t poll_end_ns = (t->rx_poll_return_ns >= t->rx_poll_enter_ns &&
+                            t->rx_poll_return_ns <= rx_now_ns)
+                               ? t->rx_poll_return_ns
+                               : rx_now_ns;
+    if (poll_end_ns - t->rx_poll_enter_ns < UINT64_C(200000)) {
+      t->rx_stall_ns = (t->rx_last_drain_ns != 0 &&
+                        t->rx_poll_enter_ns > t->rx_last_drain_ns)
+                           ? (t->rx_poll_enter_ns - t->rx_last_drain_ns)
+                           : 0;
+    } else {
+      t->rx_stall_ns = 0;
+    }
+  } else {
+    t->rx_stall_ns =
+        (t->rx_last_drain_ns != 0 && rx_now_ns > t->rx_last_drain_ns)
+            ? (rx_now_ns - t->rx_last_drain_ns)
+            : 0;
+  }
+  t->rx_poll_enter_ns = 0;
+  t->rx_poll_return_ns = 0;
   receive_packets(t, fds, count);
+  t->rx_stall_ns = 0;
+  bool has_backlog = false;
+  for (size_t i = 0; i < t->socket_count; i++) {
+    if (host->sockets[i].receive_backlog) {
+      has_backlog = true;
+      break;
+    }
+  }
+  if (!has_backlog)
+    t->rx_last_drain_ns = transport_now_ns(t);
   transport_engine_end_turn(t);
 }
 void transport_tick(transport_t *t) {
@@ -844,6 +889,7 @@ size_t transport_get_poll_fds(transport_t *t, struct pollfd *fds,
   assert_socket_alignment(t, host);
 
   uint64_t now_ns = transport_now_ns(t);
+  t->rx_poll_enter_ns = now_ns;
   size_t count = 0;
   for (size_t i = 0; i < t->socket_count && count < max_fds; i++) {
     if (host->sockets[i].fd >= 0) {

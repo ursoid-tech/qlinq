@@ -1110,6 +1110,11 @@ static bool adjust_publication_parity(const transport_track_profile_t *profile,
       if (caps && caps[i] > path->m)
         room += caps[i] - path->m;
     }
+    /* cross-object byte credit explicitly budgets fractional proactive parity
+     * across tiny blocks whose single-block loss risk alone may fall below the
+     * per-block threshold */
+    if (demand == 0)
+      demand = 1U;
     target = credit->budget < demand ? credit->budget : demand;
     if (target > max_total - data_symbols)
       target = max_total - data_symbols;

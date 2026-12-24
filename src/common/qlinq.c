@@ -1879,6 +1879,7 @@ static qlinq_status_t poll_endpoints(qlinq_context_t *context,
   if (fd >= 0)
     fds[count++] = (struct pollfd){.fd = fd, .events = events};
   int result = poll(fds, count, wait_ms);
+  uint64_t poll_done_ns = transport_get_monotonic_ns();
   if (result >= 0 && fd >= 0 && revents)
     *revents = fds[app_index].revents;
   if (result < 0 && SOCKET_ERROR_CODE != SOCKET_EINTR) {
@@ -1888,6 +1889,11 @@ static qlinq_status_t poll_endpoints(qlinq_context_t *context,
   if (result < 0) {
     set_status(context, QLINQ_STATUS_AGAIN);
     return QLINQ_STATUS_AGAIN;
+  }
+  for (size_t i = 0; i < poll_count; i++) {
+    qlinq_endpoint_poll_t *entry = &polls[i];
+    if (entry->endpoint->active && entry->endpoint->transport)
+      entry->endpoint->transport->rx_poll_return_ns = poll_done_ns;
   }
   /* One radio packet should not make every unrelated endpoint perform a
    * second complete service sweep. After poll, service ready sockets, due

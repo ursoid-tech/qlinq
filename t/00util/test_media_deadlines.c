@@ -2928,10 +2928,368 @@ static void test_fec_deadline_after_delay(bool scheduler_delay) {
   assert(transport_get_stats(t, &tx));
   assert(rc == QLINQ_SEND_SENT);
   assert(rig->net.now_ns == start + MEDIA_MS);
-  assert(tx.ep.proactive_parity_symbols_sent >= 2);
+  assert(tx.ep.proactive_parity_symbols_sent >= 1);
   media_rig_step_ms(rig, 46);
   assert(rig->delivered_count == 1 && fctx.dropped);
   media_rig_destroy(rig);
+}
+
+typedef struct {
+  uint32_t rng;
+  unsigned drop_per_thousand;
+  unsigned dropped;
+  bool drop_next_sym0;
+  uint64_t drop_target_oid;
+} jitter_loss_filter_t;
+
+static bool jitter_loss_filter(media_sim_rig_t *rig,
+                               const qlinq_wire_fec_header_t *hdr,
+                               ptls_iovec_t payload) {
+  (void)payload;
+  jitter_loss_filter_t *ctx = rig->filter_ctx;
+  if (ctx->drop_next_sym0 && hdr->object_id == ctx->drop_target_oid &&
+      hdr->symbol_index == 0U &&
+      (hdr->flags & QLINQ_WIRE_FEC_FLAG_PARITY) == 0U) {
+    ctx->drop_next_sym0 = false;
+    ctx->dropped++;
+    return false;
+  }
+  if (ctx->drop_per_thousand > 0U &&
+      (hdr->flags & QLINQ_WIRE_FEC_FLAG_PARITY) == 0U) {
+    uint32_t x = ctx->rng ? ctx->rng : 0x9e3779b9U;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    ctx->rng = x;
+    if ((x % 1000U) < ctx->drop_per_thousand) {
+      ctx->dropped++;
+      return false;
+    }
+  }
+  return true;
+}
+
+static void test_rateless_jitter_reordering_and_recovery(void) {
+  moq_track_id_t track;
+  media_sim_rig_t *rig =
+      dl_setup_track(19791, 22U, &DL_POL_REACTIVE_UNLIM, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_RATELESS, "dl-jitter-repro", &track);
+  rig->fwd_delay_ns = 22U * MEDIA_MS;
+  rig->rev_delay_ns = 22U * MEDIA_MS;
+  rig->fwd_jitter_ns = 4U * MEDIA_MS;
+  rig->rev_jitter_ns = 4U * MEDIA_MS;
+  rig->jitter_rng = 0x13579bdfU;
+
+  uint8_t frame[12000];
+  media_fill_pattern(frame, sizeof(frame), 777U);
+
+  /* 1. zero-loss jitter (22 ms OWD +/- 4 ms): adaptive reordering grace
+   * eliminates spurious NACK storms */
+  transport_stats_t rx0, rx1, tx0, tx1;
+  assert(transport_get_stats(rig->ep[1].transport, &rx0));
+  assert(transport_get_stats(rig->ep[0].transport, &tx0));
+
+  for (uint64_t f = 0; f < 40U; f++) {
+    media_pub_deadline(rig->ep[0].transport, track, 1, f, frame, sizeof(frame),
+                       QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(150));
+    media_rig_step_ms(rig, 50);
+  }
+  media_rig_step_ms(rig, 150);
+
+  assert(transport_get_stats(rig->ep[1].transport, &rx1));
+  assert(transport_get_stats(rig->ep[0].transport, &tx1));
+  uint64_t nacks = rx1.ep.repair_requests_sent - rx0.ep.repair_requests_sent;
+  uint64_t repair_bytes =
+      tx1.ep.reactive_repair_bytes_sent - tx0.ep.reactive_repair_bytes_sent;
+  int64_t learned_ms =
+      transport_recovery_fast_gap_delay_ms(rig->ep[1].conn, 0U);
+  assert(rig->delivered_count == 40U);
+  assert(nacks <= 1U && repair_bytes <= 4096U);
+  assert(learned_ms >= 8 && learned_ms <= 20);
+
+  /* 2. jitter + 1% real packet drops: recover all frames with low overhead */
+  media_rig_clear_deliveries(rig);
+  jitter_loss_filter_t lctx = {.rng = 0x51a7c3d1U, .drop_per_thousand = 10U};
+  rig->filter = jitter_loss_filter;
+  rig->filter_ctx = &lctx;
+  assert(transport_get_stats(rig->ep[1].transport, &rx0));
+  assert(transport_get_stats(rig->ep[0].transport, &tx0));
+
+  for (uint64_t f = 40U; f < 80U; f++) {
+    media_pub_deadline(rig->ep[0].transport, track, 1, f, frame, sizeof(frame),
+                       QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(150));
+    media_rig_step_ms(rig, 50);
+  }
+  media_rig_step_ms(rig, 150);
+
+  assert(transport_get_stats(rig->ep[1].transport, &rx1));
+  assert(transport_get_stats(rig->ep[0].transport, &tx1));
+  uint64_t loss_nacks =
+      rx1.ep.repair_requests_sent - rx0.ep.repair_requests_sent;
+  uint64_t loss_repair_bytes =
+      tx1.ep.reactive_repair_bytes_sent - tx0.ep.reactive_repair_bytes_sent;
+  uint64_t loss_source_bytes =
+      tx1.ep.proactive_source_bytes_sent - tx0.ep.proactive_source_bytes_sent;
+  assert(lctx.dropped >= 2U);
+  assert(rig->delivered_count == 40U);
+  assert(loss_nacks >= 1U && loss_nacks <= lctx.dropped + 4U);
+  assert(loss_repair_bytes * 10U < loss_source_bytes);
+
+  /* 3. tight-but-viable deadline (74 ms on 44 ms RTT): clamp learned grace so
+   * a dropped symbol still triggers repair before viability runs out */
+  media_rig_clear_deliveries(rig);
+  lctx.drop_per_thousand = 0U;
+  lctx.drop_next_sym0 = true;
+  lctx.drop_target_oid = 80U;
+  rig->fwd_jitter_ns = 0U;
+  rig->rev_jitter_ns = 0U;
+  /* learned_ms is still ~10 ms; 74 ms budget - 22 ms OWD = 52 ms rem (~7 ms
+   * slack above 44 ms RTT), so waiting the full 10 ms would miss the window */
+  assert(transport_recovery_fast_gap_delay_ms(rig->ep[1].conn, 0U) >= 8);
+  media_pub_deadline(rig->ep[0].transport, track, 1, 80U, frame, sizeof(frame),
+                     QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(74));
+  media_rig_step_ms(rig, 90);
+  assert(!lctx.drop_next_sym0);
+  assert(rig->delivered_count == 1U);
+
+  /* 4. once jitter stops, learned reordering grace decays back to 1..4 ms */
+  rig->filter = NULL;
+  rig->filter_ctx = NULL;
+  media_rig_step_ms(rig, 5500);
+  int64_t decayed_ms =
+      transport_recovery_fast_gap_delay_ms(rig->ep[1].conn, 0U);
+  assert(decayed_ms >= 1 && decayed_ms <= 4);
+
+  media_rig_destroy(rig);
+}
+
+static void test_rateless_nack_and_rack_dedup(void) {
+  qlinq_repair_policy_t pol = DL_POL_REACTIVE_UNLIM;
+  pol.present |= QLINQ_REPAIR_RACK;
+  pol.rack_repair = true;
+  moq_track_id_t track;
+  media_sim_rig_t *rig =
+      dl_setup_track(19793, 25U, &pol, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_RATELESS, "dl-rl-dedup", &track);
+  transport_t *tx = rig->ep[0].transport;
+  transport_conn_t *tx_conn = rig->ep[0].conn;
+  transport_conn_t *rx_conn = rig->ep[1].conn;
+  uint8_t alias = 0;
+  assert(transport_subscriptions_find_alias(&tx_conn->send_subscriptions,
+                                            &track, &alias) == 0);
+  const transport_subscription_state_t *sub =
+      transport_subscriptions_get_state(&tx_conn->send_subscriptions, alias);
+  assert(sub != NULL);
+
+  uint8_t frame[8000];
+  media_fill_pattern(frame, sizeof(frame), 901U);
+
+  /* 1. duplicate rateless NACK and RACK within dedup window (~50 ms RTT) are
+   * suppressed */
+  media_pub_deadline(tx, track, 1, 0, frame, sizeof(frame),
+                     QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(400));
+  media_rig_step_ms(rig, 60);
+  uint64_t base_rl = tx->stats.ep.repair_rateless_symbols_sent;
+  assert(transport_recovery_send_nack(rx_conn, alias, 1, 0, NULL, 3U, false));
+  media_rig_step_ms(rig, 28);
+  assert(tx->stats.ep.repair_rateless_symbols_sent == base_rl + 3U);
+
+  uint64_t before_rack = tx->stats.ep.repair_symbols_sent;
+  transport_protocol_on_rack_loss(tx_conn, alias, sub->generation, 1, 0, 0,
+                                  false);
+  assert(tx->stats.ep.repair_symbols_sent == before_rack);
+
+  assert(transport_recovery_send_nack(rx_conn, alias, 1, 0, NULL, 3U, false));
+  media_rig_step_ms(rig, 28);
+  assert(tx->stats.ep.repair_rateless_symbols_sent == base_rl + 3U);
+
+  /* 2. incremental rateless NACK within dedup window sends only the delta */
+  media_pub_deadline(tx, track, 1, 1, frame, sizeof(frame),
+                     QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(400));
+  media_rig_step_ms(rig, 60);
+  uint64_t base_rl1 = tx->stats.ep.repair_rateless_symbols_sent;
+  uint64_t base_all1 = tx->stats.ep.repair_symbols_sent;
+  assert(transport_recovery_send_nack(rx_conn, alias, 1, 1, NULL, 3U, false));
+  media_rig_step_ms(rig, 28);
+  assert(tx->stats.ep.repair_rateless_symbols_sent == base_rl1 + 3U);
+  assert(transport_recovery_send_nack(rx_conn, alias, 1, 1, NULL, 5U, false));
+  media_rig_step_ms(rig, 28);
+  assert(tx->stats.ep.repair_rateless_symbols_sent == base_rl1 + 5U);
+  assert(tx->stats.ep.repair_symbols_sent == base_all1 + 5U);
+
+  /* 3. RACK fires first on object 2 -> rateless NACK deducts RACK count */
+  media_pub_deadline(tx, track, 1, 2, frame, sizeof(frame),
+                     QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(400));
+  media_rig_step_ms(rig, 60);
+  uint64_t base_rl2 = tx->stats.ep.repair_rateless_symbols_sent;
+  uint64_t base_all2 = tx->stats.ep.repair_symbols_sent;
+  transport_protocol_on_rack_loss(tx_conn, alias, sub->generation, 1, 2, 0,
+                                  false);
+  assert(tx->stats.ep.repair_symbols_sent == base_all2 + 1U);
+  assert(transport_recovery_send_nack(rx_conn, alias, 1, 2, NULL, 3U, false));
+  media_rig_step_ms(rig, 28);
+  assert(tx->stats.ep.repair_rateless_symbols_sent == base_rl2 + 2U);
+
+  /* 4. after dedup window elapses, a fresh rateless NACK sends normally */
+  media_rig_step_ms(rig, 60);
+  assert(transport_recovery_send_nack(rx_conn, alias, 1, 2, NULL, 2U, false));
+  media_rig_step_ms(rig, 28);
+  assert(tx->stats.ep.repair_rateless_symbols_sent == base_rl2 + 4U);
+
+  media_rig_destroy(rig);
+}
+
+static void test_rx_reorder_poll_stall_guard(void) {
+  moq_track_id_t track;
+  media_sim_rig_t *rig =
+      dl_setup_track(19795, 10U, &DL_POL_REACTIVE_UNLIM, MOQ_TRACK_VIDEO,
+                     MOQ_TRACK_FLAG_FEC_RATELESS, "dl-poll-stall", &track);
+  transport_t *rx = rig->ep[1].transport;
+  transport_conn_t *rx_conn = rig->ep[1].conn;
+  uint64_t now_ns = transport_now_ns(rx);
+  /* direct helper verification */
+  rx->rx_stall_ns = 25U * MEDIA_MS;
+  assert(transport_rx_reorder_obs_ns(rx, now_ns + 25U * MEDIA_MS) == now_ns);
+  rx->rx_stall_ns = 0;
+  assert(transport_rx_reorder_obs_ns(rx, now_ns + 25U * MEDIA_MS) ==
+         now_ns + 25U * MEDIA_MS);
+
+  /* send a reordered frame with rx_stall_ns simulating a 25 ms host stall:
+   * delay <= stall must not inflate learned reordering grace */
+  rig->fwd_delay_ns = 10U * MEDIA_MS;
+  rig->rev_delay_ns = 10U * MEDIA_MS;
+  rig->fwd_jitter_ns = 4U * MEDIA_MS;
+  rig->jitter_rng = 0x2468ace1U;
+  rx->rx_stall_ns = 25U * MEDIA_MS;
+
+  uint8_t frame[12000];
+  media_fill_pattern(frame, sizeof(frame), 515U);
+  for (uint64_t f = 0; f < 10U; f++) {
+    media_pub_deadline(rig->ep[0].transport, track, 1, f, frame, sizeof(frame),
+                       QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(150));
+    media_rig_step_ms(rig, 30);
+  }
+  media_rig_step_ms(rig, 80);
+  assert(transport_rx_reorder_window_us(&rx_conn->rx_telemetry[0],
+                                        transport_now_ns(rx)) == 0U);
+
+  /* clear stall: real network jitter is learned normally */
+  rx->rx_stall_ns = 0;
+  for (uint64_t f = 10U; f < 25U; f++) {
+    media_pub_deadline(rig->ep[0].transport, track, 1, f, frame, sizeof(frame),
+                       QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(150));
+    media_rig_step_ms(rig, 30);
+  }
+  media_rig_step_ms(rig, 80);
+  assert(transport_rx_reorder_window_us(&rx_conn->rx_telemetry[0],
+                                        transport_now_ns(rx)) >= 4000U);
+
+  media_rig_destroy(rig);
+}
+
+typedef struct {
+  uint64_t target_oid;
+  bool drop_sym0;
+  bool drop_last_sym;
+  unsigned dropped;
+} prefix_tail_drop_ctx_t;
+
+static bool prefix_tail_drop_filter(media_sim_rig_t *rig,
+                                    const qlinq_wire_fec_header_t *hdr,
+                                    ptls_iovec_t payload) {
+  (void)payload;
+  prefix_tail_drop_ctx_t *ctx = rig->filter_ctx;
+  if (hdr->object_id != ctx->target_oid ||
+      (hdr->flags & QLINQ_WIRE_FEC_FLAG_PARITY) != 0)
+    return true;
+  if (ctx->drop_sym0 && hdr->symbol_index == 0U) {
+    ctx->drop_sym0 = false;
+    ctx->dropped++;
+    return false;
+  }
+  if (ctx->drop_last_sym && hdr->data_symbols > 0U &&
+      hdr->symbol_index + 1U == hdr->data_symbols) {
+    ctx->drop_last_sym = false;
+    ctx->dropped++;
+    return false;
+  }
+  return true;
+}
+
+static void test_rack_retransmit_and_tail_nack_edge_cases(void) {
+  /* 1. restamped RACK systematic retransmit must not poison reorder grace */
+  {
+    qlinq_repair_policy_t pol = DL_POL_REACTIVE_UNLIM;
+    pol.present |= QLINQ_REPAIR_RACK;
+    pol.rack_repair = true;
+    moq_track_id_t track;
+    media_sim_rig_t *rig =
+        dl_setup_track(19797, 15U, &pol, MOQ_TRACK_VIDEO,
+                       MOQ_TRACK_FLAG_FEC_RATELESS, "dl-rack-nopoison", &track);
+    prefix_tail_drop_ctx_t dctx = {.target_oid = 0U, .drop_sym0 = true};
+    rig->filter = prefix_tail_drop_filter;
+    rig->filter_ctx = &dctx;
+
+    uint8_t frame[10000];
+    media_fill_pattern(frame, sizeof(frame), 601U);
+    media_pub_deadline(rig->ep[0].transport, track, 1, 0, frame, sizeof(frame),
+                       QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(200));
+    media_rig_step_ms(rig, 80);
+    assert(dctx.dropped == 1U && rig->delivered_count == 1U);
+    assert(transport_rx_reorder_window_us(
+               &rig->ep[1].conn->rx_telemetry[0],
+               transport_now_ns(rig->ep[1].transport)) == 0U);
+    media_rig_destroy(rig);
+  }
+
+  /* 2. prefix-only NACK must not stall an un-NACKed tail symbol for a full
+   * retry_nack_delay_ms (80 ms RTT) on a non-framed video block */
+  {
+    moq_track_id_t track;
+    media_sim_rig_t *rig =
+        dl_setup_track(19798, 40U, &DL_POL_REACTIVE_UNLIM, MOQ_TRACK_VIDEO,
+                       MOQ_TRACK_FLAG_FEC_RATELESS, "dl-prefix-tail", &track);
+    prefix_tail_drop_ctx_t dctx = {
+        .target_oid = 0U, .drop_sym0 = true, .drop_last_sym = true};
+    rig->filter = prefix_tail_drop_filter;
+    rig->filter_ctx = &dctx;
+
+    uint8_t frame[10000];
+    media_fill_pattern(frame, sizeof(frame), 602U);
+    /* 40 ms OWD + 20 ms tail NACK + 80 ms RTT = 140 ms; waiting a full 80 ms
+     * retry after the 4 ms prefix NACK would take 204 ms and miss 170 ms */
+    media_pub_deadline(rig->ep[0].transport, track, 1, 0, frame, sizeof(frame),
+                       QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(170));
+    media_rig_step_ms(rig, 175);
+    assert(dctx.dropped == 2U && rig->delivered_count == 1U);
+    media_rig_destroy(rig);
+  }
+
+  /* 3. pure tail loss (!gap_opened) clamps learned reordering grace against a
+   * tight playout deadline */
+  {
+    moq_track_id_t track;
+    media_sim_rig_t *rig =
+        dl_setup_track(19799, 20U, &DL_POL_REACTIVE_UNLIM, MOQ_TRACK_VIDEO,
+                       MOQ_TRACK_FLAG_FEC_RATELESS, "dl-tail-clamp", &track);
+    transport_rx_reorder_observe(&rig->ep[1].conn->rx_telemetry[0], 40000U,
+                                 transport_now_ns(rig->ep[1].transport));
+    assert(transport_recovery_fast_gap_delay_ms(rig->ep[1].conn, 0U) == 50);
+
+    prefix_tail_drop_ctx_t dctx = {.target_oid = 0U, .drop_last_sym = true};
+    rig->filter = prefix_tail_drop_filter;
+    rig->filter_ctx = &dctx;
+
+    uint8_t frame[10000];
+    media_fill_pattern(frame, sizeof(frame), 603U);
+    /* 20 ms OWD + 20 ms base tail wait + 40 ms RTT = 80 ms <= 95 ms; waiting
+     * the unclamped 50 ms reorder grace would take 110 ms and miss 95 ms */
+    media_pub_deadline(rig->ep[0].transport, track, 1, 0, frame, sizeof(frame),
+                       QLINQ_DEADLINE_FINITE, QLINQ_DEADLINE_MS(95));
+    media_rig_step_ms(rig, 100);
+    assert(dctx.dropped == 1U && rig->delivered_count == 1U);
+    media_rig_destroy(rig);
+  }
 }
 
 int main(void) {
@@ -2988,6 +3346,10 @@ int main(void) {
   test_repro34_deferred_retire_across_two_group_rollovers();
   test_review6_recovery_refill_frontier_and_unavailable_stage();
   test_review7_mixed_push_and_pulled_fec_packet_isolation();
+  test_rateless_jitter_reordering_and_recovery();
+  test_rateless_nack_and_rack_dedup();
+  test_rx_reorder_poll_stall_guard();
+  test_rack_retransmit_and_tail_nack_edge_cases();
   puts("===MEDIA DEADLINES OK===");
   return 0;
 }

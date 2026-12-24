@@ -8,28 +8,70 @@ size_t transport_policy_estimate_parity(size_t sources, fp_t loss,
   if (sources > QLINQ_REPAIR_MAX_SYMBOLS ||
       (confidence != 0 && (confidence < 50 || confidence > 99)))
     return SIZE_MAX;
-  if (confidence == 0 || sources == 0)
+  if (confidence == 0 || sources == 0 || loss <= 0)
     return 0;
-  /* same quantiles, clamping, rounding and operation order as the pinned
-   * pathflow pathflow.c qnorm/calculate_n. keep equivalence tests against the
-   * native optimizer: constrained candidates cannot use its unlimited costs. */
-  static const float z[] = {
-      0.000f, 0.025f, 0.050f, 0.075f, 0.100f, 0.126f, 0.151f, 0.176f, 0.202f,
-      0.228f, 0.253f, 0.279f, 0.305f, 0.332f, 0.358f, 0.385f, 0.412f, 0.440f,
-      0.468f, 0.496f, 0.524f, 0.553f, 0.583f, 0.613f, 0.643f, 0.674f, 0.706f,
-      0.739f, 0.772f, 0.806f, 0.842f, 0.878f, 0.915f, 0.954f, 0.994f, 1.036f,
-      1.080f, 1.126f, 1.175f, 1.227f, 1.282f, 1.341f, 1.405f, 1.476f, 1.555f,
-      1.645f, 1.751f, 1.881f, 2.054f, 2.326f};
-  fp_t p = loss < 0 ? 0 : loss;
-  if (p > FP_FROM_FLOAT(0.999f))
-    p = FP_FROM_FLOAT(0.999f);
-  fp_t denominator = FP_ONE - p;
-  fp_t c1 = FP_DIV(FP_MUL(FP_FROM_FLOAT(z[confidence - 50]), fp_sqrt(p)),
-                   denominator);
-  fp_t c2 = FP_DIV(p, denominator);
-  fp_t n = FP_ADD(FP_MUL(c1, fp_sqrt(FP_FROM_INT(sources))),
-                  FP_MUL(c2, FP_FROM_INT(sources)));
-  return n <= 0 ? 0 : (size_t)FP_TO_INT(fp_ceil(n));
+  /* match transport_policy_scheduler.c exact discrete negative-binomial
+   * estimator so greedy equivalence checks isolate scheduler mechanics */
+  double p = (double)loss / (double)FP_ONE;
+  if (p > 0.90)
+    p = 0.90;
+  double q = 1.0 - p;
+  const double target = ((double)(100U - confidence) / 100.0) * (1.0 - 1e-9);
+
+  if ((double)sources * p <= target)
+    return 0;
+  double no_loss = 1.0;
+  double power = q;
+  for (size_t n = sources; n != 0; n >>= 1U) {
+    if (n & 1U)
+      no_loss *= power;
+    power *= power;
+  }
+  if (1.0 - no_loss <= target)
+    return 0;
+
+  const double last = (double)sources - 1.0;
+  uint64_t mode = (uint64_t)(last * p / q);
+  double lower = 1.0;
+  double upper = 0.0;
+  double term = 1.0;
+  for (uint64_t r = mode; r > 0U; r--) {
+    double ratio = (double)r / (p * (last + (double)r));
+    term *= ratio;
+    lower += term;
+    if (term <= 1e-13 * (1.0 - ratio))
+      break;
+  }
+  term = 1.0;
+  double remainder = 0.0;
+  for (uint64_t r = mode + 1U;; r++) {
+    double ratio = p * (last + (double)r) / (double)r;
+    term *= ratio;
+    upper += term;
+    if (term <= 1e-13 * (1.0 - ratio)) {
+      remainder = term * ratio / (1.0 - ratio);
+      break;
+    }
+  }
+
+  const double threshold = target * (lower + upper + remainder);
+  double tail = upper + remainder;
+  uint64_t losses = mode;
+  term = 1.0;
+  if (tail > threshold) {
+    while (tail > threshold && term > 0.0) {
+      losses++;
+      term *= p * (last + (double)losses) / (double)losses;
+      tail -= term;
+    }
+  } else {
+    while (losses > 0U && tail + term <= threshold) {
+      tail += term;
+      term *= (double)losses / (p * (last + (double)losses));
+      losses--;
+    }
+  }
+  return (size_t)losses;
 }
 
 static fp_t finish(const transport_policy_path_t *path, size_t count) {

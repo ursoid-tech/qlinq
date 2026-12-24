@@ -709,6 +709,7 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
       rec->rack_repaired_mask != 0 && now_ns >= rec->last_rack_repair_ns) {
     if (now_ns - rec->last_rack_repair_ns >= dedup_ns) {
       rec->rack_repaired_mask = 0;
+      rec->rack_repaired_count = 0;
     } else {
       size_t kept = 0;
       for (size_t i = 0; i < missing_count; i++) {
@@ -726,6 +727,30 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
     missing_count = cached->data_symbols;
     if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
       missing_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
+  }
+  /* suppress overlapping rateless and RACK repairs within one dedup window */
+  if (rateless && rec && missing_count > 0) {
+    uint32_t in_flight = 0;
+    if (rec->rateless_repaired_count != 0 &&
+        now_ns >= rec->last_rateless_repair_ns) {
+      if (now_ns - rec->last_rateless_repair_ns >= dedup_ns) {
+        rec->rateless_repaired_count = 0;
+        rec->rateless_rack_suppressed = 0;
+      } else {
+        in_flight += rec->rateless_repaired_count;
+      }
+    }
+    if (rec->rack_repaired_count != 0 && now_ns >= rec->last_rack_repair_ns) {
+      if (now_ns - rec->last_rack_repair_ns >= dedup_ns) {
+        rec->rack_repaired_mask = 0;
+        rec->rack_repaired_count = 0;
+      } else {
+        in_flight += rec->rack_repaired_count;
+      }
+    }
+    if (in_flight >= missing_count)
+      return true;
+    missing_count -= in_flight;
   }
   if (missing_count > cached->remaining_repair_symbols)
     missing_count = cached->remaining_repair_symbols;
@@ -836,11 +861,24 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
     if (!committed)
       t->stats.ep.protocol_errors++;
   }
-  if (queued != 0 && !rateless && rec) {
-    size_t n = queued < repair.count ? queued : repair.count;
-    record_repair_dedup_mask(&rec->nack_repaired_mask,
-                             &rec->last_nack_repair_ns, now_ns, dedup_ns,
-                             repair.indices, n);
+  if (queued != 0 && rec) {
+    if (rateless) {
+      if (rec->last_rateless_repair_ns != 0 &&
+          now_ns >= rec->last_rateless_repair_ns &&
+          now_ns - rec->last_rateless_repair_ns >= dedup_ns) {
+        rec->rateless_repaired_count = 0;
+        rec->rateless_rack_suppressed = 0;
+      }
+      rec->last_rateless_repair_ns = now_ns;
+      size_t total_rl = (size_t)rec->rateless_repaired_count + queued;
+      rec->rateless_repaired_count =
+          total_rl > UINT16_MAX ? UINT16_MAX : (uint16_t)total_rl;
+    } else {
+      size_t n = queued < repair.count ? queued : repair.count;
+      record_repair_dedup_mask(&rec->nack_repaired_mask,
+                               &rec->last_nack_repair_ns, now_ns, dedup_ns,
+                               repair.indices, n);
+    }
   }
   if (rateless)
     t->stats.ep.repair_rateless_symbols_sent += queued;
@@ -910,6 +948,16 @@ void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
              (rec->nack_repaired_mask & (UINT64_C(1) << symbol_index)) != 0)
       return;
   }
+  if (rec->rateless_repaired_count != 0 &&
+      now_ns >= rec->last_rateless_repair_ns) {
+    if (now_ns - rec->last_rateless_repair_ns >= dedup_ns) {
+      rec->rateless_repaired_count = 0;
+      rec->rateless_rack_suppressed = 0;
+    } else if (rec->rateless_rack_suppressed < rec->rateless_repaired_count) {
+      rec->rateless_rack_suppressed++;
+      return;
+    }
+  }
   uint64_t cached_exp_ns = transport_sent_cache_expires_ns(cached);
   if (cached_exp_ns != 0 && now_ns >= cached_exp_ns) {
     t->stats.ep.repairs_suppressed_by_deadline++;
@@ -954,10 +1002,17 @@ void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
   plan.parity_len = parity_len;
   size_t queued = dispatch_repair_batch(conn, alias, &track, &profile, false,
                                         cached, &repair, &plan, horizon);
-  if (queued != 0)
+  if (queued != 0) {
+    if (rec->last_rack_repair_ns != 0 && now_ns >= rec->last_rack_repair_ns &&
+        now_ns - rec->last_rack_repair_ns >= dedup_ns)
+      rec->rack_repaired_count = 0;
     record_repair_dedup_mask(&rec->rack_repaired_mask,
                              &rec->last_rack_repair_ns, now_ns, dedup_ns,
                              &symbol_index, 1U);
+    size_t total_rack = (size_t)rec->rack_repaired_count + queued;
+    rec->rack_repaired_count =
+        total_rack > UINT16_MAX ? UINT16_MAX : (uint16_t)total_rack;
+  }
   transport_repair_batch_destroy(&repair);
 }
 

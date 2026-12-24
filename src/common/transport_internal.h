@@ -87,6 +87,8 @@ typedef struct {
 #define QLINQ_DEADLINE_DECODE_MARGIN_US UINT64_C(500)
 #define QLINQ_FEC_FAST_NACK_MIN_DELAY_US UINT64_C(1000)
 #define QLINQ_FEC_FAST_NACK_MAX_DELAY_US UINT64_C(4000)
+#define QLINQ_FEC_REORDER_MAX_DELAY_US UINT64_C(50000)
+#define QLINQ_FEC_REORDER_WINDOW_NS UINT64_C(2500000000)
 #define QLINQ_FEC_MULTIPATH_SKEW_MAX_DELAY_US UINT64_C(100000)
 #define QLINQ_LIMITER_PEER_REPAIR 0U
 #define QLINQ_LIMITER_AGGREGATE_NACK 1U
@@ -382,6 +384,7 @@ struct transport_t {
   void *host_context; /* optional owner of the public polling wrapper */
   void (*host_dispose)(void *);
   uint64_t drive_now_ns, next_drive_id;
+  uint64_t rx_last_drain_ns, rx_poll_enter_ns, rx_poll_return_ns, rx_stall_ns;
   quicly_now_t driver_quic_now;
   ptls_get_time_t driver_tls_now;
   transport_callback_t callback;
@@ -572,7 +575,78 @@ typedef struct {
   uint64_t true_rtt_at_ns;
   uint64_t true_rtt_acked;
   uint64_t true_rtt_base_srtt_us;
+  /* per-path reordering delay tracker (2-bucket windowed max) */
+  uint64_t reorder_max_send_ns;
+  uint64_t reorder_max_send_recv_ns;
+  uint64_t reorder_cur_peak_us;
+  uint64_t reorder_prev_peak_us;
+  uint64_t reorder_window_start_ns;
 } transport_rx_path_telemetry_t;
+
+static inline uint64_t transport_rx_reorder_obs_ns(const transport_t *t,
+                                                   uint64_t now_ns) {
+  if (!t || t->rx_stall_ns == 0)
+    return now_ns;
+  return now_ns > t->rx_stall_ns ? now_ns - t->rx_stall_ns : 0;
+}
+
+static inline void
+transport_rx_reorder_observe(transport_rx_path_telemetry_t *rx,
+                             uint64_t delay_us, uint64_t now_ns) {
+  if (!rx || delay_us == 0 || now_ns == 0)
+    return;
+  if (delay_us > QLINQ_FEC_REORDER_MAX_DELAY_US)
+    delay_us = QLINQ_FEC_REORDER_MAX_DELAY_US;
+  if (rx->reorder_window_start_ns == 0 ||
+      now_ns < rx->reorder_window_start_ns) {
+    rx->reorder_window_start_ns = now_ns;
+    rx->reorder_prev_peak_us = 0;
+    rx->reorder_cur_peak_us = delay_us;
+    return;
+  }
+  uint64_t elapsed = now_ns - rx->reorder_window_start_ns;
+  if (elapsed >= QLINQ_FEC_REORDER_WINDOW_NS * 2U) {
+    rx->reorder_window_start_ns = now_ns;
+    rx->reorder_prev_peak_us = 0;
+    rx->reorder_cur_peak_us = delay_us;
+    return;
+  }
+  if (elapsed >= QLINQ_FEC_REORDER_WINDOW_NS) {
+    rx->reorder_window_start_ns = now_ns;
+    rx->reorder_prev_peak_us = rx->reorder_cur_peak_us;
+    rx->reorder_cur_peak_us = delay_us;
+    return;
+  }
+  if (delay_us > rx->reorder_cur_peak_us)
+    rx->reorder_cur_peak_us = delay_us;
+}
+
+static inline uint64_t
+transport_rx_reorder_window_us(const transport_rx_path_telemetry_t *rx,
+                               uint64_t now_ns) {
+  if (!rx || rx->reorder_window_start_ns == 0 ||
+      now_ns < rx->reorder_window_start_ns)
+    return 0;
+  uint64_t elapsed = now_ns - rx->reorder_window_start_ns;
+  if (elapsed >= QLINQ_FEC_REORDER_WINDOW_NS * 2U)
+    return 0;
+  if (elapsed >= QLINQ_FEC_REORDER_WINDOW_NS)
+    return rx->reorder_cur_peak_us;
+  return rx->reorder_cur_peak_us > rx->reorder_prev_peak_us
+             ? rx->reorder_cur_peak_us
+             : rx->reorder_prev_peak_us;
+}
+
+static inline uint64_t
+transport_rx_reorder_grace_us(const transport_rx_path_telemetry_t *rx,
+                              uint64_t now_ns) {
+  uint64_t peak = transport_rx_reorder_window_us(rx, now_ns);
+  if (peak == 0)
+    return 0;
+  uint64_t grace = peak + peak / 4U + UINT64_C(1000);
+  return grace > QLINQ_FEC_REORDER_MAX_DELAY_US ? QLINQ_FEC_REORDER_MAX_DELAY_US
+                                                : grace;
+}
 
 typedef struct {
   uint64_t last_ms;

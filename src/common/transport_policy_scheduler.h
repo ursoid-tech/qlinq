@@ -30,8 +30,9 @@ typedef struct {
   fp_t completion_seconds;
 } transport_policy_schedule_t;
 
-/* pathflow's integer fixed-point approximation. zero confidence bypasses the
- * quantile calculation. returns SIZE_MAX for invalid/out-of-range input. */
+/* exact discrete negative-binomial proactive parity for the requested
+ * confidence (50..99%). zero confidence bypasses the calculation. returns
+ * SIZE_MAX for invalid/out-of-range input. */
 size_t transport_policy_estimate_parity(size_t sources, fp_t loss,
                                         unsigned confidence);
 

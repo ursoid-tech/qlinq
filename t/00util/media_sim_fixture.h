@@ -55,6 +55,9 @@ struct media_sim_rig {
 
   uint64_t fwd_delay_ns;
   uint64_t rev_delay_ns;
+  uint64_t fwd_jitter_ns;
+  uint64_t rev_jitter_ns;
+  uint32_t jitter_rng;
   uint16_t port;
   size_t max_fec_record_bytes;
   uint8_t *client2_last_copy;
@@ -214,8 +217,35 @@ media_sim_send(void *context, const transport_drive_path_t *path,
   if (!is_fwd)
     rig->nodes[1].clock_offset_ns = rig->rx_clock_skew_ns;
 
-  ssize_t rc = sim_send(context, path, source, destination, len, ifindex, ecn,
-                        gso, datagrams, count);
+  uint64_t jitter_ns = is_fwd ? rig->fwd_jitter_ns : rig->rev_jitter_ns;
+  ssize_t rc = 0;
+  if (jitter_ns != 0 && count > 0) {
+    uint64_t base_delay = rig->net.delay_ns;
+    for (size_t i = 0; i < count; i++) {
+      uint32_t x = rig->jitter_rng ? rig->jitter_rng : 0x243f6a88U;
+      x ^= x << 13;
+      x ^= x >> 17;
+      x ^= x << 5;
+      rig->jitter_rng = x;
+      uint64_t span = jitter_ns * 2U + 1U;
+      uint64_t off = (uint64_t)x % span;
+      rig->net.delay_ns =
+          base_delay + off > jitter_ns ? base_delay + off - jitter_ns : 1U;
+      ssize_t one = sim_send(context, path, source, destination, len, ifindex,
+                             ecn, 0, &datagrams[i], 1);
+      if (one < 0) {
+        rig->net.delay_ns = base_delay;
+        return rc > 0 ? rc : one;
+      }
+      if (one == 0)
+        break;
+      rc += one;
+    }
+    rig->net.delay_ns = base_delay;
+  } else {
+    rc = sim_send(context, path, source, destination, len, ifindex, ecn, gso,
+                  datagrams, count);
+  }
   if (is_fwd && rc > 0 && rig->block_fwd_after != 0) {
     if ((size_t)rc >= rig->block_fwd_after) {
       rig->block_fwd_after = 0;
