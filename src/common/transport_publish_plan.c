@@ -161,7 +161,7 @@ size_t transport_publish_collect_native_paths(
   size_t active_paths = 0;
   bool use_probe_cap = t->socket_count > 1 || quicly_is_multipath(conn->quic);
   transport_path_mask_t native_seen = {0};
-  uint64_t measure_now = transport_now_ms(t);
+  uint64_t measure_now = admission_now / 1000000U;
   transport_sched_refresh_paths(t, conn, measure_now, false);
   for (size_t physical = 0; physical < t->socket_count; physical++) {
     for (size_t native = 0; native < TRANSPORT_MAX_SEND_PATHS; native++) {

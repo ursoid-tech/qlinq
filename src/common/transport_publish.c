@@ -964,14 +964,8 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
     uint16_t sent_symbols = 0;
     size_t conn_est_symbol_size =
         symbol_framed ? symbol_size : estimate_symbol_size;
-    /* earlier recipients, scheduler callbacks, or flexicast drains can advance
-     * time before this subscriber's deadline or deferral check */
-    bool refresh_now = meta->deadline.expires_at_ns != 0 || t->has_scheduler_ops
-#if QUICLY_HAVE_FLEXICAST
-                       || sent_flow_count != 0
-#endif
-        ;
-    uint64_t admission_now = refresh_now ? transport_now_ns(t) : now_ns;
+    /* admission observes mutable rate and pacing budgets for each recipient */
+    uint64_t admission_now = transport_now_ns(t);
     qlinq_send_result_t result = tp_publish_datagram_to_conn(
         t, conn, obj, &profile, symbol_size, conn_est_symbol_size, data_symbols,
         fixed_repair ? recipient_totals[c] : 0, &cached_symbols,

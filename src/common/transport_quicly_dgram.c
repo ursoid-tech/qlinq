@@ -744,9 +744,13 @@ void tq_rack_ring_erase_at(transport_conn_t *conn, size_t hole) {
   size_t mask = TRANSPORT_RACK_RING_CAP - 1U;
   if (!conn->rack_ring[hole].active)
     return;
+  if ((conn->rack_ring[hole].token & mask) != hole)
+    conn->rack_ring_displaced_count--;
   conn->rack_ring[hole].active = false;
   if (conn->rack_ring_active_count > 0)
     conn->rack_ring_active_count--;
+  if (conn->rack_ring_displaced_count == 0)
+    return;
   size_t cur = (hole + 1U) & mask;
   for (size_t k = 1; k < TRANSPORT_RACK_RING_CAP; k++) {
     transport_rack_inflight_t *slot = &conn->rack_ring[cur];
@@ -754,9 +758,14 @@ void tq_rack_ring_erase_at(transport_conn_t *conn, size_t hole) {
       break;
     size_t home = (size_t)(slot->token & mask);
     if (((hole - home) & mask) < ((cur - home) & mask)) {
+      /* a shifted entry can return home, but cannot become displaced */
+      if (hole == home)
+        conn->rack_ring_displaced_count--;
       conn->rack_ring[hole] = *slot;
       slot->active = false;
       hole = cur;
+      if (conn->rack_ring_displaced_count == 0)
+        break;
     }
     cur = (cur + 1U) & mask;
   }
@@ -771,6 +780,8 @@ static void rack_ring_insert(transport_conn_t *conn,
     if (!slot->active) {
       *slot = *entry;
       conn->rack_ring_active_count++;
+      if (idx != (entry->token & mask))
+        conn->rack_ring_displaced_count++;
       return;
     }
     if (slot->token == entry->token) {
@@ -797,6 +808,8 @@ static bool rack_ring_take(transport_conn_t *conn, uint64_t token,
       tq_rack_ring_erase_at(conn, idx);
       return true;
     }
+    if (conn->rack_ring_displaced_count == 0)
+      return false;
     idx = (idx + 1U) & mask;
   }
   return false;
@@ -920,6 +933,7 @@ static void qlinq_dgram_discard(quicly_datagram_scheduler_t *sched,
     conn->dgram_stage_head = 0;
     memset(conn->rack_ring, 0, sizeof(conn->rack_ring));
     conn->rack_ring_active_count = 0;
+    conn->rack_ring_displaced_count = 0;
   }
 }
 

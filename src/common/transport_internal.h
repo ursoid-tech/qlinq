@@ -762,7 +762,9 @@ struct transport_conn_t {
   uint8_t dgram_stage_edf_streak[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t next_dgram_token;
   transport_rack_inflight_t rack_ring[TRANSPORT_RACK_RING_CAP];
-  size_t rack_ring_active_count;
+  uint16_t rack_ring_active_count;
+  /* entries away from their hash slot; zero permits constant-time erase */
+  uint16_t rack_ring_displaced_count;
 #if QUICLY_HAVE_FLEXICAST
   quicly_flexicast_receiver_t *fc_receiver;
 #endif
@@ -772,6 +774,8 @@ _Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,
                "scheduler socket index must fit uint8_t");
 _Static_assert((TRANSPORT_RACK_RING_CAP & (TRANSPORT_RACK_RING_CAP - 1U)) == 0,
                "rack ring capacity must be a power of two");
+_Static_assert(TRANSPORT_RACK_RING_CAP <= UINT16_MAX,
+               "rack ring capacity must fit uint16_t");
 
 /* each distinct pair appears once, grouped by its higher native path index */
 static inline transport_sbd_pair_t *transport_sbd_pair(transport_conn_t *conn,
