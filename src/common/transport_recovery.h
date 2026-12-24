@@ -75,6 +75,11 @@ bool transport_dedup_group_status(const transport_dedup_horizon_t *horizon,
                                   uint64_t group_id, bool *has_max_object,
                                   uint64_t *max_object_id, bool *group_closed,
                                   uint64_t *final_object_id);
+void transport_dedup_note_deadline(transport_dedup_horizon_t *horizon,
+                                   uint64_t group_id, uint64_t object_id,
+                                   bool unlimited, uint64_t expires_at_ns);
+uint64_t transport_dedup_group_floor(const transport_dedup_horizon_t *horizon,
+                                     uint64_t group_id);
 /* NULL means success; failures retain their protocol close reason. */
 const char *
 transport_recovery_checkpoint(transport_conn_t *conn,

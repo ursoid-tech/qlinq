@@ -126,7 +126,11 @@ ENGINE_CORE_OBJS = src/common/transport_scheduler.o \
                    src/common/transport_probe.o \
                    src/common/transport_protocol.o \
                    src/common/transport_publish.o \
+                   src/common/transport_publish_plan.o \
+                   src/common/transport_publish_checkpoint.o \
+                   src/common/transport_publish_group.o \
                    src/common/transport_recovery.o \
+                   src/common/transport_rx_history.o \
                    src/common/transport_repair.o \
                    src/common/transport_stream.o \
                    src/common/transport_subscriptions.o \
@@ -136,6 +140,9 @@ ENGINE_CORE_OBJS = src/common/transport_scheduler.o \
                    src/common/transport_tracks.o \
                    src/common/transport_wire.o \
                    src/common/transport_drive.o src/common/transport_quicly.o \
+                   src/common/transport_quicly_dgram.o \
+                   src/common/transport_quicly_sched.o \
+                   src/common/transport_quicly_api.o \
                    src/common/fec.o \
                    deps/nanors/rs.o \
                    $(QUICLY_OBJS) \
@@ -533,13 +540,13 @@ t/00util/test_publication_limits: t/00util/test_publication_limits.o t/00util/tr
 
 # The feedback fixture delegates native operations except during its explicit
 # scheduler checks. Keep the production library and native dependency intact.
-t/00util/transport_quicly_feedback.o: src/common/transport_quicly.c Makefile .build-config
+t/00util/transport_quicly_feedback.o: src/common/transport_quicly_sched.c Makefile .build-config
 	$(CC) $(CFLAGS_COMMON) $(DEPFLAGS) $(INCLUDES) $(CFLAGS) \
 		-Dquicly_get_path_stats=test_quicly_get_path_stats \
 		-Dquicly_is_path_available=test_quicly_is_path_available \
 		-Dquicly_send_on_path=test_quicly_send_on_path -c $< -o $@
 
-t/00util/test_multipath_feedback: t/00util/test_multipath_feedback.o t/00util/transport_quicly_feedback.o $(filter-out src/common/transport_quicly.o,$(COMMON_OBJS))
+t/00util/test_multipath_feedback: t/00util/test_multipath_feedback.o t/00util/transport_quicly_feedback.o $(filter-out src/common/transport_quicly_sched.o,$(COMMON_OBJS))
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 # Redirect only the lazy receive-state allocation for portable failure/retry

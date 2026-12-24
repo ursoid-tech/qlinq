@@ -2,6 +2,7 @@
 #define QLINQ_TRANSPORT_RECOVERY_STATE_H
 #include "transport.h"
 #include "transport_paths.h"
+#include <string.h>
 
 #define QLINQ_RECOVERY_WINDOW_OBJECTS TRANSPORT_RECOVERY_WINDOW_OBJECTS
 /* A rateless sender can publish many 32-object windows during one repair RTT.
@@ -278,5 +279,23 @@ typedef struct {
   uint64_t path_fec_rx_ns[TRANSPORT_MAX_QUIC_PATHS];
   uint32_t pending_frontier_nack_mask;
 } transport_subscription_state_t;
+
+static inline void transport_shift_terminal_bitmap(
+    uint64_t mask[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U], uint64_t distance) {
+  uint64_t shifted[QLINQ_RECOVERY_HISTORY_OBJECTS / 64U] = {0};
+  if (distance < QLINQ_RECOVERY_HISTORY_OBJECTS) {
+    size_t word_shift = (size_t)(distance / 64U);
+    unsigned bit_shift = (unsigned)(distance % 64U);
+    for (size_t dst = QLINQ_RECOVERY_HISTORY_OBJECTS / 64U; dst-- > 0;) {
+      if (dst < word_shift)
+        continue;
+      size_t src = dst - word_shift;
+      shifted[dst] = mask[src] << bit_shift;
+      if (bit_shift != 0 && src > 0)
+        shifted[dst] |= mask[src - 1U] >> (64U - bit_shift);
+    }
+  }
+  memcpy(mask, shifted, sizeof(shifted));
+}
 
 #endif
