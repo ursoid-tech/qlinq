@@ -490,6 +490,7 @@ struct transport_t {
   uint8_t simulated_flexicast_feedback_loss_rate;
   uint16_t track_policy_count[TRANSPORT_TRACK_DIRECTIONS];
   arena_t arena;
+  transport_slab_pool_t dgram_pool;
   uint8_t send_buffer[64 * 1500];
 
   union {

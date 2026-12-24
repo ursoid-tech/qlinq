@@ -20,6 +20,24 @@ void transport_arena_destroy(arena_t *arena);
 void *transport_arena_alloc(arena_t *arena, size_t size);
 void transport_arena_reset(arena_t *arena);
 
+#define TRANSPORT_DGRAM_POOL_SLOTS 256U
+#define TRANSPORT_DGRAM_POOL_SLOT_SIZE 1600U
+
+typedef struct {
+  uint8_t *storage;
+  void *free_head;
+  size_t slot_size;
+  uint16_t slot_count;
+} transport_slab_pool_t;
+
+void transport_slab_pool_init(transport_slab_pool_t *pool, uint16_t slot_count,
+                              size_t slot_size);
+void transport_slab_pool_destroy(transport_slab_pool_t *pool);
+void *transport_slab_pool_alloc(transport_slab_pool_t *pool, size_t size);
+bool transport_slab_pool_owns(const transport_slab_pool_t *pool,
+                              const void *ptr);
+void transport_slab_pool_free(transport_slab_pool_t *pool, void *ptr);
+
 typedef struct {
   /* Set only while indexed in a connection; standalone allocators leave NULL.
    */

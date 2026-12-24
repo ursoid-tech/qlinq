@@ -1115,6 +1115,8 @@ transport_t *transport_drive_create(const transport_config_t *config) {
                   "failed to initialize packet arena");
     goto Fail;
   }
+  transport_slab_pool_init(&t->dgram_pool, TRANSPORT_DGRAM_POOL_SLOTS,
+                           TRANSPORT_DGRAM_POOL_SLOT_SIZE);
 
   t->is_server = (ep->remote_address_count == 0);
   t->bind_port = t->is_server ? ep->port : 0;
@@ -1273,6 +1275,7 @@ void transport_destroy(transport_t *t) {
   transport_fec_cache_destroy(&t->fec_cache);
 
   transport_arena_destroy(&t->arena);
+  transport_slab_pool_destroy(&t->dgram_pool);
 
   if (t->quic_ctx.cid_encryptor != NULL) {
     transport_tls_free_cid_encryptor(t->quic_ctx.cid_encryptor);
@@ -1876,7 +1879,7 @@ static void service_connections(transport_t *t, uint64_t now) {
           transport_log(t, QLINQ_LOG_ERROR, "udp", conn->id, SIZE_MAX,
                         "no socket matches QUIC source address");
           for (size_t k = 0; k < num_dgrams; k++)
-            free(packet_meta[k].fec_data);
+            transport_slab_pool_free(&t->dgram_pool, packet_meta[k].fec_data);
           continue;
         }
 
@@ -1918,10 +1921,10 @@ static void service_connections(transport_t *t, uint64_t now) {
           transport_log(t, QLINQ_LOG_WARNING, "udp", conn->id, out_fd_index,
                         "egress queue exhausted");
         for (size_t k = 0; k < num_dgrams; k++)
-          free(packet_meta[k].fec_data);
+          transport_slab_pool_free(&t->dgram_pool, packet_meta[k].fec_data);
       } else {
         for (size_t k = 0; k < 64U; k++)
-          free(packet_meta[k].fec_data);
+          transport_slab_pool_free(&t->dgram_pool, packet_meta[k].fec_data);
         for (size_t k = 0; k < num_dgrams; k++)
           record_socket_egress_outcome(t, -1, &packet_meta[k], 1,
                                        dgrams[k].iov_len, false);

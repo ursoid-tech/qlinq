@@ -427,7 +427,7 @@ static void remove_staged_datagram(transport_conn_t *conn, size_t offset) {
   }
   if (d->deadline.has_finite_record)
     conn->dgram_finite_count--;
-  free(d->data);
+  transport_slab_pool_free(&conn->transport->dgram_pool, d->data);
   if (offset == 0) {
     conn->dgram_stage_head =
         (conn->dgram_stage_head + 1U) % QLINQ_DGRAM_STAGE_CAPACITY;
@@ -1193,13 +1193,14 @@ bool tq_stage_datagram(transport_conn_t *conn, size_t path_index,
   }
   uint8_t *copy = NULL;
   if (datagram.len != 0) {
-    copy = malloc(datagram.len);
+    copy =
+        transport_slab_pool_alloc(&conn->transport->dgram_pool, datagram.len);
     if (!copy)
       return false;
     memcpy(copy, datagram.base, datagram.len);
   }
   if (!make_stage_room(conn, path_index, deadline.importance_class, retry)) {
-    free(copy);
+    transport_slab_pool_free(&conn->transport->dgram_pool, copy);
     return false;
   }
   if (++conn->next_dgram_token == 0)
