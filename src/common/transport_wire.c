@@ -1028,27 +1028,45 @@ qlinq_wire_decode_flexicast_bind(const uint8_t *src, size_t len,
                                                     : QLINQ_WIRE_INVALID;
 }
 
+static qlinq_wire_result_t encode_u8_u64_u64(uint8_t *dst, size_t capacity,
+                                             uint8_t alias, uint64_t a,
+                                             uint64_t b) {
+  if (!dst)
+    return QLINQ_WIRE_INVALID;
+  if (capacity < 17U)
+    return QLINQ_WIRE_TOO_LARGE;
+  dst[0] = alias;
+  write_u64(dst + 1, a);
+  write_u64(dst + 9, b);
+  return QLINQ_WIRE_OK;
+}
+
+static qlinq_wire_result_t decode_u8_u64_u64(const uint8_t *src, size_t len,
+                                             uint8_t *alias, uint64_t *a,
+                                             uint64_t *b) {
+  if (!src || len != 17U)
+    return QLINQ_WIRE_INVALID;
+  *alias = src[0];
+  *a = read_u64(src + 1);
+  *b = read_u64(src + 9);
+  return QLINQ_WIRE_OK;
+}
+
 qlinq_wire_result_t
 qlinq_wire_encode_track_end(uint8_t *dst, size_t capacity,
                             const qlinq_wire_track_end_t *end) {
-  if (!dst || !end)
+  if (!end)
     return QLINQ_WIRE_INVALID;
-  if (capacity < QLINQ_WIRE_TRACK_END_SIZE)
-    return QLINQ_WIRE_TOO_LARGE;
-  dst[0] = end->alias;
-  write_u64(dst + 1, end->group_id);
-  write_u64(dst + 9, end->final_object_id);
-  return QLINQ_WIRE_OK;
+  return encode_u8_u64_u64(dst, capacity, end->alias, end->group_id,
+                           end->final_object_id);
 }
 
 qlinq_wire_result_t qlinq_wire_decode_track_end(const uint8_t *src, size_t len,
                                                 qlinq_wire_track_end_t *end) {
-  if (!src || !end || len != QLINQ_WIRE_TRACK_END_SIZE)
+  if (!end)
     return QLINQ_WIRE_INVALID;
-  end->alias = src[0];
-  end->group_id = read_u64(src + 1);
-  end->final_object_id = read_u64(src + 9);
-  return QLINQ_WIRE_OK;
+  return decode_u8_u64_u64(src, len, &end->alias, &end->group_id,
+                           &end->final_object_id);
 }
 
 qlinq_wire_result_t qlinq_wire_encode_track_checkpoint(
@@ -1090,49 +1108,37 @@ qlinq_wire_decode_track_checkpoint(const uint8_t *src, size_t len,
 qlinq_wire_result_t qlinq_wire_encode_track_checkpoint_ack(
     uint8_t *dst, size_t capacity,
     const qlinq_wire_track_checkpoint_ack_t *ack) {
-  if (!dst || !ack)
+  if (!ack)
     return QLINQ_WIRE_INVALID;
-  if (capacity < QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE)
-    return QLINQ_WIRE_TOO_LARGE;
-  dst[0] = ack->alias;
-  write_u64(dst + 1, ack->group_id);
-  write_u64(dst + 9, ack->final_object_id);
-  return QLINQ_WIRE_OK;
+  return encode_u8_u64_u64(dst, capacity, ack->alias, ack->group_id,
+                           ack->final_object_id);
 }
 
 qlinq_wire_result_t
 qlinq_wire_decode_track_checkpoint_ack(const uint8_t *src, size_t len,
                                        qlinq_wire_track_checkpoint_ack_t *ack) {
-  if (!src || !ack || len != QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE)
+  if (!ack)
     return QLINQ_WIRE_INVALID;
-  ack->alias = src[0];
-  ack->group_id = read_u64(src + 1);
-  ack->final_object_id = read_u64(src + 9);
-  return QLINQ_WIRE_OK;
+  return decode_u8_u64_u64(src, len, &ack->alias, &ack->group_id,
+                           &ack->final_object_id);
 }
 
 qlinq_wire_result_t
 qlinq_wire_encode_object_retire(uint8_t *dst, size_t capacity,
                                 const qlinq_wire_object_retire_t *retire) {
-  if (!dst || !retire)
+  if (!retire)
     return QLINQ_WIRE_INVALID;
-  if (capacity < QLINQ_WIRE_OBJECT_RETIRE_SIZE)
-    return QLINQ_WIRE_TOO_LARGE;
-  dst[0] = retire->alias;
-  write_u64(dst + 1, retire->group_id);
-  write_u64(dst + 9, retire->object_id);
-  return QLINQ_WIRE_OK;
+  return encode_u8_u64_u64(dst, capacity, retire->alias, retire->group_id,
+                           retire->object_id);
 }
 
 qlinq_wire_result_t
 qlinq_wire_decode_object_retire(const uint8_t *src, size_t len,
                                 qlinq_wire_object_retire_t *retire) {
-  if (!src || !retire || len != QLINQ_WIRE_OBJECT_RETIRE_SIZE)
+  if (!retire)
     return QLINQ_WIRE_INVALID;
-  retire->alias = src[0];
-  retire->group_id = read_u64(src + 1);
-  retire->object_id = read_u64(src + 9);
-  return QLINQ_WIRE_OK;
+  return decode_u8_u64_u64(src, len, &retire->alias, &retire->group_id,
+                           &retire->object_id);
 }
 
 qlinq_wire_result_t

@@ -10,44 +10,35 @@ static void reset_pending_group(transport_pending_group_t *group) {
   group->raw_capacity = raw_cap;
 }
 
-static bool ensure_group_data_capacity(transport_pending_group_t *group,
-                                       size_t needed) {
-  if (needed <= group->capacity)
+static bool ensure_byte_buffer_capacity(uint8_t **buf, size_t *cap,
+                                        size_t needed) {
+  if (needed <= *cap)
     return true;
-  size_t new_cap = group->capacity == 0 ? 4096U : group->capacity * 2U;
-  if (new_cap < group->capacity)
+  size_t new_cap = *cap == 0 ? 4096U : *cap * 2U;
+  if (new_cap < *cap)
     return false;
   while (new_cap < needed) {
     if (new_cap > SIZE_MAX / 2U)
       return false;
     new_cap *= 2U;
   }
-  uint8_t *new_buf = realloc(group->data, new_cap);
+  uint8_t *new_buf = realloc(*buf, new_cap);
   if (!new_buf)
     return false;
-  group->data = new_buf;
-  group->capacity = new_cap;
+  *buf = new_buf;
+  *cap = new_cap;
   return true;
+}
+
+static bool ensure_group_data_capacity(transport_pending_group_t *group,
+                                       size_t needed) {
+  return ensure_byte_buffer_capacity(&group->data, &group->capacity, needed);
 }
 
 static bool ensure_group_raw_capacity(transport_pending_group_t *group,
                                       size_t needed) {
-  if (needed <= group->raw_capacity)
-    return true;
-  size_t new_cap = group->raw_capacity == 0 ? 4096U : group->raw_capacity * 2U;
-  if (new_cap < group->raw_capacity)
-    return false;
-  while (new_cap < needed) {
-    if (new_cap > SIZE_MAX / 2U)
-      return false;
-    new_cap *= 2U;
-  }
-  uint8_t *new_buf = realloc(group->raw_data, new_cap);
-  if (!new_buf)
-    return false;
-  group->raw_data = new_buf;
-  group->raw_capacity = new_cap;
-  return true;
+  return ensure_byte_buffer_capacity(&group->raw_data, &group->raw_capacity,
+                                     needed);
 }
 
 transport_path_mask_t transport_publication_geometry_paths(
@@ -512,26 +503,12 @@ static void emit_open_systematic_symbols(transport_t *t,
       bool built = transport_policy_build_schedule(
           &uncoded_prof, states, capacities, try_paths, count,
           QLINQ_FEC_MAX_TOTAL_SYMBOLS, group->priority, horizon, &rr, &sched);
-      uint32_t fatal = TRANSPORT_PROTECTION_QUEUE_LIMIT;
-      if (horizon == FP_MAX)
-        fatal |= TRANSPORT_PROTECTION_MINIMUM_UNMET;
-      if (built && (sched.reasons & fatal) == 0) {
+      if (built) {
         if (has_prio && try_paths > 1U)
           tp_shift_schedule_to_preferred(t, paths, capacities, try_paths,
                                          horizon, &sched);
-        bool over = false;
-        size_t sum_x = 0;
-        for (size_t i = 0; i < try_paths; i++) {
-          sum_x += sched.paths[i].x;
-          if (sched.paths[i].x > capacities[i] ||
-              (horizon != FP_MAX && sched.paths[i].x > 0 &&
-               tp_schedule_path_finish(&sched.paths[i], sched.paths[i].x) >
-                   horizon)) {
-            over = true;
-            break;
-          }
-        }
-        if (!over && sum_x == count) {
+        if (tp_schedule_within_caps(&sched, capacities, try_paths, horizon,
+                                    count)) {
           path_count = try_paths;
           scheduled = true;
           break;
@@ -558,6 +535,7 @@ static void emit_open_systematic_symbols(transport_t *t,
                                     count, incumbent, horizon);
     size_t start_s = conn->fec_blocks_symbols_sent[bucket];
     bool ok_all = true;
+    uint64_t send_now_ns = transport_now_ns(t);
     for (size_t s = start_s; s < group->sealed_symbols; s++) {
       size_t scheduled =
           transport_path_select_physical(sched.paths, path_count, s - start_s);
@@ -583,7 +561,7 @@ static void emit_open_systematic_symbols(transport_t *t,
           .data_symbols = 0,
           .symbol_size = (uint16_t)sym_size,
           .original_size = 0,
-          .send_time_ns = transport_now_ns(t),
+          .send_time_ns = send_now_ns,
           .wire_payload_size = wire_len,
           .prev_block_k = prev_k};
       stamp_pending_group_row(group, (uint16_t)s, hdr.send_time_ns, false);
@@ -592,14 +570,10 @@ static void emit_open_systematic_symbols(transport_t *t,
           deadline.explicit_unlimited, hdr.send_time_ns);
       size_t pkt_len = qlinq_wire_write_fec_symbol(
           pkt_buf, sizeof(pkt_buf), hdr, group->data + s * group->row_stride);
-      if (!pkt_len) {
-        ok_all = false;
-        break;
-      }
-      ptls_iovec_t dgram = ptls_iovec_init(pkt_buf, pkt_len);
-      if (!transport_queue_datagram_on_quic_path_deadline(
-              conn, mapped, paths[scheduled].payload_limit, dgram, 0,
-              QLINQ_SCHEDULER_REASON_INITIAL, &group->route_policy, deadline)) {
+      if (!pkt_len ||
+          !tp_queue_fec_symbol(t, conn, &paths[scheduled], pkt_buf, pkt_len, 0,
+                               &group->route_policy, deadline, true, wire_len,
+                               multipath_budget)) {
         ok_all = false;
         break;
       }
@@ -612,9 +586,6 @@ static void emit_open_systematic_symbols(transport_t *t,
       group->object_id_assigned = true;
       group->symbol_size = sym_size;
       group->open_emitted = true;
-      tp_count_publication_symbol(t, true, wire_len, pkt_len - wire_len);
-      tp_charge_publication_path_budget(conn, paths[scheduled].physical, mapped,
-                                        multipath_budget);
     }
     if (ok_all)
       conn->round_robin_path = rr;
@@ -636,6 +607,15 @@ int64_t transport_publish_idle_frontier_deadline(const transport_t *t) {
   return best;
 }
 
+static bool enqueue_idle_frontier(transport_t *t,
+                                  transport_fec_track_state_t *ts,
+                                  const transport_track_group_slot_t *slot) {
+  return tp_enqueue_block_frontier(
+      t, ts, slot->group_id, slot->last_closed_object_id, slot->last_closed_k,
+      false, false, slot->last_closed_expires_ns,
+      slot->last_closed_explicit_unlimited);
+}
+
 void transport_publish_flush_idle_frontiers(transport_t *t, int64_t now_ms) {
   if (!t)
     return;
@@ -651,10 +631,7 @@ void transport_publish_flush_idle_frontiers(transport_t *t, int64_t now_ms) {
     }
     if (now_ms < ts->idle_frontier_due_ms)
       continue;
-    if (tp_enqueue_block_frontier(
-            t, ts, slot->group_id, slot->last_closed_object_id,
-            slot->last_closed_k, false, false, slot->last_closed_expires_ns,
-            slot->last_closed_explicit_unlimited))
+    if (enqueue_idle_frontier(t, ts, slot))
       ts->idle_frontier_pending = false;
   }
 }
@@ -1057,10 +1034,7 @@ bool transport_publish_flush(transport_t *t) {
         transport_fec_track_active_group_const(ts);
     if (ts->active && ts->idle_frontier_pending && slot->has_closed_block &&
         slot->last_closed_k > 0) {
-      if (!tp_enqueue_block_frontier(
-              t, ts, slot->group_id, slot->last_closed_object_id,
-              slot->last_closed_k, false, false, slot->last_closed_expires_ns,
-              slot->last_closed_explicit_unlimited))
+      if (!enqueue_idle_frontier(t, ts, slot))
         succeeded = false;
     }
     if (ts->active && !tp_drain_pending_frontiers(t, ts))

@@ -1,6 +1,8 @@
 #ifndef PORTABLE_SOCKETS_H
 #define PORTABLE_SOCKETS_H
 
+#include <stdbool.h>
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -23,6 +25,11 @@
 #define socket_read(fd, buf, len) recv((fd), (char *)(buf), (int)(len), 0)
 #define socket_write(fd, buf, len)                                             \
   send((fd), (const char *)(buf), (int)(len), 0)
+
+static inline bool portable_socket_set_nonblocking(int fd) {
+  u_long enabled = 1;
+  return ioctlsocket(fd, FIONBIO, &enabled) == 0;
+}
 
 static inline int portable_socket_init(void) {
   WSADATA wsaData;
@@ -83,6 +90,11 @@ static inline ssize_t socket_write(int fd, const void *buf, size_t len) {
   errno = error;
   return result;
 #endif
+}
+
+static inline bool portable_socket_set_nonblocking(int fd) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
 static inline int portable_socket_init(void) {

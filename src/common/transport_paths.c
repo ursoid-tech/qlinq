@@ -45,6 +45,17 @@ static path_t estimate_with_rtt(float rtt_ms, const quicly_path_stats_t *stats,
   return sample;
 }
 
+static uint64_t rtt_ms_to_us(float ms) {
+  if (!isfinite(ms) || ms <= 0.0f)
+    return 0;
+  double us = (double)ms * 1000.0;
+  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+}
+
+static bool stats_has_rtt(const quicly_path_stats_t *stats) {
+  return stats && isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f;
+}
+
 uint32_t transport_path_rtt_ms(const quicly_path_stats_t *stats) {
   if (!stats || !isfinite(stats->rtt.smoothed) || stats->rtt.smoothed <= 0.0f)
     return 0;
@@ -54,32 +65,24 @@ uint32_t transport_path_rtt_ms(const quicly_path_stats_t *stats) {
 }
 
 uint64_t transport_path_min_rtt_us(const quicly_path_stats_t *stats) {
-  if (!stats || !(isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f))
+  if (!stats_has_rtt(stats))
     return 0;
   float ms = (isfinite(stats->rtt.minimum) && stats->rtt.minimum > 0.0f &&
               stats->rtt.minimum < 1.0e9f)
                  ? stats->rtt.minimum
                  : stats->rtt.smoothed;
-  if (!isfinite(ms) || ms <= 0.0f)
-    return 0;
-  double us = (double)ms * 1000.0;
-  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+  return rtt_ms_to_us(ms);
 }
 
 uint64_t transport_path_smoothed_rtt_us(const quicly_path_stats_t *stats) {
-  if (!stats || !(isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f) ||
-      !isfinite(stats->rtt.smoothed) || stats->rtt.smoothed <= 0.0f)
-    return 0;
-  double us = (double)stats->rtt.smoothed * 1000.0;
-  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+  return stats_has_rtt(stats) ? rtt_ms_to_us(stats->rtt.smoothed) : 0;
 }
 
 uint64_t transport_path_rtt_var_us(const quicly_path_stats_t *stats) {
-  if (!stats || !(isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f) ||
-      !isfinite(stats->rtt.variance) || stats->rtt.variance < 0.0f)
+  if (!stats_has_rtt(stats) || !isfinite(stats->rtt.variance) ||
+      stats->rtt.variance < 0.0f)
     return 0;
-  double us = (double)stats->rtt.variance * 1000.0;
-  return us >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(us + 0.5);
+  return rtt_ms_to_us(stats->rtt.variance);
 }
 
 uint64_t transport_path_rtt_inflation_ns(const quicly_path_stats_t *stats) {
@@ -87,11 +90,7 @@ uint64_t transport_path_rtt_inflation_ns(const quicly_path_stats_t *stats) {
   if (min_us == 0 || !stats)
     return 0;
   uint64_t srtt_us = transport_path_smoothed_rtt_us(stats);
-  uint64_t latest_us = 0;
-  if (isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f) {
-    double lus = (double)stats->rtt.latest * 1000.0;
-    latest_us = lus >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)(lus + 0.5);
-  }
+  uint64_t latest_us = rtt_ms_to_us(stats->rtt.latest);
   uint64_t cur_us = latest_us > 0 ? latest_us : srtt_us;
   if (cur_us <= min_us)
     return 0;

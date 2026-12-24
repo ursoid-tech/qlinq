@@ -2,11 +2,16 @@
 
 #include "transport_quicly_internal.h"
 
+static bool conn_control_stream_ready(transport_conn_t *conn,
+                                      bool require_auth) {
+  return conn && transport_tls_application_allowed(conn) &&
+         conn->protocol_ready && (!require_auth || conn->authenticated) &&
+         conn->stream && quicly_sendstate_is_open(&conn->stream->sendstate);
+}
+
 static bool subscribe_connection(transport_conn_t *conn,
                                  const moq_track_id_t *track_id) {
-  if (!transport_tls_application_allowed(conn) || !conn->protocol_ready ||
-      !conn->authenticated || !conn->stream ||
-      !quicly_sendstate_is_open(&conn->stream->sendstate))
+  if (!conn_control_stream_ready(conn, true))
     return false;
 
   size_t subscribe_len = QLINQ_WIRE_FRAME_HEADER_SIZE + 4U +
@@ -82,9 +87,7 @@ bool transport_subscribe(transport_t *t, moq_track_id_t track_id) {
 
 static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
                                    const moq_track_id_t *track_id) {
-  if (!transport_tls_application_allowed(conn) || !conn->protocol_ready ||
-      !conn->authenticated || !conn->stream ||
-      !quicly_sendstate_is_open(&conn->stream->sendstate))
+  if (!conn_control_stream_ready(conn, true))
     return false;
 
   const track_subscription_t *subscription = transport_subscriptions_find_const(
@@ -164,9 +167,7 @@ bool transport_unsubscribe(transport_t *t, moq_track_id_t track_id) {
 
 static bool request_keyframe_conn(transport_conn_t *conn, uint8_t alias,
                                   const moq_track_id_t *track_id) {
-  if (!conn || !transport_tls_application_allowed(conn) ||
-      !conn->protocol_ready || !conn->authenticated || !conn->stream ||
-      !quicly_sendstate_is_open(&conn->stream->sendstate))
+  if (!conn_control_stream_ready(conn, true))
     return false;
   size_t keyframe_len = QLINQ_WIRE_FRAME_HEADER_SIZE + 4U +
                         strnlen(track_id->name, QLINQ_WIRE_MAX_TRACK_NAME);
@@ -209,9 +210,7 @@ bool transport_send_unicast(transport_t *t, transport_conn_t *conn,
   if (!transport_owner_ok(t) || size > t->limits.max_reliable_record_bytes ||
       (size > 0 && !data))
     return false;
-  if (!tq_has_connection(t, conn) || !transport_tls_application_allowed(conn) ||
-      !conn->protocol_ready || !conn->stream ||
-      !quicly_sendstate_is_open(&conn->stream->sendstate))
+  if (!tq_has_connection(t, conn) || !conn_control_stream_ready(conn, false))
     return false;
 
   return transport_stream_write_frame(conn->stream, QLINQ_WIRE_UNICAST, data,
@@ -266,52 +265,50 @@ bool transport_is_drained(transport_t *t) {
 bool transport_reload_credentials_pair(
     transport_t *first, const char *first_cert, const char *first_key,
     transport_t *second, const char *second_cert, const char *second_key) {
-  if ((first_cert != NULL) != (first_key != NULL) ||
-      (second_cert != NULL) != (second_key != NULL) ||
-      (!first_cert && !second_cert))
+  struct {
+    transport_t *t;
+    const char *cert;
+    const char *key;
+    ptls_context_t candidate;
+    ptls_openssl_sign_certificate_t signer;
+  } items[2] = {
+      {.t = first, .cert = first_cert, .key = first_key},
+      {.t = second, .cert = second_cert, .key = second_key},
+  };
+  if (!first_cert && !second_cert)
     return false;
-  if ((first_cert && !transport_owner_ok(first)) ||
-      (second_cert && !transport_owner_ok(second)))
-    return false;
-
-  ptls_context_t first_candidate = {0};
-  ptls_openssl_sign_certificate_t first_signer = {0};
-  if (first_cert &&
-      transport_tls_load_certificate_and_key(&first_candidate, &first_signer,
-                                             first_cert, first_key) != 0) {
-    tq_dispose_tls_identity(&first_candidate, &first_signer);
-    transport_log(first, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
-                  "credential reload failed; retaining current identity");
-    return false;
+  for (size_t i = 0; i < 2; i++) {
+    if ((items[i].cert != NULL) != (items[i].key != NULL))
+      return false;
+    if (items[i].cert && !transport_owner_ok(items[i].t))
+      return false;
   }
 
-  ptls_context_t second_candidate = {0};
-  ptls_openssl_sign_certificate_t second_signer = {0};
-  if (second_cert &&
-      transport_tls_load_certificate_and_key(&second_candidate, &second_signer,
-                                             second_cert, second_key) != 0) {
-    tq_dispose_tls_identity(&second_candidate, &second_signer);
-    if (first_cert)
-      tq_dispose_tls_identity(&first_candidate, &first_signer);
-    transport_log(second, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
-                  "credential reload failed; retaining current identity");
-    return false;
+  for (size_t i = 0; i < 2; i++) {
+    if (!items[i].cert)
+      continue;
+    if (transport_tls_load_certificate_and_key(&items[i].candidate,
+                                               &items[i].signer, items[i].cert,
+                                               items[i].key) != 0) {
+      for (size_t j = 0; j <= i; j++) {
+        if (items[j].cert)
+          tq_dispose_tls_identity(&items[j].candidate, &items[j].signer);
+      }
+      transport_log(items[i].t, QLINQ_LOG_ERROR, "tls", 0, SIZE_MAX,
+                    "credential reload failed; retaining current identity");
+      return false;
+    }
   }
 
-  if (first_cert) {
-    tq_dispose_tls_identity(&first->tls_ctx, &first->sign_cert);
-    first->sign_cert = first_signer;
-    first->tls_ctx.certificates = first_candidate.certificates;
-    first->tls_ctx.sign_certificate = &first->sign_cert.super;
-    transport_log(first, QLINQ_LOG_INFO, "tls", 0, SIZE_MAX,
-                  "credentials reloaded for future handshakes");
-  }
-  if (second_cert) {
-    tq_dispose_tls_identity(&second->tls_ctx, &second->sign_cert);
-    second->sign_cert = second_signer;
-    second->tls_ctx.certificates = second_candidate.certificates;
-    second->tls_ctx.sign_certificate = &second->sign_cert.super;
-    transport_log(second, QLINQ_LOG_INFO, "tls", 0, SIZE_MAX,
+  for (size_t i = 0; i < 2; i++) {
+    if (!items[i].cert)
+      continue;
+    transport_t *t = items[i].t;
+    tq_dispose_tls_identity(&t->tls_ctx, &t->sign_cert);
+    t->sign_cert = items[i].signer;
+    t->tls_ctx.certificates = items[i].candidate.certificates;
+    t->tls_ctx.sign_certificate = &t->sign_cert.super;
+    transport_log(t, QLINQ_LOG_INFO, "tls", 0, SIZE_MAX,
                   "credentials reloaded for future handshakes");
   }
   return true;
@@ -325,11 +322,8 @@ bool transport_reload_credentials(transport_t *t, const char *cert_file,
 
 bool transport_send_auth(transport_t *t, transport_conn_t *conn,
                          const uint8_t *token, size_t token_len) {
-  if (!transport_owner_ok(t))
-    return false;
-  if (!tq_has_connection(t, conn) || !transport_tls_application_allowed(conn) ||
-      !conn->protocol_ready || !conn->stream ||
-      !quicly_sendstate_is_open(&conn->stream->sendstate))
+  if (!transport_owner_ok(t) || !tq_has_connection(t, conn) ||
+      !conn_control_stream_ready(conn, false))
     return false;
   if (token_len > 65535 || (token_len > 0 && !token))
     return false;
@@ -340,11 +334,8 @@ bool transport_send_auth(transport_t *t, transport_conn_t *conn,
 
 bool transport_respond_auth(transport_t *t, transport_conn_t *conn,
                             bool success) {
-  if (!transport_owner_ok(t))
-    return false;
-  if (!tq_has_connection(t, conn) || !transport_tls_application_allowed(conn) ||
-      !conn->protocol_ready || !conn->stream ||
-      !quicly_sendstate_is_open(&conn->stream->sendstate))
+  if (!transport_owner_ok(t) || !tq_has_connection(t, conn) ||
+      !conn_control_stream_ready(conn, false))
     return false;
 
   uint8_t status = success ? 1 : 0;
@@ -1085,6 +1076,22 @@ static bool reserve_track_policy_slots(
   return true;
 }
 
+static void clear_track_repair_slot(transport_track_policy_t *slot) {
+  slot->config = (qlinq_repair_policy_t){0};
+  slot->effective = (qlinq_effective_repair_policy_t){0};
+  slot->repair_active = false;
+  if (!slot->route_active)
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void clear_track_route_slot(transport_track_policy_t *slot) {
+  slot->route_config = (qlinq_route_policy_t){0};
+  slot->route_effective = (qlinq_route_policy_t){0};
+  slot->route_active = false;
+  if (!slot->repair_active)
+    memset(slot, 0, sizeof(*slot));
+}
+
 static bool set_track_repair_policy(transport_t *t,
                                     const moq_track_id_t *track_id,
                                     const qlinq_repair_policy_t *policy,
@@ -1112,11 +1119,7 @@ static bool set_track_repair_policy(transport_t *t,
     if (!slot)
       continue;
     if (policy->present == 0) {
-      slot->config = (qlinq_repair_policy_t){0};
-      slot->effective = (qlinq_effective_repair_policy_t){0};
-      slot->repair_active = false;
-      if (!slot->route_active)
-        memset(slot, 0, sizeof(*slot));
+      clear_track_repair_slot(slot);
     } else {
       slot->track_id = *track_id;
       slot->config = *policy;
@@ -1154,11 +1157,7 @@ void transport_clear_directional_track_repair_policy(
       find_track_policy_slot(t, track_id, direction);
   if (!entry)
     return;
-  entry->config = (qlinq_repair_policy_t){0};
-  entry->effective = (qlinq_effective_repair_policy_t){0};
-  entry->repair_active = false;
-  if (!entry->route_active)
-    memset(entry, 0, sizeof(*entry));
+  clear_track_repair_slot(entry);
 }
 
 bool transport_set_route_policy(transport_t *t,
@@ -1211,11 +1210,7 @@ static bool set_track_route_policy(transport_t *t,
     if (!slot)
       continue;
     if (!has_override) {
-      slot->route_config = (qlinq_route_policy_t){0};
-      slot->route_effective = (qlinq_route_policy_t){0};
-      slot->route_active = false;
-      if (!slot->repair_active)
-        memset(slot, 0, sizeof(*slot));
+      clear_track_route_slot(slot);
     } else {
       slot->track_id = *track_id;
       slot->route_config = *policy;
@@ -1253,11 +1248,7 @@ void transport_clear_directional_track_route_policy(
       find_track_policy_slot(t, track_id, direction);
   if (!entry)
     return;
-  entry->route_config = (qlinq_route_policy_t){0};
-  entry->route_effective = (qlinq_route_policy_t){0};
-  entry->route_active = false;
-  if (!entry->repair_active)
-    memset(entry, 0, sizeof(*entry));
+  clear_track_route_slot(entry);
   tq_wake_deferred_schedulers_on_state_change(t);
 }
 

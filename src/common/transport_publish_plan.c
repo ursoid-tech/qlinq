@@ -1301,6 +1301,41 @@ void tp_build_path_states_and_caps(transport_conn_t *conn,
   }
 }
 
+bool tp_schedule_within_caps(const transport_schedule_t *sched,
+                             const size_t *capacities, size_t path_count,
+                             fp_t horizon, size_t expected_symbols) {
+  if ((sched->reasons & tp_schedule_fatal_reasons(horizon)) != 0)
+    return false;
+  size_t sum_x = 0;
+  for (size_t i = 0; i < path_count; i++) {
+    sum_x += sched->paths[i].x;
+    if (sched->paths[i].x > capacities[i] ||
+        (horizon != FP_MAX && sched->paths[i].x > 0 &&
+         tp_schedule_path_finish(&sched->paths[i], sched->paths[i].x) >
+             horizon))
+      return false;
+  }
+  return sum_x == expected_symbols;
+}
+
+bool tp_queue_fec_symbol(transport_t *t, transport_conn_t *conn,
+                         const transport_publication_path_t *path,
+                         const uint8_t *pkt_buf, size_t pkt_len,
+                         uint64_t work_id, const qlinq_route_policy_t *route,
+                         transport_deadline_meta_t deadline, bool is_source,
+                         size_t payload_bytes, bool multipath_budget) {
+  ptls_iovec_t datagram = ptls_iovec_init(pkt_buf, pkt_len);
+  if (!transport_queue_datagram_on_quic_path_deadline(
+          conn, path->quic, path->payload_limit, datagram, work_id,
+          QLINQ_SCHEDULER_REASON_INITIAL, route, deadline))
+    return false;
+  tp_count_publication_symbol(t, is_source, payload_bytes,
+                              pkt_len - payload_bytes);
+  tp_charge_publication_path_budget(conn, path->physical, path->quic,
+                                    multipath_budget);
+  return true;
+}
+
 void tp_charge_publication_path_budget(transport_conn_t *conn, size_t physical,
                                        size_t quic_path,
                                        bool multipath_budget) {
@@ -1705,7 +1740,9 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   plan->multipath_budget = active_paths > 1;
   /* fast path: single-symbol plain datagram on one unconstrained path */
   if (!use_fec && data_symbols == 1 && !group && total_sorted_paths == 1 &&
-      horizon == FP_MAX && skip_prefix == 0 && !retained_total) {
+      horizon == FP_MAX && skip_prefix == 0 && !retained_total &&
+      paths[0].state.b_ewma > 0 && paths[0].state.p_ewma < FP_ONE &&
+      paths[0].state.l_ewma < FP_MAX) {
     if (paths[0].available == 0) {
       tp_note_full_datagram_queues(conn);
       return QLINQ_SEND_WOULD_BLOCK;
@@ -1910,9 +1947,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
         active_paths <= TRANSPORT_POLICY_PATHS) {
       transport_schedule_t constrained;
       size_t constrained_rr = conn->round_robin_path;
-      uint32_t fatal_reasons = TRANSPORT_PROTECTION_QUEUE_LIMIT;
-      if (horizon == FP_MAX)
-        fatal_reasons |= TRANSPORT_PROTECTION_MINIMUM_UNMET;
+      uint32_t fatal_reasons = tp_schedule_fatal_reasons(horizon);
       if (transport_policy_build_schedule_ex(
               profile, states, capacities, active_paths, data_symbols,
               max_total, obj->priority, horizon, &regime, &constrained_rr,
@@ -2185,11 +2220,11 @@ static qlinq_send_result_t enqueue_symbols(
       status = queued ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
       break;
     }
-    ptls_iovec_t datagram = ptls_iovec_init(pkt_buf, pkt_len);
-    if (!transport_queue_datagram_on_quic_path_deadline(
-            conn, mapped, paths[scheduled].payload_limit, datagram,
-            plan->work_id, QLINQ_SCHEDULER_REASON_INITIAL, &obj->route_policy,
-            publication_row_meta(meta->deadline, s >= data_symbols))) {
+    if (!tp_queue_fec_symbol(
+            t, conn, &paths[scheduled], pkt_buf, pkt_len, plan->work_id,
+            &obj->route_policy,
+            publication_row_meta(meta->deadline, s >= data_symbols),
+            s < data_symbols, pkt_len - width, plan->multipath_budget)) {
       note_queue_block(t, path_cwnd_full(conn, mapped));
       if (group && queued > 0)
         conn->fec_blocks_total_planned[group - t->pending_groups] =
@@ -2203,9 +2238,6 @@ static qlinq_send_result_t enqueue_symbols(
     if (group)
       conn->fec_blocks_symbols_sent[group - t->pending_groups] =
           (uint16_t)(s + 1U);
-    tp_count_publication_symbol(t, s < data_symbols, pkt_len - width, width);
-    tp_charge_publication_path_budget(conn, paths[scheduled].physical, mapped,
-                                      plan->multipath_budget);
     queued++;
     queued_bytes += pkt_len;
     uint8_t uplink = t->sockets[paths[scheduled].physical].uplink_id;

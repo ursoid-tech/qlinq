@@ -154,10 +154,18 @@ typedef struct transport_flexicast_membership_t {
   size_t references;
 } transport_flexicast_membership_t;
 
+typedef struct transport_flexicast_retired_t {
+  uint64_t ids[TRANSPORT_FLEXICAST_MAX_FLOWS];
+  uint32_t epochs[TRANSPORT_FLEXICAST_MAX_FLOWS];
+  size_t count;
+  size_t next;
+} transport_flexicast_retired_t;
+
 typedef struct transport_flexicast_registry_t {
   transport_flexicast_flow_t *flows;
-  transport_flexicast_flow_t *flow_buckets[TRANSPORT_FLEXICAST_MAX_FLOWS];
+  transport_flexicast_flow_t **flow_buckets;
   transport_flexicast_membership_t *memberships;
+  transport_flexicast_retired_t *retired;
   size_t capacity;
   size_t active_count;
   size_t member_capacity;

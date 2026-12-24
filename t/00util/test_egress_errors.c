@@ -22,11 +22,10 @@ static size_t policy_step_count, policy_next_step;
 static bool inspect_policy;
 
 /* The UDP adapter returns zero for blocked sends and retries EINTR itself. */
-ssize_t transport_udp_send_batch_ecn(int fd, const struct sockaddr *destination,
-                                     socklen_t destination_len,
-                                     const struct iovec *datagrams,
-                                     size_t count, size_t max_gso_segments,
-                                     uint8_t ecn) {
+static ssize_t mock_send_batch_ecn(int fd, const struct sockaddr *destination,
+                                   socklen_t destination_len,
+                                   const struct iovec *datagrams, size_t count,
+                                   size_t max_gso_segments, uint8_t ecn) {
   (void)fd;
   (void)destination_len;
   if (inspect_ecn) {
@@ -80,8 +79,8 @@ ssize_t transport_udp_send_batch_pktinfo(
     uint8_t ecn) {
   (void)source;
   (void)ifindex;
-  return transport_udp_send_batch_ecn(fd, destination, destination_len,
-                                      datagrams, count, max_gso_segments, ecn);
+  return mock_send_batch_ecn(fd, destination, destination_len, datagrams, count,
+                             max_gso_segments, ecn);
 }
 
 static ssize_t test_sender(void *context, int fd, const struct sockaddr *dest,

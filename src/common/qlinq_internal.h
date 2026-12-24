@@ -50,6 +50,9 @@ void qlinq_stream_set_bridge_hooks(qlinq_stream_t *stream,
                                    qlinq_track_end_cb_t track_end_cb,
                                    qlinq_pre_disconnect_cb_t pre_disconnect_cb,
                                    void *user_data);
+void qlinq_stream_set_end_bound(qlinq_stream_t *stream, uint64_t group_id,
+                                uint64_t object_id);
+uint64_t qlinq_stream_reorder_records_dropped(const qlinq_stream_t *stream);
 bool qlinq_stream_recovery_settled(const qlinq_stream_t *stream,
                                    uint32_t peer_id, uint64_t group_id,
                                    uint64_t object_id);

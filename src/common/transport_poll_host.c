@@ -238,10 +238,6 @@ Queue:
 Fail:
   free(batch);
 }
-static bool set_fd_nonblocking(int fd) {
-  int flags = fcntl(fd, F_GETFL, 0);
-  return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
 static int open_unicast_socket(int family, bool *pktinfo_ok) {
   if (pktinfo_ok)
     *pktinfo_ok = false;
@@ -398,7 +394,7 @@ static bool host_open(void *context, transport_drive_path_t *path) {
   if (getsockname(fd, (struct sockaddr *)&path->local, &len) == 0)
     path->local_len = len;
   configure_socket_buffers(host, fd);
-  if (!set_fd_nonblocking(fd))
+  if (!portable_socket_set_nonblocking(fd))
     goto Fail;
   /* resolve interface before device binding so initial and hot-add match */
   resolve_interface(path);
@@ -564,6 +560,11 @@ transport_poll_host_adapter(transport_poll_host_t *host) {
                                   .monotonic_ns = host_now,
                                   .input_pending = host_input_pending};
 }
+static bool set_pipe_nonblocking(int fd) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
 transport_t *transport_create(const transport_config_t *config) {
   if (!config)
     return NULL;
@@ -581,12 +582,12 @@ transport_t *transport_create(const transport_config_t *config) {
   host->log_user_data = config->log_user_data;
   /* capture interface changes during TLS and path construction */
   if (pipe(host->ifmon_pipe) == 0) {
-    if (set_fd_nonblocking(host->ifmon_pipe[0]) &&
-        set_fd_nonblocking(host->ifmon_pipe[1]))
+    if (set_pipe_nonblocking(host->ifmon_pipe[0]) &&
+        set_pipe_nonblocking(host->ifmon_pipe[1]))
       (void)ifmon_watch_start(&host->ifmon_w, on_ifmon_update, host);
     else {
-      CLOSE_SOCKET(host->ifmon_pipe[0]);
-      CLOSE_SOCKET(host->ifmon_pipe[1]);
+      close(host->ifmon_pipe[0]);
+      close(host->ifmon_pipe[1]);
       host->ifmon_pipe[0] = host->ifmon_pipe[1] = -1;
     }
   }
@@ -613,6 +614,16 @@ static bool socket_receive_ready(int fd, const struct pollfd *fds,
       return true;
   return false;
 }
+static void dispatch_received_datagram(
+    transport_t *t, const transport_poll_socket_t *socket, void *data,
+    size_t size, const struct sockaddr_storage *source,
+    const struct sockaddr_storage *destination, uint32_t ifindex, uint8_t ecn) {
+  const struct sockaddr_storage *dst =
+      destination->ss_family == AF_UNSPEC ? &socket->path.local : destination;
+  transport_drive_receive(t, socket->path.id, data, size, source, dst, ifindex,
+                          ecn);
+}
+
 static void receive_packets(transport_t *t, const struct pollfd *fds,
                             size_t count) {
   transport_poll_host_t *host = transport_poll_host(t);
@@ -682,25 +693,20 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
         received = transport_udp_gro_receive(socket->gro, socket->fd, views,
                                              batch, &more);
         for (ssize_t i = 0; i < received; i++) {
-          if (views[i].destination.ss_family == AF_UNSPEC)
-            views[i].destination = socket->path.local;
           if (!views[i].dropped)
-            transport_drive_receive(t, socket->path.id, views[i].data,
-                                    views[i].size, &views[i].source,
-                                    &views[i].destination, views[i].ifindex,
-                                    views[i].ecn);
+            dispatch_received_datagram(t, socket, views[i].data, views[i].size,
+                                       &views[i].source, &views[i].destination,
+                                       views[i].ifindex, views[i].ecn);
         }
       } else {
         transport_udp_datagram_t datagrams[TRANSPORT_UDP_RECEIVE_BATCH];
         received = transport_udp_receive_batch(socket->fd, datagrams, batch);
         for (ssize_t i = 0; i < received; i++) {
-          if (datagrams[i].destination.ss_family == AF_UNSPEC)
-            datagrams[i].destination = socket->path.local;
           /* preserve recvfrom/recvmmsg copied-prefix dispatch */
-          transport_drive_receive(t, socket->path.id, datagrams[i].data,
-                                  datagrams[i].size, &datagrams[i].source,
-                                  &datagrams[i].destination,
-                                  datagrams[i].ifindex, datagrams[i].ecn);
+          dispatch_received_datagram(t, socket, datagrams[i].data,
+                                     datagrams[i].size, &datagrams[i].source,
+                                     &datagrams[i].destination,
+                                     datagrams[i].ifindex, datagrams[i].ecn);
         }
         more = received == (ssize_t)batch;
       }
@@ -804,13 +810,13 @@ int transport_enable_qlog(const char *socket_path) {
 
   /* set non-blocking to prevent logging from hanging the main transport thread
    */
-  if (!set_fd_nonblocking(fd)) {
+  if (!portable_socket_set_nonblocking(fd)) {
     CLOSE_SOCKET(fd);
     return -1;
   }
 
   int quicly_fd = dup(fd);
-  if (quicly_fd < 0 || !set_fd_nonblocking(quicly_fd)) {
+  if (quicly_fd < 0 || !portable_socket_set_nonblocking(quicly_fd)) {
     if (quicly_fd >= 0)
       CLOSE_SOCKET(quicly_fd);
     CLOSE_SOCKET(fd);

@@ -109,33 +109,45 @@ bool transport_egress_init(transport_egress_t *egress, size_t max_packets,
 void transport_egress_destroy(transport_egress_t *egress);
 bool transport_egress_can_accept(const transport_egress_t *egress,
                                  size_t packets, size_t bytes);
-/* Preserve the UDP grouping limit (0=default, 1..64=bounded) with retained
- * packets, including across partial sends and later submissions. */
-bool transport_egress_submit(transport_egress_t *egress, int path_token,
-                             const struct sockaddr *destination,
-                             socklen_t destination_len,
-                             const struct iovec *datagrams, size_t count,
-                             size_t max_gso_segments);
-bool transport_egress_submit_ecn(transport_egress_t *egress, int path_token,
-                                 const struct sockaddr *destination,
-                                 socklen_t destination_len,
-                                 const struct iovec *datagrams, size_t count,
-                                 size_t max_gso_segments, uint8_t ecn);
-bool transport_egress_submit_pktinfo(transport_egress_t *egress, int path_token,
-                                     const struct sockaddr *destination,
-                                     socklen_t destination_len,
-                                     const struct sockaddr *source,
-                                     uint32_t ifindex,
-                                     const struct iovec *datagrams,
-                                     size_t count, size_t max_gso_segments,
-                                     uint8_t ecn);
-/* meta is NULL or has one ownership record per encrypted UDP datagram. */
+/* meta is NULL or has one ownership record per encrypted UDP datagram */
 bool transport_egress_submit_pktinfo_meta(
     transport_egress_t *egress, int path_token,
     const struct sockaddr *destination, socklen_t destination_len,
     const struct sockaddr *source, uint32_t ifindex,
     const struct iovec *datagrams, const transport_egress_meta_t *meta,
     size_t count, size_t max_gso_segments, uint8_t ecn);
+
+static inline bool
+transport_egress_submit_pktinfo(transport_egress_t *egress, int path_token,
+                                const struct sockaddr *destination,
+                                socklen_t destination_len,
+                                const struct sockaddr *source, uint32_t ifindex,
+                                const struct iovec *datagrams, size_t count,
+                                size_t max_gso_segments, uint8_t ecn) {
+  return transport_egress_submit_pktinfo_meta(
+      egress, path_token, destination, destination_len, source, ifindex,
+      datagrams, NULL, count, max_gso_segments, ecn);
+}
+
+static inline bool
+transport_egress_submit_ecn(transport_egress_t *egress, int path_token,
+                            const struct sockaddr *destination,
+                            socklen_t destination_len,
+                            const struct iovec *datagrams, size_t count,
+                            size_t max_gso_segments, uint8_t ecn) {
+  return transport_egress_submit_pktinfo(egress, path_token, destination,
+                                         destination_len, NULL, 0, datagrams,
+                                         count, max_gso_segments, ecn);
+}
+
+static inline bool transport_egress_submit(
+    transport_egress_t *egress, int path_token,
+    const struct sockaddr *destination, socklen_t destination_len,
+    const struct iovec *datagrams, size_t count, size_t max_gso_segments) {
+  return transport_egress_submit_ecn(egress, path_token, destination,
+                                     destination_len, datagrams, count,
+                                     max_gso_segments, 0);
+}
 void transport_egress_expire(transport_egress_t *egress, int path_token,
                              uint64_t now_ns);
 bool transport_egress_flush(transport_egress_t *egress, int path_token);

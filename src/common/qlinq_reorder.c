@@ -648,51 +648,30 @@ static bool advance_fixedrate_bounded(qlinq_reorder_t *r, const transport_t *t,
     if (!force_step && now_ms - next->received_at_ms < timeout)
       break;
 
-    if (next->object_id == head->next_object_id) {
-      /* intra-block symbol gap inside head slot */
+    uint64_t limit_id = next->object_id == head->next_object_id
+                            ? head->next_object_id + 1U
+                            : (next->object_id < max_object_id ? next->object_id
+                                                               : max_object_id);
+    uint64_t group_id = head->group_id;
+    bool progressed = false;
+    while (head->group_id == group_id && head->next_object_id < limit_id) {
       if (!force_step && transport_rx_history_has_assembler(
                              conn, track, head->group_id, head->next_object_id))
         break;
-      size_t hidx = (size_t)(head->next_object_id % r->capacity);
-      qlinq_reorder_slot_t *hslot = &head->slots[hidx];
-      if (!hslot->retired)
-        qlinq_reorder_count_loss(r->objects_lost, 1);
-      hslot->retired = true;
-      if (!drain_reorder(r, t, conn, track))
-        return false;
-      head = qlinq_reorder_head(r);
-      if (force_step)
-        break;
-      continue;
-    }
-
-    uint64_t limit_id =
-        next->object_id < max_object_id ? next->object_id : max_object_id;
-    bool progressed = false;
-    while (head->next_object_id < limit_id) {
       size_t idx = (size_t)(head->next_object_id % r->capacity);
       qlinq_reorder_slot_t *slot = &head->slots[idx];
       if (slot->active && slot->object_id == head->next_object_id) {
-        if (!force_step &&
-            transport_rx_history_has_assembler(conn, track, head->group_id,
-                                               head->next_object_id))
-          break;
+        /* retire an active head slot blocked on an intra-block symbol gap */
         if (!slot->retired)
           qlinq_reorder_count_loss(r->objects_lost, 1);
         slot->retired = true;
         if (!drain_reorder(r, t, conn, track))
           return false;
         head = qlinq_reorder_head(r);
-        progressed = true;
-        if (force_step)
-          break;
-        continue;
+      } else {
+        qlinq_reorder_count_loss(r->objects_lost, 1);
+        advance_object(head);
       }
-      if (!force_step && transport_rx_history_has_assembler(
-                             conn, track, head->group_id, head->next_object_id))
-        break;
-      qlinq_reorder_count_loss(r->objects_lost, 1);
-      advance_object(head);
       progressed = true;
       if (force_step)
         break;
@@ -756,6 +735,27 @@ bool qlinq_reorder_has_pending(const qlinq_reorder_t *r) {
          (r->groups[0].active_count != 0 || r->groups[1].active_count != 0);
 }
 
+bool qlinq_reorder_has_pending_through(const qlinq_reorder_t *r,
+                                       uint64_t group_id, uint64_t object_id) {
+  if (!r)
+    return false;
+  for (size_t g = 0; g < QLINQ_REORDER_GROUP_SLOTS; g++) {
+    const qlinq_reorder_group_t *grp = &r->groups[g];
+    if (!grp->slots || !grp->initialized || grp->active_count == 0)
+      continue;
+    if (grp->group_id < group_id)
+      return true;
+    if (grp->group_id > group_id)
+      continue;
+    for (size_t i = 0; i < r->capacity; i++) {
+      const qlinq_reorder_slot_t *s = &grp->slots[i];
+      if (s->active && s->record_count > 0 && s->object_id <= object_id)
+        return true;
+    }
+  }
+  return false;
+}
+
 size_t qlinq_reorder_pending_records(const qlinq_reorder_t *r) {
   if (!r)
     return 0;
@@ -766,6 +766,25 @@ size_t qlinq_reorder_pending_records(const qlinq_reorder_t *r) {
     for (size_t i = 0; i < r->capacity; i++) {
       if (r->groups[g].slots[i].active)
         total += r->groups[g].slots[i].record_count;
+    }
+  }
+  return total;
+}
+
+size_t qlinq_reorder_pending_data_records(const qlinq_reorder_t *r) {
+  if (!r)
+    return 0;
+  size_t total = 0;
+  for (size_t g = 0; g < QLINQ_REORDER_GROUP_SLOTS; g++) {
+    if (!r->groups[g].slots || !r->groups[g].initialized)
+      continue;
+    for (size_t i = 0; i < r->capacity; i++) {
+      const qlinq_reorder_slot_t *s = &r->groups[g].slots[i];
+      if (!s->active)
+        continue;
+      for (const qlinq_reorder_record_t *rec = s->records; rec; rec = rec->next)
+        if (!rec->expired_placeholder)
+          total++;
     }
   }
   return total;

@@ -63,10 +63,14 @@ struct qlinq_stream {
   uint64_t records_sent;
   uint64_t records_received;
   uint64_t objects_lost;
+  uint64_t reorder_records_dropped;
   bool writable_announced;
   bool ordered;
   bool ordered_checkpoint_recovery;
   bool single_publisher;
+  bool has_end_bound;
+  uint64_t end_group_id;
+  uint64_t end_object_id;
   transport_conn_t *active_sub_conn;
   qlinq_stream_reorder_t *reorders;
   qlinq_track_end_cb_t track_end_callback;
@@ -429,10 +433,20 @@ static void fill_event_stream(qlinq_event_t *event, const moq_track_id_t *track,
   event->stream_name[sizeof(event->stream_name) - 1U] = '\0';
 }
 
+static bool stream_past_end_bound(const qlinq_stream_t *stream,
+                                  uint64_t group_id, uint64_t object_id) {
+  return stream && stream->has_end_bound &&
+         (group_id > stream->end_group_id ||
+          (group_id == stream->end_group_id &&
+           object_id > stream->end_object_id));
+}
+
 static void queue_expired_record(qlinq_endpoint_t *endpoint,
                                  transport_conn_t *conn,
                                  const moq_track_id_t *track, uint64_t group_id,
                                  uint64_t object_id) {
+  if (endpoint->bridge_leg)
+    return;
   qlinq_stream_t *stream = find_stream(endpoint, track, QLINQ_STREAM_SUBSCRIBE);
   if (!stream)
     return;
@@ -627,6 +641,11 @@ static void destroy_stream_reorders(qlinq_stream_t *stream) {
 
 static void queue_received_object(qlinq_endpoint_t *endpoint,
                                   const transport_event_t *source) {
+  qlinq_stream_t *stream =
+      find_stream(endpoint, &source->track_id, QLINQ_STREAM_SUBSCRIBE);
+  if (stream_past_end_bound(stream, source->object.group_id,
+                            source->object.object_id))
+    return;
   bool grouped_data = transport_get_receive_track_profile(endpoint->transport,
                                                           &source->track_id)
                           .grouped_records;
@@ -649,8 +668,6 @@ static void queue_received_object(qlinq_endpoint_t *endpoint,
     return;
   }
 
-  qlinq_stream_t *stream =
-      find_stream(endpoint, &source->track_id, QLINQ_STREAM_SUBSCRIBE);
   if (stream && stream->ordered) {
     qlinq_stream_reorder_t *entry =
         get_or_create_stream_reorder(stream, source->conn);
@@ -662,11 +679,18 @@ static void queue_received_object(qlinq_endpoint_t *endpoint,
     qlinq_reorder_result_t rc =
         qlinq_reorder_receive(&entry->reorder, endpoint->transport, entry->conn,
                               &stream->track, source);
-    if (rc != QLINQ_REORDER_OK)
+    if (rc != QLINQ_REORDER_OK) {
+      if (rc == QLINQ_REORDER_LIMIT && endpoint->bridge_leg) {
+        stream->reorder_records_dropped +=
+            qlinq_reorder_pending_data_records(&entry->reorder) +
+            (expired ? 0U : 1U);
+        qlinq_reorder_reset(&entry->reorder);
+      }
       reject_received_record(endpoint, source,
                              rc == QLINQ_REORDER_LIMIT
                                  ? "ordered receive buffer limit exceeded"
                                  : "unable to deliver reordered record");
+    }
     return;
   }
 
@@ -887,6 +911,9 @@ static void on_transport_event(void *user_data,
   case TRANSPORT_EVENT_OBJECT_LOST: {
     qlinq_stream_t *stream =
         find_stream(endpoint, &source->track_id, QLINQ_STREAM_SUBSCRIBE);
+    if (stream_past_end_bound(stream, source->object.group_id,
+                              source->object.object_id))
+      break;
     qlinq_event_t event = {.type = QLINQ_EVENT_RECORD_LOST,
                            .endpoint = endpoint,
                            .peer_id = peer_id(endpoint, source->conn),
@@ -895,15 +922,25 @@ static void on_transport_event(void *user_data,
                            .status = QLINQ_STATUS_OK};
     fill_event_stream(&event, &source->track_id, stream);
     if (stream && source->loss_terminal) {
-      qlinq_reorder_count_loss(&stream->objects_lost, 1);
       if (stream->ordered) {
         qlinq_stream_reorder_t *entry =
             get_or_create_stream_reorder(stream, source->conn);
-        if (!entry ||
-            !qlinq_reorder_object_lost(&entry->reorder, endpoint->transport,
-                                       entry->conn, &stream->track, source))
+        if (!entry) {
+          qlinq_reorder_count_loss(&stream->objects_lost, 1);
           reject_stream_record(endpoint, source->conn, &stream->track,
                                "unable to deliver reordered record");
+        } else {
+          if (!qlinq_reorder_loss_already_counted(&entry->reorder,
+                                                  source->object.group_id,
+                                                  source->object.object_id))
+            qlinq_reorder_count_loss(&stream->objects_lost, 1);
+          if (!qlinq_reorder_object_lost(&entry->reorder, endpoint->transport,
+                                         entry->conn, &stream->track, source))
+            reject_stream_record(endpoint, source->conn, &stream->track,
+                                 "unable to deliver reordered record");
+        }
+      } else {
+        qlinq_reorder_count_loss(&stream->objects_lost, 1);
       }
     }
     (void)queue_event(endpoint->context, &event, NULL, 0, NULL);
@@ -1482,7 +1519,6 @@ qlinq_status_t qlinq_stream_finish(qlinq_stream_t *stream) {
     set_status(stream->endpoint->context, QLINQ_STATUS_STATE);
     return QLINQ_STATUS_STATE;
   }
-  stream->endpoint->service_pending = true;
   transport_track_profile_t profile =
       transport_get_track_profile(stream->endpoint->transport, &stream->track);
   bool ok = true;
@@ -1501,6 +1537,7 @@ qlinq_status_t qlinq_stream_finish(qlinq_stream_t *stream) {
     set_status(stream->endpoint->context, QLINQ_STATUS_AGAIN);
     return QLINQ_STATUS_AGAIN;
   }
+  stream->endpoint->service_pending = true;
   set_status(stream->endpoint->context, QLINQ_STATUS_OK);
   return QLINQ_STATUS_OK;
 }
@@ -2037,7 +2074,8 @@ bool qlinq_stream_recovery_settled(const qlinq_stream_t *stream,
     const qlinq_stream_reorder_t *entry =
         find_stream_reorder((qlinq_stream_t *)stream, (transport_conn_t *)conn);
     if (entry) {
-      if (qlinq_reorder_has_pending(&entry->reorder) ||
+      if (qlinq_reorder_has_pending_through(&entry->reorder, group_id,
+                                            object_id) ||
           entry->reorder.awaiting_baseline)
         return false;
       const qlinq_reorder_group_t *head =
@@ -2067,6 +2105,19 @@ void qlinq_endpoint_reclaim_closed_streams(qlinq_endpoint_t *endpoint) {
     free(s);
     s = next;
   }
+}
+
+void qlinq_stream_set_end_bound(qlinq_stream_t *stream, uint64_t group_id,
+                                uint64_t object_id) {
+  if (!stream)
+    return;
+  stream->has_end_bound = true;
+  stream->end_group_id = group_id;
+  stream->end_object_id = object_id;
+}
+
+uint64_t qlinq_stream_reorder_records_dropped(const qlinq_stream_t *stream) {
+  return stream ? stream->reorder_records_dropped : 0;
 }
 
 void qlinq_endpoint_mark_bridge_leg(qlinq_endpoint_t *endpoint,

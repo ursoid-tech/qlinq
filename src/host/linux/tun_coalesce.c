@@ -112,62 +112,29 @@ bool tun_coalesce(const tun_packet_view_t *packets, size_t count, void *scratch,
                   size_t capacity, tun_coalesce_output_t *out) {
   if (!out)
     return false;
-  *out = (tun_coalesce_output_t){0};
-  if (!packets || !count || !packets[0].data || !packets[0].size)
-    return false;
-  *out = (tun_coalesce_output_t){.packet = packets[0], .count = 1};
-  tcp_t first;
-  if (!scratch || !decode(packets, &first, true) || (first.flags & 9))
+  if (!scratch) {
+    *out = (tun_coalesce_output_t){0};
+    if (!packets || !count || !packets[0].data || !packets[0].size)
+      return false;
+    *out = (tun_coalesce_output_t){.packet = packets[0], .count = 1};
     return true;
-  size_t used = 1, size = packets[0].size, payload = first.payload;
-  uint8_t flags = first.flags;
-  if (capacity > TUN_RX_AGGREGATE_CAPACITY)
-    capacity = TUN_RX_AGGREGATE_CAPACITY;
-  while (used < count) {
-    tcp_t next;
-    if (!decode(packets + used, &next, true) || first.ip != next.ip ||
-        first.header != next.header || next.payload > first.payload ||
-        size > capacity || next.payload > capacity - size ||
-        !compatible(packets[0].data, packets[used].data, &first, payload, used))
-      break;
-    size += next.payload;
-    payload += next.payload;
-    flags = next.flags;
-    used++;
-    if ((flags & 9) || next.payload < first.payload)
-      break;
   }
-  if (used == 1)
+  uint8_t header_scratch[TUN_COALESCE_HEADER_CAPACITY];
+  struct iovec iov[66];
+  size_t iov_count = 0;
+  if (!tun_coalesce_iov(packets, count, header_scratch, iov,
+                        sizeof(iov) / sizeof(iov[0]), capacity, out,
+                        &iov_count))
+    return false;
+  if (iov_count == 0)
     return true;
   uint8_t *p = scratch;
-  memcpy(p, packets[0].data, packets[0].size);
-  size_t offset = packets[0].size;
-  for (size_t i = 1; i < used; i++) {
-    size_t n = packets[i].size - first.header;
-    memcpy(p + offset, packets[i].data + first.header, n);
-    offset += n;
+  size_t offset = 0;
+  for (size_t i = 0; i < iov_count; i++) {
+    memcpy(p + offset, iov[i].iov_base, iov[i].iov_len);
+    offset += iov[i].iov_len;
   }
-  if (first.ip == 20) {
-    put(p + 2, size);
-    put(p + 10, 0);
-    put(p + 10, ~fold(sum(p, 20)));
-  } else
-    put(p + 4, size - 40);
-  p[first.ip + 13] = flags;
-  /* CHECKSUM_PARTIAL carries the folded pseudo-header seed */
-  put(p + first.ip + 16, fold(pseudo(p, size - first.ip)));
-  *out = (tun_coalesce_output_t){
-      .packet = {.data = p,
-                 .size = size,
-                 .header_size = first.ip,
-                 .version = first.ip == 20 ? 4 : 6},
-      .offload = {.flags = TUN_CSUM_PARTIAL,
-                  .gso_type = first.ip == 20 ? TUN_GSO_TCP4 : TUN_GSO_TCP6,
-                  .header_length = first.header,
-                  .gso_size = first.payload,
-                  .checksum_start = first.ip,
-                  .checksum_offset = 16},
-      .count = used};
+  out->packet.data = p;
   return true;
 }
 

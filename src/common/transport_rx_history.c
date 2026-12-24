@@ -548,6 +548,14 @@ bool transport_rx_history_object_is_terminal(transport_conn_t *conn,
   return transport_dedup_should_drop(&st->dedup, group_id, object_id);
 }
 
+static void note_earliest_group(uint64_t gid, uint64_t floor_gid,
+                                uint64_t *best, bool *found) {
+  if (gid >= floor_gid && gid < *best) {
+    *best = gid;
+    *found = true;
+  }
+}
+
 bool transport_rx_history_earliest_group(const transport_t *t,
                                          const transport_conn_t *conn,
                                          const moq_track_id_t *track,
@@ -567,55 +575,40 @@ bool transport_rx_history_earliest_group(const transport_t *t,
 
   if (st && st->object_gap.baseline_initialized) {
     floor_gid = st->object_gap.baseline_group_id;
-    if (floor_gid < best) {
-      best = floor_gid;
-      found = true;
-    }
+    note_earliest_group(floor_gid, floor_gid, &best, &found);
   }
   if (t && conn->receive) {
     for (size_t i = transport_next_assembler(conn, 0);
          i < t->limits.max_active_receive_objects_per_peer;
          i = transport_next_assembler(conn, i + 1U)) {
       const frame_assembler_t *a = &conn->receive->assemblers[i];
-      if (a->total_symbols != 0 && a->track_id == sub->alias &&
-          a->group_id >= floor_gid && a->group_id < best) {
-        best = a->group_id;
-        found = true;
-      }
+      if (a->total_symbols != 0 && a->track_id == sub->alias)
+        note_earliest_group(a->group_id, floor_gid, &best, &found);
     }
   }
   if (st) {
     for (size_t i = 0; i < QLINQ_DEDUP_GROUP_SLOTS; i++) {
       const transport_group_horizon_t *g = &st->dedup.groups[i];
-      if (g->active && g->group_id >= floor_gid && g->group_id < best) {
-        best = g->group_id;
-        found = true;
-      }
+      if (g->active)
+        note_earliest_group(g->group_id, floor_gid, &best, &found);
     }
     if (transport_gap_has_active_windows(&st->object_gap)) {
       for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
         const transport_recovery_window_t *w =
             &st->object_gap.recovery_windows[i];
-        if (w->active && w->group_id >= floor_gid && w->group_id < best) {
-          best = w->group_id;
-          found = true;
-        }
+        if (w->active)
+          note_earliest_group(w->group_id, floor_gid, &best, &found);
       }
     }
     for (size_t i = 0; i < QLINQ_CHECKPOINT_GROUP_HISTORY; i++) {
       const transport_group_checkpoint_t *gc =
           &st->object_gap.group_checkpoints[i];
-      if (gc->active && gc->group_id >= floor_gid && gc->group_id < best) {
-        best = gc->group_id;
-        found = true;
-      }
+      if (gc->active)
+        note_earliest_group(gc->group_id, floor_gid, &best, &found);
     }
-    if (st->object_gap.checkpoint_initialized &&
-        st->object_gap.checkpoint_group_id >= floor_gid &&
-        st->object_gap.checkpoint_group_id < best) {
-      best = st->object_gap.checkpoint_group_id;
-      found = true;
-    }
+    if (st->object_gap.checkpoint_initialized)
+      note_earliest_group(st->object_gap.checkpoint_group_id, floor_gid, &best,
+                          &found);
   }
   if (found && out_group)
     *out_group = best;
@@ -759,6 +752,27 @@ bool transport_rx_history_past_group(const transport_conn_t *conn,
   return false;
 }
 
+static bool mask32_has_bit_at_or_before(uint32_t mask, uint64_t base,
+                                        uint64_t limit) {
+  if (mask == 0 || base > limit)
+    return false;
+  uint64_t diff = limit - base;
+  if (diff >= 31U)
+    return true;
+  uint32_t keep = (UINT32_C(1) << (diff + 1U)) - 1U;
+  return (mask & keep) != 0;
+}
+
+static bool missing_set_blocks_settlement(uint32_t mask, uint64_t set_group_id,
+                                          uint64_t base_object_id,
+                                          uint64_t group_id,
+                                          uint64_t object_id) {
+  return mask != 0 &&
+         (set_group_id < group_id ||
+          (set_group_id == group_id &&
+           mask32_has_bit_at_or_before(mask, base_object_id, object_id)));
+}
+
 bool transport_rx_history_settled_through(const transport_t *t,
                                           const transport_conn_t *conn,
                                           const moq_track_id_t *track,
@@ -772,12 +786,21 @@ bool transport_rx_history_settled_through(const transport_t *t,
     return false;
   const transport_subscription_state_t *st = transport_subscriptions_get_state(
       &conn->receive_subscriptions, sub->alias);
-  if (!st || transport_gap_has_pending(&st->object_gap))
+  if (!st)
     return false;
+  for (size_t i = 0; i < QLINQ_GAP_GROUP_SLOTS; i++) {
+    const transport_group_gap_slot_t *g = &st->object_gap.groups[i];
+    if (missing_set_blocks_settlement(g->pending.mask, g->group_id,
+                                      g->pending_base, group_id, object_id))
+      return false;
+  }
   if (transport_gap_has_active_windows(&st->object_gap)) {
     for (size_t w = 0; w < QLINQ_RECOVERY_MAX_WINDOWS; w++) {
-      if (st->object_gap.recovery_windows[w].active &&
-          st->object_gap.recovery_windows[w].missing.mask != 0)
+      const transport_recovery_window_t *win =
+          &st->object_gap.recovery_windows[w];
+      if (win->active && missing_set_blocks_settlement(
+                             win->missing.mask, win->group_id,
+                             win->first_object_id, group_id, object_id))
         return false;
     }
   }

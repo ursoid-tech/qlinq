@@ -114,6 +114,23 @@ void tp_build_path_states_and_caps(transport_conn_t *conn,
                                    path_state_t states[TRANSPORT_POLICY_PATHS],
                                    size_t capacities[TRANSPORT_POLICY_PATHS],
                                    size_t max_caps[TRANSPORT_POLICY_PATHS]);
+static inline uint32_t tp_schedule_fatal_reasons(fp_t horizon) {
+  uint32_t fatal = TRANSPORT_PROTECTION_QUEUE_LIMIT;
+  if (horizon == FP_MAX)
+    fatal |= TRANSPORT_PROTECTION_MINIMUM_UNMET;
+  return fatal;
+}
+
+bool tp_schedule_within_caps(const transport_schedule_t *sched,
+                             const size_t *capacities, size_t path_count,
+                             fp_t horizon, size_t expected_symbols);
+bool tp_queue_fec_symbol(transport_t *t, transport_conn_t *conn,
+                         const transport_publication_path_t *path,
+                         const uint8_t *pkt_buf, size_t pkt_len,
+                         uint64_t work_id, const qlinq_route_policy_t *route,
+                         transport_deadline_meta_t deadline, bool is_source,
+                         size_t payload_bytes, bool multipath_budget);
+
 void tp_charge_publication_path_budget(transport_conn_t *conn, size_t physical,
                                        size_t quic_path, bool multipath_budget);
 size_t tp_pin_open_schedule(transport_conn_t *conn,

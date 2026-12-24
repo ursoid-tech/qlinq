@@ -266,6 +266,8 @@ static void bridge_on_track_end(void *user_data, uint64_t group_id,
   bridge->upstream_end_peer_id = peer_id;
   bridge->upstream_end_group_id = group_id;
   bridge->upstream_end_object_id = object_id;
+  if (bridge->propagate_track_end && bridge->upstream_stream)
+    qlinq_stream_set_end_bound(bridge->upstream_stream, group_id, object_id);
   if (!bridge->failed)
     maybe_latch_upstream_end(bridge);
   bridge->service_pending = true;
@@ -291,6 +293,8 @@ static bool close_upstream_stream(qlinq_bridge_t *bridge, bool count_unsub) {
   qlinq_stream_stats_t st = {0};
   if (qlinq_stream_get_stats(bridge->upstream_stream, &st))
     bridge->upstream_objects_lost += st.objects_lost;
+  bridge->records_dropped +=
+      qlinq_stream_reorder_records_dropped(bridge->upstream_stream);
   qlinq_stream_set_bridge_hooks(bridge->upstream_stream, NULL, NULL, NULL);
   qlinq_stream_close(bridge->upstream_stream);
   bridge->upstream_stream = NULL;
@@ -506,7 +510,7 @@ static void maybe_complete_downstream(qlinq_bridge_t *bridge) {
     if (end_settled && !limit_reached && bridge->records_forwarded == 0 &&
         downstream_subscriber_count(bridge) == 0)
       return;
-    ok = qlinq_stream_finish(bridge->downstream_stream) == QLINQ_STATUS_OK;
+    ok = transport_finish_track(down_tp, bridge->downstream_track);
     if (ok)
       bridge->track_ends_forwarded++;
   } else if (profile.grouped_records) {
@@ -646,7 +650,10 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
 
   qlinq_status_t rc = qlinq_service(bridge->ctx, wait_ms);
   process_events(bridge);
-  if (rc != QLINQ_STATUS_OK && !bridge->shutting_down)
+  if (bridge->failed && !bridge->shutting_down)
+    return bridge->failure_status;
+  if (rc != QLINQ_STATUS_OK &&
+      (!bridge->shutting_down || rc == QLINQ_STATUS_IO))
     return rc;
   if (!bridge->shutting_down) {
     maybe_latch_upstream_end(bridge);
@@ -655,9 +662,11 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
     maybe_complete_downstream(bridge);
   }
   if (bridge->service_pending) {
-    (void)qlinq_service(bridge->ctx, 0);
+    qlinq_status_t rc2 = qlinq_service(bridge->ctx, 0);
     process_events(bridge);
     bridge->service_pending = false;
+    if (rc2 == QLINQ_STATUS_IO)
+      return rc2;
   }
 
   return (bridge->failed && !bridge->shutting_down) ? bridge->failure_status
@@ -733,7 +742,9 @@ bool qlinq_bridge_get_stats(qlinq_bridge_t *bridge,
   stats->records_forwarded = bridge->records_forwarded;
   stats->bytes_forwarded = bridge->bytes_forwarded;
   stats->records_partial = bridge->records_partial;
-  stats->records_dropped = bridge->records_dropped;
+  stats->records_dropped =
+      bridge->records_dropped +
+      qlinq_stream_reorder_records_dropped(bridge->upstream_stream);
   uint64_t live_lost = 0;
   if (bridge->upstream_stream) {
     qlinq_stream_stats_t up_st = {0};

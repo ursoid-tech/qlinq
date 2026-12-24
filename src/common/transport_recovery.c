@@ -2244,6 +2244,315 @@ static uint16_t plan_rateless_assembler_nack(const transport_t *t,
              : ir_deficit;
 }
 
+static int64_t add_clamped_ms(int64_t base, int64_t delta) {
+  return base > INT64_MAX - delta ? INT64_MAX : base + delta;
+}
+
+static int64_t add_wait_clamped_ms(int64_t now, uint64_t wait) {
+  return wait == UINT64_MAX || wait > (uint64_t)(INT64_MAX - now)
+             ? INT64_MAX
+             : now + (int64_t)wait;
+}
+
+static transport_group_gap_slot_t *
+gap_slot_ordered(transport_object_gap_state_t *gap, uint8_t pass) {
+  uint8_t idx =
+      pass == 0 ? ((gap->active_slot ^ 1U) & 1U) : (gap->active_slot & 1U);
+  return &gap->groups[idx];
+}
+
+static const transport_group_gap_slot_t *
+gap_slot_ordered_const(const transport_object_gap_state_t *gap, uint8_t pass) {
+  uint8_t idx =
+      pass == 0 ? ((gap->active_slot ^ 1U) & 1U) : (gap->active_slot & 1U);
+  return &gap->groups[idx];
+}
+
+static bool assembler_playout_expired(const frame_assembler_t *a,
+                                      uint64_t now_ns) {
+  return a->has_playout_deadline && !a->playout_unlimited &&
+         now_ns >= a->playout_expires_ns;
+}
+
+static int64_t assembler_nack_due_ms(const transport_conn_t *conn,
+                                     const frame_assembler_t *a) {
+  int64_t ref = assembler_nack_ref_ms(a);
+  return add_clamped_ms(ref, assembler_nack_delay_ms(conn, a));
+}
+
+static int64_t
+gap_slot_nack_due_ms(const transport_conn_t *conn,
+                     const transport_subscription_state_t *sub_state,
+                     const transport_group_gap_slot_t *g) {
+  return add_clamped_ms(g->detected_at_ms,
+                        gap_slot_nack_delay_ms(conn, sub_state, g));
+}
+
+static int64_t window_nack_due_ms(const transport_conn_t *conn,
+                                  const transport_recovery_window_t *w) {
+  int64_t delay = w->last_request_ms == 0 ? QLINQ_FEC_NACK_DELAY_MS
+                                          : retry_nack_delay_ms(conn);
+  int64_t ref = w->last_request_ms == 0 ? w->created_at_ms : w->last_request_ms;
+  return add_clamped_ms(ref, delay);
+}
+
+static bool
+tick_pending_frontier_nacks(transport_t *t, transport_conn_t *conn,
+                            size_t conn_idx, size_t active_conns, uint8_t alias,
+                            const transport_track_profile_t *profile,
+                            int64_t now_nack_ms, uint64_t now_ns,
+                            size_t agg_nack_limit, size_t *object_nack_budget,
+                            uint64_t *aggregate_wait) {
+  if (!profile->reactive_repair)
+    return true;
+  transport_subscription_state_t *f_sub =
+      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+  if (!f_sub || f_sub->pending_frontier_nack_mask == 0)
+    return true;
+  int64_t f_delay = fast_gap_nack_delay_ms(conn, f_sub);
+  for (size_t fi = 0;
+       fi < QLINQ_RECOVERY_WINDOW_OBJECTS && *object_nack_budget > 0; fi++) {
+    transport_pending_frontier_nack_t *fs = &f_sub->pending_frontier_nacks[fi];
+    if (!fs->active)
+      continue;
+    if (transport_dedup_should_drop(&f_sub->dedup, fs->group_id,
+                                    fs->object_id) ||
+        transport_find_assembler(conn, alias, fs->group_id, fs->object_id) !=
+            NULL) {
+      fs->active = false;
+      f_sub->pending_frontier_nack_mask &= ~(UINT32_C(1) << fi);
+      continue;
+    }
+    if (now_nack_ms - fs->detected_at_ms < f_delay)
+      continue;
+    if (!pending_frontier_nack_viable(conn, profile, fs, now_nack_ms, now_ns)) {
+      t->stats.ep.nacks_suppressed_by_deadline++;
+      fs->active = false;
+      f_sub->pending_frontier_nack_mask &= ~(UINT32_C(1) << fi);
+      continue;
+    }
+    *aggregate_wait = transport_repair_limiter_wait_ms(
+        &t->aggregate_nack_limiter, agg_nack_limit, now_nack_ms);
+    if (*aggregate_wait != 0)
+      return false;
+    if (transport_recovery_send_nack(conn, alias, fs->group_id, fs->object_id,
+                                     NULL, 0, true)) {
+      fs->active = false;
+      f_sub->pending_frontier_nack_mask &= ~(UINT32_C(1) << fi);
+      (*object_nack_budget)--;
+      t->recovery_conn_cursor = (conn_idx + 1U) % active_conns;
+    }
+  }
+  return true;
+}
+
+static missing_nack_result_t
+tick_gap_slots(transport_t *t, transport_conn_t *conn, size_t conn_idx,
+               size_t active_conns, uint8_t alias, uint64_t generation,
+               transport_object_gap_state_t *gap,
+               const transport_track_profile_t *profile, int64_t now_nack_ms,
+               uint64_t now_ns, size_t agg_nack_limit,
+               size_t *object_nack_budget, uint64_t *aggregate_wait) {
+  for (uint8_t slot_pass = 0;
+       slot_pass < QLINQ_GAP_GROUP_SLOTS && *object_nack_budget > 0;
+       slot_pass++) {
+    transport_group_gap_slot_t *gslot = gap_slot_ordered(gap, slot_pass);
+  retry_gslot:
+    if (*object_nack_budget == 0 || gslot->pending.mask == 0)
+      continue;
+    const transport_subscription_state_t *g_sub =
+        transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+    if (now_nack_ms < gap_slot_nack_due_ms(conn, g_sub, gslot))
+      continue;
+    int64_t default_max_age = assembler_default_max_age_ms(t);
+    int64_t gap_max_age =
+        profile->policy.enabled && profile->policy.max_object_age_ms != 0
+            ? (int64_t)profile->policy.max_object_age_ms
+            : default_max_age;
+    const transport_dedup_horizon_t *g_dedup = g_sub ? &g_sub->dedup : NULL;
+    if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0) {
+      for (uint32_t b = 0; b < 32; b++) {
+        if ((gslot->pending.mask & (1U << b)) == 0)
+          continue;
+        bool f_unlim = false;
+        uint64_t f_exp_ns = 0;
+        bool expire_bit =
+            lookup_missing_object_deadline(gap, g_dedup, gslot->group_id,
+                                           gslot->pending_base + b, &f_unlim,
+                                           &f_exp_ns)
+                ? (f_unlim ? (now_nack_ms - gslot->first_missing_at_ms >=
+                              default_max_age)
+                           : (now_ns >= f_exp_ns))
+                : (now_nack_ms - gslot->first_missing_at_ms >= gap_max_age);
+        if (expire_bit)
+          gslot->pending.mask &= ~(1U << b);
+      }
+      if (gslot->pending.mask == 0)
+        gslot->pending.cursor = 0;
+    }
+    bool any_gap_viable =
+        !profile->reactive_repair ||
+        (gslot->pending.mask != 0 &&
+         missing_set32_any_viable(
+             &gslot->pending, gslot->pending_base, UINT64_MAX, false, conn,
+             alias, gap, g_dedup, profile, gslot->group_id,
+             gslot->first_missing_at_ms, now_nack_ms, now_ns));
+    if (gslot->pending.mask != 0 && profile->reactive_repair &&
+        !any_gap_viable) {
+      if (gslot->detected_at_ms <= now_nack_ms) {
+        t->stats.ep.nacks_suppressed_by_deadline++;
+        gslot->detected_at_ms =
+            add_clamped_ms(gslot->first_missing_at_ms, default_max_age);
+      }
+    } else if (gslot->pending.mask != 0) {
+      bool completed_pass = true, sent_any = false, window_changed = false;
+      missing_set32_target_t target = {.set = &gslot->pending,
+                                       .group_id = &gslot->group_id,
+                                       .base = &gslot->pending_base,
+                                       .origin_ms =
+                                           &gslot->first_missing_at_ms};
+      missing_nack_result_t res = missing_set32_send_nacks(
+          conn, conn_idx, active_conns, alias, generation, gap, profile,
+          &target, false, now_nack_ms, now_ns, agg_nack_limit,
+          object_nack_budget, aggregate_wait, &completed_pass, NULL, &sent_any,
+          &window_changed);
+      if (res != MISSING_NACK_OK)
+        return res;
+      if (window_changed)
+        goto retry_gslot;
+      if (completed_pass && sent_any)
+        gslot->detected_at_ms = now_nack_ms > gslot->first_missing_at_ms
+                                    ? now_nack_ms
+                                    : gslot->first_missing_at_ms + 1;
+    }
+  }
+  return MISSING_NACK_OK;
+}
+
+static missing_nack_result_t tick_recovery_windows(
+    transport_t *t, transport_conn_t *conn, size_t conn_idx,
+    size_t active_conns, uint8_t alias, uint64_t generation,
+    transport_object_gap_state_t *gap, const transport_track_profile_t *profile,
+    int64_t now_nack_ms, uint64_t now_ns, size_t agg_nack_limit,
+    size_t *object_nack_budget, uint64_t *aggregate_wait) {
+  if (!transport_gap_has_active_windows(gap))
+    return MISSING_NACK_OK;
+  for (size_t window_index = 0;
+       window_index < QLINQ_RECOVERY_MAX_WINDOWS && *object_nack_budget > 0;
+       window_index++) {
+    transport_recovery_window_t *window = &gap->recovery_windows[window_index];
+  retry_window:
+    if (*object_nack_budget == 0)
+      break;
+    if (!window->active || !window->missing.mask)
+      continue;
+    if (now_nack_ms < window_nack_due_ms(conn, window))
+      continue;
+    const transport_subscription_state_t *w_sub =
+        transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+    bool any_win_viable =
+        !profile->reactive_repair ||
+        missing_set32_any_viable(
+            &window->missing, window->first_object_id, window->final_object_id,
+            true, conn, alias, gap, w_sub ? &w_sub->dedup : NULL, profile,
+            window->group_id, window->created_at_ms, now_nack_ms, now_ns);
+    if (profile->reactive_repair && !any_win_viable) {
+      if (window->last_request_ms == 0) {
+        t->stats.ep.nacks_suppressed_by_deadline++;
+        window->last_request_ms = now_nack_ms > 0 ? now_nack_ms : 1;
+      }
+      continue;
+    }
+    bool win_changed = false;
+    missing_set32_target_t target = {.set = &window->missing,
+                                     .active = &window->active,
+                                     .group_id = &window->group_id,
+                                     .base = &window->first_object_id,
+                                     .limit = &window->final_object_id,
+                                     .origin_ms = &window->created_at_ms};
+    missing_nack_result_t res = missing_set32_send_nacks(
+        conn, conn_idx, active_conns, alias, generation, gap, profile, &target,
+        true, now_nack_ms, now_ns, agg_nack_limit, object_nack_budget,
+        aggregate_wait, NULL, &window->last_request_ms, NULL, &win_changed);
+    if (res != MISSING_NACK_OK)
+      return res;
+    if (win_changed)
+      goto retry_window;
+  }
+  return MISSING_NACK_OK;
+}
+
+static bool tick_assembler_nacks(transport_t *t, transport_conn_t *conn,
+                                 size_t conn_idx, size_t active_conns,
+                                 int64_t now_nack_ms, uint64_t now_ns,
+                                 size_t agg_nack_limit,
+                                 uint64_t *aggregate_wait) {
+  for (size_t i = transport_next_assembler(conn, 0);
+       i < t->limits.max_active_receive_objects_per_peer;
+       i = transport_next_assembler(conn, i + 1U)) {
+    frame_assembler_t *asm_slot = &conn->receive->assemblers[i];
+    if (asm_slot->total_symbols == 0 ||
+        now_nack_ms < assembler_nack_due_ms(conn, asm_slot))
+      continue;
+    moq_track_id_t resolved_track;
+    if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
+                                              asm_slot->track_id,
+                                              &resolved_track) != 0)
+      continue;
+    transport_track_profile_t profile =
+        transport_get_receive_track_profile(t, &resolved_track);
+    if (!profile.reactive_repair) {
+      if (profile.checkpoint_recovery &&
+          now_nack_ms - asm_slot->first_symbol_time_ms >=
+              QLINQ_FEC_NACK_DELAY_MS)
+        (void)transport_recovery_retire(
+            conn, asm_slot->track_id, asm_slot->group_id, asm_slot->object_id);
+      continue; /* reactive repair disabled for this track */
+    }
+    qlinq_repair_mode_t repair_mode =
+        transport_get_effective_repair_mode(t, conn, &resolved_track);
+    uint16_t missing_count = 0;
+    const uint16_t *missing = NULL;
+    uint16_t effective_k =
+        asm_slot->k_known ? asm_slot->data_symbols : asm_slot->total_symbols;
+    if (repair_mode == QLINQ_REPAIR_RATELESS) {
+      missing_count =
+          plan_rateless_assembler_nack(t, asm_slot, effective_k, &missing);
+    } else {
+      uint16_t scan_bound =
+          asm_slot->total_known ? asm_slot->total_symbols : effective_k;
+      for (uint16_t s = 0; s < scan_bound; s++) {
+        if (!asm_slot->received_mask[s] &&
+            missing_count < TRANSPORT_REPAIR_MAX_SYMBOLS) {
+          asm_slot->missing_indices[missing_count++] = s;
+        }
+      }
+      missing = asm_slot->missing_indices;
+    }
+    if (missing_count > 0) {
+      if (!assembler_nack_viable(conn, &profile, asm_slot, now_ns)) {
+        if (!asm_slot->nack_deadline_suppressed) {
+          asm_slot->nack_deadline_suppressed = true;
+          t->stats.ep.nacks_suppressed_by_deadline++;
+        }
+        continue;
+      }
+      *aggregate_wait = transport_repair_limiter_wait_ms(
+          &t->aggregate_nack_limiter, agg_nack_limit, now_nack_ms);
+      if (*aggregate_wait != 0)
+        return false;
+      if (transport_recovery_send_nack(conn, asm_slot->track_id,
+                                       asm_slot->group_id, asm_slot->object_id,
+                                       missing, missing_count, false)) {
+        asm_slot->nack_sent = true;
+        asm_slot->last_nack_time_ms = now_nack_ms;
+        t->recovery_conn_cursor = (conn_idx + 1U) % active_conns;
+      }
+    }
+  }
+  return true;
+}
+
 void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
   /* Expiration releases memory and reports loss even when the receiver-wide
    * NACK budget is exhausted. It must not be gated by request admission. */
@@ -2271,9 +2580,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
       frame_assembler_t *asm_slot = &conn->receive->assemblers[i];
       if (asm_slot->total_symbols == 0)
         continue;
-      bool playout_expired = asm_slot->has_playout_deadline &&
-                             !asm_slot->playout_unlimited &&
-                             now_ns >= asm_slot->playout_expires_ns;
+      bool playout_expired = assembler_playout_expired(asm_slot, now_ns);
       if (playout_expired ||
           now_nack_ms >= assembler_deadline_ms(t, asm_slot)) {
         transport_retire_incomplete_assembler(
@@ -2306,291 +2613,50 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
          slot++) {
       const track_subscription_t *sub =
           &conn->receive_subscriptions.entries[slot];
-      /* object gaps and checkpoint windows exist only for rateless data */
-      transport_track_profile_t profile =
-          transport_get_receive_track_profile(t, &sub->track_id);
       if (!sub->active)
         continue;
+      transport_track_profile_t profile =
+          transport_get_receive_track_profile(t, &sub->track_id);
       if (!profile.checkpoint_recovery) {
-        if (!profile.reactive_repair)
-          continue;
-        transport_subscription_state_t *f_sub =
-            transport_subscriptions_get_state(&conn->receive_subscriptions,
-                                              sub->alias);
-        if (!f_sub || f_sub->pending_frontier_nack_mask == 0)
-          continue;
-        int64_t f_delay = fast_gap_nack_delay_ms(conn, f_sub);
-        for (size_t fi = 0;
-             fi < QLINQ_RECOVERY_WINDOW_OBJECTS && object_nack_budget > 0;
-             fi++) {
-          transport_pending_frontier_nack_t *fs =
-              &f_sub->pending_frontier_nacks[fi];
-          if (!fs->active)
-            continue;
-          if (transport_dedup_should_drop(&f_sub->dedup, fs->group_id,
-                                          fs->object_id) ||
-              transport_find_assembler(conn, sub->alias, fs->group_id,
-                                       fs->object_id) != NULL) {
-            fs->active = false;
-            f_sub->pending_frontier_nack_mask &= ~(UINT32_C(1) << fi);
-            continue;
-          }
-          if (now_nack_ms - fs->detected_at_ms < f_delay)
-            continue;
-          if (!pending_frontier_nack_viable(conn, &profile, fs, now_nack_ms,
-                                            now_ns)) {
-            t->stats.ep.nacks_suppressed_by_deadline++;
-            fs->active = false;
-            f_sub->pending_frontier_nack_mask &= ~(UINT32_C(1) << fi);
-            continue;
-          }
-          aggregate_wait = transport_repair_limiter_wait_ms(
-              &t->aggregate_nack_limiter, agg_nack_limit, now_nack_ms);
-          if (aggregate_wait != 0)
-            goto aggregate_nack_exhausted;
-          if (transport_recovery_send_nack(conn, sub->alias, fs->group_id,
-                                           fs->object_id, NULL, 0, true)) {
-            fs->active = false;
-            f_sub->pending_frontier_nack_mask &= ~(UINT32_C(1) << fi);
-            object_nack_budget--;
-            t->recovery_conn_cursor = (c + 1U) % active_conns;
-          }
-        }
+        if (!tick_pending_frontier_nacks(
+                t, conn, c, active_conns, sub->alias, &profile, now_nack_ms,
+                now_ns, agg_nack_limit, &object_nack_budget, &aggregate_wait))
+          goto aggregate_nack_exhausted;
         continue;
       }
       uint8_t alias = sub->alias;
-      const transport_subscription_state_t *gap_sub =
-          transport_subscriptions_get_state(&conn->receive_subscriptions,
-                                            alias);
-      uint64_t generation = gap_sub->generation;
+      uint64_t generation =
+          transport_subscriptions_get_state(&conn->receive_subscriptions, alias)
+              ->generation;
       transport_object_gap_state_t *gap = transport_object_gap(conn, alias);
       if (!gap)
         continue;
-      uint8_t first_idx = (gap->active_slot ^ 1U) & 1U;
-      for (uint8_t slot_pass = 0;
-           slot_pass < QLINQ_GAP_GROUP_SLOTS && object_nack_budget > 0;
-           slot_pass++) {
-        uint8_t idx = slot_pass == 0 ? first_idx : (first_idx ^ 1U);
-        transport_group_gap_slot_t *gslot = &gap->groups[idx];
-      retry_gslot:
-        if (object_nack_budget == 0 || gslot->pending.mask == 0)
-          continue;
-        int64_t gap_delay = gap_slot_nack_delay_ms(conn, gap_sub, gslot);
-        if (now_nack_ms - gslot->detected_at_ms >= gap_delay) {
-          int64_t default_max_age = assembler_default_max_age_ms(t);
-          int64_t gap_max_age =
-              profile.policy.enabled && profile.policy.max_object_age_ms != 0
-                  ? (int64_t)profile.policy.max_object_age_ms
-                  : default_max_age;
-          const transport_subscription_state_t *g_sub =
-              transport_subscriptions_get_state(&conn->receive_subscriptions,
-                                                alias);
-          const transport_dedup_horizon_t *g_dedup =
-              g_sub ? &g_sub->dedup : NULL;
-          if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) ==
-              0) {
-            for (uint32_t b = 0; b < 32; b++) {
-              if ((gslot->pending.mask & (1U << b)) == 0)
-                continue;
-              bool f_unlim = false;
-              uint64_t f_exp_ns = 0;
-              bool expire_bit =
-                  lookup_missing_object_deadline(gap, g_dedup, gslot->group_id,
-                                                 gslot->pending_base + b,
-                                                 &f_unlim, &f_exp_ns)
-                      ? (f_unlim ? (now_nack_ms - gslot->first_missing_at_ms >=
-                                    default_max_age)
-                                 : (now_ns >= f_exp_ns))
-                      : (now_nack_ms - gslot->first_missing_at_ms >=
-                         gap_max_age);
-              if (expire_bit)
-                gslot->pending.mask &= ~(1U << b);
-            }
-            if (gslot->pending.mask == 0)
-              gslot->pending.cursor = 0;
-          }
-          bool any_gap_viable =
-              !profile.reactive_repair ||
-              (gslot->pending.mask != 0 &&
-               missing_set32_any_viable(
-                   &gslot->pending, gslot->pending_base, UINT64_MAX, false,
-                   conn, alias, gap, g_dedup, &profile, gslot->group_id,
-                   gslot->first_missing_at_ms, now_nack_ms, now_ns));
-          if (gslot->pending.mask != 0 && profile.reactive_repair &&
-              !any_gap_viable) {
-            if (gslot->detected_at_ms <= now_nack_ms) {
-              t->stats.ep.nacks_suppressed_by_deadline++;
-              gslot->detected_at_ms =
-                  gslot->first_missing_at_ms > INT64_MAX - default_max_age
-                      ? INT64_MAX
-                      : gslot->first_missing_at_ms + default_max_age;
-            }
-          } else if (gslot->pending.mask != 0) {
-            bool completed_pass = true, sent_any = false,
-                 window_changed = false;
-            missing_set32_target_t target = {.set = &gslot->pending,
-                                             .group_id = &gslot->group_id,
-                                             .base = &gslot->pending_base,
-                                             .origin_ms =
-                                                 &gslot->first_missing_at_ms};
-            missing_nack_result_t res = missing_set32_send_nacks(
-                conn, c, active_conns, alias, generation, gap, &profile,
-                &target, false, now_nack_ms, now_ns, agg_nack_limit,
-                &object_nack_budget, &aggregate_wait, &completed_pass, NULL,
-                &sent_any, &window_changed);
-            if (res == MISSING_NACK_AGG_EXHAUSTED)
-              goto aggregate_nack_exhausted;
-            if (res == MISSING_NACK_SUB_GONE)
-              goto next_receive_subscription;
-            if (window_changed)
-              goto retry_gslot;
-            if (completed_pass && sent_any)
-              gslot->detected_at_ms = now_nack_ms > gslot->first_missing_at_ms
-                                          ? now_nack_ms
-                                          : gslot->first_missing_at_ms + 1;
-          }
-        }
-      }
-
-      for (size_t window_index = 0;
-           window_index < QLINQ_RECOVERY_MAX_WINDOWS && object_nack_budget > 0;
-           window_index++) {
-        transport_recovery_window_t *window =
-            &gap->recovery_windows[window_index];
-      retry_window:
-        if (object_nack_budget == 0)
-          break;
-        if (!window->active || !window->missing.mask)
-          continue;
-        int64_t retry_delay = window->last_request_ms == 0
-                                  ? QLINQ_FEC_NACK_DELAY_MS
-                                  : retry_nack_delay_ms(conn);
-        int64_t reference_ms = window->last_request_ms == 0
-                                   ? window->created_at_ms
-                                   : window->last_request_ms;
-        if (now_nack_ms - reference_ms < retry_delay)
-          continue;
-        const transport_subscription_state_t *w_sub =
-            transport_subscriptions_get_state(&conn->receive_subscriptions,
-                                              alias);
-        bool any_win_viable =
-            !profile.reactive_repair ||
-            missing_set32_any_viable(
-                &window->missing, window->first_object_id,
-                window->final_object_id, true, conn, alias, gap,
-                w_sub ? &w_sub->dedup : NULL, &profile, window->group_id,
-                window->created_at_ms, now_nack_ms, now_ns);
-        if (profile.reactive_repair && !any_win_viable) {
-          if (window->last_request_ms == 0) {
-            t->stats.ep.nacks_suppressed_by_deadline++;
-            window->last_request_ms = now_nack_ms > 0 ? now_nack_ms : 1;
-          }
-          continue;
-        }
-        bool win_changed = false;
-        missing_set32_target_t target = {.set = &window->missing,
-                                         .active = &window->active,
-                                         .group_id = &window->group_id,
-                                         .base = &window->first_object_id,
-                                         .limit = &window->final_object_id,
-                                         .origin_ms = &window->created_at_ms};
-        missing_nack_result_t res = missing_set32_send_nacks(
-            conn, c, active_conns, alias, generation, gap, &profile, &target,
-            true, now_nack_ms, now_ns, agg_nack_limit, &object_nack_budget,
-            &aggregate_wait, NULL, &window->last_request_ms, NULL,
-            &win_changed);
-        if (res == MISSING_NACK_AGG_EXHAUSTED)
-          goto aggregate_nack_exhausted;
-        if (res == MISSING_NACK_SUB_GONE)
-          goto next_receive_subscription;
-        if (win_changed)
-          goto retry_window;
-      }
-    next_receive_subscription:;
-    }
-
-    for (size_t i = transport_next_assembler(conn, 0);
-         i < t->limits.max_active_receive_objects_per_peer;
-         i = transport_next_assembler(conn, i + 1U)) {
-      frame_assembler_t *asm_slot = &conn->receive->assemblers[i];
-      if (asm_slot->total_symbols == 0)
+      missing_nack_result_t res =
+          tick_gap_slots(t, conn, c, active_conns, alias, generation, gap,
+                         &profile, now_nack_ms, now_ns, agg_nack_limit,
+                         &object_nack_budget, &aggregate_wait);
+      if (res == MISSING_NACK_AGG_EXHAUSTED)
+        goto aggregate_nack_exhausted;
+      if (res == MISSING_NACK_SUB_GONE)
         continue;
-
-      int64_t asm_delay = assembler_nack_delay_ms(conn, asm_slot);
-      int64_t asm_ref_ms = assembler_nack_ref_ms(asm_slot);
-      if (now_nack_ms - asm_ref_ms >= asm_delay) {
-        moq_track_id_t resolved_track;
-        if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
-                                                  asm_slot->track_id,
-                                                  &resolved_track) != 0)
-          continue;
-        transport_track_profile_t profile =
-            transport_get_receive_track_profile(t, &resolved_track);
-        if (!profile.reactive_repair) {
-          if (profile.checkpoint_recovery &&
-              now_nack_ms - asm_slot->first_symbol_time_ms >=
-                  QLINQ_FEC_NACK_DELAY_MS)
-            (void)transport_recovery_retire(conn, asm_slot->track_id,
-                                            asm_slot->group_id,
-                                            asm_slot->object_id);
-          continue; /* reactive repair disabled for this track */
-        }
-        qlinq_repair_mode_t repair_mode =
-            transport_get_effective_repair_mode(t, conn, &resolved_track);
-        uint16_t missing_count = 0;
-        const uint16_t *missing = NULL;
-        uint16_t effective_k = asm_slot->k_known ? asm_slot->data_symbols
-                                                 : asm_slot->total_symbols;
-        if (repair_mode == QLINQ_REPAIR_RATELESS) {
-          missing_count =
-              plan_rateless_assembler_nack(t, asm_slot, effective_k, &missing);
-        } else {
-          uint16_t scan_bound =
-              asm_slot->total_known ? asm_slot->total_symbols : effective_k;
-          for (uint16_t s = 0; s < scan_bound; s++) {
-            if (!asm_slot->received_mask[s] &&
-                missing_count < TRANSPORT_REPAIR_MAX_SYMBOLS) {
-              asm_slot->missing_indices[missing_count++] = s;
-            }
-          }
-          missing = asm_slot->missing_indices;
-        }
-        if (missing_count > 0) {
-          if (!assembler_nack_viable(conn, &profile, asm_slot, now_ns)) {
-            if (!asm_slot->nack_deadline_suppressed) {
-              asm_slot->nack_deadline_suppressed = true;
-              t->stats.ep.nacks_suppressed_by_deadline++;
-            }
-            continue;
-          }
-          aggregate_wait = transport_repair_limiter_wait_ms(
-              &t->aggregate_nack_limiter, agg_nack_limit, now_nack_ms);
-          if (aggregate_wait != 0)
-            goto aggregate_nack_exhausted;
-          if (transport_recovery_send_nack(
-                  conn, asm_slot->track_id, asm_slot->group_id,
-                  asm_slot->object_id, missing, missing_count, false)) {
-            asm_slot->nack_sent = true;
-            asm_slot->last_nack_time_ms = now_nack_ms;
-            t->recovery_conn_cursor = (c + 1U) % active_conns;
-          }
-        }
-      }
+      res = tick_recovery_windows(t, conn, c, active_conns, alias, generation,
+                                  gap, &profile, now_nack_ms, now_ns,
+                                  agg_nack_limit, &object_nack_budget,
+                                  &aggregate_wait);
+      if (res == MISSING_NACK_AGG_EXHAUSTED)
+        goto aggregate_nack_exhausted;
     }
+
+    if (!tick_assembler_nacks(t, conn, c, active_conns, now_nack_ms, now_ns,
+                              agg_nack_limit, &aggregate_wait))
+      goto aggregate_nack_exhausted;
   }
 
   return;
 
 aggregate_nack_exhausted:
   t->aggregate_nack_retry_at_ms =
-      aggregate_wait == UINT64_MAX ||
-              aggregate_wait > (uint64_t)(INT64_MAX - now_nack_ms)
-          ? INT64_MAX
-          : now_nack_ms + (int64_t)aggregate_wait;
-}
-
-static int64_t add_clamped_ms(int64_t base, int64_t delta) {
-  return base > INT64_MAX - delta ? INT64_MAX : base + delta;
+      add_wait_clamped_ms(now_nack_ms, aggregate_wait);
 }
 
 static int64_t clamp_nack_due(const transport_conn_t *conn, int64_t now,
@@ -2607,14 +2673,119 @@ static int64_t clamp_nack_due(const transport_conn_t *conn, int64_t now,
   uint64_t peer_wait = transport_repair_limiter_wait_ms(&peer, peer_limit, now);
   uint64_t agg_wait = transport_repair_limiter_wait_ms(&agg, agg_limit, now);
   uint64_t wait = peer_wait > agg_wait ? peer_wait : agg_wait;
-  if (wait != 0) {
-    return wait == UINT64_MAX || wait > (uint64_t)(INT64_MAX - now)
-               ? INT64_MAX
-               : now + (int64_t)wait;
-  }
+  if (wait != 0)
+    return add_wait_clamped_ms(now, wait);
   if (!nack_stream_ready)
     return add_clamped_ms(now, RECOVERY_CONTROL_RETRY_MS);
   return due;
+}
+
+static void deadline_for_assemblers(const transport_conn_t *conn, int64_t now,
+                                    uint64_t now_ns, bool retirement_ready,
+                                    bool nack_stream_ready,
+                                    int64_t *first_timeout) {
+  const transport_t *t = conn->transport;
+  for (size_t i = transport_next_assembler(conn, 0);
+       i < t->limits.max_active_receive_objects_per_peer;
+       i = transport_next_assembler(conn, i + 1U)) {
+    const frame_assembler_t *assembler = &conn->receive->assemblers[i];
+    if (assembler->total_symbols == 0)
+      continue;
+    int64_t expires = assembler_deadline_ms(t, assembler);
+    bool playout_expired = assembler_playout_expired(assembler, now_ns);
+    if (playout_expired && now < expires)
+      expires = now;
+    moq_track_id_t track;
+    bool has_track =
+        transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
+                                              assembler->track_id, &track) == 0;
+    transport_track_profile_t profile = {0};
+    if (has_track)
+      profile = transport_get_receive_track_profile(t, &track);
+    if (expires <= now && !retirement_ready && has_track &&
+        profile.checkpoint_recovery &&
+        assembler_retirement_due(&profile, assembler, playout_expired, now)) {
+      expires = add_clamped_ms(now, RECOVERY_CONTROL_RETRY_MS);
+    }
+    if (expires < *first_timeout)
+      *first_timeout = expires;
+    uint16_t target_symbols = assembler_target_symbols(assembler);
+    if (has_track && profile.reactive_repair &&
+        assembler->received_count < target_symbols &&
+        !assembler->nack_deadline_suppressed &&
+        assembler_nack_viable(conn, &profile, assembler, now_ns)) {
+      int64_t nack_due = clamp_nack_due(
+          conn, now, assembler_nack_due_ms(conn, assembler), nack_stream_ready);
+      if (nack_due < *first_timeout)
+        *first_timeout = nack_due;
+    }
+  }
+}
+
+static void update_missing_set_deadline(
+    const transport_conn_t *conn, uint8_t alias,
+    const transport_object_gap_state_t *gap,
+    const transport_dedup_horizon_t *dedup,
+    const transport_track_profile_t *profile,
+    const transport_missing_set32_t *set, uint64_t group_id,
+    uint64_t base_object_id, uint64_t final_object_id, bool is_window,
+    int64_t created_at_ms, int64_t raw_nack_due_ms, int64_t now,
+    uint64_t now_ns, bool has_retirement_cap, bool nack_stream_ready,
+    int64_t *first_timeout, int64_t *expires) {
+  if (profile->reactive_repair && set->mask != 0 &&
+      missing_set32_any_viable(set, base_object_id, final_object_id, is_window,
+                               conn, alias, gap, dedup, profile, group_id,
+                               created_at_ms, now, now_ns)) {
+    int64_t nack_due =
+        clamp_nack_due(conn, now, raw_nack_due_ms, nack_stream_ready);
+    if (nack_due < *first_timeout)
+      *first_timeout = nack_due;
+  }
+  if (has_retirement_cap)
+    missing_set32_next_deadline(set, base_object_id, final_object_id, gap,
+                                dedup, profile, group_id, created_at_ms,
+                                expires);
+}
+
+static void
+deadline_for_gap_and_windows(const transport_conn_t *conn, uint8_t alias,
+                             const transport_object_gap_state_t *gap,
+                             const transport_subscription_state_t *sub_state,
+                             const transport_track_profile_t *profile,
+                             int64_t now, uint64_t now_ns,
+                             bool has_retirement_cap, bool retirement_ready,
+                             bool nack_stream_ready, int64_t *first_timeout) {
+  const transport_dedup_horizon_t *dedup = sub_state ? &sub_state->dedup : NULL;
+  int64_t expires = INT64_MAX;
+  for (uint8_t slot_pass = 0; slot_pass < QLINQ_GAP_GROUP_SLOTS; slot_pass++) {
+    const transport_group_gap_slot_t *gslot =
+        gap_slot_ordered_const(gap, slot_pass);
+    if (!gslot->pending.mask)
+      continue;
+    update_missing_set_deadline(
+        conn, alias, gap, dedup, profile, &gslot->pending, gslot->group_id,
+        gslot->pending_base, UINT64_MAX, false, gslot->first_missing_at_ms,
+        gap_slot_nack_due_ms(conn, sub_state, gslot), now, now_ns,
+        has_retirement_cap, nack_stream_ready, first_timeout, &expires);
+  }
+  if (transport_gap_has_active_windows(gap)) {
+    for (size_t j = 0; j < QLINQ_RECOVERY_MAX_WINDOWS; j++) {
+      const transport_recovery_window_t *window = &gap->recovery_windows[j];
+      if (!window->active)
+        continue;
+      update_missing_set_deadline(
+          conn, alias, gap, dedup, profile, &window->missing, window->group_id,
+          window->first_object_id, window->final_object_id, true,
+          window->created_at_ms, window_nack_due_ms(conn, window), now, now_ns,
+          has_retirement_cap, nack_stream_ready, first_timeout, &expires);
+    }
+  }
+  if (has_retirement_cap && expires != INT64_MAX) {
+    if (expires <= now && !retirement_ready)
+      expires = add_clamped_ms(now, RECOVERY_CONTROL_RETRY_MS);
+    if (expires < *first_timeout)
+      *first_timeout = expires;
+  }
 }
 
 int64_t transport_recovery_deadline(const transport_conn_t *conn) {
@@ -2631,45 +2802,8 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
       false);
   bool nack_stream_ready = transport_stream_can_accept(
       conn->stream, QLINQ_WIRE_FRAME_HEADER_SIZE + 20U, true);
-  for (size_t i = transport_next_assembler(conn, 0);
-       i < t->limits.max_active_receive_objects_per_peer;
-       i = transport_next_assembler(conn, i + 1U)) {
-    const frame_assembler_t *assembler = &conn->receive->assemblers[i];
-    if (assembler->total_symbols == 0)
-      continue;
-    int64_t expires = assembler_deadline_ms(t, assembler);
-    bool playout_expired = assembler->has_playout_deadline &&
-                           !assembler->playout_unlimited &&
-                           now_ns >= assembler->playout_expires_ns;
-    if (playout_expired && now < expires)
-      expires = now;
-    moq_track_id_t track;
-    bool has_track =
-        transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
-                                              assembler->track_id, &track) == 0;
-    transport_track_profile_t profile = {0};
-    if (has_track)
-      profile = transport_get_receive_track_profile(t, &track);
-    if (expires <= now && !retirement_ready && has_track &&
-        profile.checkpoint_recovery &&
-        assembler_retirement_due(&profile, assembler, playout_expired, now)) {
-      expires = add_clamped_ms(now, RECOVERY_CONTROL_RETRY_MS);
-    }
-    if (expires < first_timeout)
-      first_timeout = expires;
-    uint16_t target_symbols = assembler_target_symbols(assembler);
-    if (has_track && profile.reactive_repair &&
-        assembler->received_count < target_symbols &&
-        !assembler->nack_deadline_suppressed &&
-        assembler_nack_viable(conn, &profile, assembler, now_ns)) {
-      int64_t nack_due =
-          add_clamped_ms(assembler_nack_ref_ms(assembler),
-                         assembler_nack_delay_ms(conn, assembler));
-      nack_due = clamp_nack_due(conn, now, nack_due, nack_stream_ready);
-      if (nack_due < first_timeout)
-        first_timeout = nack_due;
-    }
-  }
+  deadline_for_assemblers(conn, now, now_ns, retirement_ready,
+                          nack_stream_ready, &first_timeout);
   bool has_retirement_cap =
       (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) != 0;
   for (size_t i = 0; i < conn->receive_subscriptions.capacity; i++) {
@@ -2708,90 +2842,21 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn) {
 
     const transport_recovery_window_t *first_window =
         find_earliest_recovery_window(gap);
-    if ((gap->ack_pending ||
-         (first_window && first_window->missing.mask == 0)) &&
-        !ack_ready) {
-      int64_t ack_due = add_clamped_ms(now, RECOVERY_CONTROL_RETRY_MS);
+    if (gap->ack_pending || (first_window && first_window->missing.mask == 0)) {
+      int64_t ack_due =
+          ack_ready ? now : add_clamped_ms(now, RECOVERY_CONTROL_RETRY_MS);
       if (ack_due < first_timeout)
         first_timeout = ack_due;
-    } else if (gap->ack_pending ||
-               (first_window && first_window->missing.mask == 0)) {
-      if (now < first_timeout)
-        first_timeout = now;
     }
 
     const transport_subscription_state_t *sub_state =
         transport_subscriptions_get_state(
             (transport_subscription_table_t *)&conn->receive_subscriptions,
             sub->alias);
-    const transport_dedup_horizon_t *dedup =
-        sub_state ? &sub_state->dedup : NULL;
-    if (profile.reactive_repair) {
-      for (uint8_t slot_pass = 0; slot_pass < QLINQ_GAP_GROUP_SLOTS;
-           slot_pass++) {
-        uint8_t idx = slot_pass == 0 ? ((gap->active_slot ^ 1U) & 1U)
-                                     : (gap->active_slot & 1U);
-        const transport_group_gap_slot_t *gslot = &gap->groups[idx];
-        if (gslot->pending.mask != 0 &&
-            missing_set32_any_viable(&gslot->pending, gslot->pending_base,
-                                     UINT64_MAX, false, conn, sub->alias, gap,
-                                     dedup, &profile, gslot->group_id,
-                                     gslot->first_missing_at_ms, now, now_ns)) {
-          int64_t gap_delay = gap_slot_nack_delay_ms(conn, sub_state, gslot);
-          int64_t nack_due = add_clamped_ms(gslot->detected_at_ms, gap_delay);
-          nack_due = clamp_nack_due(conn, now, nack_due, nack_stream_ready);
-          if (nack_due < first_timeout)
-            first_timeout = nack_due;
-        }
-      }
-      if (transport_gap_has_active_windows(gap))
-        for (size_t j = 0; j < QLINQ_RECOVERY_MAX_WINDOWS; j++) {
-          const transport_recovery_window_t *window = &gap->recovery_windows[j];
-          if (!window->active || window->missing.mask == 0 ||
-              !missing_set32_any_viable(
-                  &window->missing, window->first_object_id,
-                  window->final_object_id, true, conn, sub->alias, gap, dedup,
-                  &profile, window->group_id, window->created_at_ms, now,
-                  now_ns))
-            continue;
-          int64_t win_due = window->last_request_ms == 0
-                                ? add_clamped_ms(window->created_at_ms,
-                                                 QLINQ_FEC_NACK_DELAY_MS)
-                                : add_clamped_ms(window->last_request_ms,
-                                                 retry_nack_delay_ms(conn));
-          win_due = clamp_nack_due(conn, now, win_due, nack_stream_ready);
-          if (win_due < first_timeout)
-            first_timeout = win_due;
-        }
-    }
-
-    if (!has_retirement_cap)
-      continue;
-    int64_t expires = INT64_MAX;
-    for (uint8_t slot_pass = 0; slot_pass < QLINQ_GAP_GROUP_SLOTS;
-         slot_pass++) {
-      uint8_t idx = slot_pass == 0 ? ((gap->active_slot ^ 1U) & 1U)
-                                   : (gap->active_slot & 1U);
-      const transport_group_gap_slot_t *gslot = &gap->groups[idx];
-      missing_set32_next_deadline(
-          &gslot->pending, gslot->pending_base, UINT64_MAX, gap, dedup,
-          &profile, gslot->group_id, gslot->first_missing_at_ms, &expires);
-    }
-    if (transport_gap_has_active_windows(gap))
-      for (size_t j = 0; j < QLINQ_RECOVERY_MAX_WINDOWS; j++) {
-        const transport_recovery_window_t *window = &gap->recovery_windows[j];
-        if (window->active)
-          missing_set32_next_deadline(&window->missing, window->first_object_id,
-                                      window->final_object_id, gap, dedup,
-                                      &profile, window->group_id,
-                                      window->created_at_ms, &expires);
-      }
-    if (expires == INT64_MAX)
-      continue;
-    if (expires <= now && !retirement_ready)
-      expires = add_clamped_ms(now, RECOVERY_CONTROL_RETRY_MS);
-    if (expires < first_timeout)
-      first_timeout = expires;
+    deadline_for_gap_and_windows(conn, sub->alias, gap, sub_state, &profile,
+                                 now, now_ns, has_retirement_cap,
+                                 retirement_ready, nack_stream_ready,
+                                 &first_timeout);
   }
   return first_timeout;
 }

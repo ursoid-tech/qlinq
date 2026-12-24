@@ -111,6 +111,15 @@ bool transport_subscriptions_contains(
   return transport_subscriptions_find_const(table, track) != NULL;
 }
 
+static void bind_subscription_alias(transport_subscription_table_t *table,
+                                    size_t entry_index, uint8_t alias) {
+  table->alias_entry[alias] = (uint16_t)(entry_index + 1U);
+  table->retired_alias[alias] = false;
+  table->entries[entry_index].alias = alias;
+  if (alias >= 8U)
+    table->next_dynamic_alias = alias == UINT8_MAX ? 8U : (uint8_t)(alias + 1U);
+}
+
 bool transport_subscriptions_add(transport_subscription_table_t *table,
                                  moq_track_type_t type, uint8_t flags,
                                  const char *name, uint8_t alias) {
@@ -129,12 +138,9 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
     track_subscription_t *entry = &table->entries[i];
     if (entry->active && track_matches(&entry->track_id, type, name)) {
       if (entry->track_id.flags != flags)
-        return false; /* An active subscription has one immutable mode. */
+        return false; /* an active subscription has one immutable mode */
       if (entry->alias != alias) {
-        table->retired_alias[entry->alias] = true;
-        table->retired_type[entry->alias] = (uint8_t)entry->track_id.type;
-        table->retired_flags[entry->alias] = entry->track_id.flags;
-        table->retired_seq[entry->alias] = ++table->next_cmd_seq;
+        transport_subscriptions_retire(table, entry->alias);
         table->states[alias] = table->states[entry->alias];
         table->states[entry->alias] = NULL;
         memset(table->states[alias], 0, sizeof(*table->states[alias]));
@@ -143,12 +149,7 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
         entry->subblock_cohort_id = 0;
       }
       table->alias_entry[entry->alias] = 0;
-      table->alias_entry[alias] = (uint16_t)(i + 1U);
-      table->retired_alias[alias] = false;
-      entry->alias = alias;
-      if (alias >= 8U)
-        table->next_dynamic_alias =
-            alias == UINT8_MAX ? 8U : (uint8_t)(alias + 1U);
+      bind_subscription_alias(table, i, alias);
       return true;
     }
   }
@@ -164,14 +165,9 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
       entry->track_id.type = type;
       entry->track_id.flags = flags;
       memcpy(entry->track_id.name, name, name_len + 1U);
-      entry->alias = alias;
       entry->active = true;
       entry->sub_seq = ++table->next_cmd_seq;
-      table->alias_entry[alias] = (uint16_t)(i + 1U);
-      table->retired_alias[alias] = false;
-      if (alias >= 8U)
-        table->next_dynamic_alias =
-            alias == UINT8_MAX ? 8U : (uint8_t)(alias + 1U);
+      bind_subscription_alias(table, i, alias);
       return true;
     }
   }

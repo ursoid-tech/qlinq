@@ -122,13 +122,15 @@ static size_t flow_bucket_index(uint64_t flow_id) {
 static void index_flow(transport_t *t, transport_flexicast_flow_t *flow,
                        uint64_t flow_id) {
   flow->flow_id = flow_id;
+  if (!t->flexicast.flow_buckets)
+    return;
   size_t bucket = flow_bucket_index(flow_id);
   flow->hash_next = t->flexicast.flow_buckets[bucket];
   t->flexicast.flow_buckets[bucket] = flow;
 }
 
 static void unindex_flow(transport_t *t, transport_flexicast_flow_t *flow) {
-  if (!t || !flow || flow->flow_id == 0)
+  if (!t || !flow || flow->flow_id == 0 || !t->flexicast.flow_buckets)
     return;
   size_t bucket = flow_bucket_index(flow->flow_id);
   transport_flexicast_flow_t **cursor = &t->flexicast.flow_buckets[bucket];
@@ -143,7 +145,8 @@ static void unindex_flow(transport_t *t, transport_flexicast_flow_t *flow) {
 }
 
 static transport_flexicast_flow_t *find_flow(transport_t *t, uint64_t flow_id) {
-  if (!t || flow_id == 0 || t->flexicast.active_count == 0)
+  if (!t || flow_id == 0 || t->flexicast.active_count == 0 ||
+      !t->flexicast.flow_buckets)
     return NULL;
   for (transport_flexicast_flow_t *flow =
            t->flexicast.flow_buckets[flow_bucket_index(flow_id)];
@@ -171,10 +174,13 @@ static transport_flexicast_flow_t *alloc_flow(transport_t *t) {
 
 static bool retired_flow_epoch(const transport_t *t, uint64_t flow_id,
                                uint32_t *epoch) {
-  for (size_t i = 0; i < t->flexicast_retired_flow_count; i++) {
-    if (t->flexicast_retired_flow_ids[i] == flow_id) {
+  const transport_flexicast_retired_t *r = t ? t->flexicast.retired : NULL;
+  if (!r)
+    return false;
+  for (size_t i = 0; i < r->count; i++) {
+    if (r->ids[i] == flow_id) {
       if (epoch)
-        *epoch = t->flexicast_retired_flow_epochs[i];
+        *epoch = r->epochs[i];
       return true;
     }
   }
@@ -182,21 +188,22 @@ static bool retired_flow_epoch(const transport_t *t, uint64_t flow_id,
 }
 
 static void retire_flow_id(transport_t *t, uint64_t flow_id, uint32_t epoch) {
-  if (!t)
+  if (!t || !t->flexicast.retired)
     return;
-  for (size_t i = 0; i < t->flexicast_retired_flow_count; i++) {
-    if (t->flexicast_retired_flow_ids[i] != flow_id)
+  transport_flexicast_retired_t *r = t->flexicast.retired;
+  for (size_t i = 0; i < r->count; i++) {
+    if (r->ids[i] != flow_id)
       continue;
-    if (epoch > t->flexicast_retired_flow_epochs[i])
-      t->flexicast_retired_flow_epochs[i] = epoch;
+    if (epoch > r->epochs[i])
+      r->epochs[i] = epoch;
     return;
   }
-  size_t slot = t->flexicast_retired_flow_next;
-  t->flexicast_retired_flow_ids[slot] = flow_id;
-  t->flexicast_retired_flow_epochs[slot] = epoch;
-  t->flexicast_retired_flow_next = (slot + 1U) % TRANSPORT_FLEXICAST_MAX_FLOWS;
-  if (t->flexicast_retired_flow_count < TRANSPORT_FLEXICAST_MAX_FLOWS)
-    t->flexicast_retired_flow_count++;
+  size_t slot = r->next;
+  r->ids[slot] = flow_id;
+  r->epochs[slot] = epoch;
+  r->next = (slot + 1U) % TRANSPORT_FLEXICAST_MAX_FLOWS;
+  if (r->count < TRANSPORT_FLEXICAST_MAX_FLOWS)
+    r->count++;
 }
 
 static quicly_flexicast_flow_id_t flexicast_wire_id(uint64_t flow_id);
@@ -273,10 +280,16 @@ bool transport_flexicast_registry_init(transport_flexicast_registry_t *registry,
     return false;
   memset(registry, 0, sizeof(*registry));
   registry->flows = calloc(capacity, sizeof(*registry->flows));
+  registry->flow_buckets =
+      calloc(TRANSPORT_FLEXICAST_MAX_FLOWS, sizeof(*registry->flow_buckets));
   registry->memberships = calloc(capacity, sizeof(*registry->memberships));
-  if (!registry->flows || !registry->memberships) {
+  registry->retired = calloc(1, sizeof(*registry->retired));
+  if (!registry->flows || !registry->flow_buckets || !registry->memberships ||
+      !registry->retired) {
     free(registry->flows);
+    free(registry->flow_buckets);
     free(registry->memberships);
+    free(registry->retired);
     memset(registry, 0, sizeof(*registry));
     return false;
   }
@@ -291,7 +304,9 @@ static void registry_destroy(transport_flexicast_registry_t *registry) {
   for (size_t i = 0; i < registry->capacity; i++)
     dispose_flow(&registry->flows[i]);
   free(registry->flows);
+  free(registry->flow_buckets);
   free(registry->memberships);
+  free(registry->retired);
   memset(registry, 0, sizeof(*registry));
 }
 
@@ -656,41 +671,40 @@ static bool member_table_init(transport_flexicast_flow_t *flow) {
   return true;
 }
 
-static bool member_map_find(const transport_flexicast_flow_t *flow,
-                            const transport_conn_t *conn, size_t *slot) {
+static transport_flexicast_member_map_entry_t *
+member_map_probe(const transport_flexicast_flow_t *flow,
+                 const transport_conn_t *conn) {
   if (!flow->member_map)
-    return false;
-  size_t index = member_pointer_hash(conn) & (flow->member_map_capacity - 1U);
-  for (size_t probe = 0; probe < flow->member_map_capacity; probe++) {
-    const transport_flexicast_member_map_entry_t *entry =
-        &flow->member_map[index];
-    if (entry->state == FLEXICAST_MEMBER_MAP_EMPTY)
-      return false;
-    if (entry->state == FLEXICAST_MEMBER_MAP_OCCUPIED && entry->conn == conn) {
-      *slot = entry->slot;
-      return true;
-    }
-    index = (index + 1U) & (flow->member_map_capacity - 1U);
-  }
-  return false;
-}
-
-static bool member_map_insert(transport_flexicast_flow_t *flow,
-                              const transport_conn_t *conn, size_t slot) {
+    return NULL;
   size_t mask = flow->member_map_capacity - 1U;
   size_t index = member_pointer_hash(conn) & mask;
   for (size_t probe = 0; probe < flow->member_map_capacity; probe++) {
     transport_flexicast_member_map_entry_t *entry = &flow->member_map[index];
-    if (entry->state == FLEXICAST_MEMBER_MAP_EMPTY) {
-      *entry = (transport_flexicast_member_map_entry_t){
-          .conn = conn, .slot = slot, .state = FLEXICAST_MEMBER_MAP_OCCUPIED};
-      return true;
-    }
-    if (entry->conn == conn)
-      return false;
+    if (entry->state == FLEXICAST_MEMBER_MAP_EMPTY || entry->conn == conn)
+      return entry;
     index = (index + 1U) & mask;
   }
-  return false;
+  return NULL;
+}
+
+static bool member_map_find(const transport_flexicast_flow_t *flow,
+                            const transport_conn_t *conn, size_t *slot) {
+  const transport_flexicast_member_map_entry_t *entry =
+      member_map_probe(flow, conn);
+  if (!entry || entry->state != FLEXICAST_MEMBER_MAP_OCCUPIED)
+    return false;
+  *slot = entry->slot;
+  return true;
+}
+
+static bool member_map_insert(transport_flexicast_flow_t *flow,
+                              const transport_conn_t *conn, size_t slot) {
+  transport_flexicast_member_map_entry_t *entry = member_map_probe(flow, conn);
+  if (!entry || entry->state != FLEXICAST_MEMBER_MAP_EMPTY)
+    return false;
+  *entry = (transport_flexicast_member_map_entry_t){
+      .conn = conn, .slot = slot, .state = FLEXICAST_MEMBER_MAP_OCCUPIED};
+  return true;
 }
 
 static void member_map_remove(transport_flexicast_flow_t *flow,
@@ -722,18 +736,9 @@ static void member_map_remove(transport_flexicast_flow_t *flow,
 
 static void member_map_update(transport_flexicast_flow_t *flow,
                               const transport_conn_t *conn, size_t slot) {
-  size_t mask = flow->member_map_capacity - 1U;
-  size_t index = member_pointer_hash(conn) & mask;
-  for (size_t probe = 0; probe < flow->member_map_capacity; probe++) {
-    transport_flexicast_member_map_entry_t *entry = &flow->member_map[index];
-    if (entry->state == FLEXICAST_MEMBER_MAP_EMPTY)
-      return;
-    if (entry->conn == conn) {
-      entry->slot = slot;
-      return;
-    }
-    index = (index + 1U) & mask;
-  }
+  transport_flexicast_member_map_entry_t *entry = member_map_probe(flow, conn);
+  if (entry && entry->state == FLEXICAST_MEMBER_MAP_OCCUPIED)
+    entry->slot = slot;
 }
 
 static transport_flexicast_member_t *
@@ -1001,6 +1006,35 @@ static bool send_pending_offer(transport_flexicast_flow_t *flow,
   return true;
 }
 
+static void fill_announce_endpoints(quicly_flexicast_announce_frame_t *announce,
+                                    const struct sockaddr *group_addr,
+                                    const void *source_ip_override,
+                                    const struct sockaddr *source_addr) {
+  if (group_addr->sa_family == AF_INET) {
+    const struct sockaddr_in *group = (const struct sockaddr_in *)group_addr;
+    const void *src =
+        source_ip_override
+            ? source_ip_override
+            : (const void *)&((const struct sockaddr_in *)source_addr)
+                  ->sin_addr;
+    announce->ip_version = 4;
+    memcpy(announce->source_ip, src, 4);
+    memcpy(announce->group_ip, &group->sin_addr, 4);
+    announce->udp_port = ntohs(group->sin_port);
+  } else {
+    const struct sockaddr_in6 *group = (const struct sockaddr_in6 *)group_addr;
+    const void *src =
+        source_ip_override
+            ? source_ip_override
+            : (const void *)&((const struct sockaddr_in6 *)source_addr)
+                  ->sin6_addr;
+    announce->ip_version = 6;
+    memcpy(announce->source_ip, src, 16);
+    memcpy(announce->group_ip, &group->sin6_addr, 16);
+    announce->udp_port = ntohs(group->sin6_port);
+  }
+}
+
 /* prepare or retry an offer without changing membership */
 static bool prepare_source_offer(transport_t *t,
                                  transport_flexicast_flow_t *flow,
@@ -1023,45 +1057,22 @@ static bool prepare_source_offer(transport_t *t,
       .sequence = flow->key_epoch,
       .ack_delay_msec = QUICLY_DEFAULT_MAX_ACK_DELAY,
   };
+  flow->native_multicast = use_native;
   if (use_native) {
-    if (t->flexicast_group_addr.ss_family == AF_INET) {
-      const struct sockaddr_in *group =
-          (const struct sockaddr_in *)&t->flexicast_group_addr;
-      fc_announce.ip_version = 4;
-      memcpy(fc_announce.source_ip, &t->flexicast_interface_v4, 4);
-      memcpy(fc_announce.group_ip, &group->sin_addr, 4);
-      fc_announce.udp_port = ntohs(group->sin_port);
-    } else {
-      const struct sockaddr_in6 *group =
-          (const struct sockaddr_in6 *)&t->flexicast_group_addr;
-      fc_announce.ip_version = 6;
-      memcpy(fc_announce.source_ip, &t->flexicast_interface_v6, 16);
-      memcpy(fc_announce.group_ip, &group->sin6_addr, 16);
-      fc_announce.udp_port = ntohs(group->sin6_port);
-    }
-    flow->native_multicast = true;
+    const void *src_ip = t->flexicast_group_addr.ss_family == AF_INET
+                             ? (const void *)&t->flexicast_interface_v4
+                             : (const void *)&t->flexicast_interface_v6;
+    fill_announce_endpoints(&fc_announce,
+                            (const struct sockaddr *)&t->flexicast_group_addr,
+                            src_ip, NULL);
     flow->ip_version = fc_announce.ip_version;
     flow->interface_index = t->flexicast_interface_index;
     size_t address_len = ip_address_size(fc_announce.ip_version);
     memcpy(flow->source_ip, fc_announce.source_ip, address_len);
     memcpy(flow->group_ip, fc_announce.group_ip, address_len);
     flow->udp_port = fc_announce.udp_port;
-  } else if (peer->sa_family == AF_INET) {
-    const struct sockaddr_in *source = (const struct sockaddr_in *)local;
-    const struct sockaddr_in *group = (const struct sockaddr_in *)peer;
-    fc_announce.ip_version = 4;
-    memcpy(fc_announce.source_ip, &source->sin_addr, 4);
-    memcpy(fc_announce.group_ip, &group->sin_addr, 4);
-    fc_announce.udp_port = ntohs(group->sin_port);
-    flow->native_multicast = false;
   } else {
-    const struct sockaddr_in6 *source = (const struct sockaddr_in6 *)local;
-    const struct sockaddr_in6 *group = (const struct sockaddr_in6 *)peer;
-    fc_announce.ip_version = 6;
-    memcpy(fc_announce.source_ip, &source->sin6_addr, 16);
-    memcpy(fc_announce.group_ip, &group->sin6_addr, 16);
-    fc_announce.udp_port = ntohs(group->sin6_port);
-    flow->native_multicast = false;
+    fill_announce_endpoints(&fc_announce, peer, NULL, local);
   }
   member->offer_bind_sent = false;
   if (member->join_epoch_floor < flow->key_epoch)

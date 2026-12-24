@@ -61,10 +61,7 @@ bool app_signal_consume_reload(void) {
 }
 
 int64_t app_monotonic_ms(void) {
-  struct timespec ts;
-  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-    return -1;
-  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+  return qlinq_monotonic_ms();
 }
 
 static void on_bridge_log(void *user_data, const qlinq_log_event_t *event) {

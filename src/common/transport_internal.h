@@ -501,10 +501,6 @@ struct transport_t {
   size_t delivery_buffer_capacity;
   uint64_t interface_generation;
   transport_flexicast_registry_t flexicast;
-  uint64_t flexicast_retired_flow_ids[TRANSPORT_FLEXICAST_MAX_FLOWS];
-  uint32_t flexicast_retired_flow_epochs[TRANSPORT_FLEXICAST_MAX_FLOWS];
-  size_t flexicast_retired_flow_count;
-  size_t flexicast_retired_flow_next;
   bool flexicast_enabled;
   uint64_t flexicast_cc_startup_rate;
   uint64_t flexicast_cc_minimum_rate;
@@ -1119,6 +1115,10 @@ void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
 void transport_protocol_setup(transport_t *t);
 bool transport_protocol_send_hello(transport_conn_t *conn);
 void transport_protocol_maybe_emit_connected(transport_conn_t *conn);
+bool transport_protocol_close_error(transport_conn_t *conn, const char *reason);
+bool transport_protocol_receive_block_frontier(transport_t *t,
+                                               transport_conn_t *conn,
+                                               ptls_iovec_t input);
 bool transport_set_directional_track_route_policy(
     transport_t *t, const moq_track_id_t *track_id,
     const qlinq_route_policy_t *policy, transport_track_direction_t direction);

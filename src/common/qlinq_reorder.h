@@ -118,7 +118,10 @@ bool qlinq_reorder_init(qlinq_reorder_t *r, size_t capacity, size_t max_bytes,
 void qlinq_reorder_reset(qlinq_reorder_t *r);
 void qlinq_reorder_destroy(qlinq_reorder_t *r);
 bool qlinq_reorder_has_pending(const qlinq_reorder_t *r);
+bool qlinq_reorder_has_pending_through(const qlinq_reorder_t *r,
+                                       uint64_t group_id, uint64_t object_id);
 size_t qlinq_reorder_pending_records(const qlinq_reorder_t *r);
+size_t qlinq_reorder_pending_data_records(const qlinq_reorder_t *r);
 
 bool qlinq_reorder_sync_baseline(qlinq_reorder_t *r, transport_conn_t *conn,
                                  const moq_track_id_t *track);
@@ -138,6 +141,32 @@ qlinq_reorder_result_t qlinq_reorder_receive(qlinq_reorder_t *r, transport_t *t,
                                              transport_conn_t *conn,
                                              const moq_track_id_t *track,
                                              const transport_event_t *ev);
+
+static inline bool qlinq_reorder_loss_already_counted(const qlinq_reorder_t *r,
+                                                      uint64_t group_id,
+                                                      uint64_t object_id) {
+  if (!r || !r->capacity)
+    return false;
+  const qlinq_reorder_group_t *head = qlinq_reorder_head_const(r);
+  if (head->initialized) {
+    if (group_id < head->group_id)
+      return true;
+    if (group_id == head->group_id) {
+      if (qlinq_reorder_group_past(head, object_id))
+        return true;
+      const qlinq_reorder_slot_t *s = &head->slots[object_id % r->capacity];
+      return s->active && s->object_id == object_id && s->retired;
+    }
+  }
+  const qlinq_reorder_group_t *staged = qlinq_reorder_staged_const(r);
+  if (staged->initialized && group_id == staged->group_id) {
+    if (qlinq_reorder_group_past(staged, object_id))
+      return true;
+    const qlinq_reorder_slot_t *s = &staged->slots[object_id % r->capacity];
+    return s->active && s->object_id == object_id && s->retired;
+  }
+  return false;
+}
 
 bool qlinq_reorder_object_lost(qlinq_reorder_t *r, transport_t *t,
                                transport_conn_t *conn,

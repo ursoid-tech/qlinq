@@ -7,29 +7,30 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
-/* Returns the number of complete datagrams sent. On a short result, retry
- * only the unsent suffix; an error can occur after partial progress. Returns -1
- * only when no datagram was sent and a hard socket error occurred.
- * max_gso_segments is 0 for the default byte-limited grouping, or 1..64 to
- * bound logical datagrams per GSO message (1 uses ordinary UDP). Larger values
- * fail with EINVAL before any send. Non-GSO platforms keep ordinary sends. */
-ssize_t transport_udp_send_batch(int fd, const struct sockaddr *destination,
-                                 socklen_t destination_len,
-                                 const struct iovec *datagrams, size_t count,
-                                 size_t max_gso_segments);
-
-/* send UDP batch with homogeneous 2-bit ECN marking */
-ssize_t transport_udp_send_batch_ecn(int fd, const struct sockaddr *destination,
-                                     socklen_t destination_len,
-                                     const struct iovec *datagrams,
-                                     size_t count, size_t max_gso_segments,
-                                     uint8_t ecn);
 /* send UDP batch with source IP preservation and egress interface control */
 ssize_t transport_udp_send_batch_pktinfo(
     int fd, const struct sockaddr *destination, socklen_t destination_len,
     const struct sockaddr *source, uint32_t ifindex,
     const struct iovec *datagrams, size_t count, size_t max_gso_segments,
     uint8_t ecn);
+
+/* send UDP batch with homogeneous 2-bit ECN marking */
+static inline ssize_t
+transport_udp_send_batch_ecn(int fd, const struct sockaddr *destination,
+                             socklen_t destination_len,
+                             const struct iovec *datagrams, size_t count,
+                             size_t max_gso_segments, uint8_t ecn) {
+  return transport_udp_send_batch_pktinfo(fd, destination, destination_len,
+                                          NULL, 0, datagrams, count,
+                                          max_gso_segments, ecn);
+}
+
+static inline ssize_t transport_udp_send_batch(
+    int fd, const struct sockaddr *destination, socklen_t destination_len,
+    const struct iovec *datagrams, size_t count, size_t max_gso_segments) {
+  return transport_udp_send_batch_ecn(fd, destination, destination_len,
+                                      datagrams, count, max_gso_segments, 0);
+}
 bool transport_udp_enable_recv_ecn(int fd, int family);
 bool transport_udp_enable_recv_pktinfo(int fd, int family);
 uint8_t transport_udp_message_ecn(const struct msghdr *message);

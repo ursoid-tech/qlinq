@@ -287,18 +287,8 @@ ssize_t tun_read_vnet(int fd, void *data, size_t capacity,
 
 ssize_t tun_write_offload(int fd, const void *data, size_t size,
                           const tun_offload_t *m) {
-  uint8_t header[TUN_VNET_HEADER_SIZE] = {m->flags, m->gso_type};
-  const uint16_t fields[] = {m->header_length, m->gso_size, m->checksum_start,
-                             m->checksum_offset};
-  for (size_t i = 0; i < 4; i++) {
-    header[2 + 2 * i] = fields[i];
-    header[3 + 2 * i] = fields[i] >> 8;
-  }
-  struct iovec vectors[2] = {{header, sizeof(header)}, {(void *)data, size}};
-  ssize_t written = writev(fd, vectors, 2);
-  if (written <= 0)
-    return written;
-  return written <= (ssize_t)sizeof(header) ? 0 : written - sizeof(header);
+  struct iovec vector = {(void *)data, size};
+  return tun_write_offload_iov(fd, &vector, 1U, size, m);
 }
 
 ssize_t tun_write_offload_iov(int fd, const struct iovec *iov, size_t iov_count,

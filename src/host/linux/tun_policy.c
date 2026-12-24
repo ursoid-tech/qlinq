@@ -182,6 +182,17 @@ static int find_class_index(const tun_policy_t *policy, const char *name) {
   return -1;
 }
 
+static bool resolve_pass_class(const tun_policy_t *policy, const char *name,
+                               tun_policy_action_t *action_out,
+                               int *index_out) {
+  int idx = find_class_index(policy, name);
+  if (idx < 0)
+    return false;
+  *action_out = TUN_POLICY_ACTION_PASS;
+  *index_out = idx;
+  return true;
+}
+
 static bool validate_rule_cidr(const tun_policy_cidr_t *cidr, const char *field,
                                uint32_t pref, uint8_t *inferred_family,
                                char *err, size_t err_size) {
@@ -267,13 +278,11 @@ bool tun_policy_resolve(tun_policy_t *policy, const char uplinks[][16],
   if (strcmp(policy->default_class, "drop") == 0) {
     policy->default_action = TUN_POLICY_ACTION_DROP;
     policy->default_class_index = -1;
-  } else {
-    int idx = find_class_index(policy, policy->default_class);
-    if (idx < 0)
-      return set_err(err, err_size, "unknown default_class: %s",
-                     policy->default_class);
-    policy->default_action = TUN_POLICY_ACTION_PASS;
-    policy->default_class_index = idx;
+  } else if (!resolve_pass_class(policy, policy->default_class,
+                                 &policy->default_action,
+                                 &policy->default_class_index)) {
+    return set_err(err, err_size, "unknown default_class: %s",
+                   policy->default_class);
   }
   if (!policy->has_fragment_class || !policy->fragment_class[0] ||
       strcmp(policy->fragment_class, "drop") == 0) {
@@ -282,13 +291,11 @@ bool tun_policy_resolve(tun_policy_t *policy, const char uplinks[][16],
       return set_err(err, err_size, "invalid fragment_class");
     policy->fragment_action = TUN_POLICY_ACTION_DROP;
     policy->fragment_class_index = -1;
-  } else {
-    int idx = find_class_index(policy, policy->fragment_class);
-    if (idx < 0)
-      return set_err(err, err_size, "unknown fragment_class: %s",
-                     policy->fragment_class);
-    policy->fragment_action = TUN_POLICY_ACTION_PASS;
-    policy->fragment_class_index = idx;
+  } else if (!resolve_pass_class(policy, policy->fragment_class,
+                                 &policy->fragment_action,
+                                 &policy->fragment_class_index)) {
+    return set_err(err, err_size, "unknown fragment_class: %s",
+                   policy->fragment_class);
   }
   for (size_t i = 0; i < policy->rule_count; i++) {
     tun_policy_rule_t *r = &policy->rules[i];
@@ -346,13 +353,10 @@ bool tun_policy_resolve(tun_policy_t *policy, const char uplinks[][16],
       r->action = TUN_POLICY_ACTION_DROP;
       strcpy(r->class_name, "drop");
       r->class_index = -1;
-    } else {
-      int idx = find_class_index(policy, r->class_name);
-      if (idx < 0)
-        return set_err(err, err_size, "unknown class %s in rule %u",
-                       r->class_name, r->pref);
-      r->action = TUN_POLICY_ACTION_PASS;
-      r->class_index = idx;
+    } else if (!resolve_pass_class(policy, r->class_name, &r->action,
+                                   &r->class_index)) {
+      return set_err(err, err_size, "unknown class %s in rule %u",
+                     r->class_name, r->pref);
     }
   }
   /* sort rules by ascending pref */

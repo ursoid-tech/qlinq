@@ -567,6 +567,41 @@ static bool can_retire_head_finite_pending_window(
                                      false);
 }
 
+static bool
+retire_pending_window_step(transport_conn_t *conn, uint8_t alias,
+                           const transport_checkpoint_ack_state_t *ack,
+                           transport_pending_window_t *pw, size_t *budget) {
+  if (pw->retired)
+    return true;
+  uint64_t cur = pw->retire_next_object_id;
+  if (ack->acked_initialized) {
+    if (pw->group_id < ack->acked_group_id ||
+        (pw->group_id == ack->acked_group_id &&
+         ack->acked_object_id >= pw->end_object_id)) {
+      pw->retired = true;
+      return true;
+    }
+    if (pw->group_id == ack->acked_group_id && ack->acked_object_id >= cur)
+      cur = ack->acked_object_id + 1U;
+  }
+  while (cur <= pw->end_object_id && (!budget || *budget > 0)) {
+    if (!transport_recovery_send_retire(conn, alias, pw->group_id, cur)) {
+      pw->retire_next_object_id = cur;
+      return false;
+    }
+    if (budget)
+      (*budget)--;
+    if (cur == pw->end_object_id) {
+      pw->retire_next_object_id = cur;
+      pw->retired = true;
+      return true;
+    }
+    cur++;
+  }
+  pw->retire_next_object_id = cur;
+  return true;
+}
+
 bool tp_retire_head_finite_pending_window(
     transport_t *t, transport_conn_t *conn, const moq_track_id_t *track_id,
     uint8_t alias, transport_checkpoint_ack_state_t *ack, uint64_t now_ns) {
@@ -574,31 +609,8 @@ bool tp_retire_head_finite_pending_window(
     return false;
   transport_pending_window_t *hw =
       &ack->pending_windows[ack->pending_window_head];
-  if (!hw->retired) {
-    uint64_t cur = hw->retire_next_object_id;
-    if (ack->acked_initialized) {
-      if (hw->group_id < ack->acked_group_id ||
-          (hw->group_id == ack->acked_group_id &&
-           ack->acked_object_id >= hw->end_object_id)) {
-        hw->retired = true;
-      } else if (hw->group_id == ack->acked_group_id &&
-                 ack->acked_object_id >= cur) {
-        cur = ack->acked_object_id + 1U;
-      }
-    }
-    while (!hw->retired && cur <= hw->end_object_id) {
-      if (!transport_recovery_send_retire(conn, alias, hw->group_id, cur)) {
-        hw->retire_next_object_id = cur;
-        return false;
-      }
-      if (cur == hw->end_object_id) {
-        hw->retire_next_object_id = cur;
-        hw->retired = true;
-        break;
-      }
-      cur++;
-    }
-  }
+  if (!retire_pending_window_step(conn, alias, ack, hw, NULL))
+    return false;
   pop_retired_head_pending_windows(t, track_id, ack);
   return ack->pending_window_count < QLINQ_RECOVERY_MAX_WINDOWS;
 }
@@ -619,38 +631,10 @@ void tp_service_expired_pending_windows(transport_t *t, transport_conn_t *conn,
                               QLINQ_RECOVERY_MAX_WINDOWS];
     if (pw->expires_at_ns == 0 || now_ns < pw->expires_at_ns)
       break;
-    if (pw->retired)
-      continue;
-    uint64_t cur = pw->retire_next_object_id;
-    if (ack->acked_initialized) {
-      if (pw->group_id < ack->acked_group_id) {
-        pw->retired = true;
-        continue;
-      }
-      if (pw->group_id == ack->acked_group_id && ack->acked_object_id >= cur) {
-        if (ack->acked_object_id >= pw->end_object_id) {
-          pw->retired = true;
-          continue;
-        }
-        cur = ack->acked_object_id + 1U;
-      }
+    if (!retire_pending_window_step(conn, alias, ack, pw, &budget)) {
+      pop_retired_head_pending_windows(t, track_id, ack);
+      return;
     }
-    while (cur <= pw->end_object_id && budget > 0) {
-      if (!transport_recovery_send_retire(conn, alias, pw->group_id, cur)) {
-        pw->retire_next_object_id = cur;
-        pop_retired_head_pending_windows(t, track_id, ack);
-        return;
-      }
-      budget--;
-      if (cur == pw->end_object_id) {
-        pw->retire_next_object_id = cur;
-        pw->retired = true;
-        break;
-      }
-      cur++;
-    }
-    if (!pw->retired)
-      pw->retire_next_object_id = cur;
   }
   pop_retired_head_pending_windows(t, track_id, ack);
 }
