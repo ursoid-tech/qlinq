@@ -1327,6 +1327,77 @@ static void pin_publication(transport_t *t, transport_conn_t *conn,
   plan->credit = best_credit;
 }
 
+static size_t filter_deadline_viable_paths(transport_conn_t *conn,
+                                           transport_publication_path_t *paths,
+                                           size_t path_count, fp_t horizon) {
+  if (horizon == FP_MAX)
+    return path_count;
+  size_t viable = 0;
+  for (size_t i = 0; i < path_count; ++i)
+    if (publication_deadline_latency(conn, &paths[i], horizon) < horizon)
+      paths[viable++] = paths[i];
+  return viable;
+}
+
+static void build_path_states_and_caps(
+    transport_conn_t *conn, const transport_publication_path_t *paths,
+    size_t path_count, fp_t horizon, uint64_t now_ns, bool multipath_budget,
+    path_state_t states[TRANSPORT_POLICY_PATHS],
+    size_t capacities[TRANSPORT_POLICY_PATHS],
+    size_t max_caps[TRANSPORT_POLICY_PATHS]) {
+  for (size_t i = 0; i < path_count; i++) {
+    states[i] = paths[i].state;
+    states[i].l_ewma = publication_deadline_latency(conn, &paths[i], horizon);
+    capacities[i] =
+        multipath_budget
+            ? transport_publish_path_capacity(conn, &paths[i], now_ns)
+            : paths[i].available;
+    if (max_caps)
+      max_caps[i] =
+          quicly_get_max_datagram_frames_path(conn->quic, paths[i].quic);
+  }
+}
+
+static void charge_publication_path_budget(transport_conn_t *conn,
+                                           size_t physical, size_t quic_path,
+                                           bool multipath_budget) {
+  if (!multipath_budget)
+    return;
+  transport_conn_path_t *slot =
+      transport_conn_slot_for_native(conn, physical, quic_path);
+  if (slot && !slot->state_overridden)
+    transport_path_budget_charge(&slot->budget);
+}
+
+static size_t pin_open_schedule(transport_conn_t *conn,
+                                const transport_publication_path_t *paths,
+                                size_t path_count, transport_schedule_t *sched,
+                                const size_t *capacities, size_t count,
+                                size_t incumbent, fp_t horizon) {
+  size_t best = SIZE_MAX;
+  fp_t best_finish = FP_MAX;
+  fp_t stripe_finish = schedule_finish(sched, path_count);
+  for (size_t off = 0; off < path_count; ++off) {
+    size_t i = (conn->round_robin_path + off) % path_count;
+    fp_t finish = schedule_path_finish(&sched->paths[i], count);
+    if (capacities[i] < count || finish == FP_MAX || finish > horizon ||
+        (count > 1U &&
+         finish > FP_ADD(stripe_finish, PUBLICATION_PIN_TOLERANCE_FP)))
+      continue;
+    if (prefer_pin(paths[i].quic,
+                   best < path_count ? paths[best].quic : SIZE_MAX, incumbent,
+                   finish, best_finish)) {
+      best = i;
+      best_finish = finish;
+    }
+  }
+  if (best == SIZE_MAX)
+    return SIZE_MAX;
+  for (size_t i = 0; i < path_count; ++i)
+    sched->paths[i].m = sched->paths[i].x = i == best ? count : 0;
+  return paths[best].quic;
+}
+
 static qlinq_send_result_t plan_datagrams_external(
     transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     const transport_track_profile_t *profile, publication_plan_t *plan,
@@ -1606,21 +1677,17 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   }
   const size_t initial_active_paths = eligible_count;
   plan->multipath_candidate = initial_active_paths > 1;
-  const bool hidden_full_path = conn_has_queue_full_send_path(t, conn);
 
   fp_t horizon = transport_policy_remaining_horizon_ns(
-      meta->deadline.expires_at_ns, transport_now_ns(t),
+      meta->deadline.expires_at_ns, admission_now,
       QLINQ_DEADLINE_DECODE_MARGIN_US);
   if (horizon <= 0) {
     t->stats.ep.publish_expired_before_wire++;
     return QLINQ_SEND_WOULD_BLOCK;
   }
   if (horizon != FP_MAX) {
-    size_t viable = 0;
-    for (size_t i = 0; i < active_paths; ++i)
-      if (publication_deadline_latency(conn, &paths[i], horizon) < horizon)
-        paths[viable++] = paths[i];
-    active_paths = viable;
+    active_paths =
+        filter_deadline_viable_paths(conn, paths, active_paths, horizon);
     eligible_count = scope_publication_paths(t, conn, &obj->route_policy, paths,
                                              active_paths);
     if (!active_paths || (initial_active_paths > 0 && eligible_count == 0)) {
@@ -1693,20 +1760,31 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     active_paths = tier_end;
   }
   plan->multipath_budget = active_paths > 1;
+  /* fast path: single-symbol plain datagram on one unconstrained path */
+  if (!use_fec && data_symbols == 1 && !group && total_sorted_paths == 1 &&
+      horizon == FP_MAX && skip_prefix == 0 && !retained_total) {
+    if (paths[0].available == 0) {
+      note_full_datagram_queues(conn);
+      return QLINQ_SEND_WOULD_BLOCK;
+    }
+    plan->schedule = (transport_schedule_t){0};
+    plan->schedule.paths[0].m = 1;
+    plan->schedule.paths[0].x = 1;
+    plan->total_symbols = 1;
+    plan->path_count = 1;
+    if (t->has_scheduler_ops && !plan->work_id)
+      plan->work_id = transport_next_work_id(t);
+    return QLINQ_SEND_SENT;
+  }
   for (;;) {
     path_state_t states[TRANSPORT_POLICY_PATHS];
     size_t capacities[TRANSPORT_POLICY_PATHS];
     size_t max_caps[TRANSPORT_POLICY_PATHS];
     double cong_levels[TRANSPORT_POLICY_PATHS];
+    build_path_states_and_caps(conn, paths, active_paths, horizon,
+                               admission_now, plan->multipath_budget, states,
+                               capacities, max_caps);
     for (size_t i = 0; i < active_paths; i++) {
-      states[i] = paths[i].state;
-      states[i].l_ewma = publication_deadline_latency(conn, &paths[i], horizon);
-      capacities[i] =
-          plan->multipath_budget
-              ? transport_publish_path_capacity(conn, &paths[i], admission_now)
-              : paths[i].available;
-      max_caps[i] =
-          quicly_get_max_datagram_frames_path(conn->quic, paths[i].quic);
       const transport_conn_path_t *cslot = transport_conn_slot_for_native(
           conn, paths[i].physical, paths[i].quic);
       cong_levels[i] =
@@ -1764,8 +1842,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
      * ceiling (for example, when loss rises before resuming a video subblock),
      * cap proactive parity to empty-queue hardware capacities while still
      * checking live queue availability below */
-    if (!retained_total && !hidden_full_path &&
-        active_paths == initial_active_paths &&
+    if (!retained_total && active_paths == initial_active_paths &&
         active_paths <= TRANSPORT_POLICY_PATHS) {
       bool over_hw_queue = false;
       for (size_t i = 0; i < active_paths; i++) {
@@ -1774,7 +1851,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
           break;
         }
       }
-      if (over_hw_queue) {
+      if (over_hw_queue && !conn_has_queue_full_send_path(t, conn)) {
         transport_schedule_t hw_sched;
         size_t hw_rr = conn->round_robin_path;
         if (transport_policy_build_schedule_ex(
@@ -2067,14 +2144,14 @@ static void count_publication_symbol(transport_t *t, bool source,
 
 /* Unicast and Flexicast encode the same closed block; the selected path and
  * subscriber alias are set by each transport before writing its symbol. */
-static size_t write_publication_symbol(transport_t *t, uint8_t *packet,
+static size_t write_publication_symbol(uint64_t send_now_ns, uint8_t *packet,
                                        size_t capacity,
                                        qlinq_wire_fec_header_t header,
                                        const moq_object_t *obj,
                                        const publication_symbols_t *symbols,
                                        const publication_frame_meta_t *meta,
                                        size_t *header_size) {
-  header = publication_header(header, obj, meta, transport_now_ns(t));
+  header = publication_header(header, obj, meta, send_now_ns);
   bool source = header.symbol_index < header.data_symbols;
   const uint8_t *symbol =
       source ? symbols->data[header.symbol_index]
@@ -2142,6 +2219,7 @@ static qlinq_send_result_t enqueue_symbols(
   *emitted_parity = skip_prefix > data_symbols ? skip_prefix - data_symbols : 0;
   size_t queued = 0, queued_bytes = 0;
   uint32_t uplink_mask = 0;
+  uint64_t send_now_ns = transport_now_ns(t);
   qlinq_send_result_t status = QLINQ_SEND_SENT;
   for (size_t s = skip_prefix; s < total_symbols; s++) {
     size_t scheduled = publication_row_path(plan, s);
@@ -2158,7 +2236,8 @@ static qlinq_send_result_t enqueue_symbols(
     header.symbol_index = (uint16_t)s;
     size_t width;
     size_t pkt_len = write_publication_symbol(
-        t, pkt_buf, packet_capacity, header, obj, symbols, meta, &width);
+        send_now_ns, pkt_buf, packet_capacity, header, obj, symbols, meta,
+        &width);
     if (!pkt_len) {
       status = queued ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
       break;
@@ -2182,10 +2261,8 @@ static qlinq_send_result_t enqueue_symbols(
       conn->fec_blocks_symbols_sent[group - t->pending_groups] =
           (uint16_t)(s + 1U);
     count_publication_symbol(t, s < data_symbols, pkt_len - width, width);
-    transport_conn_path_t *slot =
-        transport_conn_slot_for_native(conn, paths[scheduled].physical, mapped);
-    if (plan->multipath_budget && !slot->state_overridden)
-      transport_path_budget_charge(&slot->budget);
+    charge_publication_path_budget(conn, paths[scheduled].physical, mapped,
+                                   plan->multipath_budget);
     queued++;
     queued_bytes += pkt_len;
     uint8_t uplink = t->sockets[paths[scheduled].physical].uplink_id;
@@ -2495,11 +2572,12 @@ static qlinq_send_result_t publish_datagram_to_flexicast(
                                     .symbol_size = (uint16_t)symbol_size};
   header.wire_payload_size = trimmed;
   size_t sent = 0;
+  uint64_t send_now_ns = transport_now_ns(t);
   for (size_t s = 0; s < total_symbols; s++) {
     header.symbol_index = (uint16_t)s;
     size_t width;
     size_t encoded_size = write_publication_symbol(
-        t, packet, packet_size, header, obj, cached, meta, &width);
+        send_now_ns, packet, packet_size, header, obj, cached, meta, &width);
     if (!encoded_size ||
         !fc->enqueue_payload_deadline(
             t, flow, ptls_iovec_init(packet, encoded_size),
@@ -4672,11 +4750,8 @@ static void emit_open_systematic_symbols(transport_t *t,
     size_t path_count = transport_publish_collect_native_paths(
         t, conn, sym_size, open_wire, admission_now, deadline.importance_class,
         paths);
-    size_t viable = 0;
-    for (size_t i = 0; i < path_count; ++i)
-      if (horizon == FP_MAX ||
-          publication_deadline_latency(conn, &paths[i], horizon) < horizon)
-        paths[viable++] = paths[i];
+    size_t viable =
+        filter_deadline_viable_paths(conn, paths, path_count, horizon);
     scope_publication_paths(t, conn, &group->route_policy, paths, viable);
     path_count = keep_selected_paths(paths, viable);
     if (path_count == 0)
@@ -4703,14 +4778,8 @@ static void emit_open_systematic_symbols(transport_t *t,
     bool scheduled = false;
     for (;;) {
       multipath_budget = try_paths > 1U;
-      for (size_t i = 0; i < try_paths; i++) {
-        states[i] = paths[i].state;
-        states[i].l_ewma =
-            publication_deadline_latency(conn, &paths[i], horizon);
-        capacities[i] = multipath_budget ? transport_publish_path_capacity(
-                                               conn, &paths[i], admission_now)
-                                         : paths[i].available;
-      }
+      build_path_states_and_caps(conn, paths, try_paths, horizon, admission_now,
+                                 multipath_budget, states, capacities, NULL);
       transport_track_profile_t uncoded_prof = profile;
       uncoded_prof.proactive_fec = false;
       rr = conn->round_robin_path;
@@ -4758,30 +4827,9 @@ static void emit_open_systematic_symbols(transport_t *t,
                            ? conn->pinned_open_quic_paths[bucket]
                            : SIZE_MAX;
     if (publication_pin_eligible(&group->track_id, &profile,
-                                 group->sealed_symbols, incumbent)) {
-      size_t best = SIZE_MAX;
-      fp_t best_finish = FP_MAX;
-      fp_t stripe_finish = schedule_finish(&sched, path_count);
-      for (size_t off = 0; off < path_count; ++off) {
-        size_t i = (conn->round_robin_path + off) % path_count;
-        fp_t finish = schedule_path_finish(&sched.paths[i], count);
-        if (capacities[i] < count || finish == FP_MAX || finish > horizon ||
-            (count > 1U &&
-             finish > FP_ADD(stripe_finish, PUBLICATION_PIN_TOLERANCE_FP)))
-          continue;
-        if (prefer_pin(paths[i].quic,
-                       best < path_count ? paths[best].quic : SIZE_MAX,
-                       incumbent, finish, best_finish)) {
-          best = i;
-          best_finish = finish;
-        }
-      }
-      if (best != SIZE_MAX) {
-        pinned = paths[best].quic;
-        for (size_t i = 0; i < path_count; ++i)
-          sched.paths[i].m = sched.paths[i].x = i == best ? count : 0;
-      }
-    }
+                                 group->sealed_symbols, incumbent))
+      pinned = pin_open_schedule(conn, paths, path_count, &sched, capacities,
+                                 count, incumbent, horizon);
     size_t start_s = conn->fec_blocks_symbols_sent[bucket];
     bool ok_all = true;
     for (size_t s = start_s; s < group->sealed_symbols; s++) {
@@ -4839,10 +4887,8 @@ static void emit_open_systematic_symbols(transport_t *t,
       group->symbol_size = sym_size;
       group->open_emitted = true;
       count_publication_symbol(t, true, wire_len, pkt_len - wire_len);
-      transport_conn_path_t *slot = transport_conn_slot_for_native(
-          conn, paths[scheduled].physical, mapped);
-      if (multipath_budget && !slot->state_overridden)
-        transport_path_budget_charge(&slot->budget);
+      charge_publication_path_budget(conn, paths[scheduled].physical, mapped,
+                                     multipath_budget);
     }
     if (ok_all)
       conn->round_robin_path = rr;

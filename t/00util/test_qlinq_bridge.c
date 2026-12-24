@@ -15,6 +15,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <poll.h>
+#endif
 
 #define make_ep qlinq_test_endpoint_config
 #define make_fc_ep qlinq_test_fc_endpoint_config
@@ -146,6 +149,90 @@ static void open_raw_src(lossy_src_t *st, uint16_t port) {
   st->tp = transport_create(&cfg);
   assert(st->tp != NULL);
 }
+
+#ifdef __linux__
+static _Thread_local uint8_t blocked_command;
+static _Thread_local size_t admission_retries, blocking_polls;
+
+bool __real_transport_stream_write_track_frame(quicly_stream_t *, uint8_t,
+                                               uint8_t, const moq_track_id_t *);
+bool __wrap_transport_stream_write_track_frame(quicly_stream_t *stream,
+                                               uint8_t type, uint8_t alias,
+                                               const moq_track_id_t *track) {
+  if (type == blocked_command && strcmp(track->name, "pressure/up") == 0) {
+    admission_retries++;
+    return false;
+  }
+  return __real_transport_stream_write_track_frame(stream, type, alias, track);
+}
+
+int __real_poll(struct pollfd *, nfds_t, int);
+int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout) {
+  if (blocked_command && timeout > 0)
+    blocking_polls++;
+  return __real_poll(fds, count, timeout);
+}
+
+static void check_control_wait(qlinq_bridge_t *bridge) {
+  blocking_polls = 0;
+  for (int i = 0; i < 100 && !blocking_polls; i++)
+    assert(qlinq_bridge_service(bridge, 20) == QLINQ_STATUS_OK);
+  assert(blocking_polls != 0);
+}
+
+static void test_control_admission_retry(void) {
+  lossy_src_t src;
+  open_raw_src(&src, 19904);
+  qlinq_bridge_config_t cfg =
+      make_p2p_bridge_cfg(19904, 19905, "loss-test", QLINQ_DELIVERY_DATAGRAM,
+                          QLINQ_DELIVERY_DATAGRAM, "pressure/up");
+  cfg.downstream.stream.name = "pressure/down";
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
+  assert(bridge);
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx);
+  qlinq_stream_t *sub = open_p2p_rx(
+      ctx, 19905, "loss-test", QLINQ_DELIVERY_DATAGRAM, "pressure/down", NULL);
+  blocked_command = QLINQ_WIRE_SUBSCRIBE;
+  for (int i = 0; i < 400 && !admission_retries; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  assert(admission_retries != 0 && src.subscribers == 0);
+  qlinq_bridge_stats_t st;
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  assert(!st.upstream_subscribed && st.upstream_subscriptions == 0);
+  check_control_wait(bridge);
+  blocked_command = 0;
+  for (int i = 0; i < 400 && src.subscribers == 0; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  assert(src.subscribers == 1);
+
+  blocked_command = QLINQ_WIRE_UNSUBSCRIBE;
+  admission_retries = 0;
+  qlinq_stream_close(sub);
+  for (int i = 0; i < 400 && !admission_retries; i++)
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  assert(admission_retries != 0);
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  assert(st.upstream_subscribed && st.upstream_unsubscriptions == 0);
+  check_control_wait(bridge);
+  blocked_command = 0;
+  for (int i = 0; i < 400 && src.subscribers != 0; i++) {
+    transport_tick(src.tp);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+  }
+  assert(src.subscribers == 0);
+  assert(qlinq_bridge_get_stats(bridge, &st));
+  assert(!st.upstream_subscribed && st.upstream_subscriptions == 1 &&
+         st.upstream_unsubscriptions == 1);
+  qlinq_context_destroy(ctx);
+  qlinq_bridge_close(bridge);
+  transport_destroy(src.tp);
+}
+#endif
 
 typedef struct {
   transport_t *tp;
@@ -1368,7 +1455,18 @@ static void test_rateless_media_keyframe_and_reload(void) {
 
   /* matching downstream track keyframe request routes to listening publisher */
   moq_track_id_t right_track = {.type = MOQ_TRACK_VIDEO, .name = "cam/down"};
+  moq_track_id_t subscribed_track = right_track;
+  subscribed_track.flags = MOQ_TRACK_FLAG_FEC_RATELESS;
+  moq_track_id_t other_mode = right_track;
+  other_mode.flags = MOQ_TRACK_FLAG_FEC_ENABLED;
+  /* An unrelated subscription change in this batch must see the same demand
+   * that exists before the later unsubscribe. */
+  assert(transport_subscribe_conn(rx.tp, rx.conn, wrong_track));
+  assert(transport_request_keyframe(rx.tp, other_mode));
   assert(transport_request_keyframe(rx.tp, right_track));
+  /* Both commands arrive on the same control stream. The earlier request
+   * belongs to the subscription that is still active when it arrives. */
+  assert(transport_unsubscribe(rx.tp, subscribed_track));
   for (int i = 0; i < 100 && pub.keyframe_requests == 0; i++) {
     transport_tick(rx.tp);
     assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
@@ -1377,6 +1475,14 @@ static void test_rateless_media_keyframe_and_reload(void) {
   }
   assert(pub.keyframe_requests == 1);
   assert(strcmp(pub.last_keyframe_track, "cam/up") == 0);
+  assert(transport_subscribe_conn(rx.tp, rx.conn, subscribed_track));
+  assert(transport_request_keyframe(rx.tp, subscribed_track));
+  for (int i = 0; i < 100 && pub.keyframe_requests < 2; i++) {
+    transport_tick(rx.tp);
+    assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
+    transport_tick(pub.tp);
+  }
+  assert(pub.keyframe_requests == 2);
 
   /* send 4 rateless video frames and verify record_limit completes cleanly */
   moq_track_id_t up_track = {.type = MOQ_TRACK_VIDEO,
@@ -2064,6 +2170,9 @@ static void test_disconnect_flush_and_backpressure_wait(void) {
 
 int main(void) {
   test_config_validation();
+#ifdef __linux__
+  test_control_admission_retry();
+#endif
 #if QUICLY_HAVE_FLEXICAST
   test_p2p_to_flexicast_demand_gate();
   test_mesh_chain_and_eager_subscribe();

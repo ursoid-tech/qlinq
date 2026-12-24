@@ -1217,14 +1217,8 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     if (from_sender) {
       transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
                                                 retire.alias);
-      transport_subscription_state_t *sub_st =
-          transport_subscriptions_get_state(&conn->receive_subscriptions,
-                                            retire.alias);
-      if (sub_st)
-        transport_dedup_note_control_group(&sub_st->dedup, retire.group_id,
-                                           retire.object_id, false);
-      (void)transport_recovery_retire(conn, retire.alias, retire.group_id,
-                                      retire.object_id);
+      (void)transport_rx_history_retire(conn, retire.alias, retire.group_id,
+                                        retire.object_id, true);
     }
     /* RETIRE_ACK explicitly reports failed delivery. Its following cumulative
      * checkpoint ACK releases storage after all recipients are terminal. No
@@ -1584,52 +1578,6 @@ static quicly_error_t on_stream_open(quicly_stream_open_t *self,
   }
 
   return 0;
-}
-
-static bool completed_contains(const transport_conn_t *conn, uint8_t alias,
-                               uint64_t generation, uint64_t group_id,
-                               uint64_t object_id) {
-  if (!conn->receive)
-    return false;
-  size_t bucket = transport_receive_bucket(alias, group_id, object_id);
-  for (uint16_t ref = conn->receive->completed_buckets[bucket]; ref != 0;) {
-    size_t i = ref - 1U;
-    ref = conn->receive->completed_objects[i].hash_next;
-    if (conn->receive->completed_objects[i].active &&
-        conn->receive->completed_objects[i].alias == alias &&
-        conn->receive->completed_objects[i].generation == generation &&
-        conn->receive->completed_objects[i].group_id == group_id &&
-        conn->receive->completed_objects[i].object_id == object_id)
-      return true;
-  }
-  return false;
-}
-
-static void completed_remember(transport_conn_t *conn, uint8_t alias,
-                               uint64_t generation, uint64_t group_id,
-                               uint64_t object_id) {
-  size_t completed = conn->receive->completed_cursor;
-  conn->receive->completed_cursor = (completed + 1U) % QLINQ_COMPLETED_OBJECTS;
-  if (conn->receive->completed_objects[completed].active) {
-    size_t bucket = transport_receive_bucket(
-        conn->receive->completed_objects[completed].alias,
-        conn->receive->completed_objects[completed].group_id,
-        conn->receive->completed_objects[completed].object_id);
-    uint16_t *link = &conn->receive->completed_buckets[bucket];
-    while (*link != 0 && *link != completed + 1U)
-      link = &conn->receive->completed_objects[*link - 1U].hash_next;
-    if (*link != 0)
-      *link = conn->receive->completed_objects[completed].hash_next;
-  }
-  size_t bucket = transport_receive_bucket(alias, group_id, object_id);
-  conn->receive->completed_objects[completed].hash_next =
-      conn->receive->completed_buckets[bucket];
-  conn->receive->completed_buckets[bucket] = (uint16_t)(completed + 1U);
-  conn->receive->completed_objects[completed].active = true;
-  conn->receive->completed_objects[completed].alias = alias;
-  conn->receive->completed_objects[completed].generation = generation;
-  conn->receive->completed_objects[completed].group_id = group_id;
-  conn->receive->completed_objects[completed].object_id = object_id;
 }
 
 static bool receive_subscription_alive(transport_conn_t *conn, uint8_t alias,
@@ -2317,9 +2265,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
   transport_subscription_state_t *sub_state = transport_subscriptions_get_state(
       &tconn->receive_subscriptions, track_id);
   if (asm_slot->symbol_framed) {
-    completed_remember(tconn, track_id, generation, group_id, object_id);
-    if (sub_state)
-      transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
+    transport_rx_history_mark_terminal(sub_state, group_id, object_id);
     bool ok = scan_and_deliver_framed_symbols(
         t, tconn, asm_slot, resolved_track, track_id, generation, false);
     if (framed_assembler_live(tconn, asm_slot, track_id, generation, group_id,
@@ -2328,9 +2274,9 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
     }
     if (!ok)
       return false;
-    if (receive_subscription_alive(tconn, track_id, generation) &&
-        rateless_data)
-      transport_recovery_delivered(tconn, track_id, group_id, object_id);
+    if (receive_subscription_alive(tconn, track_id, generation))
+      transport_rx_history_complete(tconn, track_id, rateless_data, group_id,
+                                    object_id);
     record_fec_object_completed(t, got_all_data, first_symbol_time_ms);
     return true;
   }
@@ -2369,11 +2315,8 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
     }
     if (rec_count == 0)
       return false;
-    completed_remember(tconn, track_id, generation, group_id, object_id);
-    if (sub_state)
-      transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
-    if (rateless_data)
-      transport_recovery_delivered(tconn, track_id, group_id, object_id);
+    transport_rx_history_complete(tconn, track_id, rateless_data, group_id,
+                                  object_id);
     record_fec_object_completed(t, got_all_data, first_symbol_time_ms);
     uint8_t *owned_copy = NULL;
     const uint8_t *walk_buf = full_data;
@@ -2400,11 +2343,8 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
     return true;
   }
 
-  completed_remember(tconn, track_id, generation, group_id, object_id);
-  if (sub_state)
-    transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
-  if (rateless_data)
-    transport_recovery_delivered(tconn, track_id, group_id, object_id);
+  transport_rx_history_complete(tconn, track_id, rateless_data, group_id,
+                                object_id);
   record_fec_object_completed(t, got_all_data, first_symbol_time_ms);
   emit_fec_record_or_expired(t, tconn, resolved_track, group_id, object_id,
                              full_data, original_size, kf, completed_priority,
@@ -2491,26 +2431,14 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
       decode_wire_playout_deadline(frontier.remaining_budget_us, f_owd_us,
                                    f_now_ns, &f_unlimited, &f_expires_ns);
 
-  if (!transport_dedup_remember_frontier_ex(
-          &sub_state->dedup, frontier.group_id, frontier.object_id,
-          frontier.final_k, frontier.group_end, f_has_dl_info, f_unlimited,
-          f_expires_ns))
+  if (!transport_rx_history_note_frontier(
+          sub_state, frontier.group_id, frontier.object_id, frontier.final_k,
+          frontier.group_end, f_has_dl_info, f_unlimited, f_expires_ns))
     return close_protocol_error(conn,
                                 "protocol error: conflicting block frontier");
-  if (f_has_dl_info)
-    transport_recovery_note_object_deadline(sub_state, frontier.group_id,
-                                            frontier.object_id, f_unlimited,
-                                            f_expires_ns);
-  transport_dedup_note_control_group(&sub_state->dedup, frontier.group_id,
-                                     frontier.object_id, frontier.group_end);
 
-  if (completed_contains(conn, frontier.alias, generation, frontier.group_id,
-                         frontier.object_id) ||
-      transport_dedup_should_drop(&sub_state->dedup, frontier.group_id,
-                                  frontier.object_id) ||
-      (rateless_data &&
-       transport_recovery_is_terminal(&sub_state->object_gap, frontier.group_id,
-                                      frontier.object_id)))
+  if (transport_rx_history_is_terminal(sub_state, rateless_data,
+                                       frontier.group_id, frontier.object_id))
     return true;
 
   frame_assembler_t *asm_slot = transport_find_assembler(
@@ -2531,8 +2459,8 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
                                       asm_slot->symbol_size))
           return true;
         asm_slot->total_symbols = frontier.final_k;
-        (void)transport_dedup_load_partial(
-            &sub_state->dedup, frontier.group_id, frontier.object_id,
+        (void)transport_rx_history_load_partial(
+            sub_state, frontier.group_id, frontier.object_id,
             asm_slot->delivered_mask, asm_slot->capacity_symbols);
       }
       asm_slot->k_known = true;
@@ -2561,8 +2489,8 @@ static bool receive_block_frontier(transport_t *t, transport_conn_t *conn,
       assembler_open_gap(asm_slot, transport_now_ms(t));
   }
 
-  bool terminal_now = transport_dedup_should_drop(
-      &sub_state->dedup, frontier.group_id, frontier.object_id);
+  bool terminal_now = transport_rx_history_is_terminal(
+      sub_state, rateless_data, frontier.group_id, frontier.object_id);
   if (!terminal_now && profile.reactive_repair) {
     if (rateless_data) {
       int64_t f_now_ms = transport_now_ms(t);
@@ -2884,16 +2812,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     }
   }
   uint64_t generation = subscription_state->generation;
-  transport_object_gap_state_t *object_state = &subscription_state->object_gap;
   transport_assembler_observe_receive(tconn, symbol_size);
-  if (completed_contains(tconn, track_id, generation, group_id, object_id) ||
-      transport_dedup_should_drop(&subscription_state->dedup, group_id,
-                                  object_id)) {
-    t->stats.fec_duplicate_objects_suppressed++;
-    return;
-  }
-  if (rateless_data &&
-      transport_recovery_is_terminal(object_state, group_id, object_id)) {
+  if (transport_rx_history_is_terminal(subscription_state, rateless_data,
+                                       group_id, object_id)) {
     t->stats.fec_duplicate_objects_suppressed++;
     return;
   }
@@ -2927,13 +2848,11 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
             return;
           subscription_state = transport_subscriptions_get_state(
               &tconn->receive_subscriptions, track_id);
-          object_state = &subscription_state->object_gap;
         }
       }
     } else if (!prev_asm) {
-      (void)transport_dedup_remember_frontier(&subscription_state->dedup,
-                                              group_id, object_id - 1U,
-                                              hdr.prev_block_k, false);
+      (void)transport_rx_history_remember_frontier(
+          subscription_state, group_id, object_id - 1U, hdr.prev_block_k);
     }
   }
 
@@ -2951,14 +2870,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     }
   }
 
-  transport_dedup_observe(&subscription_state->dedup, group_id, object_id);
-  transport_recovery_cancel_frontier_nack(subscription_state, group_id,
-                                          object_id);
-  if (rateless_data) {
-    transport_recovery_observe_at(object_state, transport_now_ms(t), group_id,
-                                  object_id);
-    transport_recovery_sync_gap_deadlines(subscription_state);
-  }
+  transport_rx_history_observe(subscription_state, rateless_data,
+                               transport_now_ms(t), group_id, object_id);
 
   frame_assembler_t *asm_slot =
       transport_find_assembler(tconn, track_id, group_id, object_id);
@@ -2989,10 +2902,10 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
   }
 
   if (!asm_slot) {
-    uint16_t remembered_k = transport_dedup_lookup_frontier(
-        &subscription_state->dedup, group_id, object_id);
-    uint16_t partial_span = transport_dedup_partial_span(
-        &subscription_state->dedup, group_id, object_id);
+    uint16_t remembered_k = transport_rx_history_lookup_frontier(
+        subscription_state, group_id, object_id);
+    uint16_t partial_span = transport_rx_history_partial_span(
+        subscription_state, group_id, object_id);
     if (remembered_k > 0) {
       if (!symbol_framed)
         goto malformed_datagram;
@@ -3041,13 +2954,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       }
       subscription_state = transport_subscriptions_get_state(
           &tconn->receive_subscriptions, track_id);
-      object_state = &subscription_state->object_gap;
-      if (completed_contains(tconn, track_id, generation, group_id,
-                             object_id) ||
-          transport_dedup_should_drop(&subscription_state->dedup, group_id,
-                                      object_id) ||
-          (rateless_data &&
-           transport_recovery_is_terminal(object_state, group_id, object_id))) {
+      if (transport_rx_history_is_terminal(subscription_state, rateless_data,
+                                           group_id, object_id)) {
         transport_release_assembler(t, asm_slot);
         t->stats.fec_duplicate_objects_suppressed++;
         return;
@@ -3056,10 +2964,10 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       transport_unindex_assembler(asm_slot);
     }
 
-    remembered_k = transport_dedup_lookup_frontier(&subscription_state->dedup,
-                                                   group_id, object_id);
-    partial_span = transport_dedup_partial_span(&subscription_state->dedup,
-                                                group_id, object_id);
+    remembered_k = transport_rx_history_lookup_frontier(subscription_state,
+                                                        group_id, object_id);
+    partial_span = transport_rx_history_partial_span(subscription_state,
+                                                     group_id, object_id);
     if (open_block && remembered_k > init_total)
       init_total = remembered_k;
     if (open_block && remembered_k == 0 && partial_span > init_total)
@@ -3110,9 +3018,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     uint64_t dl_exp_ns = 0;
     if (decode_wire_playout_deadline(hdr.remaining_budget_us, rx_owd_deduct_us,
                                      now_ns, &dl_unlim, &dl_exp_ns) ||
-        transport_dedup_lookup_frontier_deadline(&subscription_state->dedup,
-                                                 group_id, object_id, &dl_unlim,
-                                                 &dl_exp_ns)) {
+        transport_rx_history_lookup_frontier_deadline(
+            subscription_state, group_id, object_id, &dl_unlim, &dl_exp_ns)) {
       asm_slot->playout_unlimited = dl_unlim;
       asm_slot->has_playout_deadline = !dl_unlim;
       asm_slot->playout_expires_ns = dl_unlim ? 0U : dl_exp_ns;
@@ -3126,9 +3033,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
           subscription_state, group_id, object_id, asm_slot->playout_unlimited,
           asm_slot->playout_expires_ns);
     }
-    (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
-                                       object_id, asm_slot->delivered_mask,
-                                       asm_slot->capacity_symbols);
+    (void)transport_rx_history_load_partial(subscription_state, group_id,
+                                            object_id, asm_slot->delivered_mask,
+                                            asm_slot->capacity_symbols);
     transport_index_assembler(tconn, asm_slot);
   } else {
     uint64_t sym_elapsed_ns = symbol_origin_elapsed_ns(
@@ -3162,9 +3069,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
         if (!transport_grow_assembler(t, asm_slot, needed_syms, symbol_size))
           return;
         asm_slot->total_symbols = needed_syms;
-        (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
-                                           object_id, asm_slot->delivered_mask,
-                                           asm_slot->capacity_symbols);
+        (void)transport_rx_history_load_partial(
+            subscription_state, group_id, object_id, asm_slot->delivered_mask,
+            asm_slot->capacity_symbols);
       }
     } else if (!asm_slot->total_known) {
       if (total_symbols > asm_slot->capacity_symbols &&
@@ -3175,16 +3082,16 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
       asm_slot->data_symbols = data_symbols;
       asm_slot->total_symbols = total_symbols;
       asm_slot->original_size = original_size;
-      (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
-                                         object_id, asm_slot->delivered_mask,
-                                         asm_slot->capacity_symbols);
+      (void)transport_rx_history_load_partial(
+          subscription_state, group_id, object_id, asm_slot->delivered_mask,
+          asm_slot->capacity_symbols);
     } else if (rateless && total_symbols > asm_slot->total_symbols) {
       if (!transport_grow_assembler(t, asm_slot, total_symbols, symbol_size))
         return;
       asm_slot->total_symbols = total_symbols;
-      (void)transport_dedup_load_partial(&subscription_state->dedup, group_id,
-                                         object_id, asm_slot->delivered_mask,
-                                         asm_slot->capacity_symbols);
+      (void)transport_rx_history_load_partial(
+          subscription_state, group_id, object_id, asm_slot->delivered_mask,
+          asm_slot->capacity_symbols);
     }
   }
 

@@ -85,7 +85,29 @@ typedef struct {
   uint64_t pending_ack_group_id;
   uint64_t pending_ack_object_id;
   transport_recovery_window_t recovery_windows[QLINQ_RECOVERY_MAX_WINDOWS];
+  uint64_t active_window_mask[2];
 } transport_object_gap_state_t;
+
+static inline bool
+transport_gap_has_active_windows(const transport_object_gap_state_t *state) {
+  return state &&
+         ((state->active_window_mask[0] | state->active_window_mask[1]) != 0 ||
+          state->recovery_windows[0].active);
+}
+
+static inline void
+transport_gap_window_set_active(transport_object_gap_state_t *state,
+                                size_t index) {
+  state->recovery_windows[index].active = true;
+  state->active_window_mask[index >> 6] |= UINT64_C(1) << (index & 63U);
+}
+
+static inline void
+transport_gap_window_clear(transport_object_gap_state_t *state, size_t index) {
+  memset(&state->recovery_windows[index], 0,
+         sizeof(state->recovery_windows[index]));
+  state->active_window_mask[index >> 6] &= ~(UINT64_C(1) << (index & 63U));
+}
 
 static inline bool
 transport_gap_slot_in_use(const transport_group_gap_slot_t *slot) {
@@ -222,6 +244,7 @@ typedef struct {
   bool control_group_initialized;
   transport_group_horizon_t groups[QLINQ_DEDUP_GROUP_SLOTS];
   transport_partial_delivery_t partial[QLINQ_DEDUP_PARTIAL_SLOTS];
+  uint64_t partial_active_mask;
   size_t partial_cursor;
 } transport_dedup_horizon_t;
 
@@ -253,6 +276,7 @@ typedef struct {
   transport_pending_frontier_nack_t
       pending_frontier_nacks[QLINQ_RECOVERY_WINDOW_OBJECTS];
   uint64_t path_fec_rx_ns[TRANSPORT_MAX_QUIC_PATHS];
+  uint32_t pending_frontier_nack_mask;
 } transport_subscription_state_t;
 
 #endif

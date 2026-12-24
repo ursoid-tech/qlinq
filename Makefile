@@ -408,6 +408,10 @@ API_TESTS = t/00util/test_qlinq_policy \
 	t/00util/test_qlinq_delivery \
 	t/00util/test_qlinq_event_ownership
 
+ifeq ($(UNAME_S),Linux)
+t/00util/test_qlinq_bridge: private override LDFLAGS += -Wl,--wrap=transport_stream_write_track_frame,--wrap=poll
+endif
+
 $(API_TESTS): %: %.o libqlinq.a
 	$(CC) -o $@ $< libqlinq.a $(LDFLAGS)
 

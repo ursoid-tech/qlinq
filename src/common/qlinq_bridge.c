@@ -1,28 +1,18 @@
 #include "qlinq_bridge.h"
 #include "qlinq_internal.h"
-#include "qlinq_reorder.h"
 
-#include "portable_sockets.h"
-#include "transport.h"
-#include "transport_internal.h"
 #include "transport_publish.h"
 #include "transport_scheduler.h"
 #include "transport_tracks.h"
-#include "transport_wire.h"
 
-#include <arpa/inet.h>
 #include <errno.h>
-#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #define BRIDGE_DEFAULT_QUEUE_RECORDS 4096U
 #define BRIDGE_DEFAULT_QUEUE_BYTES (64U * 1024U * 1024U)
 #define BRIDGE_SEND_BATCH 64U
-#define BRIDGE_REORDER_OBJECTS 4096U
-#define BRIDGE_REORDER_MAX_BYTES (64U * 1024U * 1024U)
 
 typedef struct bridge_record {
   struct bridge_record *next;
@@ -33,45 +23,34 @@ typedef struct bridge_record {
   uint8_t data[];
 } bridge_record_t;
 
-typedef struct {
-  struct qlinq_bridge *bridge;
-  bool is_upstream;
-  bool listen;
-  qlinq_secret_t secret;
-  qlinq_interface_callback_t interface_callback;
-  void *interface_user_data;
-} bridge_leg_ctx_t;
-
 struct qlinq_bridge {
   pthread_t owner_thread;
-  bool in_callback;
   bool failed;
   qlinq_status_t failure_status;
 
-  transport_t *upstream;
-  transport_t *downstream;
-  bridge_leg_ctx_t upstream_ctx;
-  bridge_leg_ctx_t downstream_ctx;
+  qlinq_context_t *ctx;
+  qlinq_endpoint_t *upstream_ep;
+  qlinq_endpoint_t *downstream_ep;
+  qlinq_stream_t *upstream_stream;
+  qlinq_stream_t *downstream_stream;
 
+  bool upstream_listen;
+  bool downstream_listen;
+  qlinq_stream_config_t upstream_stream_cfg;
   moq_track_id_t upstream_track;
   moq_track_id_t downstream_track;
   qlinq_delivery_t upstream_delivery;
   qlinq_delivery_t downstream_delivery;
   bool upstream_grouped_data;
   bool downstream_grouped_data;
-  bool upstream_checkpoint_recovery;
   bool downstream_checkpoint_recovery;
 
   size_t subscriber_threshold;
   bool eager_subscribe;
-  bool ordered_fec_data;
   bool propagate_track_end;
   uint64_t record_limit;
   size_t max_queued_records;
   size_t max_queued_bytes;
-
-  qlinq_log_callback_t log_callback;
-  void *log_user_data;
 
   bridge_record_t *queue_head;
   bridge_record_t *queue_tail;
@@ -79,8 +58,6 @@ struct qlinq_bridge {
   size_t queued_bytes;
   size_t peak_queued_records;
   size_t peak_queued_bytes;
-
-  qlinq_reorder_t reorder;
 
   bool upstream_subscribed;
   bool upstream_end_received;
@@ -90,12 +67,11 @@ struct qlinq_bridge {
   bool completed;
   bool shutting_down;
   bool service_pending;
-  transport_conn_t *upstream_end_conn;
+  uint32_t upstream_end_peer_id;
   uint64_t upstream_end_group_id;
   uint64_t upstream_end_object_id;
   uint64_t next_downstream_object_id;
 
-  uint64_t upstream_transport_objects;
   uint64_t records_received;
   uint64_t bytes_received;
   uint64_t records_forwarded;
@@ -112,7 +88,7 @@ struct qlinq_bridge {
 
 static bool bridge_access(const qlinq_bridge_t *bridge) {
   return bridge && pthread_equal(bridge->owner_thread, pthread_self()) &&
-         !bridge->in_callback;
+         !qlinq_context_in_callback(bridge->ctx);
 }
 
 static bool validate_leg(const qlinq_bridge_leg_config_t *leg,
@@ -138,12 +114,10 @@ static bool validate_leg(const qlinq_bridge_leg_config_t *leg,
     if (st->delivery == QLINQ_DELIVERY_RELIABLE)
       return false;
     if (is_upstream) {
-      /* upstream flexicast leg subscribes to a remote flexicast source */
       if (leg->listen || ep->group_delivery.group_address != NULL ||
           ep->group_delivery.port != 0)
         return false;
     } else {
-      /* downstream flexicast leg originates an SSM group */
       if (!leg->listen || !ep->group_delivery.group_address ||
           ep->group_delivery.port == 0 || !ep->group_delivery.interface_address)
         return false;
@@ -168,30 +142,35 @@ static void clear_queue(qlinq_bridge_t *bridge) {
   bridge->queued_bytes = 0;
 }
 
-static void fail_upstream_resource_limit(qlinq_bridge_t *bridge,
-                                         transport_conn_t *conn) {
-  const qlinq_reorder_group_t *head =
-      qlinq_reorder_head_const(&bridge->reorder);
-  if (head->slots && head->initialized) {
-    bridge->records_dropped += qlinq_reorder_pending_records(&bridge->reorder);
-    qlinq_reorder_reset(&bridge->reorder);
-  }
-  bridge->failed = true;
-  bridge->failure_status = QLINQ_STATUS_RESOURCE_LIMIT;
-  if (conn) {
-    transport_close_conn_with_error(bridge->upstream, conn,
-                                    TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
-                                    "bridge queue limit exceeded");
+static size_t downstream_subscriber_count(const qlinq_bridge_t *bridge) {
+  transport_t *tp = qlinq_endpoint_transport(bridge->downstream_ep);
+  transport_track_stats_t stats = {0};
+  if (!tp || !transport_get_track_stats(tp, &bridge->downstream_track, &stats))
+    return 0;
+  return stats.subscribers;
+}
+
+static bool ignored_after_one_shot_end(const qlinq_bridge_t *bridge,
+                                       uint64_t group_id, uint64_t object_id) {
+  if (!bridge->propagate_track_end)
+    return false;
+  if (bridge->upstream_end_settled)
+    return true;
+  if (!bridge->upstream_end_received)
+    return false;
+  return group_id > bridge->upstream_end_group_id ||
+         (group_id == bridge->upstream_end_group_id &&
+          object_id > bridge->upstream_end_object_id);
+}
+
+static void maybe_latch_upstream_end(qlinq_bridge_t *bridge) {
+  if (bridge->upstream_end_settled || !bridge->upstream_end_received ||
+      !bridge->upstream_stream)
     return;
-  }
-  size_t count = transport_connection_count(bridge->upstream);
-  for (size_t i = 0; i < count; i++) {
-    transport_conn_t *c = transport_connection_at(bridge->upstream, i);
-    if (c && c->quic && quicly_get_state(c->quic) < QUICLY_STATE_CLOSING)
-      transport_close_conn_with_error(bridge->upstream, c,
-                                      TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
-                                      "bridge queue limit exceeded");
-  }
+  if (qlinq_stream_recovery_settled(
+          bridge->upstream_stream, bridge->upstream_end_peer_id,
+          bridge->upstream_end_group_id, bridge->upstream_end_object_id))
+    bridge->upstream_end_settled = true;
 }
 
 static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
@@ -201,7 +180,9 @@ static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
       bridge->records_received >= bridge->record_limit)
     return true;
 
-  if (bridge->downstream_grouped_data && size > TRANSPORT_MAX_FEC_RECORD_SIZE) {
+  if ((bridge->upstream_grouped_data && size == 0) ||
+      (bridge->downstream_grouped_data &&
+       size > TRANSPORT_MAX_FEC_RECORD_SIZE)) {
     bridge->failed = true;
     bridge->failure_status = QLINQ_STATUS_INVALID;
     return false;
@@ -214,6 +195,8 @@ static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
     bridge->records_dropped++;
     if (bridge->upstream_delivery == QLINQ_DELIVERY_DATAGRAM)
       return true;
+    bridge->failed = true;
+    bridge->failure_status = QLINQ_STATUS_RESOURCE_LIMIT;
     return false;
   }
 
@@ -255,129 +238,87 @@ static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
   return true;
 }
 
-static bool unpack_and_enqueue(qlinq_bridge_t *bridge, uint64_t group_id,
-                               const uint8_t *data, size_t size, bool keyframe,
-                               uint8_t priority) {
-  if (bridge->upstream_grouped_data &&
-      (size == 0 || (bridge->downstream_grouped_data &&
-                     size > TRANSPORT_MAX_FEC_RECORD_SIZE))) {
-    bridge->failed = true;
-    bridge->failure_status = QLINQ_STATUS_INVALID;
-    return false;
-  }
-  return enqueue_record(bridge, group_id, data, size, keyframe, priority);
-}
-
-static bool bridge_emit_reordered(void *ctx, uint64_t group_id,
-                                  uint64_t object_id, const uint8_t *data,
-                                  size_t size, bool keyframe,
-                                  uint8_t priority) {
-  (void)object_id;
-  return unpack_and_enqueue(ctx, group_id, data, size, keyframe, priority);
-}
-
-static transport_conn_t *active_upstream_conn(const qlinq_bridge_t *bridge) {
-  if (!bridge->upstream)
-    return NULL;
-  size_t count = transport_connection_count(bridge->upstream);
-  for (size_t i = 0; i < count; i++) {
-    transport_conn_t *conn = transport_connection_at(bridge->upstream, i);
-    if (conn && conn->authenticated && conn->protocol_ready && conn->quic &&
-        quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING)
-      return conn;
-  }
-  return NULL;
-}
-
-static bool sync_reorder_baseline(qlinq_bridge_t *bridge) {
-  if (bridge->failed)
+static bool bridge_on_record(void *user_data, const qlinq_event_t *ev) {
+  qlinq_bridge_t *bridge = user_data;
+  if (!bridge || bridge->shutting_down || ev->stream != bridge->upstream_stream)
     return true;
-  transport_conn_t *conn = active_upstream_conn(bridge);
-  if (!qlinq_reorder_sync_baseline(&bridge->reorder, conn,
-                                   &bridge->upstream_track)) {
-    if (!bridge->failed)
-      fail_upstream_resource_limit(bridge, conn);
+  if (ignored_after_one_shot_end(bridge, ev->record.group_id,
+                                 ev->record.sequence))
+    return true;
+  if (!enqueue_record(bridge, ev->record.group_id, ev->record.data,
+                      ev->record.size, ev->record.keyframe,
+                      ev->record.priority))
     return false;
-  }
+  maybe_latch_upstream_end(bridge);
   return true;
 }
 
-static bool receive_upstream_object(qlinq_bridge_t *bridge,
-                                    const transport_event_t *ev) {
-  bool is_expired = ev->type == TRANSPORT_EVENT_OBJECT_EXPIRED;
-  if (!is_expired)
-    bridge->upstream_transport_objects++;
-  if (!bridge->ordered_fec_data || !bridge->upstream_grouped_data) {
-    if (is_expired)
-      return true;
-    return unpack_and_enqueue(bridge, ev->object.group_id, ev->object.data,
-                              ev->object.size, ev->object.is_keyframe,
-                              ev->object.priority);
-  }
-  qlinq_reorder_result_t rc = qlinq_reorder_receive(
-      &bridge->reorder, bridge->upstream, active_upstream_conn(bridge),
-      &bridge->upstream_track, ev);
-  if (rc == QLINQ_REORDER_OK)
+static void bridge_on_track_end(void *user_data, uint64_t group_id,
+                                uint64_t object_id, uint32_t peer_id) {
+  qlinq_bridge_t *bridge = user_data;
+  if (!bridge || bridge->shutting_down)
+    return;
+  if (bridge->propagate_track_end &&
+      (bridge->upstream_end_received || bridge->upstream_end_settled))
+    return;
+  bridge->track_ends_received++;
+  bridge->upstream_end_received = true;
+  bridge->upstream_end_peer_id = peer_id;
+  bridge->upstream_end_group_id = group_id;
+  bridge->upstream_end_object_id = object_id;
+  if (!bridge->failed)
+    maybe_latch_upstream_end(bridge);
+  bridge->service_pending = true;
+}
+
+static void bridge_on_pre_disconnect(void *user_data, uint32_t peer_id) {
+  (void)peer_id;
+  qlinq_bridge_t *bridge = user_data;
+  if (bridge && !bridge->shutting_down)
+    maybe_latch_upstream_end(bridge);
+}
+
+static bool close_upstream_stream(qlinq_bridge_t *bridge, bool count_unsub) {
+  if (!bridge->upstream_stream)
     return true;
-  if (rc == QLINQ_REORDER_NO_MEMORY) {
-    bridge->failed = true;
-    bridge->failure_status = QLINQ_STATUS_NO_MEMORY;
-    return false;
+  count_unsub =
+      count_unsub && qlinq_stream_has_active_publisher(bridge->upstream_stream);
+  if (count_unsub) {
+    transport_t *up = qlinq_endpoint_transport(bridge->upstream_ep);
+    if (up && !transport_unsubscribe(up, bridge->upstream_track))
+      return false;
   }
-  if (rc == QLINQ_REORDER_LIMIT) {
-    bridge->records_dropped++;
-  }
-  return false;
+  qlinq_stream_stats_t st = {0};
+  if (qlinq_stream_get_stats(bridge->upstream_stream, &st))
+    bridge->upstream_objects_lost += st.objects_lost;
+  qlinq_stream_set_bridge_hooks(bridge->upstream_stream, NULL, NULL, NULL);
+  qlinq_stream_close(bridge->upstream_stream);
+  bridge->upstream_stream = NULL;
+  bridge->upstream_subscribed = false;
+  if (count_unsub)
+    bridge->upstream_unsubscriptions++;
+  bridge->service_pending = true;
+  return true;
 }
 
-static void handle_upstream_object_lost(qlinq_bridge_t *bridge,
-                                        const transport_event_t *ev) {
-  if (!ev->loss_terminal)
-    return;
-  qlinq_reorder_count_loss(&bridge->upstream_objects_lost, 1);
-  if (!bridge->ordered_fec_data || !bridge->upstream_grouped_data)
-    return;
-  if (!qlinq_reorder_object_lost(&bridge->reorder, bridge->upstream,
-                                 active_upstream_conn(bridge),
-                                 &bridge->upstream_track, ev) &&
-      !bridge->failed)
-    fail_upstream_resource_limit(bridge, ev->conn);
-}
-
-static size_t downstream_subscriber_count(const qlinq_bridge_t *bridge) {
-  transport_track_stats_t stats = {0};
-  if (!bridge->downstream ||
-      !transport_get_track_stats(bridge->downstream, &bridge->downstream_track,
-                                 &stats))
-    return 0;
-  return stats.subscribers;
-}
-
-static bool upstream_recovery_settled(const qlinq_bridge_t *bridge);
-
-static void maybe_latch_upstream_end(qlinq_bridge_t *bridge) {
-  if (!bridge->upstream_end_settled && upstream_recovery_settled(bridge))
-    bridge->upstream_end_settled = true;
+static void open_upstream_stream(qlinq_bridge_t *bridge) {
+  bridge->upstream_stream =
+      qlinq_subscribe(bridge->upstream_ep, &bridge->upstream_stream_cfg);
+  if (bridge->upstream_stream)
+    qlinq_stream_set_bridge_hooks(bridge->upstream_stream, bridge_on_track_end,
+                                  bridge_on_pre_disconnect, bridge);
 }
 
 static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
-  if (!bridge->upstream || !bridge->downstream || bridge->completed ||
+  if (!bridge->upstream_ep || !bridge->downstream_ep || bridge->completed ||
       bridge->shutting_down)
     return;
 
-  transport_conn_t *conn = active_upstream_conn(bridge);
-  if (!conn) {
-    if (bridge->upstream_subscribed ||
-        qlinq_reorder_has_pending(&bridge->reorder)) {
-      bridge->upstream_subscribed = false;
-      if (!qlinq_reorder_flush(&bridge->reorder) && !bridge->failed)
-        fail_upstream_resource_limit(bridge, NULL);
-    }
+  if (!qlinq_endpoint_has_ready_peer(bridge->upstream_ep)) {
+    close_upstream_stream(bridge, false);
     return;
   }
 
-  bool conn_subscribed = transport_subscriptions_contains(
-      &conn->receive_subscriptions, &bridge->upstream_track);
   bool settling_end = bridge->propagate_track_end &&
                       bridge->upstream_end_received &&
                       !bridge->upstream_end_settled;
@@ -386,341 +327,112 @@ static void reconcile_subscriptions(qlinq_bridge_t *bridge) {
 
   if (bridge->eager_subscribe) {
     if (finished_one_shot) {
-      if (conn_subscribed &&
-          transport_unsubscribe(bridge->upstream, bridge->upstream_track)) {
-        bridge->upstream_subscribed = false;
-        bridge->upstream_unsubscriptions++;
-        qlinq_reorder_reset(&bridge->reorder);
-        bridge->service_pending = true;
-      } else if (!conn_subscribed) {
-        bridge->upstream_subscribed = false;
-      }
-      return;
-    }
-    if (!conn_subscribed) {
-      if (!qlinq_reorder_flush(&bridge->reorder)) {
-        if (!bridge->failed)
-          fail_upstream_resource_limit(bridge, NULL);
-        return;
-      }
-      if (transport_subscribe_conn(bridge->upstream, conn,
-                                   bridge->upstream_track)) {
-        bridge->upstream_subscribed = true;
-        bridge->upstream_subscriptions++;
-        bridge->service_pending = true;
-      } else {
-        bridge->upstream_subscribed = false;
-      }
-    } else {
-      bridge->upstream_subscribed = true;
-    }
-    return;
-  }
-
-  size_t subs = downstream_subscriber_count(bridge);
-
-  if (!conn_subscribed && !finished_one_shot &&
-      subs >= bridge->subscriber_threshold) {
-    if (!qlinq_reorder_flush(&bridge->reorder)) {
-      if (!bridge->failed)
-        fail_upstream_resource_limit(bridge, NULL);
-      return;
-    }
-    bridge->upstream_end_received = false;
-    bridge->upstream_end_settled = false;
-    bridge->upstream_end_conn = NULL;
-    if (transport_subscribe_conn(bridge->upstream, conn,
-                                 bridge->upstream_track)) {
-      bridge->upstream_subscribed = true;
-      bridge->upstream_subscriptions++;
-      bridge->service_pending = true;
-    } else {
-      bridge->upstream_subscribed = false;
-    }
-  } else if (conn_subscribed && subs == 0 && !settling_end) {
-    if (transport_unsubscribe(bridge->upstream, bridge->upstream_track)) {
-      bridge->upstream_subscribed = false;
-      bridge->upstream_unsubscriptions++;
-      qlinq_reorder_reset(&bridge->reorder);
-      if (!bridge->propagate_track_end) {
-        bridge->upstream_end_received = false;
-        bridge->upstream_end_settled = false;
-        bridge->upstream_end_conn = NULL;
-      }
-      bridge->service_pending = true;
+      close_upstream_stream(bridge, true);
+    } else if (!bridge->upstream_stream) {
+      open_upstream_stream(bridge);
     }
   } else {
-    bridge->upstream_subscribed = conn_subscribed;
+    size_t subs = downstream_subscriber_count(bridge);
+    if (!bridge->upstream_stream && !finished_one_shot &&
+        subs >= bridge->subscriber_threshold) {
+      bridge->upstream_end_received = false;
+      bridge->upstream_end_settled = false;
+      bridge->upstream_end_peer_id = 0;
+      open_upstream_stream(bridge);
+    } else if (bridge->upstream_stream && subs == 0 && !settling_end) {
+      if (close_upstream_stream(bridge, true) && !bridge->propagate_track_end) {
+        bridge->upstream_end_received = false;
+        bridge->upstream_end_settled = false;
+        bridge->upstream_end_peer_id = 0;
+      }
+    }
   }
+
+  bool subscribed = qlinq_stream_has_active_publisher(bridge->upstream_stream);
+  if (subscribed && !bridge->upstream_subscribed) {
+    bridge->upstream_subscriptions++;
+    bridge->service_pending = true;
+  }
+  bridge->upstream_subscribed = subscribed;
 }
 
-static bool ignored_after_one_shot_end(const qlinq_bridge_t *bridge,
-                                       uint64_t group_id, uint64_t object_id) {
-  if (!bridge->propagate_track_end)
-    return false;
-  if (bridge->upstream_end_settled)
-    return true;
-  if (!bridge->upstream_end_received)
-    return false;
-  return group_id > bridge->upstream_end_group_id ||
-         (group_id == bridge->upstream_end_group_id &&
-          object_id > bridge->upstream_end_object_id);
-}
-
-static void on_transport_event(void *user_data, const transport_event_t *ev) {
-  bridge_leg_ctx_t *leg = user_data;
-  qlinq_bridge_t *bridge = leg ? leg->bridge : NULL;
-  if (!bridge || bridge->shutting_down)
+static void bridge_on_downstream_control(void *user_data,
+                                         const qlinq_event_t *event) {
+  qlinq_bridge_t *bridge = user_data;
+  if (bridge->shutting_down)
     return;
-
-  switch (ev->type) {
-  case TRANSPORT_EVENT_CONNECTED:
-    if (!leg->listen &&
-        !transport_send_auth(leg->is_upstream ? bridge->upstream
-                                              : bridge->downstream,
-                             ev->conn, leg->secret.bytes, leg->secret.size)) {
-      bridge->failed = true;
-      bridge->failure_status = QLINQ_STATUS_STATE;
-    }
-    break;
-  case TRANSPORT_EVENT_AUTH: {
-    transport_t *tp = leg->is_upstream ? bridge->upstream : bridge->downstream;
-    bool accepted = false;
-    if (!qlinq_auth_respond(tp, ev->conn, leg->listen, &leg->secret,
-                            ev->auth.token, ev->auth.token_len, &accepted)) {
-      bridge->failed = true;
-      bridge->failure_status = QLINQ_STATUS_STATE;
-      break;
-    }
-    if (accepted && leg->is_upstream)
-      reconcile_subscriptions(bridge);
-    break;
+  if (event->type == QLINQ_EVENT_KEYFRAME_REQUESTED) {
+    if (event->stream == bridge->downstream_stream &&
+        qlinq_stream_has_active_publisher(bridge->upstream_stream) &&
+        transport_request_keyframe(
+            qlinq_endpoint_transport(bridge->upstream_ep),
+            bridge->upstream_track))
+      bridge->service_pending = true;
+  } else {
+    reconcile_subscriptions(bridge);
   }
-  case TRANSPORT_EVENT_AUTH_COMPLETE:
-    if (!ev->auth.success) {
-      if (!leg->listen) {
+}
+
+static void process_events(qlinq_bridge_t *bridge) {
+  qlinq_event_t ev;
+  while (qlinq_next_event(bridge->ctx, &ev)) {
+    if (bridge->shutting_down) {
+      qlinq_event_release(&ev);
+      continue;
+    }
+    switch (ev.type) {
+    case QLINQ_EVENT_PEER_READY:
+      reconcile_subscriptions(bridge);
+      break;
+    case QLINQ_EVENT_PEER_REJECTED:
+      if ((ev.endpoint == bridge->upstream_ep && !bridge->upstream_listen) ||
+          (ev.endpoint == bridge->downstream_ep &&
+           !bridge->downstream_listen)) {
         bridge->failed = true;
         bridge->failure_status = QLINQ_STATUS_STATE;
       }
       break;
-    }
-    if (leg->is_upstream)
-      reconcile_subscriptions(bridge);
-    break;
-  case TRANSPORT_EVENT_SUBSCRIBE:
-  case TRANSPORT_EVENT_UNSUBSCRIBE:
-    if (!leg->is_upstream)
-      reconcile_subscriptions(bridge);
-    break;
-  case TRANSPORT_EVENT_DISCONNECTED:
-    if (leg->is_upstream) {
-      maybe_latch_upstream_end(bridge);
-      if (ev->conn == bridge->upstream_end_conn) {
-        bridge->upstream_end_conn = NULL;
-        if (bridge->propagate_track_end && bridge->upstream_end_received &&
-            !bridge->upstream_end_settled && !bridge->failed) {
-          bridge->failed = true;
-          bridge->failure_status = QLINQ_STATUS_IO;
-          bridge->upstream_subscribed = false;
-          qlinq_reorder_reset(&bridge->reorder);
-          break;
+    case QLINQ_EVENT_PEER_DISCONNECTED:
+      if (ev.endpoint == bridge->upstream_ep) {
+        maybe_latch_upstream_end(bridge);
+        if (ev.peer_id != 0 && ev.peer_id == bridge->upstream_end_peer_id) {
+          bridge->upstream_end_peer_id = 0;
+          if (bridge->propagate_track_end && bridge->upstream_end_received &&
+              !bridge->upstream_end_settled && !bridge->failed) {
+            bridge->failed = true;
+            bridge->failure_status = QLINQ_STATUS_IO;
+            close_upstream_stream(bridge, false);
+            break;
+          }
         }
       }
-    }
-    reconcile_subscriptions(bridge);
-    break;
-  case TRANSPORT_EVENT_OBJECT:
-  case TRANSPORT_EVENT_OBJECT_EXPIRED:
-    if (leg->is_upstream &&
-        transport_track_id_equal(&ev->track_id, &bridge->upstream_track)) {
-      if (ignored_after_one_shot_end(bridge, ev->object.group_id,
-                                     ev->object.object_id))
-        break;
-      if (!receive_upstream_object(bridge, ev)) {
-        if (!bridge->failed)
-          fail_upstream_resource_limit(bridge, ev->conn);
-      } else {
+      reconcile_subscriptions(bridge);
+      break;
+    case QLINQ_EVENT_RECORD_LOST:
+      if (ev.stream == bridge->upstream_stream &&
+          !ignored_after_one_shot_end(bridge, ev.record.group_id,
+                                      ev.record.sequence) &&
+          !bridge->failed)
         maybe_latch_upstream_end(bridge);
+      break;
+    case QLINQ_EVENT_ERROR:
+      if (!bridge->failed) {
+        bridge->failed = true;
+        bridge->failure_status =
+            ev.status != QLINQ_STATUS_OK ? ev.status : QLINQ_STATUS_STATE;
       }
+      break;
+    default:
+      break;
     }
-    break;
-  case TRANSPORT_EVENT_OBJECT_LOST:
-    if (leg->is_upstream &&
-        transport_track_id_equal(&ev->track_id, &bridge->upstream_track)) {
-      if (ignored_after_one_shot_end(bridge, ev->object.group_id,
-                                     ev->object.object_id))
-        break;
-      handle_upstream_object_lost(bridge, ev);
-      if (!bridge->failed)
-        maybe_latch_upstream_end(bridge);
-    }
-    break;
-  case TRANSPORT_EVENT_TRACK_END:
-    if (leg->is_upstream &&
-        transport_track_id_equal(&ev->track_id, &bridge->upstream_track)) {
-      if (bridge->propagate_track_end &&
-          (bridge->upstream_end_received || bridge->upstream_end_settled))
-        break;
-      bridge->track_ends_received++;
-      bridge->upstream_end_received = true;
-      bridge->upstream_end_conn = ev->conn;
-      bridge->upstream_end_group_id = ev->object.group_id;
-      bridge->upstream_end_object_id = ev->object.object_id;
-      (void)sync_reorder_baseline(bridge);
-      if (!bridge->failed)
-        maybe_latch_upstream_end(bridge);
-      bridge->service_pending = true;
-    }
-    break;
-  case TRANSPORT_EVENT_KEYFRAME_REQUEST:
-    if (!leg->is_upstream && bridge->upstream_subscribed && ev->conn &&
-        ev->track_id.type == bridge->downstream_track.type &&
-        strcmp(ev->track_id.name, bridge->downstream_track.name) == 0 &&
-        (ev->track_id.flags == 0 ||
-         ev->track_id.flags == bridge->downstream_track.flags) &&
-        transport_subscriptions_contains(&ev->conn->send_subscriptions,
-                                         &bridge->downstream_track)) {
-      if (transport_request_keyframe(bridge->upstream, bridge->upstream_track))
-        bridge->service_pending = true;
-    }
-    break;
+    qlinq_event_release(&ev);
   }
-}
-
-static void on_transport_log(void *user_data, const qlinq_log_event_t *source) {
-  bridge_leg_ctx_t *leg = user_data;
-  qlinq_bridge_t *bridge = leg ? leg->bridge : NULL;
-  if (!bridge)
-    return;
-  qlinq_dispatch_log(bridge->log_callback, bridge->log_user_data,
-                     &bridge->in_callback, source);
-}
-
-static bool on_transport_interface(void *user_data,
-                                   const qlinq_interface_info_t *source) {
-  bridge_leg_ctx_t *leg = user_data;
-  qlinq_bridge_t *bridge = leg ? leg->bridge : NULL;
-  if (!bridge)
-    return false;
-  return qlinq_dispatch_interface(leg->interface_callback,
-                                  leg->interface_user_data, NULL,
-                                  &bridge->in_callback, source, false);
-}
-
-static transport_t *create_leg_transport(qlinq_bridge_t *bridge,
-                                         const qlinq_bridge_leg_config_t *leg,
-                                         bridge_leg_ctx_t *ctx,
-                                         const moq_track_id_t *track) {
-  const qlinq_endpoint_config_t *ep = &leg->endpoint;
-  ctx->bridge = bridge;
-  ctx->listen = leg->listen;
-  ctx->interface_callback = ep->interface_callback;
-  ctx->interface_user_data = ep->interface_user_data;
-
-  if (!qlinq_secret_copy(&ctx->secret, ep->security.shared_secret,
-                         ep->security.shared_secret_size))
-    return NULL;
-
-  transport_config_t tc;
-  qlinq_populate_transport_config(ep, &tc);
-  tc.ep.reconnect_enabled = !leg->listen && ep->reconnect_enabled;
-  /* default upstream listener to one publisher to avoid sequence collisions */
-  if (ctx->is_upstream && leg->listen && tc.ep.limits.max_connections == 0)
-    tc.ep.limits.max_connections = 1;
-
-  tc.callback = on_transport_event;
-  tc.user_data = ctx;
-  tc.log_callback = bridge->log_callback ? on_transport_log : NULL;
-  tc.log_user_data = ctx;
-  tc.interface_callback =
-      ep->interface_callback ? on_transport_interface : NULL;
-  tc.interface_user_data = ctx;
-  tc.scheduler_external_active = &bridge->in_callback;
-
-  transport_t *tp = transport_create(&tc);
-  if (!tp)
-    return NULL;
-
-  if ((leg->stream.delivery == QLINQ_DELIVERY_FIXEDRATE ||
-       leg->stream.delivery == QLINQ_DELIVERY_RATELESS) &&
-      leg->stream.repair_policy.present != 0 &&
-      !transport_set_directional_track_repair_policy(
-          tp, track, &leg->stream.repair_policy,
-          ctx->is_upstream ? TRANSPORT_TRACK_RECEIVE : TRANSPORT_TRACK_SEND)) {
-    transport_destroy(tp);
-    return NULL;
-  }
-
-  if ((leg->stream.route_policy.enabled || leg->stream.route_policy.tag) &&
-      !transport_set_directional_track_route_policy(
-          tp, track, &leg->stream.route_policy,
-          ctx->is_upstream ? TRANSPORT_TRACK_RECEIVE : TRANSPORT_TRACK_SEND)) {
-    transport_destroy(tp);
-    return NULL;
-  }
-  return tp;
-}
-
-static bool upstream_recovery_settled(const qlinq_bridge_t *bridge) {
-  if (bridge->upstream_end_settled)
-    return true;
-  if (!bridge->upstream_end_received)
-    return false;
-  if (qlinq_reorder_has_pending(&bridge->reorder) ||
-      bridge->reorder.awaiting_baseline)
-    return false;
-  const qlinq_reorder_group_t *head =
-      qlinq_reorder_head_const(&bridge->reorder);
-  if (bridge->ordered_fec_data && bridge->upstream_grouped_data &&
-      head->initialized &&
-      (head->group_id < bridge->upstream_end_group_id ||
-       (head->group_id == bridge->upstream_end_group_id &&
-        !qlinq_reorder_group_past(head, bridge->upstream_end_object_id))))
-    return false;
-
-  if (!bridge->upstream_end_conn)
-    return false;
-
-  size_t count = transport_connection_count(bridge->upstream);
-  bool found = false;
-  for (size_t i = 0; i < count; i++) {
-    const transport_conn_t *conn = transport_connection_at(bridge->upstream, i);
-    if (conn != bridge->upstream_end_conn)
-      continue;
-    found = true;
-    const track_subscription_t *sub = transport_subscriptions_find_const(
-        &conn->receive_subscriptions, &bridge->upstream_track);
-    if (!sub)
-      return false;
-    const transport_subscription_state_t *st =
-        transport_subscriptions_get_state(&conn->receive_subscriptions,
-                                          sub->alias);
-    if (!st)
-      return false;
-    if (transport_gap_has_pending(&st->object_gap))
-      return false;
-    for (size_t w = 0; w < QLINQ_RECOVERY_MAX_WINDOWS; w++) {
-      if (st->object_gap.recovery_windows[w].active &&
-          st->object_gap.recovery_windows[w].missing.mask != 0)
-        return false;
-    }
-    for (size_t a = transport_next_assembler(conn, 0);
-         a < bridge->upstream->limits.max_active_receive_objects_per_peer;
-         a = transport_next_assembler(conn, a + 1U)) {
-      const frame_assembler_t *slot = &conn->receive->assemblers[a];
-      if (slot->total_symbols != 0 && slot->track_id == sub->alias &&
-          slot->group_id == bridge->upstream_end_group_id &&
-          slot->object_id <= bridge->upstream_end_object_id)
-        return false;
-    }
-    break;
-  }
-  return found;
+  qlinq_endpoint_reclaim_closed_streams(bridge->upstream_ep);
 }
 
 static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
   bridge->downstream_blocked = false;
-  if (!bridge->downstream || bridge->failed)
+  if (!bridge->downstream_stream || bridge->failed)
     return;
 
   if (bridge->queued_records != 0 && downstream_subscriber_count(bridge) == 0) {
@@ -735,18 +447,19 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
   for (size_t sent = 0; sent < BRIDGE_SEND_BATCH && bridge->queue_head;
        sent++) {
     bridge_record_t *node = bridge->queue_head;
-    moq_object_t obj = {.track_id = bridge->downstream_track,
-                        .group_id = node->group_id,
-                        .object_id = bridge->next_downstream_object_id,
-                        .data = node->data,
-                        .size = node->size,
-                        .is_keyframe = node->keyframe,
-                        .priority = node->priority};
-    qlinq_send_result_t res = transport_publish_ex(bridge->downstream, &obj);
+    qlinq_record_t rec = {.group_id = node->group_id,
+                          .sequence = bridge->next_downstream_object_id,
+                          .data = node->data,
+                          .size = node->size,
+                          .keyframe = node->keyframe,
+                          .priority = node->priority};
+    qlinq_send_result_t res =
+        qlinq_stream_send(bridge->downstream_stream, &rec);
     if (res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS) {
       if (res == QLINQ_SEND_WOULD_BLOCK)
         bridge->downstream_backpressure++;
       bridge->downstream_blocked = true;
+      bridge->service_pending = true;
       break;
     }
     if ((res == QLINQ_SEND_PARTIAL && lossless_downstream) ||
@@ -774,7 +487,7 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
 
 static void maybe_complete_downstream(qlinq_bridge_t *bridge) {
   if (bridge->failed || bridge->completed || bridge->downstream_finish_sent ||
-      bridge->queued_records != 0 || !bridge->downstream)
+      bridge->queued_records != 0 || !bridge->downstream_stream)
     return;
 
   maybe_latch_upstream_end(bridge);
@@ -785,23 +498,24 @@ static void maybe_complete_downstream(qlinq_bridge_t *bridge) {
   if (!limit_reached && !end_settled)
     return;
 
-  transport_track_profile_t profile = transport_get_track_profile(
-      bridge->downstream, &bridge->downstream_track);
+  transport_t *down_tp = qlinq_endpoint_transport(bridge->downstream_ep);
+  transport_track_profile_t profile =
+      transport_get_track_profile(down_tp, &bridge->downstream_track);
   bool ok = true;
   if (profile.checkpoint_recovery) {
     if (end_settled && !limit_reached && bridge->records_forwarded == 0 &&
         downstream_subscriber_count(bridge) == 0)
       return;
-    ok = transport_finish_track(bridge->downstream, bridge->downstream_track);
+    ok = qlinq_stream_finish(bridge->downstream_stream) == QLINQ_STATUS_OK;
     if (ok)
       bridge->track_ends_forwarded++;
   } else if (profile.grouped_records) {
     uint64_t final_obj = 0;
     bool has_objs = false;
-    ok = transport_publish_finish_grouped(
-        bridge->downstream, &bridge->downstream_track, &final_obj, &has_objs);
+    ok = transport_publish_finish_grouped(down_tp, &bridge->downstream_track,
+                                          &final_obj, &has_objs);
   } else {
-    ok = transport_publish_flush(bridge->downstream);
+    ok = qlinq_endpoint_flush(bridge->downstream_ep) == QLINQ_STATUS_OK;
   }
 
   if (!ok)
@@ -819,38 +533,33 @@ qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config) {
     return NULL;
   }
 
-  if (portable_socket_init() != 0)
-    return NULL;
-
   qlinq_bridge_t *bridge = calloc(1, sizeof(*bridge));
-  if (!bridge) {
-    portable_socket_cleanup();
+  if (!bridge)
     return NULL;
-  }
 
   bridge->owner_thread = pthread_self();
-  bridge->upstream_ctx.is_upstream = true;
-  bridge->downstream_ctx.is_upstream = false;
+  bridge->upstream_listen = config->upstream.listen;
+  bridge->downstream_listen = config->downstream.listen;
   bridge->upstream_delivery = config->upstream.stream.delivery;
   bridge->downstream_delivery = config->downstream.stream.delivery;
+  bridge->upstream_stream_cfg = config->upstream.stream;
+  bridge->upstream_stream_cfg.ordered_delivery = config->ordered_fec_data;
+  bridge->upstream_stream_cfg.single_publisher = true;
 
   qlinq_stream_to_track(&config->upstream.stream, &bridge->upstream_track);
+  bridge->upstream_stream_cfg.name = bridge->upstream_track.name;
   qlinq_stream_to_track(&config->downstream.stream, &bridge->downstream_track);
-
-  transport_track_profile_t up_prof =
-      transport_track_profile(&bridge->upstream_track);
+  bridge->upstream_grouped_data =
+      transport_track_profile(&bridge->upstream_track).grouped_records;
   transport_track_profile_t down_prof =
       transport_track_profile(&bridge->downstream_track);
-  bridge->upstream_grouped_data = up_prof.grouped_records;
   bridge->downstream_grouped_data = down_prof.grouped_records;
-  bridge->upstream_checkpoint_recovery = up_prof.checkpoint_recovery;
   bridge->downstream_checkpoint_recovery = down_prof.checkpoint_recovery;
 
   bridge->eager_subscribe = config->eager_subscribe;
   bridge->subscriber_threshold = config->min_downstream_subscribers
                                      ? config->min_downstream_subscribers
                                      : 1U;
-  bridge->ordered_fec_data = config->ordered_fec_data;
   bridge->propagate_track_end = config->propagate_track_end;
   bridge->record_limit = config->record_limit;
   bridge->max_queued_records = config->max_queued_records
@@ -859,29 +568,42 @@ qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config) {
   bridge->max_queued_bytes = config->max_queued_bytes
                                  ? config->max_queued_bytes
                                  : BRIDGE_DEFAULT_QUEUE_BYTES;
-  bridge->log_callback = config->log_callback;
-  bridge->log_user_data = config->log_user_data;
 
-  if (bridge->ordered_fec_data && bridge->upstream_grouped_data) {
-    if (!qlinq_reorder_init(
-            &bridge->reorder, BRIDGE_REORDER_OBJECTS, BRIDGE_REORDER_MAX_BYTES,
-            bridge->upstream_checkpoint_recovery,
-            !bridge->upstream_checkpoint_recovery, true, bridge_emit_reordered,
-            bridge, &bridge->upstream_objects_lost))
-      goto fail;
-  }
-
-  bridge->downstream =
-      create_leg_transport(bridge, &config->downstream, &bridge->downstream_ctx,
-                           &bridge->downstream_track);
-  if (!bridge->downstream)
+  qlinq_context_config_t qcfg = {.log_callback = config->log_callback,
+                                 .log_user_data = config->log_user_data,
+                                 .record_callback = bridge_on_record,
+                                 .record_user_data = bridge};
+  bridge->ctx = qlinq_context_create(&qcfg);
+  if (!bridge->ctx)
     goto fail;
 
-  bridge->upstream =
-      create_leg_transport(bridge, &config->upstream, &bridge->upstream_ctx,
-                           &bridge->upstream_track);
-  if (!bridge->upstream)
+  qlinq_endpoint_config_t down_cfg = config->downstream.endpoint;
+  down_cfg.reconnect_enabled =
+      !config->downstream.listen && down_cfg.reconnect_enabled;
+  bridge->downstream_ep = config->downstream.listen
+                              ? qlinq_listen(bridge->ctx, &down_cfg)
+                              : qlinq_connect(bridge->ctx, &down_cfg);
+  if (!bridge->downstream_ep)
     goto fail;
+  qlinq_endpoint_mark_bridge_leg(bridge->downstream_ep,
+                                 bridge_on_downstream_control, bridge);
+
+  bridge->downstream_stream =
+      qlinq_publish(bridge->downstream_ep, &config->downstream.stream);
+  if (!bridge->downstream_stream)
+    goto fail;
+
+  qlinq_endpoint_config_t up_cfg = config->upstream.endpoint;
+  up_cfg.reconnect_enabled =
+      !config->upstream.listen && up_cfg.reconnect_enabled;
+  if (config->upstream.listen && up_cfg.limits.max_connections == 0)
+    up_cfg.limits.max_connections = 1;
+  bridge->upstream_ep = config->upstream.listen
+                            ? qlinq_listen(bridge->ctx, &up_cfg)
+                            : qlinq_connect(bridge->ctx, &up_cfg);
+  if (!bridge->upstream_ep)
+    goto fail;
+  qlinq_endpoint_mark_bridge_leg(bridge->upstream_ep, NULL, NULL);
 
   bridge->service_pending = true;
   return bridge;
@@ -896,95 +618,45 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
     return QLINQ_STATUS_STATE;
   if (timeout_ms < -1)
     return QLINQ_STATUS_INVALID;
-  if (!bridge->upstream || !bridge->downstream)
+  if (!bridge->upstream_ep || !bridge->downstream_ep)
     return QLINQ_STATUS_STATE;
   if (bridge->failed && !bridge->shutting_down)
     return bridge->failure_status;
 
+  process_events(bridge);
   if (!bridge->shutting_down) {
+    maybe_latch_upstream_end(bridge);
     reconcile_subscriptions(bridge);
-    (void)sync_reorder_baseline(bridge);
-    if (!qlinq_reorder_advance_fixedrate(
-            &bridge->reorder, bridge->upstream, active_upstream_conn(bridge),
-            &bridge->upstream_track, transport_now_ms(bridge->upstream),
-            false) &&
-        !bridge->failed)
-      fail_upstream_resource_limit(bridge, NULL);
-    drain_forwarding_queue(bridge);
+    if (!bridge->downstream_blocked)
+      drain_forwarding_queue(bridge);
     maybe_complete_downstream(bridge);
     if (bridge->failed)
       return bridge->failure_status;
   }
-
-  struct pollfd fds[2U * TRANSPORT_MAX_POLL_FDS];
-  size_t up_count =
-      transport_get_poll_fds(bridge->upstream, fds, TRANSPORT_MAX_POLL_FDS);
-  size_t down_count = transport_get_poll_fds(bridge->downstream, fds + up_count,
-                                             TRANSPORT_MAX_POLL_FDS);
-  size_t total_fds = up_count + down_count;
 
   int wait_ms = timeout_ms;
   if (bridge->service_pending ||
       (!bridge->shutting_down && !bridge->downstream_blocked &&
        bridge->queued_records != 0 &&
        downstream_subscriber_count(bridge) != 0 &&
-       transport_is_track_ready(bridge->downstream,
-                                &bridge->downstream_track))) {
+       qlinq_stream_is_writable(bridge->downstream_stream))) {
     wait_ms = 0;
   }
-
-  int64_t now_up = transport_now_ms(bridge->upstream);
-  int64_t dl_up = transport_get_first_timeout(bridge->upstream);
-  if (!bridge->shutting_down) {
-    int64_t dl_gap = qlinq_reorder_deadline_ms(
-        &bridge->reorder, bridge->upstream, active_upstream_conn(bridge),
-        &bridge->upstream_track);
-    if (dl_gap < dl_up)
-      dl_up = dl_gap;
-  }
-  if (dl_up >= 0 && dl_up != INT64_MAX) {
-    int64_t rem = dl_up <= now_up ? 0 : dl_up - now_up;
-    int t_wait = rem > INT_MAX ? INT_MAX : (int)rem;
-    if (wait_ms < 0 || t_wait < wait_ms)
-      wait_ms = t_wait;
-  }
-
-  int64_t now_down = transport_now_ms(bridge->downstream);
-  int64_t dl_down = transport_get_first_timeout(bridge->downstream);
-  if (dl_down >= 0 && dl_down != INT64_MAX) {
-    int64_t rem = dl_down <= now_down ? 0 : dl_down - now_down;
-    int t_wait = rem > INT_MAX ? INT_MAX : (int)rem;
-    if (wait_ms < 0 || t_wait < wait_ms)
-      wait_ms = t_wait;
-  }
-
   bridge->service_pending = false;
-  int rc = poll(fds, total_fds, wait_ms);
-  if (rc < 0) {
-    if (SOCKET_ERROR_CODE == SOCKET_EINTR)
-      return QLINQ_STATUS_AGAIN;
-    return QLINQ_STATUS_IO;
-  }
 
-  transport_tick_ready(bridge->upstream, fds, up_count);
-  transport_tick_ready(bridge->downstream, fds + up_count, down_count);
-
+  qlinq_status_t rc = qlinq_service(bridge->ctx, wait_ms);
+  process_events(bridge);
+  if (rc != QLINQ_STATUS_OK && !bridge->shutting_down)
+    return rc;
   if (!bridge->shutting_down) {
-    (void)sync_reorder_baseline(bridge);
-    if (!qlinq_reorder_advance_fixedrate(
-            &bridge->reorder, bridge->upstream, active_upstream_conn(bridge),
-            &bridge->upstream_track, transport_now_ms(bridge->upstream),
-            false) &&
-        !bridge->failed)
-      fail_upstream_resource_limit(bridge, NULL);
+    maybe_latch_upstream_end(bridge);
     reconcile_subscriptions(bridge);
     drain_forwarding_queue(bridge);
     maybe_complete_downstream(bridge);
   }
-
   if (bridge->service_pending) {
-    transport_tick(bridge->upstream);
-    transport_tick(bridge->downstream);
+    (void)qlinq_service(bridge->ctx, 0);
+    process_events(bridge);
     bridge->service_pending = false;
   }
 
@@ -993,13 +665,13 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
 }
 
 qlinq_status_t qlinq_bridge_flush(qlinq_bridge_t *bridge) {
-  if (!bridge_access(bridge) || !bridge->downstream)
+  if (!bridge_access(bridge) || !bridge->downstream_stream)
     return QLINQ_STATUS_STATE;
   drain_forwarding_queue(bridge);
   if (bridge->failed)
     return bridge->failure_status;
   if (bridge->queued_records != 0 ||
-      !transport_publish_flush(bridge->downstream))
+      qlinq_endpoint_flush(bridge->downstream_ep) != QLINQ_STATUS_OK)
     return QLINQ_STATUS_AGAIN;
   bridge->service_pending = true;
   return QLINQ_STATUS_OK;
@@ -1009,7 +681,7 @@ qlinq_status_t qlinq_bridge_reload_credentials(
     qlinq_bridge_t *bridge, const char *upstream_cert_file,
     const char *upstream_key_file, const char *downstream_cert_file,
     const char *downstream_key_file) {
-  if (!bridge_access(bridge) || !bridge->upstream || !bridge->downstream)
+  if (!bridge_access(bridge) || !bridge->upstream_ep || !bridge->downstream_ep)
     return QLINQ_STATUS_STATE;
   if ((upstream_cert_file == NULL) != (upstream_key_file == NULL) ||
       (downstream_cert_file == NULL) != (downstream_key_file == NULL) ||
@@ -1017,42 +689,42 @@ qlinq_status_t qlinq_bridge_reload_credentials(
     return QLINQ_STATUS_INVALID;
 
   if (!transport_reload_credentials_pair(
-          bridge->upstream, upstream_cert_file, upstream_key_file,
-          bridge->downstream, downstream_cert_file, downstream_key_file))
+          qlinq_endpoint_transport(bridge->upstream_ep), upstream_cert_file,
+          upstream_key_file, qlinq_endpoint_transport(bridge->downstream_ep),
+          downstream_cert_file, downstream_key_file))
     return QLINQ_STATUS_IO;
   return QLINQ_STATUS_OK;
 }
 
 qlinq_status_t qlinq_bridge_shutdown(qlinq_bridge_t *bridge,
                                      const char *reason) {
-  if (!bridge_access(bridge) || !bridge->upstream || !bridge->downstream)
+  if (!bridge_access(bridge) || !bridge->upstream_ep || !bridge->downstream_ep)
     return QLINQ_STATUS_STATE;
   bridge->shutting_down = true;
-  transport_shutdown(bridge->upstream, reason);
-  transport_shutdown(bridge->downstream, reason);
-  transport_tick(bridge->upstream);
-  transport_tick(bridge->downstream);
+  (void)qlinq_endpoint_shutdown(bridge->upstream_ep, reason);
+  (void)qlinq_endpoint_shutdown(bridge->downstream_ep, reason);
+  (void)qlinq_service(bridge->ctx, 0);
   bridge->service_pending = true;
   return QLINQ_STATUS_OK;
 }
 
 bool qlinq_bridge_is_drained(const qlinq_bridge_t *bridge) {
-  if (!bridge_access(bridge) || !bridge->upstream || !bridge->downstream)
+  if (!bridge_access(bridge) || !bridge->upstream_ep || !bridge->downstream_ep)
     return false;
-  return transport_is_drained(bridge->upstream) &&
-         transport_is_drained(bridge->downstream);
+  return qlinq_endpoint_is_drained(bridge->upstream_ep) &&
+         qlinq_endpoint_is_drained(bridge->downstream_ep);
 }
 
 bool qlinq_bridge_get_stats(qlinq_bridge_t *bridge,
                             qlinq_bridge_stats_t *stats) {
-  if (!bridge_access(bridge) || !stats || !bridge->upstream ||
-      !bridge->downstream)
+  if (!bridge_access(bridge) || !stats || !bridge->upstream_ep ||
+      !bridge->downstream_ep)
     return false;
 
-  transport_stats_t up_ts = {0};
-  transport_stats_t down_ts = {0};
-  if (!transport_get_stats(bridge->upstream, &up_ts) ||
-      !transport_get_stats(bridge->downstream, &down_ts))
+  qlinq_endpoint_stats_t up_ep = {0};
+  qlinq_endpoint_stats_t down_ep = {0};
+  if (!qlinq_endpoint_get_stats(bridge->upstream_ep, &up_ep) ||
+      !qlinq_endpoint_get_stats(bridge->downstream_ep, &down_ep))
     return false;
 
   memset(stats, 0, sizeof(*stats));
@@ -1062,7 +734,13 @@ bool qlinq_bridge_get_stats(qlinq_bridge_t *bridge,
   stats->bytes_forwarded = bridge->bytes_forwarded;
   stats->records_partial = bridge->records_partial;
   stats->records_dropped = bridge->records_dropped;
-  stats->upstream_objects_lost = bridge->upstream_objects_lost;
+  uint64_t live_lost = 0;
+  if (bridge->upstream_stream) {
+    qlinq_stream_stats_t up_st = {0};
+    if (qlinq_stream_get_stats(bridge->upstream_stream, &up_st))
+      live_lost = up_st.objects_lost;
+  }
+  stats->upstream_objects_lost = bridge->upstream_objects_lost + live_lost;
   stats->downstream_backpressure = bridge->downstream_backpressure;
   stats->upstream_subscriptions = bridge->upstream_subscriptions;
   stats->upstream_unsubscriptions = bridge->upstream_unsubscriptions;
@@ -1072,15 +750,14 @@ bool qlinq_bridge_get_stats(qlinq_bridge_t *bridge,
   stats->queued_bytes = bridge->queued_bytes;
   stats->peak_queued_records = bridge->peak_queued_records;
   stats->peak_queued_bytes = bridge->peak_queued_bytes;
-  stats->upstream_connections = up_ts.ep.active_connections;
-  stats->downstream_connections = down_ts.ep.active_connections;
+  stats->upstream_connections = up_ep.active_connections;
+  stats->downstream_connections = down_ep.active_connections;
   stats->downstream_subscribers = downstream_subscriber_count(bridge);
   stats->upstream_subscribed = bridge->upstream_subscribed;
   stats->completed = bridge->completed;
-
-  stats->upstream = up_ts.ep;
+  stats->upstream = up_ep;
   stats->upstream.records_received = bridge->records_received;
-  stats->downstream = down_ts.ep;
+  stats->downstream = down_ep;
   return true;
 }
 
@@ -1088,19 +765,14 @@ void qlinq_bridge_close(qlinq_bridge_t *bridge) {
   if (!bridge)
     return;
   if (!pthread_equal(bridge->owner_thread, pthread_self()) ||
-      bridge->in_callback)
+      qlinq_context_in_callback(bridge->ctx))
     return;
 
-  if (bridge->upstream)
-    transport_destroy(bridge->upstream);
-  if (bridge->downstream)
-    transport_destroy(bridge->downstream);
-
-  qlinq_secret_clear(&bridge->upstream_ctx.secret);
-  qlinq_secret_clear(&bridge->downstream_ctx.secret);
-
+  bridge->shutting_down = true;
+  if (bridge->upstream_stream)
+    qlinq_stream_set_bridge_hooks(bridge->upstream_stream, NULL, NULL, NULL);
+  if (bridge->ctx)
+    qlinq_context_destroy(bridge->ctx);
   clear_queue(bridge);
-  qlinq_reorder_destroy(&bridge->reorder);
-  portable_socket_cleanup();
   free(bridge);
 }

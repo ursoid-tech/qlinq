@@ -69,7 +69,6 @@ typedef struct {
 #define QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY 64U
 #define QLINQ_DGRAM_STAGE_CAPACITY                                             \
   (TRANSPORT_MAX_SEND_PATHS * QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY)
-#define QLINQ_COMPLETED_OBJECTS (2U * TRANSPORT_HARD_MAX_ASSEMBLERS)
 #define QLINQ_ASSEMBLER_BUCKETS 2048U
 #define QLINQ_MIN_ASSEMBLER_WINDOW 8U
 #define QLINQ_MAX_PENDING_GROUP_SYMBOLS 64U
@@ -350,14 +349,6 @@ typedef struct {
   size_t assembler_rx_window_bytes;
   uint64_t active_assemblers[(TRANSPORT_HARD_MAX_ASSEMBLERS + 63U) / 64U];
   uint16_t assembler_buckets[QLINQ_ASSEMBLER_BUCKETS];
-  struct {
-    uint64_t generation, group_id, object_id;
-    uint8_t alias;
-    bool active;
-    uint16_t hash_next;
-  } completed_objects[QLINQ_COMPLETED_OBJECTS];
-  size_t completed_cursor;
-  uint16_t completed_buckets[QLINQ_ASSEMBLER_BUCKETS];
   struct {
     bool active;
     uint8_t alias;
