@@ -94,6 +94,7 @@ void tq_emit_scheduler_outcome(transport_t *t,
                                uint8_t uplink_id, uint64_t tag, size_t symbols,
                                size_t bytes);
 void tq_cancel_staged_datagram(transport_conn_t *conn, size_t offset);
+void tq_rack_ring_erase_at(transport_conn_t *conn, size_t hole);
 uint64_t tq_departure_cutoff(uint64_t expires_ns, uint64_t owd_us);
 bool tq_obsolete_repair(const transport_conn_t *conn,
                         const transport_deadline_meta_t *deadline);

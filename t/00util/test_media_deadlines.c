@@ -2,6 +2,7 @@
  * switch, mixed-deadline coalescing, fast gap NACKs, BDP limiters, and EDF
  * staging */
 #include "media_sim_fixture.h"
+#include "transport_quicly_internal.h"
 
 #include <stdio.h>
 
@@ -2805,13 +2806,13 @@ static void test_compact_audio_socket_retry(void) {
       ptls_iovec_init(row->data, row->len), 0, QLINQ_SCHEDULER_REASON_INITIAL,
       NULL, (transport_deadline_meta_t){.has_finite_record = true}));
 
-  size_t slot = conn->rack_ring_cursor;
+  size_t slot = (size_t)(row->token & (TRANSPORT_RACK_RING_CAP - 1U));
   assert(transport_drive_tick(tx, origin));
   assert(conn->rack_ring[slot].active && conn->rack_ring[slot].object_id == 7);
   media_rig_step_ms(rig, 7);
   rig->nodes[0].blocked = false;
   media_rig_step_ms(rig, 10);
-  assert(!conn->rack_ring[slot].active);
+  assert(!conn->rack_ring[slot].active && conn->rack_ring_active_count == 0);
   assert(obs.count == 1 && obs.seen_send_ns[0] >= origin + 7U * MEDIA_MS);
   assert(obs.seen_send_ns[0] + obs.seen_budgets[0] * MEDIA_US ==
          origin + 40U * MEDIA_MS);
@@ -3292,7 +3293,183 @@ static void test_rack_retransmit_and_tail_nack_edge_cases(void) {
   }
 }
 
+static uint64_t fanout_clock(void *context) {
+  return sim_node_time_ns(context);
+}
+
+static qlinq_scheduler_result_t
+fanout_default_plan(void *user_data, qlinq_endpoint_t *endpoint,
+                    const qlinq_scheduler_datagram_input_t *input,
+                    qlinq_scheduler_datagram_plan_t *plan) {
+  (void)user_data;
+  (void)endpoint;
+  (void)input;
+  (void)plan;
+  return QLINQ_SCHEDULER_USE_DEFAULT;
+}
+
+static void delay_fanout_commit(void *user_data, qlinq_endpoint_t *endpoint,
+                                const qlinq_scheduler_outcome_t *outcome) {
+  (void)endpoint;
+  media_sim_rig_t *rig = *(media_sim_rig_t **)user_data;
+  if (rig && outcome->kind == QLINQ_SCHEDULER_OUTCOME_COMMITTED)
+    rig->net.now_ns += 30U * MEDIA_MS;
+}
+
+static void test_expiry_between_subscribers(void) {
+  media_sim_rig_t *rig = NULL;
+  qlinq_scheduler_ops_t ops = {.version = QLINQ_SCHEDULER_OPS_VERSION,
+                               .struct_size = sizeof(ops),
+                               .name = "delayed commit",
+                               .capabilities = QLINQ_SCHEDULER_CAP_DATAGRAM,
+                               .plan_datagram = fanout_default_plan,
+                               .on_outcome = delay_fanout_commit};
+  rig = media_rig_create_path(19939, 1472, 0, false, false, 0, 0, &ops, &rig);
+  moq_track_id_t track = transport_test_track(MOQ_TRACK_VIDEO, 0, "fanout");
+  dl_subscribe(rig, track);
+  fixture_endpoint_t *second =
+      media_rig_add_client(rig, "127.0.0.3", 1472, &track);
+  assert(transport_subscribe(second->transport, track));
+  media_rig_step_ms(rig, 100);
+  assert(rig->ep[0].subscriptions == 2);
+
+  transport_t *tx = rig->ep[0].transport;
+  tx->drive_host.monotonic_ns = fanout_clock;
+  const uint8_t record[80] = {0};
+  uint64_t start = rig->net.now_ns;
+  uint64_t expired = tx->stats.ep.publish_expired_before_wire;
+  assert(media_pub_ex_deadline(tx, track, 1, 1, record, sizeof(record),
+                               QLINQ_DEADLINE_FINITE,
+                               QLINQ_DEADLINE_MS(20)) == QLINQ_SEND_PARTIAL);
+  assert(rig->net.now_ns == start + 30U * MEDIA_MS);
+  assert(tx->stats.ep.publish_expired_before_wire == expired + 1U);
+  media_rig_destroy(rig);
+}
+
+/* simulate 250 us spent admitting the first subscriber */
+static uint64_t clock_after_first_peer(void *context) {
+  const sim_node_t *node = context;
+  return node->network->now_ns +
+         (node->transport->conns[0]->dgram_stage_count ? 250 * MEDIA_US : 0);
+}
+
+static void test_unlimited_rate_fanout(void) {
+  sim_network_t net = {.now_ns = 1000 * MEDIA_MS};
+  sim_node_t nodes[3] = {0};
+  fixture_endpoint_t ep[3] = {{.server = true}};
+  const char *server[] = {"127.0.0.1", "127.0.0.4"};
+  const char *local[] = {"127.0.0.1", "127.0.0.2", "127.0.0.3"};
+  moq_track_id_t track = transport_test_track(MOQ_TRACK_VIDEO, 0, "rate");
+  for (int i = 0; i < 3; i++) {
+    transport_drive_host_t host = sim_host(&nodes[i], &net);
+    transport_config_t cfg = transport_test_multipath_config(
+        i == 0, 19939, local[i], i == 0 ? server[1] : NULL,
+        i == 0 ? NULL : server[i - 1], NULL, fixture_event, &ep[i]);
+    cfg.drive_host = &host;
+    cfg.ep.limits.max_udp_payload_bytes = 1472;
+    nodes[i].transport = ep[i].transport = transport_drive_create(&cfg);
+    assert(ep[i].transport);
+    if (i == 0)
+      continue;
+    for (int j = 0; j < 1000 && !ep[i].authenticated; j++)
+      sim_advance(&net, MEDIA_MS);
+    assert(ep[i].authenticated && transport_subscribe(ep[i].transport, track));
+    for (int j = 0; j < 100; j++)
+      sim_advance(&net, MEDIA_MS);
+    assert(ep[0].subscriptions == (size_t)i);
+  }
+  transport_t *tx = ep[0].transport;
+  assert(tx->socket_count == 2 && !tx->has_scheduler_ops);
+  assert(!tx->conns[0]->dgram_stage_count && !tx->conns[1]->dgram_stage_count);
+  uint8_t uplink = tx->sockets[1].uplink_id;
+  assert(uplink != tx->sockets[0].uplink_id && uplink < TRANSPORT_MAX_PATHS);
+  tx->uplink_policies[uplink].max_bytes_per_second = 8000000;
+  transport_egress_t *egress = &tx->sockets[1].egress;
+  transport_egress_set_rate_limit(egress, 8000000, 2048);
+  assert(transport_rate_bucket_can_send(egress->rate_bucket, net.now_ns, 2048));
+  transport_rate_bucket_consume(egress->rate_bucket, 2048);
+  tx->drive_host.monotonic_ns = clock_after_first_peer;
+  const uint8_t record[80] = {0};
+  qlinq_send_result_t result = media_pub_ex_deadline(
+      tx, track, 1, 1, record, sizeof(record), QLINQ_DEADLINE_NONE, 0);
+  assert(result == QLINQ_SEND_SENT);
+  assert(tx->conns[0]->dgram_stage_count == 1);
+  assert(tx->conns[1]->dgram_stage_count == 1);
+  assert(tx->conns[1]->admission_retry_at_ns == 0);
+  tx->drive_host.monotonic_ns = NULL;
+  for (int i = 2; i >= 0; i--)
+    transport_destroy(ep[i].transport);
+}
+
+/* exercise insertion and ACK lookup through the native scheduler callbacks */
+static void rack_test_insert(media_sim_rig_t *rig, moq_track_id_t track,
+                             uint64_t token) {
+  transport_conn_t *conn = rig->ep[0].conn;
+  const uint8_t msg[] = {1, 2, 3};
+  dl_pub_sent(rig->ep[0].transport, track, 0, token, msg, sizeof(msg),
+              QLINQ_DEADLINE_NONE, 0);
+  assert(conn->dgram_stage_count == 1);
+  transport_staged_dgram_t *d = &conn->dgram_stage[conn->dgram_stage_head];
+  assert(d->is_fec && d->has_sub_generation);
+  d->token = token;
+  d->in_flight_pkt = true;
+  quicly_datagram_packetized_t record = {.token = token};
+  tq_datagram_scheduler.commit(&tq_datagram_scheduler, conn->quic, 0, &record,
+                               1);
+  assert(conn->dgram_stage_count == 0);
+}
+
+static void rack_test_ack(transport_conn_t *conn, uint64_t token) {
+  size_t before = conn->rack_ring_active_count;
+  tq_datagram_scheduler.on_acked(&tq_datagram_scheduler, conn->quic, 0, token,
+                                 QUICLY_SENTMAP_EVENT_ACKED);
+  assert(conn->rack_ring_active_count == before - 1);
+}
+
+static void test_rack_hash_deletion(void) {
+  qlinq_repair_policy_t policy = DL_POL_REACTIVE_UNLIM;
+  policy.present |= QLINQ_REPAIR_RACK;
+  policy.rack_repair = true;
+  moq_track_id_t track;
+  media_sim_rig_t *rig =
+      dl_setup_track(19938, 4U, &policy, MOQ_TRACK_AUDIO,
+                     MOQ_TRACK_FLAG_FEC_ENABLED, "rack-hash", &track);
+  transport_conn_t *conn = rig->ep[0].conn;
+  const size_t cap = TRANSPORT_RACK_RING_CAP;
+  for (size_t i = 1; i <= cap; i++)
+    rack_test_insert(rig, track, i);
+  assert(conn->rack_ring_active_count == cap);
+  assert(conn->rack_ring_displaced_count == 0);
+  for (size_t i = 1; i <= cap; i++) {
+    rack_test_ack(conn, i);
+    assert(conn->rack_ring_displaced_count == 0);
+  }
+  /* wrapped collisions and duplicate replacement */
+  rack_test_insert(rig, track, cap - 1);
+  rack_test_insert(rig, track, 2 * cap - 1);
+  rack_test_insert(rig, track, 3 * cap - 1);
+  rack_test_insert(rig, track, 2 * cap - 1);
+  assert(conn->rack_ring_active_count == 3);
+  assert(conn->rack_ring_displaced_count == 2);
+  rack_test_ack(conn, cap - 1);
+  assert(conn->rack_ring_displaced_count == 1);
+  rack_test_ack(conn, 3 * cap - 1);
+  assert(conn->rack_ring_displaced_count == 0);
+  rack_test_ack(conn, 2 * cap - 1);
+  rack_test_insert(rig, track, 7);
+  rack_test_insert(rig, track, cap + 7);
+  assert(conn->rack_ring_displaced_count == 1);
+  tq_datagram_scheduler.discard_path(&tq_datagram_scheduler, conn->quic,
+                                     SIZE_MAX);
+  assert(conn->rack_ring_active_count == 0);
+  assert(conn->rack_ring_displaced_count == 0);
+  media_rig_destroy(rig);
+}
+
 int main(void) {
+  test_rack_hash_deletion();
+  test_unlimited_rate_fanout();
+  test_expiry_between_subscribers();
   test_fec_deadline_after_delay(false);
   test_fec_deadline_after_delay(true);
   test_compact_audio_socket_retry();

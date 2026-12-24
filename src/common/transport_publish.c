@@ -706,6 +706,7 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
        retained->size != obj->size ||
        memcmp(retained->data, obj->data, obj->size) != 0))
     return QLINQ_SEND_INVALID;
+  uint64_t now_ns = transport_now_ns(t);
   publication_frame_meta_t resolved =
       meta ? *meta : (publication_frame_meta_t){0};
   if (retained && retained->policy_initialized) {
@@ -715,7 +716,7 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
         .has_finite_record = retained->has_finite_record,
         .explicit_unlimited = retained->explicit_unlimited};
   } else if (!meta) {
-    resolved.deadline.origin_time_ns = transport_now_ns(t);
+    resolved.deadline.origin_time_ns = now_ns;
     if (!transport_repair_policy_record_expiry_ns(
             &profile.policy, obj->deadline_mode, obj->deadline_budget_us,
             resolved.deadline.origin_time_ns, &resolved.deadline.expires_at_ns))
@@ -728,7 +729,7 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
     tp_classify_publication_source(&resolved.deadline, obj, &profile);
   meta = &resolved;
   if (profile.checkpoint_recovery && !retained)
-    tp_reap_expired_sent_cache(t, transport_now_ns(t));
+    tp_reap_expired_sent_cache(t, now_ns);
   bool protect_repair_cache =
       profile.checkpoint_recovery && !meta->deadline.expires_at_ns &&
       tp_checkpoint_cache_is_protected(t, &obj->track_id);
@@ -880,7 +881,9 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
   qlinq_send_result_t failure = QLINQ_SEND_FAILED;
   publication_symbols_t cached_symbols = {0};
   size_t cached_total_symbols = 0;
-  uint16_t recipient_totals[TRANSPORT_HARD_MAX_CONNECTIONS] = {0};
+  uint16_t recipient_totals[TRANSPORT_HARD_MAX_CONNECTIONS];
+  if (active_count > 0)
+    memset(recipient_totals, 0, active_count * sizeof(recipient_totals[0]));
 
 #if QUICLY_HAVE_FLEXICAST
   struct {
@@ -961,10 +964,12 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
     uint16_t sent_symbols = 0;
     size_t conn_est_symbol_size =
         symbol_framed ? symbol_size : estimate_symbol_size;
+    /* admission observes mutable rate and pacing budgets for each recipient */
+    uint64_t admission_now = transport_now_ns(t);
     qlinq_send_result_t result = tp_publish_datagram_to_conn(
         t, conn, obj, &profile, symbol_size, conn_est_symbol_size, data_symbols,
         fixed_repair ? recipient_totals[c] : 0, &cached_symbols,
-        &cached_total_symbols, &sent_symbols, meta, group);
+        &cached_total_symbols, &sent_symbols, meta, group, admission_now);
     if ((result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) &&
         sent_symbols > maximum_sent_symbols)
       maximum_sent_symbols = sent_symbols;
@@ -993,7 +998,8 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
     transport_fec_track_state_t *ts =
         tp_find_fec_track_state(t, &obj->track_id, true);
     if (ts) {
-      memset(&ts->subblock_resume, 0, sizeof(ts->subblock_resume));
+      if (ts->subblock_resume.active)
+        memset(&ts->subblock_resume, 0, sizeof(ts->subblock_resume));
       transport_track_group_slot_t *gs =
           tp_select_fec_track_group_slot(ts, obj->group_id);
       if (gs) {

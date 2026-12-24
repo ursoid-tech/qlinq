@@ -364,6 +364,53 @@ static void pull_queue_ownership(void) {
   destroy(f);
 }
 
+static void test_finite_fec_commit_ownership(void) {
+  mtu_fixture_t *f = create(1, 1280, 0);
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO, .name = "finite-commit"};
+  subscribe(f, track);
+  transport_t *t = f->endpoints[0].base.transport;
+  transport_conn_t *conn = f->endpoints[0].base.conn;
+  size_t path = native_path(f, 0);
+  assert(path != SIZE_MAX && conn->dgram_stage_count == 0);
+  transport_slab_pool_destroy(&t->dgram_pool);
+  transport_slab_pool_init(&t->dgram_pool, 1, TRANSPORT_DGRAM_POOL_SLOT_SIZE);
+  uint8_t payload[64] = {0};
+  moq_object_t obj = {.track_id = track,
+                      .data = payload,
+                      .size = sizeof(payload),
+                      .deadline_mode = QLINQ_DEADLINE_FINITE,
+                      .deadline_budget_us = 1000000U};
+  for (obj.object_id = 0; obj.object_id < 2; ++obj.object_id)
+    assert(transport_publish_ex(t, &obj) == QLINQ_SEND_SENT);
+  assert(conn->dgram_stage_count == 2);
+
+  quicly_datagram_scheduler_t *sched = t->quic_ctx.datagram_scheduler;
+  transport_egress_meta_t meta = {0};
+  conn->packet_meta = &meta;
+  conn->packet_meta_count = 1;
+  for (unsigned i = 0; i < 2; ++i) {
+    uint8_t *staged = conn->dgram_stage[conn->dgram_stage_head].data;
+    assert(transport_slab_pool_owns(&t->dgram_pool, staged) == (i == 0));
+    uint8_t dst[QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(payload)];
+    size_t len;
+    uint64_t token;
+    int isolate;
+    assert(sched->peek(sched, conn->quic, path, sizeof(dst), &len, &token,
+                       &isolate) &&
+           isolate);
+    assert(sched->write(sched, conn->quic, path, token, dst, len) == 0);
+    quicly_datagram_packetized_t record = {.token = token, .payload_len = len};
+    sched->commit(sched, conn->quic, path, &record, 1);
+    /* both pool and fallback transfer their original buffer without allocating
+     */
+    assert(meta.fec_data == staged && meta.fec_size == len);
+    transport_slab_pool_free(&t->dgram_pool, meta.fec_data);
+  }
+  conn->packet_meta = NULL;
+  conn->packet_meta_count = 0;
+  destroy(f);
+}
+
 static void test_route_metadata_on_pull_and_flush(void) {
   mtu_fixture_t *f = create(1, 1280, 0);
   step(f, 100);
@@ -863,6 +910,7 @@ static void variable_udp_batches(void) {
 
 int main(void) {
   pull_queue_ownership();
+  test_finite_fec_commit_ownership();
   test_route_metadata_on_pull_and_flush();
   implicit_source_tails();
   implicit_tail_recovery();

@@ -36,7 +36,8 @@ transport_fec_track_state_t *
 tp_find_fec_track_state(transport_t *t, const moq_track_id_t *track_id,
                         bool create) {
   transport_fec_track_state_t *available = NULL;
-  for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+  size_t limit = transport_fec_track_scan_limit(t);
+  for (size_t i = 0; i < limit; i++) {
     transport_fec_track_state_t *state = &t->fec_tracks[i];
     if (state->active && transport_track_id_equal(&state->track_id, track_id))
       return state;
@@ -45,6 +46,10 @@ tp_find_fec_track_state(transport_t *t, const moq_track_id_t *track_id,
   }
   if (!create)
     return NULL;
+  if (!available && limit < TRANSPORT_HARD_MAX_SUBSCRIPTIONS) {
+    available = &t->fec_tracks[limit];
+    t->fec_track_high_water = (uint16_t)(limit + 1U);
+  }
   if (!available) {
     for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
       transport_fec_track_state_t *state = &t->fec_tracks[i];

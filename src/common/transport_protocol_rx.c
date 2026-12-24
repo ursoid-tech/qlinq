@@ -31,74 +31,46 @@ static size_t conn_rx_ingress_quic_path(const transport_conn_t *tconn) {
   return SIZE_MAX;
 }
 
-static void conn_rx_rtt_metrics_us(const transport_conn_t *tconn,
-                                   size_t rx_quic_path, uint64_t *out_min_us,
-                                   uint64_t *out_smooth_us) {
+static void conn_rx_rtt_min_and_inflation(const transport_conn_t *tconn,
+                                          size_t rx_quic_path,
+                                          uint64_t *out_min_us,
+                                          uint64_t *out_inf_ns) {
   uint64_t best_min = UINT64_MAX;
-  uint64_t best_smooth = UINT64_MAX;
-  uint64_t now_ns =
-      (tconn && tconn->transport) ? transport_now_ns(tconn->transport) : 0U;
+  uint64_t best_inf = UINT64_MAX;
+  bool have_rx_inf = false;
   if (tconn && tconn->quic) {
     if (rx_quic_path < TRANSPORT_MAX_QUIC_PATHS) {
       quicly_path_stats_t ws;
       if (quicly_get_path_stats(tconn->quic, rx_quic_path, &ws) == 0 &&
           !ws.abandoned) {
         uint64_t m = transport_path_min_rtt_us(&ws);
-        uint64_t s = transport_effective_rx_true_rtt_us(
-            &tconn->rx_telemetry[rx_quic_path], now_ns, &ws);
         if (m > 0)
           best_min = m;
-        if (s > 0)
-          best_smooth = s;
+        best_inf = transport_path_rtt_inflation_ns(&ws);
+        have_rx_inf = true;
       }
     }
-    if (best_min == UINT64_MAX || best_smooth == UINT64_MAX) {
+    if (best_min == UINT64_MAX || (out_inf_ns && !have_rx_inf)) {
       for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
         quicly_path_stats_t ps;
         if (!quicly_is_path_available(tconn->quic, p) ||
             quicly_get_path_stats(tconn->quic, p, &ps) != 0)
           continue;
         uint64_t m = transport_path_min_rtt_us(&ps);
-        uint64_t s = p < TRANSPORT_MAX_QUIC_PATHS
-                         ? transport_effective_rx_true_rtt_us(
-                               &tconn->rx_telemetry[p], now_ns, &ps)
-                         : transport_path_smoothed_rtt_us(&ps);
         if (m > 0 && m < best_min)
           best_min = m;
-        if (s > 0 && s < best_smooth)
-          best_smooth = s;
+        if (out_inf_ns && !have_rx_inf && m > 0) {
+          uint64_t inf = transport_path_rtt_inflation_ns(&ps);
+          if (inf < best_inf)
+            best_inf = inf;
+        }
       }
     }
   }
   if (out_min_us)
     *out_min_us = best_min == UINT64_MAX ? 0U : best_min;
-  if (out_smooth_us)
-    *out_smooth_us = best_smooth == UINT64_MAX ? 0U : best_smooth;
-}
-
-static uint64_t conn_rx_rtt_inflation_ns(const transport_conn_t *tconn,
-                                         size_t rx_quic_path) {
-  if (!tconn || !tconn->quic)
-    return 0;
-  if (rx_quic_path < TRANSPORT_MAX_QUIC_PATHS) {
-    quicly_path_stats_t ws;
-    if (quicly_get_path_stats(tconn->quic, rx_quic_path, &ws) == 0 &&
-        !ws.abandoned)
-      return transport_path_rtt_inflation_ns(&ws);
-  }
-  uint64_t best = UINT64_MAX;
-  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
-    quicly_path_stats_t ps;
-    if (!quicly_is_path_available(tconn->quic, p) ||
-        quicly_get_path_stats(tconn->quic, p, &ps) != 0)
-      continue;
-    if (transport_path_min_rtt_us(&ps) == 0)
-      continue;
-    uint64_t inf = transport_path_rtt_inflation_ns(&ps);
-    if (inf < best)
-      best = inf;
-  }
-  return best == UINT64_MAX ? 0U : best;
+  if (out_inf_ns)
+    *out_inf_ns = best_inf == UINT64_MAX ? 0U : best_inf;
 }
 
 static bool receive_subscription_alive(transport_conn_t *conn, uint8_t alias,
@@ -725,7 +697,8 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
                                    frame_assembler_t *asm_slot,
                                    const moq_track_id_t *resolved_track,
                                    uint8_t track_id, uint64_t generation,
-                                   bool rateless, bool rateless_data) {
+                                   bool rateless, bool rateless_data,
+                                   bool grouped) {
   if (!asm_slot || asm_slot->total_symbols == 0 || !asm_slot->k_known ||
       asm_slot->data_symbols == 0 ||
       asm_slot->received_count < asm_slot->data_symbols)
@@ -829,8 +802,6 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
   bool unframed_has_dl = asm_slot->has_playout_deadline;
   uint64_t unframed_exp_ns = asm_slot->playout_expires_ns;
   transport_reset_assembler(t, asm_slot);
-  bool grouped =
-      transport_get_receive_track_profile(t, resolved_track).grouped_records;
 
   if (grouped) {
     qlinq_wire_cursor_t check = {full_data, original_size};
@@ -931,12 +902,15 @@ bool transport_protocol_receive_block_frontier(transport_t *t,
   uint64_t f_now_ns = transport_now_ns(t);
   size_t f_rx_path = conn_rx_ingress_quic_path(conn);
   uint64_t f_rtt_min_us = 0;
-  conn_rx_rtt_metrics_us(conn, f_rx_path, &f_rtt_min_us, NULL);
+  uint64_t f_rtt_inf_ns = 0;
+  bool need_f_inf =
+      frontier.send_time_ns != 0 && f_rx_path < TRANSPORT_MAX_QUIC_PATHS;
+  conn_rx_rtt_min_and_inflation(conn, f_rx_path, &f_rtt_min_us,
+                                need_f_inf ? &f_rtt_inf_ns : NULL);
   uint8_t f_owd_mode =
       profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
   uint64_t f_owd_us = 0;
-  if (frontier.send_time_ns != 0 && f_rx_path < TRANSPORT_MAX_QUIC_PATHS) {
-    uint64_t f_rtt_inf_ns = conn_rx_rtt_inflation_ns(conn, f_rx_path);
+  if (need_f_inf) {
     f_owd_us = transport_rx_owd_filter_deduct_ex_us(
         &conn->rx_telemetry[f_rx_path].owd_filter, frontier.send_time_ns,
         f_now_ns, f_rtt_min_us, f_rtt_inf_ns, f_owd_mode, NULL);
@@ -1007,7 +981,7 @@ bool transport_protocol_receive_block_frontier(transport_t *t,
     }
     if (!try_complete_assembler(t, conn, asm_slot, &resolved_track,
                                 frontier.alias, generation, rateless,
-                                rateless_data)) {
+                                rateless_data, profile.grouped_records)) {
       t->stats.ep.malformed_datagrams++;
       conn->malformed_datagrams++;
     }
@@ -1059,9 +1033,10 @@ grow_assembler_and_load_partial(transport_t *t, frame_assembler_t *asm_slot,
       !transport_grow_assembler(t, asm_slot, needed_symbols, symbol_size))
     return false;
   asm_slot->total_symbols = needed_symbols;
-  (void)transport_rx_history_load_partial(sub_state, group_id, object_id,
-                                          asm_slot->delivered_mask,
-                                          asm_slot->capacity_symbols);
+  if (asm_slot->symbol_framed)
+    (void)transport_rx_history_load_partial(sub_state, group_id, object_id,
+                                            asm_slot->delivered_mask,
+                                            asm_slot->capacity_symbols);
   return true;
 }
 
@@ -1327,11 +1302,11 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     tconn->rx_telemetry[rx_path].owd_rtt_probe_ns =
         now_ns + UINT64_C(250) * UINT64_C(1000000);
   }
-  conn_rx_rtt_metrics_us(tconn, rx_path, &rx_rtt_min_us, NULL);
+  uint64_t rx_rtt_inf_ns = 0;
+  conn_rx_rtt_min_and_inflation(tconn, rx_path, &rx_rtt_min_us, &rx_rtt_inf_ns);
   uint8_t owd_mode =
       profile.policy.enabled ? profile.policy.owd_deduction_mode : 0U;
   uint64_t rx_rel_owd_us = 0;
-  uint64_t rx_rtt_inf_ns = conn_rx_rtt_inflation_ns(tconn, rx_path);
   transport_owd_min_filter_t *owd_filter =
       rx_path < TRANSPORT_MAX_QUIC_PATHS
           ? &tconn->rx_telemetry[rx_path].owd_filter
@@ -1409,7 +1384,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
           prev_asm->data_symbols = hdr.prev_block_k;
           (void)try_complete_assembler(t, tconn, prev_asm, &resolved_track,
                                        track_id, generation, rateless,
-                                       rateless_data);
+                                       rateless_data, profile.grouped_records);
           if (!receive_subscription_alive(tconn, track_id, generation))
             return;
           subscription_state = transport_subscriptions_get_state(
@@ -1437,8 +1412,8 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     }
   }
 
-  transport_rx_history_observe(subscription_state, rateless_data,
-                               transport_now_ms(t), group_id, object_id);
+  transport_rx_history_observe(subscription_state, rateless_data, rx_now_ms,
+                               group_id, object_id);
 
   frame_assembler_t *asm_slot =
       transport_find_assembler(tconn, track_id, group_id, object_id);
@@ -1527,14 +1502,15 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
         t->stats.fec_duplicate_objects_suppressed++;
         return;
       }
+      rx_now_ms = transport_now_ms(t);
+      remembered_k = transport_rx_history_lookup_frontier(subscription_state,
+                                                          group_id, object_id);
+      partial_span = transport_rx_history_partial_span(subscription_state,
+                                                       group_id, object_id);
     } else {
       transport_unindex_assembler(asm_slot);
     }
 
-    remembered_k = transport_rx_history_lookup_frontier(subscription_state,
-                                                        group_id, object_id);
-    partial_span = transport_rx_history_partial_span(subscription_state,
-                                                     group_id, object_id);
     if (open_block && remembered_k > init_total)
       init_total = remembered_k;
     if (open_block && remembered_k == 0 && partial_span > init_total)
@@ -1583,9 +1559,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     asm_slot->last_nack_time_ms = 0;
     asm_slot->last_nack_time_ns = 0;
     asm_slot->nack_deadline_suppressed = false;
-    asm_slot->first_symbol_time_ms = transport_now_ms(t);
+    asm_slot->first_symbol_time_ms = rx_now_ms;
     asm_slot->first_symbol_time_ns = now_ns;
-    asm_slot->last_activity_time_ms = asm_slot->first_symbol_time_ms;
+    asm_slot->last_activity_time_ms = rx_now_ms;
     asm_slot->owd_deduct_us = rx_owd_deduct_us;
     asm_slot->origin_elapsed_ns = symbol_origin_elapsed_ns(
         hdr.origin_time_ns, hdr.send_time_ns, rx_owd_deduct_us);
@@ -1608,9 +1584,10 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
           subscription_state, group_id, object_id, asm_slot->playout_unlimited,
           asm_slot->playout_expires_ns);
     }
-    (void)transport_rx_history_load_partial(subscription_state, group_id,
-                                            object_id, asm_slot->delivered_mask,
-                                            asm_slot->capacity_symbols);
+    if (symbol_framed)
+      (void)transport_rx_history_load_partial(
+          subscription_state, group_id, object_id, asm_slot->delivered_mask,
+          asm_slot->capacity_symbols);
     transport_index_assembler(tconn, asm_slot);
   } else {
     uint64_t sym_elapsed_ns = symbol_origin_elapsed_ns(
@@ -1698,8 +1675,9 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     memcpy(asm_slot->buffers[symbol_index], payload.base + header_size,
            payload_size);
     /* zero any omitted source tail before FEC decoding */
-    memset(asm_slot->buffers[symbol_index] + payload_size, 0,
-           asm_slot->symbol_size - payload_size);
+    if (payload_size < asm_slot->symbol_size)
+      memset(asm_slot->buffers[symbol_index] + payload_size, 0,
+             asm_slot->symbol_size - payload_size);
     asm_slot->received_mask[symbol_index] = true;
     if (is_orig_sym && (asm_slot->received_count == 0 ||
                         symbol_index > asm_slot->max_received_symbol))
@@ -1708,7 +1686,7 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
         asm_slot->max_received_symbol + 1U >= asm_slot->data_symbols)
       asm_slot->prefix_nack_only = false;
     asm_slot->received_count++;
-    asm_slot->last_activity_time_ms = transport_now_ms(t);
+    asm_slot->last_activity_time_ms = rx_now_ms;
     uint16_t check_hi = asm_slot->max_received_symbol;
     if (asm_slot->k_known && check_hi > asm_slot->data_symbols)
       check_hi = asm_slot->data_symbols;
@@ -1742,9 +1720,11 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
 
   if (asm_slot->k_known && asm_slot->received_count >= asm_slot->data_symbols) {
     if (!try_complete_assembler(t, tconn, asm_slot, &resolved_track, track_id,
-                                generation, rateless, rateless_data))
+                                generation, rateless, rateless_data,
+                                profile.grouped_records))
       goto malformed_datagram;
-    if (!receive_subscription_alive(tconn, track_id, generation))
+    if (!symbol_framed ||
+        !receive_subscription_alive(tconn, track_id, generation))
       return;
     asm_slot = transport_find_assembler(tconn, track_id, group_id, object_id);
   }

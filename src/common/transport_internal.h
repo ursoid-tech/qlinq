@@ -484,10 +484,13 @@ struct transport_t {
   size_t recovery_conn_cursor;
   uint32_t fec_assembler_timeout_ms;
   uint16_t subblock_max_source_symbols;
+  uint16_t fec_track_high_water;
   uint64_t next_subblock_cohort_id;
   uint8_t simulated_loss_rate;
   uint8_t simulated_flexicast_feedback_loss_rate;
+  uint16_t track_policy_count[TRANSPORT_TRACK_DIRECTIONS];
   arena_t arena;
+  transport_slab_pool_t dgram_pool;
   uint8_t send_buffer[64 * 1500];
 
   union {
@@ -751,13 +754,17 @@ struct transport_conn_t {
   transport_staged_dgram_t *dgram_stage;
   size_t dgram_stage_head;
   size_t dgram_stage_count;
+  size_t dgram_stage_last_peek;
   size_t dgram_finite_count;
   uint16_t dgram_stage_path_counts[TRANSPORT_MAX_QUIC_PATHS];
+  uint16_t dgram_stage_class_counts[TRANSPORT_MAX_QUIC_PATHS][5];
   uint8_t dgram_stage_imp_streak[TRANSPORT_MAX_QUIC_PATHS];
   uint8_t dgram_stage_edf_streak[TRANSPORT_MAX_QUIC_PATHS];
   uint64_t next_dgram_token;
   transport_rack_inflight_t rack_ring[TRANSPORT_RACK_RING_CAP];
-  size_t rack_ring_cursor;
+  uint16_t rack_ring_active_count;
+  /* entries away from their hash slot; zero permits constant-time erase */
+  uint16_t rack_ring_displaced_count;
 #if QUICLY_HAVE_FLEXICAST
   quicly_flexicast_receiver_t *fc_receiver;
 #endif
@@ -765,6 +772,10 @@ struct transport_conn_t {
 
 _Static_assert(TRANSPORT_MAX_PATHS <= UINT8_MAX,
                "scheduler socket index must fit uint8_t");
+_Static_assert((TRANSPORT_RACK_RING_CAP & (TRANSPORT_RACK_RING_CAP - 1U)) == 0,
+               "rack ring capacity must be a power of two");
+_Static_assert(TRANSPORT_RACK_RING_CAP <= UINT16_MAX,
+               "rack ring capacity must fit uint16_t");
 
 /* each distinct pair appears once, grouped by its higher native path index */
 static inline transport_sbd_pair_t *transport_sbd_pair(transport_conn_t *conn,
@@ -1206,5 +1217,11 @@ void transport_clear_directional_track_route_policy(
 bool transport_get_directional_track_route_policy(
     const transport_t *t, const moq_track_id_t *track_id,
     qlinq_route_policy_t *effective, transport_track_direction_t direction);
+
+static inline size_t transport_fec_track_scan_limit(const transport_t *t) {
+  if (t->fec_track_high_water != 0)
+    return t->fec_track_high_water;
+  return t->fec_tracks[0].active ? TRANSPORT_HARD_MAX_SUBSCRIPTIONS : 0;
+}
 
 #endif

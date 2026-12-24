@@ -445,7 +445,6 @@ static void emit_open_systematic_symbols(transport_t *t,
 
   uint8_t pkt_buf[QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_FEC_MAX_SYMBOL_SIZE];
   size_t active_conns = transport_connection_count(t);
-  uint64_t admission_now = transport_now_ns(t);
   for (size_t c = 0; c < active_conns; c++) {
     transport_conn_t *conn = transport_connection_at(t, c);
     if (!transport_publish_recipient_eligible(t, conn, &group->track_id))
@@ -468,6 +467,7 @@ static void emit_open_systematic_symbols(transport_t *t,
     size_t open_wire =
         QLINQ_WIRE_FEC_HEADER_SIZE + (max_open_row ? max_open_row : sym_size);
     transport_publication_path_t paths[TRANSPORT_POLICY_PATHS];
+    uint64_t admission_now = transport_now_ns(t);
     size_t path_count = transport_publish_collect_native_paths(
         t, conn, sym_size, open_wire, admission_now, deadline.importance_class,
         paths);
@@ -601,7 +601,7 @@ int64_t transport_publish_idle_frontier_deadline(const transport_t *t) {
   if (!t)
     return INT64_MAX;
   int64_t best = INT64_MAX;
-  for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+  for (size_t i = 0; i < transport_fec_track_scan_limit(t); i++) {
     const transport_fec_track_state_t *ts = &t->fec_tracks[i];
     const transport_track_group_slot_t *slot =
         transport_fec_track_active_group_const(ts);
@@ -624,7 +624,7 @@ static bool enqueue_idle_frontier(transport_t *t,
 void transport_publish_flush_idle_frontiers(transport_t *t, int64_t now_ms) {
   if (!t)
     return;
-  for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+  for (size_t i = 0; i < transport_fec_track_scan_limit(t); i++) {
     transport_fec_track_state_t *ts = &t->fec_tracks[i];
     const transport_track_group_slot_t *slot =
         transport_fec_track_active_group_const(ts);
@@ -664,7 +664,7 @@ void transport_publish_service_open_blocks(transport_t *t) {
       }
     }
   }
-  for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+  for (size_t i = 0; i < transport_fec_track_scan_limit(t); i++) {
     if (t->fec_tracks[i].active && t->fec_tracks[i].pending_frontier_count != 0)
       (void)tp_drain_pending_frontiers(t, &t->fec_tracks[i]);
   }
@@ -686,7 +686,7 @@ void transport_publish_service_open_blocks(transport_t *t) {
                                            ack, now_ns);
     }
   }
-  for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+  for (size_t i = 0; i < transport_fec_track_scan_limit(t); i++) {
     transport_fec_track_state_t *ts = &t->fec_tracks[i];
     if (!ts->active)
       continue;
@@ -1033,7 +1033,7 @@ bool transport_publish_flush(transport_t *t) {
   if (!transport_owner_ok(t) || !transport_publish_flush_grouped(t))
     return false;
   bool succeeded = true;
-  for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+  for (size_t i = 0; i < transport_fec_track_scan_limit(t); i++) {
     transport_fec_track_state_t *ts = &t->fec_tracks[i];
     const transport_track_group_slot_t *slot =
         transport_fec_track_active_group_const(ts);

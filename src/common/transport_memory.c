@@ -52,6 +52,74 @@ void transport_arena_reset(arena_t *arena) {
   arena->fallback_count = 0;
 }
 
+void transport_slab_pool_init(transport_slab_pool_t *pool, uint16_t slot_count,
+                              size_t slot_size) {
+  if (!pool)
+    return;
+  memset(pool, 0, sizeof(*pool));
+  if (slot_count == 0 || slot_size < sizeof(void *) ||
+      slot_size > SIZE_MAX / slot_count)
+    return;
+  pool->slot_count = slot_count;
+  pool->slot_size = slot_size;
+}
+
+void transport_slab_pool_destroy(transport_slab_pool_t *pool) {
+  if (!pool)
+    return;
+  free(pool->storage);
+  memset(pool, 0, sizeof(*pool));
+}
+
+bool transport_slab_pool_owns(const transport_slab_pool_t *pool,
+                              const void *ptr) {
+  if (!pool || !pool->storage || !ptr)
+    return false;
+  /* heap fallbacks and the slab are independent allocations */
+  uintptr_t addr = (uintptr_t)ptr;
+  uintptr_t base = (uintptr_t)pool->storage;
+  return addr >= base &&
+         addr - base < (size_t)pool->slot_count * pool->slot_size;
+}
+
+void *transport_slab_pool_alloc(transport_slab_pool_t *pool, size_t size) {
+  if (size == 0)
+    return NULL;
+  if (pool && pool->slot_count != 0 && size <= pool->slot_size) {
+    if (!pool->storage) {
+      pool->storage = malloc((size_t)pool->slot_count * pool->slot_size);
+      if (pool->storage) {
+        void *next = NULL;
+        for (uint16_t i = pool->slot_count; i > 0; i--) {
+          uint8_t *slot = pool->storage + (size_t)(i - 1U) * pool->slot_size;
+          memcpy(slot, &next, sizeof(next));
+          next = slot;
+        }
+        pool->free_head = next;
+      }
+    }
+    if (pool->free_head) {
+      void *slot = pool->free_head;
+      void *next = NULL;
+      memcpy(&next, slot, sizeof(next));
+      pool->free_head = next;
+      return slot;
+    }
+  }
+  return malloc(size);
+}
+
+void transport_slab_pool_free(transport_slab_pool_t *pool, void *ptr) {
+  if (!ptr)
+    return;
+  if (transport_slab_pool_owns(pool, ptr)) {
+    memcpy(ptr, &pool->free_head, sizeof(pool->free_head));
+    pool->free_head = ptr;
+    return;
+  }
+  free(ptr);
+}
+
 void transport_assembler_release(frame_assembler_t *assembler) {
   if (!assembler)
     return;

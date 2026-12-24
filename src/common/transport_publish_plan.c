@@ -161,7 +161,7 @@ size_t transport_publish_collect_native_paths(
   size_t active_paths = 0;
   bool use_probe_cap = t->socket_count > 1 || quicly_is_multipath(conn->quic);
   transport_path_mask_t native_seen = {0};
-  uint64_t measure_now = transport_now_ms(t);
+  uint64_t measure_now = admission_now / 1000000U;
   transport_sched_refresh_paths(t, conn, measure_now, false);
   for (size_t physical = 0; physical < t->socket_count; physical++) {
     for (size_t native = 0; native < TRANSPORT_MAX_SEND_PATHS; native++) {
@@ -1608,7 +1608,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
                const transport_track_profile_t *profile,
                publication_plan_t *plan, uint16_t retained_total,
                const publication_frame_meta_t *meta,
-               const transport_pending_group_t *group) {
+               const transport_pending_group_t *group, uint64_t admission_now) {
   size_t data_symbols = plan->data_symbols;
   if (group && conn->fec_blocks_total_planned[group - t->pending_groups] &&
       !retained_total)
@@ -1640,11 +1640,14 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
       transport_can_trim_rs_parity(conn->peer_capabilities, &obj->track_id,
                                    candidate_total))
     plan->trimmed_parity_size = max_row;
-  plan->credit = prepare_parity_credit(
-      connection_parity_credit(conn, &obj->track_id), obj, profile,
-      data_symbols, plan->symbol_size, plan->trimmed_parity_size, meta,
-      retained_total, skip_prefix,
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC) != 0);
+  if (profile->fec_enabled && !profile->fec_rateless &&
+      profile->proactive_fec && profile->policy.enabled) {
+    plan->credit = prepare_parity_credit(
+        connection_parity_credit(conn, &obj->track_id), obj, profile,
+        data_symbols, plan->symbol_size, plan->trimmed_parity_size, meta,
+        retained_total, skip_prefix,
+        (conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC) != 0);
+  }
 
   /* if all source symbols were already sent and no proactive parity applies,
    * no additional datagram queue capacity is required to close this block */
@@ -1661,7 +1664,6 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     t->stats.ep.publish_blocked_control_pending++;
     return QLINQ_SEND_WOULD_BLOCK;
   }
-  const uint64_t admission_now = transport_now_ns(t);
   track_subscription_t *subscription = NULL;
   if (t->has_scheduler_ops) {
     subscription =
@@ -2231,11 +2233,13 @@ static size_t publication_row_path(const publication_plan_t *plan,
   return SIZE_MAX;
 }
 
-static qlinq_send_result_t enqueue_symbols(
-    transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
-    const publication_plan_t *plan, const publication_symbols_t *symbols,
-    const publication_frame_meta_t *meta,
-    const transport_pending_group_t *group, size_t *emitted_parity) {
+static qlinq_send_result_t
+enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
+                const publication_plan_t *plan,
+                const publication_symbols_t *symbols,
+                const publication_frame_meta_t *meta,
+                const transport_pending_group_t *group, size_t *emitted_parity,
+                uint64_t now_ns) {
   size_t symbol_size = plan->symbol_size;
   size_t data_symbols = plan->data_symbols;
   size_t total_symbols = plan->total_symbols;
@@ -2264,7 +2268,8 @@ static qlinq_send_result_t enqueue_symbols(
   *emitted_parity = skip_prefix > data_symbols ? skip_prefix - data_symbols : 0;
   size_t queued = 0, queued_bytes = 0;
   uint32_t uplink_mask = 0;
-  uint64_t send_now_ns = transport_now_ns(t);
+  uint64_t send_now_ns =
+      meta->deadline.expires_at_ns ? transport_now_ns(t) : now_ns;
   qlinq_send_result_t status = QLINQ_SEND_SENT;
   for (size_t s = skip_prefix; s < total_symbols; s++) {
     size_t scheduled = publication_row_path(plan, s);
@@ -2614,7 +2619,8 @@ qlinq_send_result_t tp_publish_datagram_to_flexicast(
                                     .symbol_size = (uint16_t)symbol_size};
   header.wire_payload_size = trimmed;
   size_t sent = 0;
-  uint64_t send_now_ns = transport_now_ns(t);
+  uint64_t send_now_ns =
+      meta->deadline.expires_at_ns ? transport_now_ns(t) : now_ns;
   for (size_t s = 0; s < total_symbols; s++) {
     header.symbol_index = (uint16_t)s;
     size_t width;
@@ -2649,13 +2655,13 @@ qlinq_send_result_t tp_publish_datagram_to_conn(
     size_t estimate_symbol_size, size_t data_symbols, uint16_t retained_total,
     publication_symbols_t *cached, size_t *cached_total_symbols,
     uint16_t *sent_total_symbols, const publication_frame_meta_t *meta,
-    const transport_pending_group_t *group) {
+    const transport_pending_group_t *group, uint64_t now_ns) {
   publication_plan_t plan = {.symbol_size = symbol_size,
                              .estimate_symbol_size = estimate_symbol_size,
                              .data_symbols = data_symbols,
                              .deadline = &meta->deadline};
-  qlinq_send_result_t result =
-      plan_datagrams(t, conn, obj, profile, &plan, retained_total, meta, group);
+  qlinq_send_result_t result = plan_datagrams(
+      t, conn, obj, profile, &plan, retained_total, meta, group, now_ns);
   if (result != QLINQ_SEND_SENT)
     return result;
   if (sent_total_symbols)
@@ -2672,7 +2678,7 @@ qlinq_send_result_t tp_publish_datagram_to_conn(
     return QLINQ_SEND_FAILED;
   size_t emitted_parity = 0;
   result = enqueue_symbols(t, conn, obj, &plan, cached, meta, group,
-                           &emitted_parity);
+                           &emitted_parity, now_ns);
   if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) {
     size_t granted = plan.total_symbols - data_symbols;
     /* reserve parity when a partially admitted grouped codeword is frozen so
