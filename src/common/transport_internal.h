@@ -80,7 +80,8 @@ typedef struct {
 #define QLINQ_RS_SUBBLOCK_MAX_SYMBOLS 48U
 #define QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES 36U
 #define QLINQ_DEFERRED_RETIRE_SLOTS 64U
-#define QLINQ_MAX_DEFERRED_REPAIRS 64U
+#define QLINQ_DEFERRED_REPAIRS_INITIAL 64U
+#define QLINQ_MAX_DEFERRED_REPAIRS 512U
 #define QLINQ_MAX_COALESCED_SUBRECORDS 16U
 #define QLINQ_PENDING_FRONTIER_SLOTS 64U
 #define QLINQ_TRACK_GROUP_HISTORY 2U
@@ -384,7 +385,7 @@ struct transport_t {
   bool host_callback_active, turn_active;
   void *host_context; /* optional owner of the public polling wrapper */
   void (*host_dispose)(void *);
-  uint64_t drive_now_ns, next_drive_id;
+  uint64_t drive_now_ns, next_drive_id, last_egress_flush_ns;
   uint64_t rx_last_drain_ns, rx_poll_enter_ns, rx_poll_return_ns, rx_stall_ns;
   quicly_now_t driver_quic_now;
   ptls_get_time_t driver_tls_now;
@@ -781,7 +782,9 @@ struct transport_conn_t {
   /* entries away from their hash slot; zero permits constant-time erase */
   uint16_t rack_ring_displaced_count;
   transport_deferred_repair_t *deferred_repairs;
+  size_t deferred_repair_head;
   size_t deferred_repair_count;
+  size_t deferred_repair_capacity;
   bool batch_disable_gso;
 #if QUICLY_HAVE_FLEXICAST
   quicly_flexicast_receiver_t *fc_receiver;
@@ -821,6 +824,39 @@ static inline size_t transport_socket_for_source(const transport_t *t,
                    sizeof(t->sockets[0]), src);
 }
 
+static inline bool
+transport_conn_has_multiple_paths(const transport_conn_t *conn) {
+  if (!conn || !conn->quic)
+    return false;
+  if (transport_path_mask_has_multiple(&conn->scheduler_paths)) {
+    size_t live = 0;
+    for (size_t p = transport_path_mask_next(&conn->scheduler_paths, 0);
+         p != SIZE_MAX;
+         p = transport_path_mask_next(&conn->scheduler_paths, p + 1U)) {
+      if (quicly_is_path_available(conn->quic, p) && ++live > 1U)
+        return true;
+    }
+    return false;
+  }
+  if (!transport_path_mask_empty(&conn->scheduler_paths) ||
+      !quicly_is_multipath(conn->quic))
+    return false;
+  size_t avail = 0;
+  for (size_t p = 0; p < TRANSPORT_MAX_SEND_PATHS; p++) {
+    if (quicly_is_path_available(conn->quic, p) && ++avail > 1U)
+      return true;
+  }
+  return false;
+}
+
+/* failover suspect avoidance only applies when multiple paths exist */
+static inline bool
+transport_conn_path_is_suspect(const transport_conn_t *conn,
+                               const quicly_path_stats_t *stats) {
+  return transport_path_is_suspect(stats) &&
+         transport_conn_has_multiple_paths(conn);
+}
+
 static inline bool transport_conn_resolve_quic_path(
     const transport_t *t, const transport_conn_t *conn, size_t quic_path,
     bool require_healthy, quicly_path_stats_t *out_stats,
@@ -831,7 +867,8 @@ static inline bool transport_conn_resolve_quic_path(
     return false;
   quicly_path_stats_t stats;
   if (quicly_get_path_stats(conn->quic, quic_path, &stats) != 0 ||
-      stats.abandoned || (require_healthy && transport_path_is_suspect(&stats)))
+      stats.abandoned ||
+      (require_healthy && transport_conn_path_is_suspect(conn, &stats)))
     return false;
   size_t phys = transport_socket_for_source(t, &stats.local.sa);
   if (phys >= t->socket_count)

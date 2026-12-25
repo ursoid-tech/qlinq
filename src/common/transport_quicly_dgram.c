@@ -1097,7 +1097,8 @@ size_t transport_datagram_payload_limit_for_class(transport_conn_t *conn,
     return 0;
   quicly_path_stats_t stats;
   if (quicly_get_path_stats(conn->quic, path, &stats) != 0 ||
-      transport_path_is_suspect(&stats) || !tq_native_path_socket(conn, path))
+      transport_conn_path_is_suspect(conn, &stats) ||
+      !tq_native_path_socket(conn, path))
     return 0;
   ptrdiff_t slots = datagram_slots(conn, path, false);
   if (slots <= 0) {
