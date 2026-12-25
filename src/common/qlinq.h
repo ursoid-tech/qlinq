@@ -698,6 +698,10 @@ typedef struct {
   uint64_t track_retained_bytes;
   size_t track_streams;
   size_t track_flow_limited_streams;
+  /* Negotiated ceilings after HELLO, zero until protocol_ready. The
+   * subscription limit applies separately in each direction. */
+  size_t max_reliable_record_bytes;
+  size_t max_subscriptions_per_peer;
 } qlinq_peer_info_t;
 
 bool qlinq_endpoint_get_peer(qlinq_endpoint_t *endpoint, uint32_t peer_id,
@@ -823,6 +827,14 @@ qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
  * QLINQ_EVENT_STREAM_WRITABLE still track all-subscriber readiness. */
 qlinq_send_result_t qlinq_stream_send_independent(qlinq_stream_t *stream,
                                                   const qlinq_record_t *record);
+/* Reliable publication to one subscribed peer on the stream's endpoint.
+ * Zero peer_id or non-reliable delivery returns INVALID. A missing, closing
+ * or unmatched peer returns NO_SUBSCRIBERS. Never broadcasts or returns
+ * PARTIAL. On WOULD_BLOCK schedule a retry for this peer, since writable
+ * events describe the whole stream. */
+qlinq_send_result_t qlinq_stream_send_peer(qlinq_stream_t *stream,
+                                           uint32_t peer_id,
+                                           const qlinq_record_t *record);
 /* flushes grouped records and emits end-of-track checkpoint metadata */
 qlinq_status_t qlinq_stream_finish(qlinq_stream_t *stream);
 

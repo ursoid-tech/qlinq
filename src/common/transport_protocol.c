@@ -293,7 +293,15 @@ static void collect_repair_paths(transport_conn_t *conn,
                                        native->quic, &qst, NULL, &trtt_us,
                                        NULL);
         if (trtt_us > 0) {
-          fp_t trtt_owd = FP_ADD(fp_from_us(trtt_us / 2U), slot->latest_owd_fp);
+          uint64_t min_rtt_us = transport_path_min_rtt_us(&qst);
+          uint64_t base_rtt_us =
+              (min_rtt_us > 0U && min_rtt_us < trtt_us) ? min_rtt_us : trtt_us;
+          /* anchor relative OWD to min RTT so jitter or queueing already in
+           * trtt is not double-counted */
+          fp_t base_owd =
+              FP_ADD(fp_from_us(base_rtt_us / 2U), slot->latest_owd_fp);
+          fp_t half_trtt = fp_from_us(trtt_us / 2U);
+          fp_t trtt_owd = base_owd > half_trtt ? base_owd : half_trtt;
           if (trtt_owd < latency)
             latency = trtt_owd;
         }

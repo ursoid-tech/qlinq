@@ -101,6 +101,11 @@ bool tp_publication_valid(transport_t *t, const moq_object_t *obj) {
            &t->scheduler_ops, transport_track_delivery(obj->track_id.flags))) ||
       (obj->size > 0 && !obj->data))
     return false;
+  /* publish_reliable checks the target's exact subscription. A different
+   * peer's delivery mode must not influence this send. */
+  if (obj->target_peer_id)
+    return transport_track_delivery(obj->track_id.flags) ==
+           QLINQ_DELIVERY_RELIABLE;
 
   bool matched = false;
   bool mismatched = false;

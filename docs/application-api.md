@@ -113,6 +113,43 @@ while (qlinq_next_event(context, &event)) {
 }
 ```
 
+### Reliable delivery to one subscriber
+
+Use `qlinq_stream_send_peer(publisher, peer_id, &record)` to send a reliable
+record to a single current subscriber, for example an initial snapshot for a
+late joiner. Take the peer ID from the publisher endpoint's
+`QLINQ_EVENT_SUBSCRIBER_JOINED` event. Either side of a connection can publish.
+Use the call on the context owner thread, outside callbacks.
+
+After HELLO, `qlinq_endpoint_get_peer` reports the negotiated
+`max_reliable_record_bytes` and `max_subscriptions_per_peer` in
+`qlinq_peer_info_t`. Both are zero before `protocol_ready`. Each is the
+smaller of the two endpoints' advertised limits. The subscription ceiling
+applies separately in each direction. Applications must count their own
+active subscriptions when budgeting additional tracks. Rebuild callers
+against the updated peer info structure.
+
+| Send result | Meaning for the selected peer |
+| --- | --- |
+| `QLINQ_SEND_SENT` | The record was queued locally. Delivery to the remote application remains asynchronous. |
+| `QLINQ_SEND_WOULD_BLOCK` | The stream or shared endpoint budget is full. Retry later if the record is still needed. |
+| `QLINQ_SEND_NO_SUBSCRIBERS` | The peer is absent, closing or lacks a matching active subscription. |
+| `QLINQ_SEND_INVALID` | Invalid arguments, peer ID zero, non-reliable delivery, incompatible policy or oversized record. |
+| `QLINQ_SEND_FAILED` | The transport failed to open or write the reliable stream. |
+
+This call never broadcasts or returns `PARTIAL`. Use `qlinq_stream_send_independent`
+for fan-out that can skip blocked subscribers. Its `PARTIAL` result does not
+identify the skipped peers. For per-peer retries, target each recipient from
+the first attempt. Keep pending work scoped to the endpoint, connection and
+track. Discard it on unsubscribe or disconnect.
+
+`QLINQ_EVENT_STREAM_WRITABLE` and `qlinq_stream_is_writable` still reflect
+all subscribers. Schedule bounded per-peer retry deadlines and pass the time
+until the next deadline to `qlinq_service` or its fd variants. This lets a
+recovering recipient progress even if a different subscriber remains blocked.
+
+### Endpoint statistics
+
 `qlinq_endpoint_get_stats`, `qlinq_endpoint_get_peer`, and
 `qlinq_stream_get_stats` expose connection state, recovery/queue counters,
 subscriber counts and stream readiness. `qlinq_context_last_status` reports

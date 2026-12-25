@@ -51,6 +51,57 @@ static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
     *out_rtt_var_us = best_var;
 }
 
+static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+  return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+static uint64_t conn_min_nack_clamp_reserve_us(const transport_conn_t *conn,
+                                               uint64_t now_ns) {
+  uint64_t best_reserve = 0;
+  if (conn && conn->quic) {
+    for (size_t p = 0; p < TRANSPORT_MAX_QUIC_PATHS; p++) {
+      quicly_path_stats_t stats;
+      if (!quicly_is_path_available(conn->quic, p) ||
+          quicly_get_path_stats(conn->quic, p, &stats) != 0 ||
+          transport_conn_path_is_suspect(conn, &stats))
+        continue;
+      uint64_t srtt_us = transport_effective_rx_true_rtt_us(
+          &conn->rx_telemetry[p], now_ns, &stats);
+      if (srtt_us == 0)
+        continue;
+      uint64_t min_rtt_us = transport_path_min_rtt_us(&stats);
+      uint64_t rvar_us = transport_path_rtt_var_us(&stats);
+      uint64_t active_window_ns = srtt_us > UINT64_C(125000)
+                                      ? srtt_us * UINT64_C(4000)
+                                      : UINT64_C(500000000);
+      uint64_t delta_at_ns = conn->rx_telemetry[p].latest_rx_delta_at_ns;
+      uint64_t rel_owd_us =
+          (delta_at_ns != 0U &&
+           !(now_ns > delta_at_ns && now_ns - delta_at_ns > active_window_ns))
+              ? conn->rx_telemetry[p].latest_rel_owd_us
+              : 0U;
+      uint64_t base_rtt_us =
+          (min_rtt_us > 0U && min_rtt_us < srtt_us) ? min_rtt_us : srtt_us;
+      uint64_t half_srtt_us = srtt_us / 2U;
+      uint64_t fwd_owd_us = sat_add_u64(base_rtt_us / 2U, rel_owd_us);
+      if (fwd_owd_us < half_srtt_us)
+        fwd_owd_us = half_srtt_us;
+      uint64_t est_rtt_us = sat_add_u64(half_srtt_us, fwd_owd_us);
+      uint64_t slack_us = rvar_us > UINT64_C(2000) ? rvar_us : UINT64_C(2000);
+      uint64_t reserve_us =
+          sat_add_u64(est_rtt_us, QLINQ_DEADLINE_DECODE_MARGIN_US + slack_us);
+      if (best_reserve == 0 || reserve_us < best_reserve)
+        best_reserve = reserve_us;
+    }
+  }
+  if (best_reserve != 0)
+    return best_reserve;
+  uint64_t srtt_us = 0, rvar_us = 0;
+  conn_min_srtt_and_var_us(conn, &srtt_us, &rvar_us);
+  uint64_t slack_us = rvar_us > UINT64_C(2000) ? rvar_us : UINT64_C(2000);
+  return sat_add_u64(srtt_us, QLINQ_DEADLINE_DECODE_MARGIN_US + slack_us);
+}
+
 /* forward-path arrival skew across healthy paths recently carrying this track
  */
 static uint64_t
@@ -2399,11 +2450,8 @@ static int64_t assembler_nack_due_ms(const transport_conn_t *conn,
     if (!fast_gap && base_ms < QLINQ_FEC_NACK_DELAY_MS)
       base_ms = QLINQ_FEC_NACK_DELAY_MS;
     if (delay_ms > base_ms) {
-      uint64_t srtt_us = 0;
-      conn_min_srtt_and_var_us(conn, &srtt_us, NULL);
       uint64_t rem_us = (a->playout_expires_ns - now_ns) / UINT64_C(1000);
-      uint64_t reserve_us =
-          srtt_us + QLINQ_DEADLINE_DECODE_MARGIN_US + UINT64_C(2000);
+      uint64_t reserve_us = conn_min_nack_clamp_reserve_us(conn, now_ns);
       if (rem_us > reserve_us) {
         int64_t latest =
             add_clamped_ms(now_ms, (int64_t)((rem_us - reserve_us) / 1000U));
