@@ -22,7 +22,7 @@ static void conn_min_srtt_and_var_us(const transport_conn_t *conn,
       quicly_path_stats_t stats;
       if (!quicly_is_path_available(conn->quic, p) ||
           quicly_get_path_stats(conn->quic, p, &stats) != 0 ||
-          transport_path_is_suspect(&stats))
+          transport_conn_path_is_suspect(conn, &stats))
         continue;
       uint64_t srtt = transport_effective_rx_true_rtt_us(&conn->rx_telemetry[p],
                                                          now_ns, &stats);
@@ -80,7 +80,7 @@ conn_multipath_rx_skew_us(const transport_conn_t *conn,
     quicly_path_stats_t stats;
     if (!quicly_is_path_available(conn->quic, p) ||
         quicly_get_path_stats(conn->quic, p, &stats) != 0 ||
-        transport_path_is_suspect(&stats) || stats.abandoned ||
+        transport_conn_path_is_suspect(conn, &stats) || stats.abandoned ||
         stats.probe_only)
       continue;
     uint64_t srtt_us = transport_effective_rx_true_rtt_us(
@@ -190,7 +190,7 @@ conn_rx_reorder_delay_us(const transport_conn_t *conn,
     quicly_path_stats_t stats;
     if (!quicly_is_path_available(conn->quic, p) ||
         quicly_get_path_stats(conn->quic, p, &stats) != 0 ||
-        transport_path_is_suspect(&stats) || stats.abandoned ||
+        transport_conn_path_is_suspect(conn, &stats) || stats.abandoned ||
         stats.probe_only)
       continue;
     uint64_t srtt_us = transport_effective_rx_true_rtt_us(
@@ -214,7 +214,7 @@ conn_rx_reorder_delay_us(const transport_conn_t *conn,
       quicly_path_stats_t stats;
       if (!quicly_is_path_available(conn->quic, p) ||
           quicly_get_path_stats(conn->quic, p, &stats) != 0 ||
-          transport_path_is_suspect(&stats) || stats.abandoned ||
+          transport_conn_path_is_suspect(conn, &stats) || stats.abandoned ||
           stats.probe_only)
         continue;
       uint64_t d =
@@ -528,7 +528,7 @@ static uint64_t conn_measured_pps(const transport_conn_t *c) {
     quicly_path_stats_t stats;
     if (!quicly_is_path_available(c->quic, p) ||
         quicly_get_path_stats(c->quic, p, &stats) != 0 ||
-        transport_path_is_suspect(&stats) || stats.sent < 32U)
+        transport_conn_path_is_suspect(c, &stats) || stats.sent < 32U)
       continue;
     uint64_t srtt_us = transport_path_smoothed_rtt_us(&stats);
     if (srtt_us == 0)

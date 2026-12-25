@@ -166,6 +166,7 @@ void tq_refresh_scheduler_paths(transport_conn_t *conn) {
   conn->scheduler_paths = (transport_path_mask_t){0};
   transport_flush_staged_datagrams(t, conn);
   bool has_datagrams = quicly_has_datagram_frames(conn->quic) != 0;
+  transport_path_mask_t suspect_paths = {0};
   /* The pinned QUIC API has no path iterator. Snapshot slot ownership once
    * before a service pass; each send batch refreshes only these paths' live
    * congestion and health state. Multiple remote paths may share one socket. */
@@ -174,16 +175,26 @@ void tq_refresh_scheduler_paths(transport_conn_t *conn) {
     if (quicly_get_path_stats(conn->quic, path, &stats) != 0)
       continue;
     size_t matched = transport_socket_for_source(t, &stats.local.sa);
-    /* discard stale datagrams on unowned, abandoned, or suspect paths */
-    if (has_datagrams &&
-        (matched == SIZE_MAX || stats.abandoned ||
-         transport_path_is_suspect(&stats)) &&
+    /* discard stale datagrams on unowned or abandoned paths unconditionally */
+    if (has_datagrams && (matched == SIZE_MAX || stats.abandoned) &&
         quicly_get_num_datagram_frames_path(conn->quic, path) != 0)
       quicly_discard_datagram_frames(conn->quic, path);
     if (matched != SIZE_MAX && quicly_is_path_available(conn->quic, path)) {
       discard_oversized_datagrams(conn, path);
       transport_path_mask_set(&conn->scheduler_paths, path);
       conn->scheduler_sockets[path] = (uint8_t)matched;
+      if (has_datagrams && transport_path_is_suspect(&stats))
+        transport_path_mask_set(&suspect_paths, path);
+    }
+  }
+  /* only discard datagrams on suspect paths when another path exists */
+  if (has_datagrams &&
+      transport_path_mask_has_multiple(&conn->scheduler_paths)) {
+    for (size_t path = transport_path_mask_next(&suspect_paths, 0);
+         path != SIZE_MAX;
+         path = transport_path_mask_next(&suspect_paths, path + 1U)) {
+      if (quicly_get_num_datagram_frames_path(conn->quic, path) != 0)
+        quicly_discard_datagram_frames(conn->quic, path);
     }
   }
 }
@@ -278,7 +289,7 @@ static bool stream_has_usable_path(const transport_conn_t *conn,
     quicly_path_stats_t stats;
     if (!quicly_is_path_available(conn->quic, path) ||
         quicly_get_path_stats(conn->quic, path, &stats) != 0 ||
-        transport_path_is_suspect(&stats))
+        transport_conn_path_is_suspect(conn, &stats))
       continue;
     for (size_t physical = 0; physical < t->socket_count; physical++) {
       if (transport_path_matches_local(&stats,
@@ -469,7 +480,7 @@ static bool send_staged_datagrams(transport_conn_t *conn,
     quicly_path_stats_t stats;
     if (quicly_get_path_stats(quic, path, &stats) != 0)
       continue;
-    if (stats.abandoned || transport_path_is_suspect(&stats)) {
+    if (stats.abandoned || transport_conn_path_is_suspect(conn, &stats)) {
       quicly_discard_datagram_frames(quic, path);
       continue;
     }
@@ -1418,7 +1429,7 @@ void transport_sched_refresh_paths(transport_t *t, transport_conn_t *conn,
     }
     size_t phys = transport_socket_for_source(t, &p_stats[p].local.sa);
     if (phys == SIZE_MAX || !quicly_is_path_available(conn->quic, p) ||
-        transport_path_is_suspect(&p_stats[p]))
+        transport_conn_path_is_suspect(conn, &p_stats[p]))
       continue;
 
     transport_conn_path_t *slot_p =
@@ -1732,7 +1743,7 @@ void tq_update_path_measurements(transport_t *t, uint64_t now) {
                  sizeof(target->native_paths[mapped]));
         }
         if (!quicly_is_path_available(target->quic, mapped) ||
-            transport_path_is_suspect(&stats))
+            transport_conn_path_is_suspect(target, &stats))
           continue;
         transport_conn_path_t *slot =
             transport_conn_slot_for_native(target, physical, mapped);

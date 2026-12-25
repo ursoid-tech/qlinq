@@ -566,7 +566,7 @@ static uint64_t conn_repair_dedup_window_ns(const transport_conn_t *conn) {
       quicly_path_stats_t stats;
       if (!quicly_is_path_available(conn->quic, p) ||
           quicly_get_path_stats(conn->quic, p, &stats) != 0 ||
-          transport_path_is_suspect(&stats))
+          transport_conn_path_is_suspect(conn, &stats))
         continue;
       uint32_t rtt_ms = transport_path_rtt_ms(&stats);
       if (rtt_ms > 0) {
@@ -633,6 +633,35 @@ static bool repair_has_viable_path(transport_conn_t *conn,
   return !transport_path_mask_empty(&selected);
 }
 
+static inline transport_deferred_repair_t *
+deferred_repair_at(transport_conn_t *conn, size_t offset) {
+  return &conn->deferred_repairs[(conn->deferred_repair_head + offset) %
+                                 conn->deferred_repair_capacity];
+}
+
+static bool grow_deferred_repairs(transport_conn_t *conn) {
+  if (conn->deferred_repair_count < conn->deferred_repair_capacity)
+    return true;
+  if (conn->deferred_repair_capacity >= QLINQ_MAX_DEFERRED_REPAIRS)
+    return false;
+  size_t next_cap = conn->deferred_repair_capacity
+                        ? conn->deferred_repair_capacity * 2U
+                        : QLINQ_DEFERRED_REPAIRS_INITIAL;
+  if (next_cap > QLINQ_MAX_DEFERRED_REPAIRS)
+    next_cap = QLINQ_MAX_DEFERRED_REPAIRS;
+  transport_deferred_repair_t *grown =
+      calloc(next_cap, sizeof(*conn->deferred_repairs));
+  if (!grown)
+    return false;
+  for (size_t i = 0; i < conn->deferred_repair_count; i++)
+    grown[i] = *deferred_repair_at(conn, i);
+  free(conn->deferred_repairs);
+  conn->deferred_repairs = grown;
+  conn->deferred_repair_head = 0;
+  conn->deferred_repair_capacity = next_cap;
+  return true;
+}
+
 static bool enqueue_deferred_repair(transport_conn_t *conn, uint8_t alias,
                                     uint64_t sub_generation, uint64_t group_id,
                                     uint64_t object_id, bool rateless,
@@ -644,15 +673,9 @@ static bool enqueue_deferred_repair(transport_conn_t *conn, uint8_t alias,
     return false;
   if (missing_count > TRANSPORT_REPAIR_MAX_SYMBOLS)
     missing_count = TRANSPORT_REPAIR_MAX_SYMBOLS;
-  if (!conn->deferred_repairs) {
-    conn->deferred_repairs =
-        calloc(QLINQ_MAX_DEFERRED_REPAIRS, sizeof(*conn->deferred_repairs));
-    if (!conn->deferred_repairs)
-      return false;
-  }
   /* coalesce repeated requests for the same object and mode */
   for (size_t i = 0; i < conn->deferred_repair_count; i++) {
-    transport_deferred_repair_t *e = &conn->deferred_repairs[i];
+    transport_deferred_repair_t *e = deferred_repair_at(conn, i);
     if (e->alias != alias || e->sub_generation != sub_generation ||
         e->group_id != group_id || e->object_id != object_id ||
         e->rateless != rateless)
@@ -683,10 +706,10 @@ static bool enqueue_deferred_repair(transport_conn_t *conn, uint8_t alias,
     }
     return true;
   }
-  if (conn->deferred_repair_count >= QLINQ_MAX_DEFERRED_REPAIRS)
+  if (!grow_deferred_repairs(conn))
     return false;
   transport_deferred_repair_t *slot =
-      &conn->deferred_repairs[conn->deferred_repair_count++];
+      deferred_repair_at(conn, conn->deferred_repair_count++);
   *slot =
       (transport_deferred_repair_t){.rateless = rateless,
                                     .whole_object = whole_object,
@@ -702,14 +725,19 @@ static bool enqueue_deferred_repair(transport_conn_t *conn, uint8_t alias,
   return true;
 }
 
-static void erase_deferred_repair(transport_conn_t *conn, size_t index) {
-  if (!conn || index >= conn->deferred_repair_count)
+static void erase_deferred_repair(transport_conn_t *conn, size_t offset) {
+  if (!conn || offset >= conn->deferred_repair_count)
     return;
-  if (index + 1U < conn->deferred_repair_count)
-    memmove(&conn->deferred_repairs[index], &conn->deferred_repairs[index + 1U],
-            (conn->deferred_repair_count - index - 1U) *
-                sizeof(conn->deferred_repairs[0]));
+  if (offset == 0) {
+    conn->deferred_repair_head =
+        (conn->deferred_repair_head + 1U) % conn->deferred_repair_capacity;
+  } else {
+    for (size_t i = offset; i + 1U < conn->deferred_repair_count; i++)
+      *deferred_repair_at(conn, i) = *deferred_repair_at(conn, i + 1U);
+  }
   conn->deferred_repair_count--;
+  if (conn->deferred_repair_count == 0)
+    conn->deferred_repair_head = 0;
 }
 
 static bool dispatch_nack_repair(
@@ -930,7 +958,7 @@ void transport_protocol_drain_deferred_repairs(transport_conn_t *conn) {
   uint64_t dedup_ns = conn_repair_dedup_window_ns(conn);
   size_t i = 0;
   while (i < conn->deferred_repair_count) {
-    transport_deferred_repair_t entry = conn->deferred_repairs[i];
+    transport_deferred_repair_t entry = *deferred_repair_at(conn, i);
     moq_track_id_t track;
     if (transport_subscriptions_find_by_alias(&conn->send_subscriptions,
                                               entry.alias, &track) != 0) {
@@ -993,7 +1021,7 @@ void transport_protocol_drain_deferred_repairs(transport_conn_t *conn) {
     }
     if (still_full) {
       if (queued > 0 && rem_count > 0) {
-        transport_deferred_repair_t *cur = &conn->deferred_repairs[i];
+        transport_deferred_repair_t *cur = deferred_repair_at(conn, i);
         cur->whole_object = false;
         cur->missing_count = (uint16_t)rem_count;
         if (!cur->rateless)

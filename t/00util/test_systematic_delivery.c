@@ -1,5 +1,6 @@
 /* systematic delivery, MTU fragmentation, and deduplication tests */
 #include "media_sim_fixture.h"
+#include "transport_quicly_internal.h"
 
 #include <stdio.h>
 
@@ -2798,6 +2799,81 @@ static void test_fec_gso_no_fate_sharing(void) {
   media_rig_destroy(rl);
 }
 
+static void test_single_path_pto_suspect_retains_repairs(void) {
+  moq_track_id_t track;
+  uint8_t alias = 0;
+  media_sim_rig_t *rig =
+      sd_setup_track(19724, 1460, 0, false, true, false, MOQ_TRACK_DATA,
+                     "sd-sp-pto", &track, &alias);
+  transport_t *tx = rig->ep[0].transport;
+  transport_conn_t *tx_conn = rig->ep[0].conn;
+  transport_conn_t *rx_conn = rig->ep[1].conn;
+  rig->fwd_delay_ns = 20ULL * MEDIA_MS;
+  rig->rev_delay_ns = 20ULL * MEDIA_MS;
+
+  uint8_t rec[1100];
+  for (uint64_t i = 0; i < 6U; i++) {
+    media_fill_pattern(rec, sizeof(rec), (unsigned)(100U + i));
+    qlinq_send_result_t r = media_pub_ex(tx, track, 0, i, rec, sizeof(rec));
+    assert(r == QLINQ_SEND_BUFFERED || r == QLINQ_SEND_SENT);
+  }
+  sd_flush_all(rig, &track);
+  media_rig_step_ms_track(rig, 80, &track);
+  assert(rig->delivered_count == 6U);
+
+  /* induce transient outage until sole path reaches pto_count >= 2 */
+  uint64_t outage_end_ns = rig->net.now_ns + 800ULL * MEDIA_MS;
+  rig->nodes[0].drop_until_ns = outage_end_ns;
+  rig->nodes[1].drop_until_ns = outage_end_ns;
+  media_fill_pattern(rec, sizeof(rec), 200U);
+  assert(media_pub_ex(tx, track, 0, 6U, rec, sizeof(rec)) ==
+         QLINQ_SEND_BUFFERED);
+  assert(transport_publish_flush(tx));
+  quicly_path_stats_t pst = {0};
+  while (rig->net.now_ns < outage_end_ns) {
+    media_rig_step_ms_track(rig, 10, &track);
+    if (quicly_get_path_stats(tx_conn->quic, 0, &pst) == 0 &&
+        pst.pto_count >= TRANSPORT_PATH_FAILOVER_PTO_THRESHOLD)
+      break;
+  }
+  assert(pst.pto_count >= TRANSPORT_PATH_FAILOVER_PTO_THRESHOLD);
+
+  /* single-path connection must NOT treat its sole path as suspect or discard
+   * staged datagrams/repairs */
+  assert(!transport_conn_path_is_suspect(tx_conn, &pst));
+  /* stale scheduler_paths with an unavailable second bit must not treat the
+   * lone live path as suspect before tq_refresh_scheduler_paths() runs */
+  transport_path_mask_t saved_paths = tx_conn->scheduler_paths;
+  transport_path_mask_set(&tx_conn->scheduler_paths, 1U);
+  assert(!transport_conn_path_is_suspect(tx_conn, &pst));
+  tx_conn->scheduler_paths = saved_paths;
+  size_t avail = 0;
+  assert(transport_datagram_payload_limit_for_class(
+             tx_conn, 0, TRANSPORT_DGRAM_URGENT_REPAIR, &avail) > 0 &&
+         avail > 0);
+  /* fill stage to 64/64 while pto_count >= 2: tq_refresh_scheduler_paths()
+   * must keep all staged datagrams, and NACKs must defer cleanly (0 qfail) */
+  const uint8_t filler = 0;
+  size_t before_fill = quicly_get_num_datagram_frames_path(tx_conn->quic, 0);
+  for (size_t i = before_fill; i < QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY; i++)
+    assert(transport_queue_datagram(tx_conn, 0, ptls_iovec_init(&filler, 1)));
+  assert(quicly_get_num_datagram_frames_path(tx_conn->quic, 0) ==
+         QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
+  tq_refresh_scheduler_paths(tx_conn);
+  assert(quicly_get_num_datagram_frames_path(tx_conn->quic, 0) ==
+         QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
+
+  /* restore link, clear filler, verify object 6 recovers with 0 qfail */
+  quicly_discard_datagram_frames(tx_conn->quic, 0);
+  rig->nodes[0].drop_until_ns = 0;
+  rig->nodes[1].drop_until_ns = 0;
+  assert(transport_recovery_send_nack(rx_conn, alias, 0, 2U, NULL, 1U, true));
+  media_rig_step_ms_track(rig, 400, &track);
+  assert(rig->delivered_count == 7U);
+  assert(tx->stats.ep.repair_queue_failures == 0U);
+  media_rig_destroy(rig);
+}
+
 /* Exercise all arrival orders with and without a statistics counter. */
 static void test_reopened_retired_permutations(unsigned order[5], size_t depth,
                                                unsigned used) {
@@ -2857,6 +2933,7 @@ int main(void) {
   test_rateless_proactive_parity_credit();
   test_group_mtu_under_backpressure();
   test_fec_gso_no_fate_sharing();
+  test_single_path_pto_suspect_retains_repairs();
   puts("===SYSTEMATIC DELIVERY OK===");
   return 0;
 }

@@ -174,7 +174,7 @@ size_t transport_publish_collect_native_paths(
       quicly_path_stats_t stats;
       if (quicly_get_path_stats(conn->quic, native, &stats) != 0 ||
           !quicly_is_path_available(conn->quic, native) ||
-          transport_path_is_suspect(&stats) ||
+          transport_conn_path_is_suspect(conn, &stats) ||
           transport_socket_for_source(t, &stats.local.sa) != physical)
         continue;
       size_t available = 0;
@@ -750,7 +750,7 @@ void tp_note_full_datagram_queues(transport_conn_t *conn) {
     quicly_path_stats_t stats;
     if (!quicly_is_path_available(conn->quic, path) ||
         quicly_get_path_stats(conn->quic, path, &stats) != 0 ||
-        transport_path_is_suspect(&stats))
+        transport_conn_path_is_suspect(conn, &stats))
       continue;
     for (size_t i = 0; i < t->socket_count; i++) {
       if (transport_path_matches_local(&stats, &t->sockets[i].local_addr)) {
@@ -772,7 +772,7 @@ bool tp_conn_has_queue_full_send_path(const transport_t *t,
     quicly_path_stats_t stats;
     if (!quicly_is_path_available(conn->quic, native) ||
         quicly_get_path_stats(conn->quic, native, &stats) != 0 ||
-        transport_path_is_suspect(&stats) ||
+        transport_conn_path_is_suspect(conn, &stats) ||
         transport_socket_for_source(t, &stats.local.sa) >= t->socket_count)
       continue;
     size_t max_frames = quicly_get_max_datagram_frames_path(conn->quic, native);
@@ -2401,7 +2401,7 @@ bool tp_collect_flexicast_cohort_state(
         quicly_path_stats_t stats;
         if (quicly_get_path_stats(member->quic, mapped, &stats) != 0 ||
             !quicly_is_path_available(member->quic, mapped) ||
-            transport_path_is_suspect(&stats) ||
+            transport_conn_path_is_suspect(member, &stats) ||
             transport_socket_for_source(t, &stats.local.sa) != physical)
           continue;
         transport_conn_path_t *live =

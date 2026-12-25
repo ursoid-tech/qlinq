@@ -1497,7 +1497,9 @@ static int deferred_repair_bounds_and_prune(void) {
     CHECK(transport_queue_datagram(conn, 0, ptls_iovec_init(&filler, 1)));
 
   uint8_t data[1024] = {0x5a};
-  for (uint64_t oid = 0; oid <= QLINQ_MAX_DEFERRED_REPAIRS; oid++) {
+  /* exercise O(1) head advancement before dynamic growth (64 -> 128 -> ... ->
+   * 512) so ring wraparound linearization is tested */
+  for (uint64_t oid = 0; oid < 40U; oid++) {
     moq_object_t obj = {.track_id = track,
                         .group_id = 1,
                         .object_id = oid,
@@ -1518,22 +1520,52 @@ static int deferred_repair_bounds_and_prune(void) {
     CHECK(
         receive_control(conn->stream, QLINQ_WIRE_NACK, payload, payload_size));
   }
-  /* first QLINQ_MAX_DEFERRED_REPAIRS defer cleanly; overflow increments qfail
-   */
-  CHECK(conn->deferred_repair_count == QLINQ_MAX_DEFERRED_REPAIRS &&
-        t->stats.ep.repair_queue_failures == 1);
-
-  /* advancing checkpoint_ack prunes obsolete deferred repairs without sending
-   */
+  CHECK(conn->deferred_repair_capacity == QLINQ_DEFERRED_REPAIRS_INITIAL &&
+        conn->deferred_repair_count == 40U && conn->deferred_repair_head == 0);
   transport_subscription_state_t *sub =
       transport_subscriptions_get_state(&conn->send_subscriptions, 9);
   CHECK(sub);
   sub->checkpoint_ack.acked_initialized = true;
   sub->checkpoint_ack.acked_group_id = 1;
-  sub->checkpoint_ack.acked_object_id = QLINQ_MAX_DEFERRED_REPAIRS - 2U;
+  sub->checkpoint_ack.acked_object_id = 19U;
+  transport_protocol_drain_deferred_repairs(conn);
+  CHECK(conn->deferred_repair_count == 20U &&
+        conn->deferred_repair_head == 20U &&
+        t->stats.ep.repair_queue_failures == 0);
+
+  /* fill past 64 up to QLINQ_MAX_DEFERRED_REPAIRS + 1; first 512 defer cleanly
+   * across growth, and the 513th overflows into repair_queue_failures */
+  for (uint64_t oid = 40U; oid <= 20U + QLINQ_MAX_DEFERRED_REPAIRS; oid++) {
+    moq_object_t obj = {.track_id = track,
+                        .group_id = 1,
+                        .object_id = oid,
+                        .data = data,
+                        .size = sizeof(data)};
+    CHECK(transport_sent_cache_store(&t->sent_cache, &obj, 1, 1, 1024, false));
+    int64_t now = transport_get_time_ms();
+    conn->repair_request_limiter = (transport_repair_limiter_t){
+        t->limits.max_repair_requests_per_second * 1000U, now, true};
+    t->aggregate_repair_limiter = (transport_repair_limiter_t){
+        t->limits.max_aggregate_repair_requests_per_second * 1000U, now, true};
+    uint8_t payload[32];
+    size_t payload_size = 0;
+    CHECK(qlinq_wire_encode_nack(
+              payload, sizeof(payload), 9,
+              QLINQ_WIRE_NACK_RATELESS | QLINQ_WIRE_NACK_WHOLE_OBJECT, 1, oid,
+              NULL, 0, &payload_size) == QLINQ_WIRE_OK);
+    CHECK(
+        receive_control(conn->stream, QLINQ_WIRE_NACK, payload, payload_size));
+  }
+  CHECK(conn->deferred_repair_capacity == QLINQ_MAX_DEFERRED_REPAIRS &&
+        conn->deferred_repair_count == QLINQ_MAX_DEFERRED_REPAIRS &&
+        t->stats.ep.repair_queue_failures == 1);
+
+  /* advancing checkpoint_ack prunes obsolete deferred repairs without sending
+   */
+  sub->checkpoint_ack.acked_object_id = 20U + QLINQ_MAX_DEFERRED_REPAIRS - 2U;
   quicly_discard_datagram_frames(conn->quic, 0);
   transport_protocol_drain_deferred_repairs(conn);
-  CHECK(conn->deferred_repair_count == 0 &&
+  CHECK(conn->deferred_repair_count == 0 && conn->deferred_repair_head == 0 &&
         t->stats.ep.repair_symbols_sent == 1 &&
         t->stats.ep.repair_queue_failures == 1);
 cleanup:

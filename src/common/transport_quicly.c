@@ -171,7 +171,7 @@ static int restage_retained_fec(void *context,
       tq_native_path_socket_stats(conn, meta->quic_path, &stats);
   if (!socket || socket->incarnation != meta->socket_incarnation ||
       !quicly_is_path_available(conn->quic, meta->quic_path) ||
-      transport_path_is_suspect(&stats))
+      transport_conn_path_is_suspect(conn, &stats))
     return -1;
   if (t->drive_host.writable) {
     transport_drive_path_t path = transport_local_path_info(socket);
@@ -1736,7 +1736,21 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
   }
 }
 
+static void flush_socket_egress(transport_t *t, uint64_t now_ns) {
+  for (size_t i = 0; i < t->socket_count; i++) {
+    transport_local_path_t *socket = &t->sockets[i];
+    if (socket->egress.count == 0)
+      continue;
+    transport_egress_expire(&socket->egress, socket->egress_id, now_ns);
+    (void)transport_egress_flush(&socket->egress, socket->egress_id);
+  }
+  t->last_egress_flush_ns = now_ns;
+}
+
 static void service_connections(transport_t *t, uint64_t now) {
+  uint64_t now_ns = transport_now_ns(t);
+  if (now_ns > t->last_egress_flush_ns)
+    flush_socket_egress(t, now_ns);
   size_t active_count = transport_connection_count(t);
   t->send_backlog = false;
   size_t quantum =
@@ -1985,7 +1999,7 @@ static int64_t group_bucket_flush_deadline(const transport_t *t,
         quicly_path_stats_t stats;
         if (!quicly_is_path_available(conn->quic, path) ||
             quicly_get_path_stats(conn->quic, path, &stats) ||
-            transport_path_is_suspect(&stats))
+            transport_conn_path_is_suspect(conn, &stats))
           continue;
         const transport_local_path_t *socket =
             tq_native_path_socket(conn, path);
@@ -2088,12 +2102,7 @@ bool transport_engine_begin_turn(transport_t *t) {
     return false;
   }
   t->turn_active = t->tick_active = true;
-  for (size_t i = 0; i < t->socket_count; i++) {
-    transport_local_path_t *socket = &t->sockets[i];
-    transport_egress_expire(&socket->egress, socket->egress_id,
-                            transport_now_ns(t));
-    (void)transport_egress_flush(&socket->egress, socket->egress_id);
-  }
+  flush_socket_egress(t, transport_now_ns(t));
 
   int64_t now_nack_ms = transport_now_ms(t);
   if (!t->is_server && !t->client_conn && t->reconnect_enabled &&
@@ -2152,11 +2161,11 @@ bool transport_pump_tx(transport_t *t) {
   if (now_ns > t->drive_now_ns)
     t->drive_now_ns = now_ns;
   t->turn_active = t->tick_active = true;
-  for (size_t i = 0; i < t->socket_count; i++) {
-    transport_local_path_t *socket = &t->sockets[i];
-    transport_egress_expire(&socket->egress, socket->egress_id,
-                            transport_now_ns(t));
-    (void)transport_egress_flush(&socket->egress, socket->egress_id);
+  flush_socket_egress(t, transport_now_ns(t));
+  for (size_t i = 0; i < transport_connection_count(t); i++) {
+    transport_conn_t *conn = transport_connection_at(t, i);
+    if (conn && conn->deferred_repair_count != 0)
+      transport_protocol_drain_deferred_repairs(conn);
   }
   flush_group_on_timer(t);
   const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
