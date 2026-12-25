@@ -49,8 +49,9 @@ typedef struct {
   uint64_t object_id; /* frame/packet sequence number */
   const uint8_t *data;
   size_t size;
-  bool is_keyframe; /* true if object starts a new group */
-  uint8_t priority; /* 0 = low, 1 = medium, 2 = high */
+  bool is_keyframe;        /* true if object starts a new group */
+  uint8_t priority;        /* 0 = low, 1 = medium, 2 = high */
+  uint32_t target_peer_id; /* local reliable publication only, zero fans out */
   qlinq_route_policy_t route_policy;
   uint8_t deadline_mode;       /* qlinq_deadline_mode_t, defaults to INHERIT */
   uint64_t deadline_budget_us; /* relative lifetime for FINITE */

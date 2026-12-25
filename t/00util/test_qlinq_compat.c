@@ -340,6 +340,8 @@ static void test_admission_and_disconnect_peer(void) {
 
   const uint8_t msg[] = "still-alive";
   qlinq_record_t rec = {.sequence = 1, .data = msg, .size = sizeof(msg)};
+  assert(qlinq_stream_send_peer(pub, adm.peer_a_id, &rec) ==
+         QLINQ_SEND_NO_SUBSCRIBERS);
   assert(qlinq_stream_send(pub, &rec) == QLINQ_SEND_SENT);
   uint8_t got[64] = {0};
   size_t off = 0, recs = 0;
@@ -479,6 +481,184 @@ static void test_independent_reliable_send(void) {
   qlinq_context_destroy(sctx);
 }
 
+static uint32_t wait_peer_join(qlinq_context_t *ctx, qlinq_stream_t *pub,
+                               size_t bytes, size_t subscriptions) {
+  for (size_t i = 0; i < 600; i++) {
+    assert(qlinq_service(ctx, 1) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED && ev.stream == pub) {
+        uint32_t id = ev.peer_id;
+        qlinq_peer_info_t info;
+        assert(id && qlinq_endpoint_get_peer(ev.endpoint, id, &info));
+        assert(info.ready && info.max_reliable_record_bytes == bytes &&
+               info.max_subscriptions_per_peer == subscriptions);
+        qlinq_event_release(&ev);
+        return id;
+      }
+      qlinq_event_release(&ev);
+    }
+  }
+  assert(0 && "subscriber did not join");
+  return 0;
+}
+
+static void test_reliable_peer_send(void) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  assert(ctx);
+  qlinq_endpoint_config_t server =
+      qlinq_test_endpoint_config(true, 19974, "peer-secret");
+  server.limits.max_reliable_record_bytes = 256;
+  server.limits.max_subscriptions_per_peer = 3;
+  server.limits.max_stream_unsent_bytes = 128;
+  qlinq_endpoint_t *srv = qlinq_listen(ctx, &server);
+  assert(srv);
+  qlinq_stream_config_t cfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "peer-feed");
+  qlinq_stream_t *pub = qlinq_publish(srv, &cfg);
+  assert(pub);
+
+  /* Join in order so we know which peer negotiated each limit. */
+  qlinq_endpoint_config_t client =
+      qlinq_test_endpoint_config(false, 19974, "peer-secret");
+  client.limits.max_reliable_record_bytes = 128;
+  client.limits.max_subscriptions_per_peer = 2;
+  qlinq_endpoint_t *a = qlinq_connect(ctx, &client);
+  assert(a);
+  qlinq_stream_t *sub_a = qlinq_subscribe(a, &cfg);
+  assert(sub_a);
+  uint32_t peer_a = wait_peer_join(ctx, pub, 128, 2);
+  client.limits.max_reliable_record_bytes = 512;
+  client.limits.max_subscriptions_per_peer = 4;
+  qlinq_endpoint_t *b = qlinq_connect(ctx, &client);
+  assert(b);
+  qlinq_stream_t *sub_b = qlinq_subscribe(b, &cfg);
+  assert(sub_b);
+  uint32_t peer_b = wait_peer_join(ctx, pub, 256, 3);
+  assert(peer_a != peer_b);
+
+  /* A connecting endpoint can also publish to its subscribing peer. */
+  qlinq_stream_t *reply = qlinq_publish(b, &cfg);
+  qlinq_stream_t *sub_srv = qlinq_subscribe(srv, &cfg);
+  assert(reply && sub_srv);
+  uint32_t peer_srv = wait_peer_join(ctx, reply, 256, 3);
+  uint8_t payload[256] = {0x5a};
+  qlinq_record_t rec = {.sequence = 1, .data = payload, .size = 128};
+  assert(qlinq_stream_send_peer(pub, 0, &rec) == QLINQ_SEND_INVALID);
+  assert(qlinq_stream_send_peer(pub, UINT32_MAX, &rec) ==
+         QLINQ_SEND_NO_SUBSCRIBERS);
+  cfg.name = "other";
+  qlinq_stream_t *other = qlinq_publish(srv, &cfg);
+  assert(other && qlinq_stream_send_peer(other, peer_a, &rec) ==
+                      QLINQ_SEND_NO_SUBSCRIBERS);
+  cfg.delivery = QLINQ_DELIVERY_DATAGRAM;
+  cfg.name = "datagram";
+  qlinq_stream_t *dg = qlinq_publish(srv, &cfg);
+  assert(dg && qlinq_stream_send_peer(dg, peer_a, &rec) == QLINQ_SEND_INVALID);
+  assert(qlinq_stream_send_peer(pub, peer_a, &rec) == QLINQ_SEND_SENT);
+  rec.sequence = 2;
+  /* A's unsent backlog must not prevent B from accepting a larger record. */
+  assert(qlinq_stream_send_peer(pub, peer_a, &rec) == QLINQ_SEND_WOULD_BLOCK);
+  rec.size = sizeof(payload);
+  assert(qlinq_stream_send_peer(pub, peer_a, &rec) == QLINQ_SEND_INVALID);
+  assert(qlinq_stream_send_peer(pub, peer_b, &rec) == QLINQ_SEND_SENT);
+  assert(qlinq_stream_send_peer(reply, peer_srv, &rec) == QLINQ_SEND_SENT);
+  qlinq_stream_stats_t stats;
+  assert(qlinq_stream_get_stats(pub, &stats) && stats.records_sent == 2);
+
+  /* Each direction must receive exactly its own record. */
+  bool got_a = false, got_b = false, got_srv = false;
+  for (size_t i = 0; i < 600 && !(got_a && got_b && got_srv); i++) {
+    assert(qlinq_service(ctx, 1) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_RECORD) {
+        bool first = ev.stream == sub_a;
+        assert(first || ev.stream == sub_b || ev.stream == sub_srv);
+        bool *got = first ? &got_a : ev.stream == sub_b ? &got_b : &got_srv;
+        assert(!*got && ev.record.sequence == (first ? 1U : 2U) &&
+               ev.record.size == (first ? 128U : sizeof(payload)));
+        assert(memcmp(ev.record.data, payload, ev.record.size) == 0);
+        *got = true;
+      }
+      qlinq_event_release(&ev);
+    }
+  }
+  assert(got_a && got_b && got_srv);
+
+  /* retry peer_a once its backlog drains to verify recovery from WOULD_BLOCK */
+  rec.sequence = 3;
+  rec.size = 128;
+  assert(qlinq_stream_send_peer(pub, peer_a, &rec) == QLINQ_SEND_SENT);
+  bool got_a_retry = false;
+  for (size_t i = 0; i < 600 && !got_a_retry; i++) {
+    assert(qlinq_service(ctx, 1) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_RECORD) {
+        assert(ev.stream == sub_a && !got_a_retry && ev.record.sequence == 3U &&
+               ev.record.size == 128U &&
+               memcmp(ev.record.data, payload, 128U) == 0);
+        got_a_retry = true;
+      }
+      qlinq_event_release(&ev);
+    }
+  }
+  assert(got_a_retry);
+
+  /* B is still subscribed. A leaves and subscribes to the other name with
+   * the wrong delivery mode. Neither track should accept a send to A. */
+  qlinq_stream_close(sub_a);
+  cfg.name = "other";
+  assert(qlinq_subscribe(a, &cfg));
+  bool left = false, mismatch = false;
+  for (size_t i = 0; i < 600 && !(left && mismatch); i++) {
+    assert(qlinq_service(ctx, 1) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.endpoint == srv && ev.peer_id == peer_a) {
+        if (ev.type == QLINQ_EVENT_SUBSCRIBER_LEFT && ev.stream == pub)
+          left = true;
+        if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
+            ev.delivery == QLINQ_DELIVERY_DATAGRAM &&
+            !strcmp(ev.stream_name, "other"))
+          mismatch = true;
+      }
+      qlinq_event_release(&ev);
+    }
+  }
+  assert(left && mismatch);
+  rec.size = 128;
+  assert(qlinq_stream_send_peer(pub, peer_a, &rec) ==
+         QLINQ_SEND_NO_SUBSCRIBERS);
+  assert(qlinq_stream_send_peer(other, peer_a, &rec) ==
+         QLINQ_SEND_NO_SUBSCRIBERS);
+
+  /* peer_a's mismatched subscription on other must not block peer_b */
+  cfg.delivery = QLINQ_DELIVERY_RELIABLE;
+  qlinq_stream_t *sub_b_other = qlinq_subscribe(b, &cfg);
+  assert(sub_b_other);
+  assert(wait_peer_join(ctx, other, 256, 3) == peer_b);
+  rec.sequence = 4;
+  assert(qlinq_stream_send_peer(other, peer_b, &rec) == QLINQ_SEND_SENT);
+  bool got_b_other = false;
+  for (size_t i = 0; i < 600 && !got_b_other; i++) {
+    assert(qlinq_service(ctx, 1) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_RECORD) {
+        assert(ev.stream == sub_b_other && !got_b_other &&
+               ev.record.sequence == 4U && ev.record.size == 128U &&
+               memcmp(ev.record.data, payload, 128U) == 0);
+        got_b_other = true;
+      }
+      qlinq_event_release(&ev);
+    }
+  }
+  assert(got_b_other);
+  qlinq_context_destroy(ctx);
+}
+
 int main(void) {
   run(QLINQ_DELIVERY_DATAGRAM, 0);
   run(QLINQ_DELIVERY_RELIABLE, MOQ_TRACK_FLAG_RELIABLE);
@@ -486,6 +666,7 @@ int main(void) {
   run(QLINQ_DELIVERY_RATELESS, MOQ_TRACK_FLAG_FEC_RATELESS);
   test_admission_and_disconnect_peer();
   test_independent_reliable_send();
+  test_reliable_peer_send();
   puts("===QLINQ COMPATIBILITY OK===");
   return 0;
 }

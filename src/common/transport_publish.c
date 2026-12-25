@@ -4,13 +4,24 @@ static qlinq_send_result_t
 publish_reliable(transport_t *t, const moq_object_t *obj, bool independent) {
   if (obj->size > t->limits.max_reliable_record_bytes)
     return QLINQ_SEND_INVALID;
-  size_t active_count = transport_connection_count(t);
+  size_t first = 0, end = transport_connection_count(t);
+  if (obj->target_peer_id) {
+    /* limit both admission and writing to the same connection */
+    for (; first < end; first++) {
+      const transport_conn_t *conn = transport_connection_at(t, first);
+      if (conn && conn->id == obj->target_peer_id)
+        break;
+    }
+    if (first == end)
+      return QLINQ_SEND_NO_SUBSCRIBERS;
+    end = first + 1;
+  }
   size_t eligible = 0, open_failed = 0, blocked = 0, reserved_bytes = 0,
          reserved_vectors = 0;
   bool admitted[TRANSPORT_HARD_MAX_CONNECTIONS] = {false};
   /* preflight every recipient before writing any frame; a full stream or
    * endpoint budget is retryable without duplicating earlier recipients */
-  for (size_t i = 0; i < active_count; i++) {
+  for (size_t i = first; i < end; i++) {
     transport_conn_t *conn = transport_connection_at(t, i);
     if (!transport_publish_recipient_eligible(t, conn, &obj->track_id))
       continue;
@@ -62,7 +73,7 @@ publish_reliable(transport_t *t, const moq_object_t *obj, bool independent) {
     admitted[i] = true;
   }
   size_t delivered = 0;
-  for (size_t i = 0; i < active_count; i++) {
+  for (size_t i = first; i < end; i++) {
     if (!admitted[i])
       continue;
     transport_conn_t *conn = transport_connection_at(t, i);
@@ -1079,7 +1090,7 @@ publish_record(transport_t *t, const moq_object_t *obj, bool independent) {
     return QLINQ_SEND_INVALID;
   transport_track_profile_t profile =
       transport_get_track_profile(t, &obj->track_id);
-  if ((independent && !profile.reliable) ||
+  if (((independent || obj->target_peer_id) && !profile.reliable) ||
       (profile.reliable && obj->deadline_mode == QLINQ_DEADLINE_FINITE))
     return QLINQ_SEND_INVALID;
   if (profile.reliable &&
@@ -1114,8 +1125,8 @@ publish_record(transport_t *t, const moq_object_t *obj, bool independent) {
   }
   if (!tp_publication_valid(t, &effective_obj))
     return QLINQ_SEND_INVALID;
-  if (independent)
-    return publish_reliable(t, &effective_obj, true);
+  if (independent || obj->target_peer_id)
+    return publish_reliable(t, &effective_obj, independent);
   size_t fec_limit = tp_publication_fec_limit(t, &effective_obj.track_id);
   if (profile.grouped_records) {
     if (!tp_record_fits_fec_limit(obj->size, fec_limit))

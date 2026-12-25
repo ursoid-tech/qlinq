@@ -1744,7 +1744,7 @@ bool qlinq_stream_is_writable(qlinq_stream_t *stream) {
 
 static qlinq_send_result_t stream_send(qlinq_stream_t *stream,
                                        const qlinq_record_t *record,
-                                       bool independent) {
+                                       bool independent, uint32_t peer_id) {
   if (!stream_access(stream))
     return QLINQ_SEND_INVALID;
 
@@ -1778,6 +1778,7 @@ static qlinq_send_result_t stream_send(qlinq_stream_t *stream,
                          .size = record->size,
                          .is_keyframe = record->keyframe,
                          .priority = record->priority,
+                         .target_peer_id = peer_id,
                          .route_policy = record->route_policy,
                          .deadline_mode = record->deadline_mode,
                          .deadline_budget_us = record->deadline_budget_us,
@@ -1801,13 +1802,21 @@ static qlinq_send_result_t stream_send(qlinq_stream_t *stream,
 
 qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                                       const qlinq_record_t *record) {
-  return stream_send(stream, record, false);
+  return stream_send(stream, record, false, 0);
 }
 
 qlinq_send_result_t
 qlinq_stream_send_independent(qlinq_stream_t *stream,
                               const qlinq_record_t *record) {
-  return stream_send(stream, record, true);
+  return stream_send(stream, record, true, 0);
+}
+
+qlinq_send_result_t qlinq_stream_send_peer(qlinq_stream_t *stream,
+                                           uint32_t peer_id,
+                                           const qlinq_record_t *record) {
+  if (!peer_id)
+    return QLINQ_SEND_INVALID;
+  return stream_send(stream, record, false, peer_id);
 }
 
 qlinq_status_t qlinq_stream_finish(qlinq_stream_t *stream) {

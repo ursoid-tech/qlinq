@@ -464,6 +464,12 @@ bool transport_get_conn_stats(transport_t *t, transport_conn_t *conn,
       transport_subscriptions_count(&conn->send_subscriptions);
   stats->peer_capabilities = conn->peer_capabilities;
   stats->negotiated_limits = conn->negotiated_limits;
+  if (conn->protocol_ready) {
+    stats->peer.max_reliable_record_bytes =
+        conn->negotiated_limits.max_reliable_record_bytes;
+    stats->peer.max_subscriptions_per_peer =
+        conn->negotiated_limits.max_subscriptions_per_peer;
+  }
   stats->stream_frames_received = conn->stream_frames_received;
   stats->datagrams_received = conn->datagrams_received;
   stats->malformed_datagrams = conn->malformed_datagrams;
