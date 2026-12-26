@@ -107,7 +107,6 @@ typedef struct {
   const char *flexicast_group;
   uint16_t flexicast_port;
   const char *flexicast_interface;
-  qlinq_group_cc_t flexicast_cc_mode;
   uint32_t initial_cwnd_packets;
   size_t max_udp_payload_size;
   uint32_t jumpstart_packets;
@@ -211,7 +210,6 @@ static void show_help(FILE *out, const char *program) {
       "  --flexicast                 enable Flexicast group delivery\n"
       "  --flexicast-group GROUP --flexicast-port PORT\n"
       "  --flexicast-interface ADDRESS\n"
-      "  --flexicast-cc multicast|mcbbr (default: multicast)\n"
       "  --initial-cwnd N            initial window packets (default: 4096)\n"
       "  --udp-payload N             maximum UDP payload, 1200..1500 bytes "
       "(default: 1280; must fit the path MTU)\n"
@@ -973,14 +971,6 @@ static bool parse_options(int argc, char **argv, options_t *options) {
     } else if (strcmp(arg, "--flexicast-interface") == 0) {
       options->flexicast_interface = value;
       options->enable_flexicast = true;
-    } else if (strcmp(arg, "--flexicast-cc") == 0) {
-      if (strcmp(value, "multicast") == 0)
-        options->flexicast_cc_mode = QLINQ_GROUP_CC_CONSERVATIVE;
-      else if (strcmp(value, "mcbbr") == 0)
-        options->flexicast_cc_mode = QLINQ_GROUP_CC_MCBBR;
-      else
-        goto invalid;
-      options->enable_flexicast = true;
     } else if (strcmp(arg, "--initial-cwnd") == 0) {
       if (!cli_parse_u64(value, 65535, &parsed) || parsed == 0)
         goto invalid;
@@ -1512,7 +1502,6 @@ static int run_app(const options_t *options) {
   config.group_delivery.interface_address = options->flexicast_interface
                                                 ? options->flexicast_interface
                                                 : options->group_interface;
-  config.group_delivery.congestion_control = options->flexicast_cc_mode;
   config.multihome = options->multihome;
   const char *default_bind =
       num_remotes > 0
@@ -1670,8 +1659,6 @@ static bool configure_bridge_leg(qlinq_bridge_leg_config_t *dst,
     if (is_downstream) {
       dst->endpoint.group_delivery.group_address = leg->group;
       dst->endpoint.group_delivery.port = leg->group_port;
-      dst->endpoint.group_delivery.congestion_control =
-          options->flexicast_cc_mode;
     }
     dst->endpoint.group_delivery.interface_address = leg->group_interface;
   }

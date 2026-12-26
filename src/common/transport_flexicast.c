@@ -180,13 +180,6 @@ static void retire_flow_id(transport_t *t, uint64_t flow_id, uint32_t epoch) {
 
 static quicly_flexicast_flow_id_t flexicast_wire_id(uint64_t flow_id);
 
-static void free_flow_cc(quicly_flexicast_cc_t *cc) {
-  if (transport_group_cc_mcbbr_is(cc))
-    transport_group_cc_mcbbr_free(cc);
-  else
-    quicly_flexicast_cc_free_multicast(cc);
-}
-
 static void dispose_flow(transport_flexicast_flow_t *flow) {
   if (!flow)
     return;
@@ -194,7 +187,7 @@ static void dispose_flow(transport_flexicast_flow_t *flow) {
   tf_queue_dispose(&flow->data_queue);
   if (flow->source) {
     quicly_flexicast_source_free(flow->source_session);
-    free_flow_cc(flow->cc);
+    transport_group_cc_mcbbr_free(flow->cc);
   }
   free(flow->members);
   free(flow->member_map);
@@ -835,12 +828,8 @@ tf_member_feedback_deadline(const transport_flexicast_flow_t *flow,
 }
 
 int64_t tf_cc_deadline(const transport_flexicast_flow_t *flow) {
-  /* MCBBr disarms its feedback timer when idle, but a drain can still expire.
-   */
-  if (!flow->cc || (flow->feedback_outstanding_count == 0 &&
-                    !transport_group_cc_mcbbr_is(flow->cc)))
-    return INT64_MAX;
-  return flow->cc->output.next_timeout;
+  /* mcbbr disarms its feedback timer when idle, but a drain can still expire */
+  return flow->cc ? flow->cc->output.next_timeout : INT64_MAX;
 }
 
 static bool member_remove(transport_flexicast_flow_t *flow,
@@ -996,9 +985,7 @@ static bool create_source_session(transport_t *t,
                                   transport_flexicast_flow_t *flow) {
   int64_t now = transport_now_ms(t);
   quicly_flexicast_cc_t *cc =
-      t->flexicast_cc_mode == TRANSPORT_FLEXICAST_CC_MCBBR
-          ? transport_group_cc_mcbbr_new(&flow->cc_config, now)
-          : quicly_flexicast_cc_new_multicast(&flow->cc_config, now);
+      transport_group_cc_mcbbr_new(&flow->cc_config, now);
   if (!cc)
     return false;
   quicly_flexicast_source_config_t cfg = {
@@ -1025,7 +1012,7 @@ static bool create_source_session(transport_t *t,
       .cb_ctx = flow};
   if (quicly_flexicast_source_create(&flow->source_session, &cfg) !=
       QUICLY_FLEXICAST_OK) {
-    free_flow_cc(cc);
+    transport_group_cc_mcbbr_free(cc);
     return false;
   }
   flow->cc = cc;
@@ -1369,15 +1356,13 @@ bool transport_flexicast_offer(transport_t *t, transport_conn_t *conn,
     flow->key_epoch = 1;
     flow->next_bind_epoch = 1;
     flow->track_id = *track;
-    bool mcbbr = t->flexicast_cc_mode == TRANSPORT_FLEXICAST_CC_MCBBR;
-    if (mcbbr)
-      flow->cc_config.maximum_members = flow->member_capacity;
+    flow->cc_config.maximum_members = flow->member_capacity;
     flow->cc_config.startup_rate_bytes_per_second =
         t->flexicast_cc_startup_rate != 0 ? t->flexicast_cc_startup_rate
-                                          : (mcbbr ? 1250U : 64U * 1024U);
+                                          : 64U * 1024U;
     flow->cc_config.minimum_rate_bytes_per_second =
         t->flexicast_cc_minimum_rate != 0 ? t->flexicast_cc_minimum_rate
-                                          : (mcbbr ? 250U : 2U * 1024U);
+                                          : 2U * 1024U;
     flow->cc_config.maximum_rate_bytes_per_second =
         t->flexicast_cc_maximum_rate != 0 ? t->flexicast_cc_maximum_rate
                                           : 1024U * 1024U * 1024U;

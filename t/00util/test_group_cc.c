@@ -1335,6 +1335,270 @@ static void tdma_long_cycle_slot_quantization(void) {
   transport_group_cc_mcbbr_free(cc);
 }
 
+static void suspended_member_fifo_eviction(void) {
+  /* full membership evicts oldest suspended member FIFO and keeps map intact */
+  quicly_flexicast_cc_config_t cfg = {.maximum_members = 4,
+                                      .startup_rate_bytes_per_second = 64000,
+                                      .minimum_rate_bytes_per_second = 2000,
+                                      .maximum_datagram_size = 1200,
+                                      .feedback_timeout_msec = 1000};
+  int64_t now = 1000;
+  quicly_flexicast_cc_t *cc = transport_group_cc_mcbbr_new(&cfg, now);
+  assert(cc != NULL);
+  for (uint64_t id = 1; id <= 4; id++)
+    assert(quicly_flexicast_cc_on_member_added(cc, id, now) == 0);
+  /* all four active: fifth member must be rejected */
+  assert(quicly_flexicast_cc_on_member_added(cc, 5, now) != 0);
+  /* suspend 2 then 1 so 2 is the oldest inactive entry */
+  quicly_flexicast_cc_on_member_suspended(cc, 2, now);
+  quicly_flexicast_cc_on_member_suspended(cc, 1, now);
+  assert(quicly_flexicast_cc_on_member_added(cc, 5, now) == 0);
+  transport_group_cc_trace_state_t st;
+  assert(transport_group_cc_mcbbr_get_trace_state(cc, 2, &st) &&
+         !st.member_present);
+  assert(transport_group_cc_mcbbr_get_trace_state(cc, 1, &st) &&
+         st.member_present);
+  assert(transport_group_cc_mcbbr_get_trace_state(cc, 5, &st) &&
+         st.member_present);
+  /* next addition evicts member 1 */
+  assert(quicly_flexicast_cc_on_member_added(cc, 6, now) == 0);
+  assert(transport_group_cc_mcbbr_get_trace_state(cc, 1, &st) &&
+         !st.member_present);
+  assert(transport_group_cc_mcbbr_get_trace_state(cc, 6, &st) &&
+         st.member_present);
+  /* all four slots active again */
+  assert(quicly_flexicast_cc_on_member_added(cc, 7, now) != 0);
+  transport_group_cc_mcbbr_free(cc);
+
+  /* high-churn hash map consistency across resize, suspend, and remove */
+  cfg.maximum_members = 256;
+  cc = transport_group_cc_mcbbr_new(&cfg, now);
+  assert(cc != NULL);
+  for (uint64_t id = 1; id <= 256; id++)
+    assert(quicly_flexicast_cc_on_member_added(cc, id, now) == 0);
+  for (uint64_t id = 1; id <= 128; id += 2)
+    quicly_flexicast_cc_on_member_suspended(cc, id, now);
+  for (uint64_t id = 2; id <= 128; id += 2)
+    quicly_flexicast_cc_on_member_removed(cc, id, now);
+  for (uint64_t id = 257; id <= 384; id++)
+    assert(quicly_flexicast_cc_on_member_added(cc, id, now) == 0);
+  for (uint64_t id = 129; id <= 384; id++) {
+    assert(transport_group_cc_mcbbr_get_trace_state(cc, id, &st) &&
+           st.member_present);
+  }
+  for (uint64_t id = 1; id <= 128; id++) {
+    assert(transport_group_cc_mcbbr_get_trace_state(cc, id, &st) &&
+           !st.member_present);
+  }
+  transport_group_cc_mcbbr_free(cc);
+}
+
+static void local_bridge_jitter_eight_receivers(void) {
+  /* 8 receivers on a 1 ms bridge with 1 peer wobbling 1..6 ms must not
+   * collapse a 1 MiB/s flow, while genuine ECN congestion still backs off */
+  quicly_flexicast_cc_config_t cfg = {.maximum_members = 16,
+                                      .startup_rate_bytes_per_second =
+                                          1024U * 1024U,
+                                      .minimum_rate_bytes_per_second = 2048U,
+                                      .maximum_datagram_size = 1200,
+                                      .feedback_timeout_msec = 1000};
+  int64_t now = 10000;
+  quicly_flexicast_cc_t *cc = transport_group_cc_mcbbr_new(&cfg, now);
+  assert(cc != NULL);
+  for (uint64_t id = 1; id <= 8; id++)
+    assert(quicly_flexicast_cc_on_member_added(cc, id, now) == 0);
+  transport_group_cc_hints_t h = {.active_senders = 2};
+  transport_group_cc_mcbbr_set_hints(cc, &h, now);
+  uint64_t baseline_rate = rate(cc);
+  uint64_t ep[9] = {0}, pn = 0;
+  for (unsigned round = 0; round < 60; round++) {
+    now += 33;
+    pn += 4;
+    transport_group_cc_mcbbr_on_packet_submitted(cc, pn, rate(cc), 1, now - 2);
+    for (uint64_t id = 1; id <= 8; id++) {
+      uint32_t rtt = (id == 3 && (round % 2 == 1)) ? 6U : 1U;
+      quicly_flexicast_feedback_t f = {
+          .member_id = id,
+          .epoch = ++ep[id],
+          .now = now,
+          .acked_packets = 4,
+          .acked_bytes = 4800,
+          .largest_acknowledged = pn,
+          .latest_rtt_msec = rtt,
+          .minimum_rtt_msec = 1,
+          .smoothed_rtt_msec = rtt,
+          .rtt_sample_status = QUICLY_FLEXICAST_RTT_FRESH,
+          .delivery_sample_flags = QUICLY_FLEXICAST_SAMPLE_VALID |
+                                   QUICLY_FLEXICAST_SAMPLE_APP_LIMITED};
+      quicly_flexicast_cc_on_feedback(cc, &f);
+    }
+  }
+  assert(rate(cc) >= baseline_rate);
+  /* genuine ECN congestion reduces rate without collapsing to minimum */
+  uint64_t before_ecn = rate(cc);
+  now += 500;
+  quicly_flexicast_feedback_t ecn = {.member_id = 3,
+                                     .epoch = ++ep[3],
+                                     .now = now,
+                                     .acked_packets = 2,
+                                     .acked_bytes = 2400,
+                                     .ecn_ce_count = 1,
+                                     .largest_acknowledged = pn,
+                                     .latest_rtt_msec = 2,
+                                     .minimum_rtt_msec = 1,
+                                     .smoothed_rtt_msec = 2,
+                                     .rtt_sample_status =
+                                         QUICLY_FLEXICAST_RTT_FRESH};
+  quicly_flexicast_cc_on_feedback(cc, &ecn);
+  assert(rate(cc) < before_ecn && rate(cc) >= before_ecn * 8 / 10);
+  transport_group_cc_mcbbr_free(cc);
+}
+
+static void ecn_recovery_flight_bounded(void) {
+  /* staggered ECN CE reports from the same pre-cut flight must not double-cut,
+   * even when separated by more than interval(s) on a high-RTT path */
+  quicly_flexicast_cc_config_t cfg = {.maximum_members = 8,
+                                      .startup_rate_bytes_per_second = 100000,
+                                      .minimum_rate_bytes_per_second = 2000,
+                                      .maximum_datagram_size = 1200,
+                                      .feedback_timeout_msec = 1000};
+  int64_t now = 10000;
+  quicly_flexicast_cc_t *cc = transport_group_cc_mcbbr_new(&cfg, now);
+  assert(cc != NULL);
+  assert(quicly_flexicast_cc_on_member_added(cc, 1, now) == 0);
+  assert(quicly_flexicast_cc_on_member_added(cc, 2, now) == 0);
+  transport_group_cc_mcbbr_on_packet_submitted(cc, 10, rate(cc), 1, now);
+  /* receiver 1 reports CE on pn 10 after 600 ms RTT -> 15% cut */
+  now += 600;
+  quicly_flexicast_feedback_t f1 = {.member_id = 1,
+                                    .epoch = 1,
+                                    .now = now,
+                                    .acked_packets = 1,
+                                    .acked_bytes = 1200,
+                                    .ecn_ce_count = 1,
+                                    .largest_acknowledged = 10,
+                                    .latest_rtt_msec = 600,
+                                    .minimum_rtt_msec = 600,
+                                    .smoothed_rtt_msec = 600,
+                                    .rtt_sample_status =
+                                        QUICLY_FLEXICAST_RTT_FRESH};
+  quicly_flexicast_cc_on_feedback(cc, &f1);
+  uint64_t after_first_cut = rate(cc);
+  assert(after_first_cut == 85000);
+  /* 300 ms later (> 250 ms interval), receiver 2 reports CE on same pn 10 */
+  now += 300;
+  quicly_flexicast_feedback_t f2 = f1;
+  f2.member_id = 2;
+  f2.now = now;
+  f2.latest_rtt_msec = 900;
+  f2.smoothed_rtt_msec = 900;
+  quicly_flexicast_cc_on_feedback(cc, &f2);
+  assert(rate(cc) == after_first_cut);
+  /* a new packet sent after the cut reporting CE triggers a fresh 15% cut */
+  transport_group_cc_mcbbr_on_packet_submitted(cc, 15, rate(cc), 1, now);
+  now += 600;
+  f1.epoch = 2;
+  f1.now = now;
+  f1.largest_acknowledged = 15;
+  f1.latest_rtt_msec = 600;
+  quicly_flexicast_cc_on_feedback(cc, &f1);
+  assert(rate(cc) == (after_first_cut * 85) / 100);
+  transport_group_cc_mcbbr_free(cc);
+}
+
+static void probebw_up_rate_scaled_rtt_guard(void) {
+  /* post-congestion BBR_UP probe above bw_hi backs off to bw_hi when a
+   * corroborated post-probe RTT rise exceeds burst + quarter-packet tolerance
+   * (well below the 250 ms bloat threshold) */
+  quicly_flexicast_cc_config_t cfg = {.maximum_members = 4,
+                                      .startup_rate_bytes_per_second = 100000,
+                                      .minimum_rate_bytes_per_second = 2000,
+                                      .maximum_datagram_size = 1200,
+                                      .feedback_timeout_msec = 1000};
+  int64_t now = 10000;
+  uint64_t ep = 0, pn = 0;
+  quicly_flexicast_cc_t *cc = transport_group_cc_mcbbr_new(&cfg, now);
+  assert(cc != NULL);
+  assert(quicly_flexicast_cc_on_member_added(cc, 1, now) == 0);
+  /* establish 80 ms min_rtt (non-slotted: 250 <= 80*4) and congestion history
+   */
+  for (unsigned i = 0; i < 6; i++) {
+    now += 300;
+    ++pn;
+    transport_group_cc_mcbbr_on_packet_submitted(cc, pn, rate(cc), 1, now - 80);
+    quicly_flexicast_feedback_t f = {.member_id = 1,
+                                     .epoch = ++ep,
+                                     .now = now,
+                                     .acked_packets = 4,
+                                     .acked_bytes = 4800,
+                                     .largest_acknowledged = pn,
+                                     .latest_rtt_msec = 80,
+                                     .minimum_rtt_msec = 80,
+                                     .smoothed_rtt_msec = 80,
+                                     .rtt_sample_status =
+                                         QUICLY_FLEXICAST_RTT_FRESH};
+    quicly_flexicast_cc_on_feedback(cc, &f);
+  }
+  now += 300;
+  ++pn;
+  transport_group_cc_mcbbr_on_packet_submitted(cc, pn, rate(cc), 1, now - 80);
+  uint64_t bw_hi = rate(cc);
+  quicly_flexicast_feedback_t f_ecn = {.member_id = 1,
+                                       .epoch = ++ep,
+                                       .now = now,
+                                       .acked_packets = 2,
+                                       .acked_bytes = 2400,
+                                       .ecn_ce_count = 1,
+                                       .largest_acknowledged = pn,
+                                       .latest_rtt_msec = 80,
+                                       .minimum_rtt_msec = 80,
+                                       .smoothed_rtt_msec = 80,
+                                       .rtt_sample_status =
+                                           QUICLY_FLEXICAST_RTT_FRESH};
+  quicly_flexicast_cc_on_feedback(cc, &f_ecn);
+  assert(rate(cc) < bw_hi);
+  /* advance through CRUISE -> REFILL -> UP until probing above bw_hi */
+  for (unsigned i = 0; i < 20 && rate(cc) <= bw_hi; i++) {
+    now += 1100;
+    ++pn;
+    transport_group_cc_mcbbr_on_packet_submitted(cc, pn, rate(cc), 1, now - 80);
+    quicly_flexicast_feedback_t f = {.member_id = 1,
+                                     .epoch = ++ep,
+                                     .now = now,
+                                     .acked_packets = 4,
+                                     .acked_bytes = 4800,
+                                     .largest_acknowledged = pn,
+                                     .latest_rtt_msec = 80,
+                                     .minimum_rtt_msec = 80,
+                                     .smoothed_rtt_msec = 80,
+                                     .rtt_sample_status =
+                                         QUICLY_FLEXICAST_RTT_FRESH};
+    f.delivery_rate_sample_epoch = ep;
+    sample(&f, rate(cc));
+    quicly_flexicast_cc_on_feedback(cc, &f);
+  }
+  assert(rate(cc) > bw_hi);
+  /* modest 18 ms queue rise (80 -> 98 ms, far below 250 ms bloat) triggers
+   * the rate-scaled BBR_UP guard and settles back to bw_hi */
+  now += 400;
+  ++pn;
+  transport_group_cc_mcbbr_on_packet_submitted(cc, pn, rate(cc), 1, now - 98);
+  quicly_flexicast_feedback_t f_q = {.member_id = 1,
+                                     .epoch = ++ep,
+                                     .now = now,
+                                     .acked_packets = 4,
+                                     .acked_bytes = 4800,
+                                     .largest_acknowledged = pn,
+                                     .latest_rtt_msec = 98,
+                                     .minimum_rtt_msec = 80,
+                                     .smoothed_rtt_msec = 90,
+                                     .rtt_sample_status =
+                                         QUICLY_FLEXICAST_RTT_FRESH};
+  quicly_flexicast_cc_on_feedback(cc, &f_q);
+  assert(rate(cc) <= bw_hi && rate(cc) >= bw_hi * 95 / 100);
+  transport_group_cc_mcbbr_free(cc);
+}
+
 int main(void) {
   bounded_recovery();
   for (unsigned m = 0; m < 6; m++)
@@ -1359,6 +1623,10 @@ int main(void) {
   slowest_flight();
   timeout_and_members();
   suspended_member_compaction();
+  suspended_member_fifo_eviction();
+  local_bridge_jitter_eight_receivers();
+  ecn_recovery_flight_bounded();
+  probebw_up_rate_scaled_rtt_guard();
   epoch_clears_samples();
   hard_rate_bound();
   precut_capacity_is_not_current_proof();

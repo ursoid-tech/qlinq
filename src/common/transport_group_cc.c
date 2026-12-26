@@ -54,7 +54,12 @@ typedef struct {
 } mcbbr_drain_t;
 
 typedef struct {
-  uint64_t id, feedback_epoch, rtt_epoch, delivery_epoch;
+  uint64_t id;
+  uint32_t slot;
+} mcbbr_map_entry_t;
+
+typedef struct {
+  uint64_t id, feedback_epoch, rtt_epoch, delivery_epoch, suspended_seq;
   uint64_t feedback_acked, feedback_lost;
   int64_t feedback_at, rtt_at, stable_at, flat_loss_valid_until;
   uint32_t rtt, raw_rtt, flight_rtt, minimum_rtt, reference, stable_rtt, rising;
@@ -75,18 +80,20 @@ typedef struct {
   quicly_flexicast_cc_config_t config;
   transport_group_cc_hints_t hints;
   mcbbr_peer_t *peers;
+  mcbbr_map_entry_t *peer_map;
   mcbbr_sent_t *sent;
-  size_t active, occupied, peer_capacity;
+  size_t active, occupied, peer_capacity, peer_map_cap;
+  uint64_t suspend_seq, next_pn, ecn_recovery_pn, rng;
   uint64_t rate, bw_hi, leader_id, startup_bw_anchor, burst_bytes;
   int64_t last_cut, last_growth, blocked_until, next_timeout, last_timeout;
   int64_t phase_at, startup_round_at, service_sample_at, service_round;
   uint64_t service_rate, service_peak;
-  uint32_t service_fraction, peak_fraction;
+  uint32_t service_fraction, peak_fraction, probe_jitter_pct;
   uint32_t unanswered, startup_probes, startup_flat_rounds;
   bbr_phase_t bbr_phase;
   mcbbr_drain_t drain;
   bool cut_seen, congestion_seen, last_cut_was_timeout, growth_seen,
-      delivery_outstanding;
+      delivery_outstanding, ecn_recovery_active;
 } group_mcbbr_t;
 
 typedef struct {
@@ -162,16 +169,111 @@ static void extend_hold(group_mcbbr_t *s, int64_t until) {
     s->blocked_until = until;
 }
 
-static void swap_peers(mcbbr_peer_t *a, mcbbr_peer_t *b) {
-  mcbbr_peer_t temp = *a;
-  *a = *b;
-  *b = temp;
+static uint32_t mcbbr_rand_n(uint64_t *state, uint32_t n) {
+  uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
+  z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+  z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+  return (uint32_t)(((uint64_t)(uint32_t)(z ^ (z >> 31)) * n) >> 32);
+}
+
+static void enter_cruise(group_mcbbr_t *s, int64_t now) {
+  s->bbr_phase = BBR_CRUISE;
+  s->phase_at = now;
+  s->probe_jitter_pct = mcbbr_rand_n(&s->rng, 51U);
+}
+
+static size_t peer_hash(uint64_t id) {
+  id ^= id >> 30;
+  id *= UINT64_C(0xbf58476d1ce4e5b9);
+  id ^= id >> 27;
+  id *= UINT64_C(0x94d049bb133111eb);
+  id ^= id >> 31;
+  return (size_t)id;
+}
+
+static bool peer_map_reserve(group_mcbbr_t *s, size_t min_entries) {
+  size_t need = 16;
+  while (need < min_entries * 2U)
+    need *= 2U;
+  if (need <= s->peer_map_cap)
+    return true;
+  mcbbr_map_entry_t *map = calloc(need, sizeof(*map));
+  if (!map)
+    return false;
+  size_t mask = need - 1U;
+  for (size_t i = 0; i < s->occupied; i++) {
+    size_t pos = peer_hash(s->peers[i].id) & mask;
+    while (map[pos].id != 0)
+      pos = (pos + 1U) & mask;
+    map[pos] = (mcbbr_map_entry_t){.id = s->peers[i].id, .slot = (uint32_t)i};
+  }
+  free(s->peer_map);
+  s->peer_map = map;
+  s->peer_map_cap = need;
+  return true;
+}
+
+static void peer_map_set(group_mcbbr_t *s, uint64_t id, size_t slot) {
+  size_t mask = s->peer_map_cap - 1U;
+  size_t pos = peer_hash(id) & mask;
+  while (s->peer_map[pos].id != 0 && s->peer_map[pos].id != id)
+    pos = (pos + 1U) & mask;
+  s->peer_map[pos] = (mcbbr_map_entry_t){.id = id, .slot = (uint32_t)slot};
+}
+
+static void peer_map_remove(group_mcbbr_t *s, uint64_t id) {
+  if (!s->peer_map_cap)
+    return;
+  size_t mask = s->peer_map_cap - 1U;
+  size_t pos = peer_hash(id) & mask;
+  while (s->peer_map[pos].id != 0 && s->peer_map[pos].id != id)
+    pos = (pos + 1U) & mask;
+  if (s->peer_map[pos].id == 0)
+    return;
+  /* backward-shift deletion avoids tombstones */
+  size_t hole = pos;
+  for (;;) {
+    pos = (pos + 1U) & mask;
+    if (s->peer_map[pos].id == 0)
+      break;
+    size_t home = peer_hash(s->peer_map[pos].id) & mask;
+    if (((pos - home) & mask) >= ((pos - hole) & mask)) {
+      s->peer_map[hole] = s->peer_map[pos];
+      hole = pos;
+    }
+  }
+  s->peer_map[hole] = (mcbbr_map_entry_t){0};
+}
+
+static void swap_peers(group_mcbbr_t *s, size_t a, size_t b) {
+  if (a == b)
+    return;
+  mcbbr_peer_t temp = s->peers[a];
+  s->peers[a] = s->peers[b];
+  s->peers[b] = temp;
+  peer_map_set(s, s->peers[a].id, a);
+  peer_map_set(s, s->peers[b].id, b);
+}
+
+static void remove_inactive_slot(group_mcbbr_t *s, size_t slot) {
+  peer_map_remove(s, s->peers[slot].id);
+  size_t last = --s->occupied;
+  if (slot != last) {
+    s->peers[slot] = s->peers[last];
+    peer_map_set(s, s->peers[slot].id, slot);
+  }
 }
 
 static mcbbr_peer_t *find(group_mcbbr_t *s, uint64_t id) {
-  for (size_t i = 0; id && i < s->occupied; i++)
-    if (s->peers[i].id == id)
-      return &s->peers[i];
+  if (!id || !s->peer_map_cap)
+    return NULL;
+  size_t mask = s->peer_map_cap - 1U;
+  size_t pos = peer_hash(id) & mask;
+  while (s->peer_map[pos].id != 0) {
+    if (s->peer_map[pos].id == id)
+      return &s->peers[s->peer_map[pos].slot];
+    pos = (pos + 1U) & mask;
+  }
   return NULL;
 }
 
@@ -302,25 +404,41 @@ static int added(quicly_flexicast_cc_t *cc, uint64_t id, int64_t now) {
   expire_drain(s, now);
   mcbbr_peer_t *m = find(s, id);
   if (!m) {
-    if (!id || s->occupied == s->config.maximum_members)
+    if (!id)
       return -1;
-    if (s->occupied == s->peer_capacity) {
+    if (s->occupied == s->config.maximum_members) {
+      /* evict oldest suspended member (FIFO) when full */
+      if (s->active == s->occupied)
+        return -1;
+      size_t oldest = s->active;
+      for (size_t i = s->active + 1; i < s->occupied; i++) {
+        if (s->peers[i].suspended_seq < s->peers[oldest].suspended_seq)
+          oldest = i;
+      }
+      remove_inactive_slot(s, oldest);
+    } else if (s->occupied == s->peer_capacity) {
       size_t cap = s->peer_capacity ? s->peer_capacity * 2 : 8;
       if (cap > s->config.maximum_members)
         cap = s->config.maximum_members;
+      if (!peer_map_reserve(s, cap))
+        return -1;
       mcbbr_peer_t *peers = realloc(s->peers, cap * sizeof(*peers));
       if (!peers)
         return -1;
       s->peers = peers;
       s->peer_capacity = cap;
     }
-    m = &s->peers[s->occupied++];
-    *m = (mcbbr_peer_t){.id = id};
+    size_t slot = s->occupied++;
+    s->peers[slot] = (mcbbr_peer_t){.id = id};
+    peer_map_set(s, id, slot);
+    m = &s->peers[slot];
   }
   if (!m->active) {
+    size_t slot = (size_t)(m - s->peers);
     s->service_sample_at = 0;
     m->active = true;
-    swap_peers(&s->peers[s->active++], m);
+    m->suspended_seq = 0;
+    swap_peers(s, s->active++, slot);
   }
   output(s, id, 0);
   return 0;
@@ -335,15 +453,17 @@ static void suspended(quicly_flexicast_cc_t *cc, uint64_t id, int64_t now) {
     end_drain(s);
   mcbbr_peer_t *m = find(s, id);
   if (m && m->active) {
+    size_t slot = (size_t)(m - s->peers);
     s->service_sample_at = 0;
     m->active = false;
+    m->suspended_seq = ++s->suspend_seq;
     m->feedback_acked = m->feedback_lost = 0;
     m->cur_bucket = (mcbbr_bucket_t){0};
     m->pub_bucket = (mcbbr_bucket_t){0};
     m->stable_at = 0;
     m->point_count = 0;
     m->window_stable = m->bloated_last = false;
-    swap_peers(&s->peers[--s->active], m);
+    swap_peers(s, --s->active, slot);
   }
   if (!s->active) {
     s->delivery_outstanding = false;
@@ -366,33 +486,38 @@ static void removed(quicly_flexicast_cc_t *cc, uint64_t id, int64_t now) {
   group_mcbbr_t *s = (group_mcbbr_t *)cc;
   mcbbr_peer_t *m = find(s, id);
   if (m)
-    *m = s->peers[--s->occupied];
+    remove_inactive_slot(s, (size_t)(m - s->peers));
 }
 
 static void epoch_reset(quicly_flexicast_cc_t *cc, int64_t now) {
   group_mcbbr_t *s = (group_mcbbr_t *)cc;
   for (size_t i = 0; i < s->occupied; i++) {
     mcbbr_peer_t *m = &s->peers[i];
-    uint64_t id = m->id;
+    uint64_t id = m->id, suspended_seq = m->suspended_seq;
     bool active = m->active;
     uint32_t clean = m->clean_ratio, loss = m->loss_baseline;
     *m = (mcbbr_peer_t){.id = id,
+                        .suspended_seq = suspended_seq,
                         .active = active,
                         .clean_ratio = clean,
                         .loss_baseline = loss};
   }
   if (s->sent)
     memset(s->sent, 0, MCBBR_SENT_RING * sizeof(*s->sent));
+  s->next_pn = s->ecn_recovery_pn = 0;
   s->last_cut = s->last_growth = s->blocked_until = s->service_sample_at = 0;
   s->leader_id = 0;
   s->drain = (mcbbr_drain_t){0};
   s->startup_bw_anchor = s->bw_hi;
   s->startup_round_at = s->phase_at = now;
   s->startup_flat_rounds = s->unanswered = 0;
-  s->bbr_phase = s->bw_hi ? BBR_CRUISE : BBR_STARTUP;
+  if (s->bw_hi)
+    enter_cruise(s, now);
+  else
+    s->bbr_phase = BBR_STARTUP;
   s->startup_probes = s->bw_hi ? 5 : 0;
   s->cut_seen = s->congestion_seen = s->last_cut_was_timeout = s->growth_seen =
-      s->delivery_outstanding = false;
+      s->delivery_outstanding = s->ecn_recovery_active = false;
   output(s, 0, 0);
 }
 
@@ -426,9 +551,9 @@ static void congestion_cut(group_mcbbr_t *s, uint64_t member_id, uint64_t next,
       ceiling_hint && ceiling_hint < pacing_rate ? ceiling_hint : pacing_rate;
   s->bw_hi = hi < next ? next : hi;
   s->rate = next;
-  s->bbr_phase = BBR_CRUISE;
+  enter_cruise(s, now);
   s->last_cut_was_timeout = false;
-  s->phase_at = s->last_cut = now;
+  s->last_cut = now;
   s->cut_seen = s->congestion_seen = true;
   apply_cut_peers(s);
 }
@@ -442,10 +567,8 @@ static void timeout_cut(group_mcbbr_t *s, int64_t now) {
     return;
   extend_hold(s, after(now, interval(s)));
   s->rate = next;
-  if (s->bw_hi) {
-    s->bbr_phase = BBR_CRUISE;
-    s->phase_at = now;
-  }
+  if (s->bw_hi)
+    enter_cruise(s, now);
   s->last_cut = now;
   s->cut_seen = s->last_cut_was_timeout = true;
   apply_cut_peers(s);
@@ -468,6 +591,8 @@ static void packet_sent(quicly_flexicast_cc_t *cc, uint64_t pn, size_t size,
                         int64_t now) {
   (void)size;
   group_mcbbr_t *s = (group_mcbbr_t *)cc;
+  if (pn < UINT64_MAX && pn + 1U > s->next_pn)
+    s->next_pn = pn + 1U;
   mcbbr_sent_t *ring = ensure_sent_ring(s);
   if (!ring)
     return;
@@ -996,8 +1121,7 @@ static void evaluate_delivery(group_mcbbr_t *s, mcbbr_peer_t *m,
         s->startup_bw_anchor = s->bw_hi;
         s->startup_flat_rounds = 0;
       } else if (++s->startup_flat_rounds >= 3) {
-        s->bbr_phase = BBR_CRUISE;
-        s->phase_at = f->now;
+        enter_cruise(s, f->now);
       }
     }
   }
@@ -1079,15 +1203,26 @@ static bool apply_congestion_cut(group_mcbbr_t *s, mcbbr_peer_t *m,
   bool small_queue = small_lossy_queue(s, m, m->rtt);
   if (f->ecn_ce_count) {
     *reason |= QUICLY_FLEXICAST_CC_REASON_ECN;
-    if (!s->cut_seen || f->now >= after(s->last_cut, interval(s))) {
+    /* bound ECN cuts to one per flight of ECN-marked packets */
+    bool pre_cut = (s->ecn_recovery_active && s->next_pn > 0 &&
+                    f->largest_acknowledged < s->ecn_recovery_pn) ||
+                   (s->cut_seen && ctx->fresh_rtt && !ctx->post_cut);
+    if (!pre_cut &&
+        (!s->cut_seen || f->now >= after(s->last_cut, interval(s)))) {
       congestion_cut(s, m->id, scale(pacing_rate, 85, 100), 0, f->now,
                      ctx->flight);
+      s->ecn_recovery_pn = s->next_pn;
+      s->ecn_recovery_active = true;
       /* ECN cut is independent of pending delivery measurement */
       if (s->drain.phase == DRAIN_OBSERVING && s->rate < pacing_rate)
         s->drain.confirm_after = f->now;
     }
     return true;
   }
+  if (s->ecn_recovery_active &&
+      (s->next_pn > 0 ? f->largest_acknowledged >= s->ecn_recovery_pn
+                      : (!ctx->fresh_rtt || ctx->post_cut)))
+    s->ecn_recovery_active = false;
   if (ctx->service_limit && f->lost_packets && ctx->due && ctx->post_cut &&
       pacing_rate > s->super.config.minimum_rate_bytes_per_second) {
     uint64_t low_rtt = m->win_min[0].rtt;
@@ -1256,15 +1391,27 @@ static void try_ack_growth(group_mcbbr_t *s, mcbbr_peer_t *m,
                        !s->cut_seen && s->startup_probes < 5 && !ctx->usable &&
                        !ctx->capacity_drop &&
                        f->delivery_rate_sample_epoch == 0 && ctx->fresh_rtt;
-  /* roll back probe above bw_hi if post-probe feedback shows queueing */
-  bool probe_queued =
-      ctx->queued && ctx->fresh_rtt && ctx->sample_sent_at >= s->phase_at;
+  /* roll back probe above bw_hi if post-probe feedback shows queueing,
+   * using a rate-scaled burst + serialization guard on non-slotted paths */
+  bool probe_rtt_guard = false;
+  if (s->bbr_phase == BBR_UP && s->congestion_seen && s->bw_hi &&
+      pacing_rate > s->bw_hi && ctx->fresh_rtt &&
+      ctx->sample_sent_at >= s->phase_at && ctx->corroborated &&
+      !is_slotted_schedule(s, m, 4U) && m->win_min[0].rtt > 0 &&
+      !step_up_pending(m, ctx->latest_rtt)) {
+    uint64_t pkt_ms = (mss * 1000U + pacing_rate - 1U) / pacing_rate;
+    uint64_t probe_tol = (pkt_ms < 1U ? 1U : 0U) + pkt_ms / 4U +
+                         (uint64_t)m->win_min[0].rtt / 10U + 2U;
+    probe_rtt_guard =
+        (uint64_t)ctx->latest_rtt > (uint64_t)m->win_min[0].rtt + probe_tol;
+  }
+  bool probe_queued = (ctx->queued || probe_rtt_guard) && ctx->fresh_rtt &&
+                      ctx->sample_sent_at >= s->phase_at;
   if (s->bbr_phase == BBR_UP &&
       (probe_queued || (!ctx->supports && s->bw_hi &&
                         pacing_rate >= (__uint128_t)s->bw_hi * 5 / 4 &&
                         f->now >= after(s->phase_at, 2 * ctx->group_flight)))) {
-    s->bbr_phase = BBR_CRUISE;
-    s->phase_at = f->now;
+    enter_cruise(s, f->now);
     if (probe_queued && !small_lossy_queue(s, m, m->rtt) &&
         s->congestion_seen && s->bw_hi && pacing_rate > s->bw_hi)
       s->rate = pacing_rate = bound(s, s->bw_hi);
@@ -1289,9 +1436,11 @@ static void try_ack_growth(group_mcbbr_t *s, mcbbr_peer_t *m,
        (pacing_rate < 4 * mss && near_cohort)))
     return;
   uint64_t headroom = s->bw_hi ? scale(s->bw_hi, 85, 100) : 0;
+  uint64_t cruise_wait =
+      ctx->group_flight * (200U + s->probe_jitter_pct) / 100U;
   if (s->bbr_phase == BBR_CRUISE &&
       ((headroom && pacing_rate >= headroom) ||
-       f->now >= after(s->phase_at, 2 * ctx->group_flight))) {
+       f->now >= after(s->phase_at, cruise_wait))) {
     s->bbr_phase = BBR_REFILL;
     s->phase_at = f->now;
   }
@@ -1594,6 +1743,8 @@ void transport_group_cc_mcbbr_on_packet_submitted(quicly_flexicast_cc_t *cc,
   if (!transport_group_cc_mcbbr_is(cc))
     return;
   group_mcbbr_t *s = (group_mcbbr_t *)cc;
+  if (packet_number < UINT64_MAX && packet_number + 1U > s->next_pn)
+    s->next_pn = packet_number + 1U;
   mcbbr_sent_t *ring = ensure_sent_ring(s);
   if (!ring)
     return;
@@ -1650,7 +1801,10 @@ transport_group_cc_mcbbr_new(const quicly_flexicast_cc_config_t *config,
     free(s);
     return NULL;
   }
+  static uint64_t rng_seq = 0;
   s->config = s->super.config;
+  s->rng = ((uint64_t)now ^ (s->config.startup_rate_bytes_per_second << 16)) +
+           ++rng_seq * UINT64_C(0x9e3779b97f4a7c15);
   s->rate = s->config.startup_rate_bytes_per_second;
   s->bbr_phase = BBR_STARTUP;
   s->last_timeout = s->phase_at = now;
@@ -1664,6 +1818,7 @@ void transport_group_cc_mcbbr_free(quicly_flexicast_cc_t *cc) {
     return;
   group_mcbbr_t *s = (group_mcbbr_t *)cc;
   free(s->sent);
+  free(s->peer_map);
   free(s->peers);
   free(s);
 }

@@ -1070,15 +1070,6 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     transport_rate_bucket_set(&t->uplink_rate_buckets[i],
                               t->uplink_policies[i].max_bytes_per_second, 0);
   t->repair_policy_config = ep->repair_policy;
-  if (grp->congestion_control != QLINQ_GROUP_CC_CONSERVATIVE &&
-      grp->congestion_control != QLINQ_GROUP_CC_MCBBR) {
-    transport_log(t, QLINQ_LOG_ERROR, "config", 0, SIZE_MAX,
-                  "invalid Flexicast congestion controller");
-    goto Fail;
-  }
-  t->flexicast_cc_mode = grp->congestion_control == QLINQ_GROUP_CC_MCBBR
-                             ? TRANSPORT_FLEXICAST_CC_MCBBR
-                             : TRANSPORT_FLEXICAST_CC_MULTICAST;
   if ((grp->minimum_rate_bytes_per_second != 0 &&
        grp->maximum_rate_bytes_per_second != 0 &&
        grp->minimum_rate_bytes_per_second >

@@ -1145,7 +1145,6 @@ int main(int argc, char **argv) {
       true, 10001, host, NULL, NULL, NULL, on_server, &server_state);
   server_config.ep.group_delivery.enabled = true;
   if (mcbbr) {
-    server_config.ep.group_delivery.congestion_control = QLINQ_GROUP_CC_MCBBR;
     server_config.ep.limits.max_connections =
         QUICLY_FLEXICAST_CC_DEFAULT_MAX_MEMBERS + 1;
   }
@@ -1361,8 +1360,8 @@ int main(int argc, char **argv) {
       break;
     }
   }
-  if (!flow || !flow->cc || transport_group_cc_mcbbr_is(flow->cc) != mcbbr) {
-    fprintf(stderr, "shared flow did not select the configured controller\n");
+  if (!flow || !flow->cc || !transport_group_cc_mcbbr_is(flow->cc)) {
+    fprintf(stderr, "shared flow did not select the MCBBR controller\n");
     goto Fail;
   }
   if (mcbbr) {
@@ -1436,7 +1435,7 @@ int main(int argc, char **argv) {
       goto Fail;
     }
     if (expected_cost == 0 || flow->pacer.tokens != 0 ||
-        flow->data_queue.count != (mcbbr_replicated ? 1U : 0U)) {
+        flow->data_queue.count != 1U) {
       fprintf(stderr,
               "replicated pacing used the wrong first debit "
               "(credit=%" PRIu64 ", queued=%zu)\n",

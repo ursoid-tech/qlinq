@@ -157,7 +157,6 @@ FLEXICAST_OBJS = src/common/transport_flexicast.o \
                  src/common/transport_flexicast_host.o \
                  src/common/transport_group_cc.o \
                  deps/quicly/lib/flexicast.o \
-                 deps/quicly/lib/flexicast_cc_multicast.o \
                  deps/quicly/lib/flexicast_session.o
 FC_STUB_OBJS = src/common/qlinq_fc_stub.o
 FLEXICAST_CHECK_BINARIES = t/00util/test_group_cc t/00util/test_flexicast_transport

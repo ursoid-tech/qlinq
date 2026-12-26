@@ -508,7 +508,6 @@ struct transport_t {
   uint64_t interface_generation;
   transport_flexicast_registry_t flexicast;
   bool flexicast_enabled;
-  transport_flexicast_cc_mode_t flexicast_cc_mode;
   uint64_t flexicast_cc_startup_rate;
   uint64_t flexicast_cc_minimum_rate;
   uint64_t flexicast_cc_maximum_rate;
