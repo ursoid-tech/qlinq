@@ -1,6 +1,7 @@
 #include "transport_flexicast.h"
 
 #include "portable_sockets.h"
+#include "transport_group_cc.h"
 #include "transport_internal.h"
 #include "transport_publish.h"
 #include "transport_stream.h"
@@ -186,7 +187,7 @@ static void dispose_flow(transport_flexicast_flow_t *flow) {
   tf_queue_dispose(&flow->data_queue);
   if (flow->source) {
     quicly_flexicast_source_free(flow->source_session);
-    quicly_flexicast_cc_free_multicast(flow->cc);
+    transport_group_cc_mcbbr_free(flow->cc);
   }
   free(flow->members);
   free(flow->member_map);
@@ -434,8 +435,10 @@ static void release_membership(transport_t *t,
 
 static void release_flow(transport_t *t, transport_flexicast_flow_t *flow) {
   unindex_flow(t, flow);
-  if (t && flow && flow->active && t->flexicast.active_count > 0)
+  if (t && flow && flow->active && t->flexicast.active_count > 0) {
     t->flexicast.active_count--;
+    t->flexicast.cohort_count = 0;
+  }
   release_membership(t, flow);
   dispose_flow(flow);
 }
@@ -703,16 +706,26 @@ static void recount_member_feedback(transport_flexicast_flow_t *flow) {
 static void set_member_listening(transport_flexicast_flow_t *flow,
                                  transport_flexicast_member_t *member,
                                  bool listening) {
+  /* key rotation temporarily clears listening while member stays joined;
+   * LEAVE, demotion, and unsubscribe cancel queued copies */
+  if (!listening && !member->joined)
+    memset(member->pending_queue_tags, 0, sizeof(member->pending_queue_tags));
+  /* last owed LISTEN or departure can expose a pacing deadline even
+   * without enough credit to dispatch on this tick */
+  if (member->listening != listening || !member->joined) {
+    transport_flexicast_queue_t *queue = &flow->data_queue;
+    for (size_t i = 0; i < queue->count; ++i)
+      queue->entries[(queue->head + i) % queue->capacity].waiting_for_members =
+          false;
+  }
   if (member->listening == listening)
     return;
+  bool had_outstanding = flow->feedback_outstanding_count != 0;
   bool inconsistent = false;
   if (listening) {
     flow->listening_count++;
     member->acknowledged_delivery_epoch = flow->delivery_epoch;
     member->first_unacknowledged_ms = 0;
-    /* A new listener starts with the next enqueued payload. */
-    memcpy(member->resolved_queue_tags, flow->active_queue_tags,
-           sizeof(member->resolved_queue_tags));
     member->dispatch_retry_at_ms = 0;
   } else {
     if (flow->listening_count == 0)
@@ -727,11 +740,15 @@ static void set_member_listening(transport_flexicast_flow_t *flow,
     }
     member->acknowledged_delivery_epoch = flow->delivery_epoch;
     member->first_unacknowledged_ms = 0;
-    memset(member->resolved_queue_tags, 0, sizeof(member->resolved_queue_tags));
   }
   member->listening = listening;
+  member->conn->transport->flexicast.cohort_count = 0;
+  flow->cc_membership_epoch++;
+  flow->cc_idle_ready_at_ms = 0;
   if (inconsistent)
     recount_member_feedback(flow);
+  if (had_outstanding && flow->feedback_outstanding_count == 0)
+    transport_group_cc_mcbbr_on_delivery_clear(flow->cc);
 }
 
 static void record_member_submission(transport_flexicast_flow_t *flow,
@@ -750,6 +767,7 @@ void tf_record_delivery_submission(transport_t *t,
                                    transport_flexicast_flow_t *flow,
                                    transport_flexicast_member_t *recipient,
                                    bool first_submission) {
+  bool had_outstanding = flow->feedback_outstanding_count != 0;
   if (first_submission) {
     uint64_t previous = flow->delivery_epoch;
     flow->delivery_epoch = previous == UINT64_MAX ? 1 : previous + 1U;
@@ -771,6 +789,8 @@ void tf_record_delivery_submission(transport_t *t,
     for (size_t i = 0; i < flow->member_count; ++i)
       record_member_submission(flow, &flow->members[i], now);
   }
+  if (!had_outstanding && flow->feedback_outstanding_count != 0)
+    transport_group_cc_mcbbr_on_submitted(flow->cc, now);
 }
 
 static uint64_t
@@ -807,6 +827,11 @@ tf_member_feedback_deadline(const transport_flexicast_flow_t *flow,
              : member->first_unacknowledged_ms + (int64_t)interval;
 }
 
+int64_t tf_cc_deadline(const transport_flexicast_flow_t *flow) {
+  /* mcbbr disarms its feedback timer when idle, but a drain can still expire */
+  return flow->cc ? flow->cc->output.next_timeout : INT64_MAX;
+}
+
 static bool member_remove(transport_flexicast_flow_t *flow,
                           transport_flexicast_member_t *member) {
   if (!flow || !flow->members || !member || flow->member_count == 0)
@@ -815,19 +840,8 @@ static bool member_remove(transport_flexicast_flow_t *flow,
   if (slot >= flow->member_count)
     return false;
   size_t last = flow->member_count - 1U;
-  bool inconsistent = false;
-  if (member->listening) {
-    if (flow->listening_count == 0)
-      inconsistent = true;
-    else
-      flow->listening_count--;
-    if (member->acknowledged_delivery_epoch < flow->delivery_epoch) {
-      if (flow->feedback_outstanding_count == 0)
-        inconsistent = true;
-      else
-        flow->feedback_outstanding_count--;
-    }
-  }
+  member->joined = false;
+  set_member_listening(flow, member, false);
   member_map_remove(flow, member->conn);
   if (slot != last) {
     flow->members[slot] = flow->members[last];
@@ -835,8 +849,6 @@ static bool member_remove(transport_flexicast_flow_t *flow,
   }
   memset(&flow->members[last], 0, sizeof(flow->members[last]));
   flow->member_count--;
-  if (inconsistent)
-    recount_member_feedback(flow);
   return true;
 }
 
@@ -925,15 +937,19 @@ static void on_source_member_state(quicly_flexicast_source_t *source,
     return;
   if (new_state == QUICLY_FLEXICAST_MEMBER_OFFERED) {
     member->joined = false;
+    member->key_sent = false;
     member->recovery_baseline_pending = false;
     set_member_listening(flow, member, false);
   } else if (new_state == QUICLY_FLEXICAST_MEMBER_JOINED) {
     member->joined = true;
-    if (reason == QUICLY_FLEXICAST_MEMBER_EVENT_JOINED)
+    if (reason == QUICLY_FLEXICAST_MEMBER_EVENT_JOINED) {
+      member->key_sent = false;
       member->recovery_baseline_pending = !member->rejoining;
+    }
     set_member_listening(flow, member, false);
   } else if (new_state == QUICLY_FLEXICAST_MEMBER_LISTENING) {
     member->joined = true;
+    member->key_sent = true;
     set_member_listening(flow, member, true);
     member->rejoining = false;
     if (member->recovery_baseline_pending) {
@@ -957,8 +973,11 @@ static void on_source_rekey(quicly_flexicast_source_t *source,
   if (!flow || !flow->owner)
     return;
   flow->key_epoch = (uint32_t)(key_sequence + 1U);
-  for (size_t i = 0; i < flow->member_count; i++)
+  for (size_t i = 0; i < flow->member_count; i++) {
+    if (flow->members[i].joined)
+      flow->members[i].key_sent = true;
     set_member_listening(flow, &flow->members[i], false);
+  }
   flow->owner->stats.ep.group_rekeys++;
 }
 
@@ -966,7 +985,7 @@ static bool create_source_session(transport_t *t,
                                   transport_flexicast_flow_t *flow) {
   int64_t now = transport_now_ms(t);
   quicly_flexicast_cc_t *cc =
-      quicly_flexicast_cc_new_multicast(&flow->cc_config, now);
+      transport_group_cc_mcbbr_new(&flow->cc_config, now);
   if (!cc)
     return false;
   quicly_flexicast_source_config_t cfg = {
@@ -993,7 +1012,7 @@ static bool create_source_session(transport_t *t,
       .cb_ctx = flow};
   if (quicly_flexicast_source_create(&flow->source_session, &cfg) !=
       QUICLY_FLEXICAST_OK) {
-    quicly_flexicast_cc_free_multicast(cc);
+    transport_group_cc_mcbbr_free(cc);
     return false;
   }
   flow->cc = cc;
@@ -1337,6 +1356,7 @@ bool transport_flexicast_offer(transport_t *t, transport_conn_t *conn,
     flow->key_epoch = 1;
     flow->next_bind_epoch = 1;
     flow->track_id = *track;
+    flow->cc_config.maximum_members = flow->member_capacity;
     flow->cc_config.startup_rate_bytes_per_second =
         t->flexicast_cc_startup_rate != 0 ? t->flexicast_cc_startup_rate
                                           : 64U * 1024U;
@@ -1582,9 +1602,12 @@ bool transport_flexicast_receive_path_ack(
   if (!flow->source || !flow->source_session)
     return false;
   size_t num_acked = 0, num_completed = 0, num_lost = 0;
+  uint64_t previous_rate = flow->cc->output.rate_bytes_per_second;
   int ret = quicly_flexicast_source_on_path_ack(
       flow->source_session, conn->quic, ack, 0, &num_acked, &num_lost,
       &num_completed, transport_now_ms(t));
+  if (previous_rate != flow->cc->output.rate_bytes_per_second)
+    t->flexicast.cohort_count = 0;
   (void)num_lost;
   (void)num_completed;
   if (ret != QUICLY_FLEXICAST_OK)
@@ -1593,6 +1616,7 @@ bool transport_flexicast_receive_path_ack(
   if (num_acked > 0) {
     transport_flexicast_member_t *member = member_find(flow, conn);
     if (member) {
+      bool had_outstanding = flow->feedback_outstanding_count != 0;
       bool recount = false;
       if (member_delivery_debt(flow, member) != 0) {
         if (flow->feedback_outstanding_count != 0)
@@ -1604,6 +1628,8 @@ bool transport_flexicast_receive_path_ack(
       member->first_unacknowledged_ms = 0;
       if (recount || flow->feedback_outstanding_count > flow->listening_count)
         recount_member_feedback(flow);
+      if (had_outstanding && flow->feedback_outstanding_count == 0)
+        transport_group_cc_mcbbr_on_delivery_clear(flow->cc);
     }
   }
   return true;
@@ -1795,7 +1821,10 @@ void transport_flexicast_tick(transport_t *t) {
     if (!flow->active || !flow->source || !flow->source_session ||
         !flow->crypto)
       continue;
+    uint64_t previous_rate = flow->cc->output.rate_bytes_per_second;
     quicly_flexicast_source_tick(flow->source_session, now);
+    if (previous_rate != flow->cc->output.rate_bytes_per_second)
+      t->flexicast.cohort_count = 0;
     if (flow->withdrawing) {
       if (quicly_flexicast_source_get_first_timeout(flow->source_session,
                                                     now) == INT64_MAX)

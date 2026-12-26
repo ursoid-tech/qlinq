@@ -1026,6 +1026,15 @@ int main(void) {
   config.initial_cwnd_packets = 0;
   config.congestion_control = QLINQ_CC_DEFAULT;
   config.pacing = QLINQ_PACING_DEFAULT;
+  config.group_delivery.enabled = true;
+  qlinq_endpoint_t *group_endpoint = qlinq_connect(context, &config);
+#if QUICLY_HAVE_FLEXICAST
+  assert(group_endpoint != NULL);
+  qlinq_endpoint_close(group_endpoint);
+#else
+  assert(!group_endpoint);
+#endif
+  config.group_delivery = (qlinq_group_delivery_config_t){0};
   for (int policy = 0; policy <= QLINQ_TLS_GROUP_REQUIRE_HYBRID; policy++) {
     config.security.tls_group_policy = policy;
     qlinq_endpoint_t *endpoint = qlinq_connect(context, &config);
