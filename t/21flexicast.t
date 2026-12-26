@@ -5,7 +5,7 @@ use Test::More;
 use t::Util;
 for my $mode ('--base', '--mcbbr', '--mcbbr-replicated', '--native', '--native6',
               '--native6-fallback', '--mixed-retry', '--join-fallback',
-              '--ack-fallback', '--pacing', '--control-flood',
+              '--ack-fallback', '--pacing', '--control-flood', '--policy',
               '--membership', '--membership6', '--unsubscribe', '--unsubscribe6') {
     subtest "Flexicast $mode" => sub {
         my ($stderr, $stdout) = run_prog("./t/00util/test_flexicast_transport $mode");
@@ -16,4 +16,28 @@ for my $mode ('--base', '--mcbbr', '--mcbbr-replicated', '--native', '--native6'
             or diag($stderr);
     };
 }
+
+subtest 'qlinq-app group policy CLI validation' => sub {
+    my ($stderr, $stdout) = run_prog(
+        './qlinq-app --group-startup-rate 65536 --group-min-rate 4096 '
+        . '--group-max-rate 1048576 --group-aggregate-rate 0 '
+        . '--group-feedback-timeout-ms 500 --group-missed-feedback-windows 0 '
+        . '--group-slow-min-rate 8192 --group-slow-ratio-percent 50 '
+        . '--group-slow-sustain-ms 1500 --help');
+    like($stdout, qr/--group-slow-ratio-percent/, 'help accepts valid group policy flags')
+        or diag($stderr);
+
+    for my $bad (
+        '--group-startup-rate 0 --help',
+        '--group-min-rate 0 --help',
+        '--group-max-rate 0 --help',
+        '--group-feedback-timeout-ms 0 --help',
+        '--group-slow-ratio-percent 100 --help',
+        '--group-slow-sustain-ms 0 --help',
+        '--listen 4444 --input /dev/null --auth-token t --insecure-no-verify --flexicast --group-min-rate 20000 --group-max-rate 10000',
+    ) {
+        system("./qlinq-app $bad >/dev/null 2>&1");
+        isnt($?, 0, "rejects invalid group policy CLI: $bad");
+    }
+};
 done_testing;

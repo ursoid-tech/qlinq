@@ -25,6 +25,7 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
       ep->remote_address_count > TRANSPORT_MAX_PATHS ||
       ep->path_interface_count > TRANSPORT_MAX_PATHS ||
       !qlinq_route_policy_valid(&ep->route_policy) ||
+      !qlinq_group_policy_validate(&ep->group_policy, NULL, 0) ||
       (ep->group_delivery.enabled &&
        (ep->route_policy.enabled || ep->scheduler_ops)) ||
       (ep->scheduler_ops &&

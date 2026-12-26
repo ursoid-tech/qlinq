@@ -226,7 +226,24 @@ hybrid-preferred (`QLINQ_TLS_GROUP_PREFER_HYBRID`), or hybrid-required
 replicated-unicast group delivery. Publishers pace group traffic with MCBBR
 using receiver feedback; tracks on the same publisher share pacing cohort
 state, while independent publishers each use their own receiver reports.
-These endpoint settings are fixed at creation and congestion control need not
+Tunable group delivery behavior (per-stream `QLINQ_GROUP_MODE_ALLOW` vs.
+`QLINQ_GROUP_MODE_UNICAST_ONLY`, rate bounds, feedback timeout, missed-feedback
+demotion windows, slow-receiver absolute-floor and cohort-ratio eviction,
+rekey holdoff, ready timeout, churn limit, and receiver join wait) is
+configured via `group_policy` (`qlinq_group_policy_t`) on
+`qlinq_endpoint_config_t` and `qlinq_stream_config_t`, and can be updated live
+with `qlinq_endpoint_set_group_policy` and `qlinq_stream_set_group_policy`
+(inspecting `configured` and `effective` via the matching getters). Legacy rate
+and feedback-timeout fields on `group_delivery` remain supported as fallbacks
+when the corresponding `group_policy.present` bits are unset. Switching a
+stream to `QLINQ_GROUP_MODE_UNICAST_ONLY` withdraws its active group flow and
+falls back to unicast; switching back to `QLINQ_GROUP_MODE_ALLOW` re-offers
+group delivery. Quicly session policy knobs (`rekey_holdoff_ms`,
+`ready_timeout_ms`, `max_transitions_per_sec`) apply to newly created flows;
+all other knobs apply immediately to active flows. Endpoint statistics report
+total `group_fallbacks` along with `group_feedback_fallbacks` and
+`group_slow_member_fallbacks`.
+Congestion control and TLS group policy are fixed at endpoint creation and need not
 match the peer. To use the explicit CUBIC and pacing configuration measured in
 the [MPTCP comparison](mtcp-performance-progress.md), set these fields on the
 endpoint configuration before calling `qlinq_listen` or `qlinq_connect`:

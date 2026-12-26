@@ -378,6 +378,11 @@ static void refresh_pacer_at(transport_t *t, transport_flexicast_flow_t *flow,
   }
 }
 
+void tf_refresh_pacer(transport_t *t, transport_flexicast_flow_t *flow,
+                      int64_t now) {
+  refresh_pacer_at(t, flow, now);
+}
+
 static uint64_t pacing_available(const transport_t *t,
                                  const transport_flexicast_flow_t *flow) {
   return quicly_flexicast_pacer_available(&flow->pacer,
@@ -971,7 +976,10 @@ int64_t transport_flexicast_get_first_timeout(transport_t *t) {
     if (!flow->active || flow->source)
       continue;
     if (flow->binding_received && flow->announcement_received &&
-        !flow->join_sent && !flow->multicast_unavailable) {
+        !flow->join_sent && !flow->multicast_unavailable &&
+        transport_effective_group_policy_for_track(t, &flow->track_id,
+                                                   TRANSPORT_TRACK_RECEIVE)
+            .enabled) {
       int64_t retry = now > INT64_MAX - 10 ? INT64_MAX : now + 10;
       if (retry < first_timeout)
         first_timeout = retry;
@@ -994,6 +1002,9 @@ int64_t transport_flexicast_get_first_timeout(transport_t *t) {
       int64_t feedback_deadline = tf_member_feedback_deadline(flow, member);
       if (feedback_deadline < first_timeout)
         first_timeout = feedback_deadline;
+      int64_t slow_deadline = tf_member_slow_deadline(flow, member);
+      if (slow_deadline < first_timeout)
+        first_timeout = slow_deadline;
       if (member->offer_bind_pending) {
         int64_t retry = now > INT64_MAX - 10 ? INT64_MAX : now + 10;
         if (retry < first_timeout)

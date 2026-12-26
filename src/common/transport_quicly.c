@@ -1070,27 +1070,53 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     transport_rate_bucket_set(&t->uplink_rate_buckets[i],
                               t->uplink_policies[i].max_bytes_per_second, 0);
   t->repair_policy_config = ep->repair_policy;
-  if ((grp->minimum_rate_bytes_per_second != 0 &&
-       grp->maximum_rate_bytes_per_second != 0 &&
-       grp->minimum_rate_bytes_per_second >
-           grp->maximum_rate_bytes_per_second) ||
-      (grp->startup_rate_bytes_per_second != 0 &&
-       grp->minimum_rate_bytes_per_second != 0 &&
-       grp->startup_rate_bytes_per_second <
-           grp->minimum_rate_bytes_per_second) ||
-      (grp->startup_rate_bytes_per_second != 0 &&
-       grp->maximum_rate_bytes_per_second != 0 &&
-       grp->startup_rate_bytes_per_second >
-           grp->maximum_rate_bytes_per_second)) {
+  qlinq_group_policy_t merged_group_policy = ep->group_policy;
+  if (!(merged_group_policy.present & QLINQ_GROUP_STARTUP_RATE) &&
+      grp->startup_rate_bytes_per_second != 0) {
+    merged_group_policy.present |= QLINQ_GROUP_STARTUP_RATE;
+    merged_group_policy.startup_rate_bytes_per_second =
+        grp->startup_rate_bytes_per_second;
+  }
+  if (!(merged_group_policy.present & QLINQ_GROUP_MIN_RATE) &&
+      grp->minimum_rate_bytes_per_second != 0) {
+    merged_group_policy.present |= QLINQ_GROUP_MIN_RATE;
+    merged_group_policy.minimum_rate_bytes_per_second =
+        grp->minimum_rate_bytes_per_second;
+  }
+  if (!(merged_group_policy.present & QLINQ_GROUP_MAX_RATE) &&
+      grp->maximum_rate_bytes_per_second != 0) {
+    merged_group_policy.present |= QLINQ_GROUP_MAX_RATE;
+    merged_group_policy.maximum_rate_bytes_per_second =
+        grp->maximum_rate_bytes_per_second;
+  }
+  if (!(merged_group_policy.present & QLINQ_GROUP_AGGREGATE_RATE) &&
+      grp->aggregate_rate_bytes_per_second != 0) {
+    merged_group_policy.present |= QLINQ_GROUP_AGGREGATE_RATE;
+    merged_group_policy.aggregate_rate_bytes_per_second =
+        grp->aggregate_rate_bytes_per_second;
+  }
+  if (!(merged_group_policy.present & QLINQ_GROUP_FEEDBACK_TIMEOUT) &&
+      grp->feedback_timeout_ms != 0) {
+    merged_group_policy.present |= QLINQ_GROUP_FEEDBACK_TIMEOUT;
+    merged_group_policy.feedback_timeout_ms = grp->feedback_timeout_ms;
+  }
+  char group_policy_error[128];
+  if (!qlinq_group_policy_resolve(&merged_group_policy, NULL, &t->group_policy,
+                                  group_policy_error,
+                                  sizeof(group_policy_error))) {
     transport_log(t, QLINQ_LOG_ERROR, "config", 0, SIZE_MAX,
-                  "invalid Flexicast congestion-control rates");
+                  "invalid group policy: %s", group_policy_error);
     goto Fail;
   }
-  t->flexicast_cc_startup_rate = grp->startup_rate_bytes_per_second;
-  t->flexicast_cc_minimum_rate = grp->minimum_rate_bytes_per_second;
-  t->flexicast_cc_maximum_rate = grp->maximum_rate_bytes_per_second;
-  t->flexicast_cc_aggregate_rate_limit = grp->aggregate_rate_bytes_per_second;
-  t->flexicast_cc_feedback_timeout_ms = grp->feedback_timeout_ms;
+  t->group_policy_config = merged_group_policy;
+  t->group_policy.enabled =
+      t->flexicast_enabled && t->group_policy.mode == QLINQ_GROUP_MODE_ALLOW;
+  t->flexicast_cc_startup_rate = t->group_policy.startup_rate_bytes_per_second;
+  t->flexicast_cc_minimum_rate = t->group_policy.minimum_rate_bytes_per_second;
+  t->flexicast_cc_maximum_rate = t->group_policy.maximum_rate_bytes_per_second;
+  t->flexicast_cc_aggregate_rate_limit =
+      t->group_policy.aggregate_rate_bytes_per_second;
+  t->flexicast_cc_feedback_timeout_ms = t->group_policy.feedback_timeout_ms;
   t->next_conn_id = 1;
   t->subblock_max_source_symbols = QLINQ_DEFAULT_SUBBLOCK_MAX_SYMBOLS;
 

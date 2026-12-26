@@ -1084,8 +1084,353 @@ static bool check_shared_credit(transport_t *server, transport_t *a,
   return true;
 }
 
+static transport_flexicast_flow_t *
+find_source_flow(transport_t *server, const moq_track_id_t *track) {
+  for (size_t i = 0; i < server->flexicast.capacity; i++) {
+    if (server->flexicast.flows[i].active &&
+        server->flexicast.flows[i].source &&
+        !server->flexicast.flows[i].withdrawing &&
+        transport_track_id_equal(&server->flexicast.flows[i].track_id, track))
+      return &server->flexicast.flows[i];
+  }
+  return NULL;
+}
+
+static int run_group_policy_tests(void) {
+  flexicast_test_state_t server_state = {0}, a_state = {0}, b_state = {0};
+  transport_config_t srv_cfg = transport_test_multipath_config(
+      true, 10071, "127.0.0.1", NULL, NULL, NULL, on_server, &server_state);
+  srv_cfg.ep.group_delivery.enabled = true;
+  srv_cfg.ep.group_policy = (qlinq_group_policy_t){
+      .present = QLINQ_GROUP_FEEDBACK_TIMEOUT |
+                 QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS | QLINQ_GROUP_MAX_RATE,
+      .feedback_timeout_ms = 200,
+      .missed_feedback_windows = 3,
+      .maximum_rate_bytes_per_second = 4000000};
+  transport_config_t a_cfg = transport_test_multipath_config(
+      false, 10071, "127.0.0.1", NULL, "127.0.0.1", NULL, on_client, &a_state);
+  a_cfg.ep.group_delivery.enabled = true;
+  transport_config_t b_cfg = a_cfg;
+  b_cfg.user_data = &b_state;
+
+  transport_t *server = transport_create(&srv_cfg);
+  transport_t *client_a = transport_create(&a_cfg);
+  transport_t *client_b = NULL;
+  if (!server || !client_a)
+    goto Fail;
+  server_state.transport = server;
+  a_state.transport = client_a;
+
+  for (int i = 0; i < 1000 && !a_state.connected; i++) {
+    drive(server, client_a, NULL);
+    usleep(5000);
+  }
+  if (!a_state.connected)
+    goto Fail;
+
+  client_b = transport_create(&b_cfg);
+  if (!client_b)
+    goto Fail;
+  b_state.transport = client_b;
+  for (int i = 0; i < 1000 && !b_state.connected; i++) {
+    drive(server, client_a, client_b);
+    usleep(5000);
+  }
+  if (!b_state.connected)
+    goto Fail;
+
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO, .flags = 0};
+  strcpy(track.name, "policy-track");
+  if (!transport_subscribe(client_a, track) ||
+      !transport_subscribe(client_b, track))
+    goto Fail;
+
+  transport_stats_t stats = {0};
+  for (int i = 0; i < 400; i++) {
+    drive(server, client_a, client_b);
+    (void)transport_get_stats(server, &stats);
+    if (stats.ep.active_group_members == 2)
+      break;
+    usleep(5000);
+  }
+  if (stats.ep.active_group_members != 2) {
+    fprintf(stderr, "policy test: initial 2 listeners not reached (%zu)\n",
+            stats.ep.active_group_members);
+    goto Fail;
+  }
+
+  /* 1. live UNICAST_ONLY withdraws flow; publish falls back to unicast */
+  qlinq_group_policy_t uni_only = {.present = QLINQ_GROUP_MODE,
+                                   .mode = QLINQ_GROUP_MODE_UNICAST_ONLY};
+  if (!transport_set_track_group_policy(server, &track, &uni_only))
+    goto Fail;
+  for (int i = 0; i < 100; i++) {
+    drive(server, client_a, client_b);
+    usleep(2000);
+  }
+  (void)transport_get_stats(server, &stats);
+  if (stats.ep.active_group_members != 0 || find_source_flow(server, &track)) {
+    fprintf(stderr, "policy test: UNICAST_ONLY did not withdraw source flow\n");
+    goto Fail;
+  }
+  static const uint8_t uni_msg[] = "unicast-only payload";
+  moq_object_t obj = {.track_id = track,
+                      .group_id = 1,
+                      .object_id = 1,
+                      .data = uni_msg,
+                      .size = sizeof(uni_msg)};
+  a_state.received = b_state.received = false;
+  if (!transport_publish(server, &obj))
+    goto Fail;
+  for (int i = 0; i < 200 && (!a_state.received || !b_state.received); i++) {
+    drive(server, client_a, client_b);
+    usleep(2000);
+  }
+  if (!a_state.received || !b_state.received) {
+    fprintf(stderr, "policy test: UNICAST_ONLY publish failed\n");
+    goto Fail;
+  }
+
+  /* 2. switching back to ALLOW live re-offers Flexicast to both subscribers */
+  qlinq_group_policy_t allow_gp = {.present = QLINQ_GROUP_MODE,
+                                   .mode = QLINQ_GROUP_MODE_ALLOW};
+  if (!transport_set_track_group_policy(server, &track, &allow_gp))
+    goto Fail;
+  for (int i = 0; i < 400; i++) {
+    drive(server, client_a, client_b);
+    (void)transport_get_stats(server, &stats);
+    if (stats.ep.active_group_members == 2)
+      break;
+    usleep(5000);
+  }
+  transport_flexicast_flow_t *flow = find_source_flow(server, &track);
+  if (!flow || stats.ep.active_group_members != 2) {
+    fprintf(stderr, "policy test: ALLOW re-offer failed (%zu)\n",
+            stats.ep.active_group_members);
+    goto Fail;
+  }
+
+  /* 3. live rate bound update clamps active mcbbr output immediately */
+  qlinq_group_policy_t tight_rate = {.present = QLINQ_GROUP_MAX_RATE,
+                                     .maximum_rate_bytes_per_second = 20000};
+  if (!transport_set_track_group_policy(server, &track, &tight_rate))
+    goto Fail;
+  if (flow->cc->output.rate_bytes_per_second > 20000) {
+    fprintf(stderr, "policy test: live max rate did not clamp mcbbr\n");
+    goto Fail;
+  }
+  qlinq_group_policy_t wide_rate = {.present = QLINQ_GROUP_MAX_RATE,
+                                    .maximum_rate_bytes_per_second = 4000000};
+  if (!transport_set_track_group_policy(server, &track, &wide_rate))
+    goto Fail;
+
+  /* 4. missed_feedback_windows == 0 suppresses feedback eviction; setting 1
+   * re-enables it and updates group_feedback_fallbacks */
+  qlinq_group_policy_t no_fb_kick = {.present =
+                                         QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS |
+                                         QLINQ_GROUP_FEEDBACK_TIMEOUT,
+                                     .missed_feedback_windows = 0,
+                                     .feedback_timeout_ms = 100};
+  if (!transport_set_track_group_policy(server, &track, &no_fb_kick))
+    goto Fail;
+  client_b->simulated_flexicast_feedback_loss_rate = 100;
+  obj.group_id = 2;
+  obj.object_id = 1;
+  if (!transport_publish(server, &obj))
+    goto Fail;
+  for (int i = 0; i < 80; i++) {
+    drive(server, client_a, client_b);
+    usleep(5000);
+  }
+  (void)transport_get_stats(server, &stats);
+  if (stats.ep.active_group_members != 2 ||
+      stats.ep.group_feedback_fallbacks != 0) {
+    fprintf(stderr,
+            "policy test: missed_feedback_windows=0 still evicted "
+            "(members=%zu, fb=%" PRIu64 ")\n",
+            stats.ep.active_group_members, stats.ep.group_feedback_fallbacks);
+    goto Fail;
+  }
+  qlinq_group_policy_t one_fb_kick = {.present =
+                                          QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS |
+                                          QLINQ_GROUP_FEEDBACK_TIMEOUT,
+                                      .missed_feedback_windows = 1,
+                                      .feedback_timeout_ms = 100};
+  if (!transport_set_track_group_policy(server, &track, &one_fb_kick))
+    goto Fail;
+  for (int i = 0; i < 100; i++) {
+    drive(server, client_a, client_b);
+    (void)transport_get_stats(server, &stats);
+    if (stats.ep.group_feedback_fallbacks == 1 &&
+        stats.ep.active_group_members == 1)
+      break;
+    usleep(5000);
+  }
+  if (stats.ep.group_feedback_fallbacks != 1 ||
+      stats.ep.active_group_members != 1) {
+    fprintf(stderr,
+            "policy test: live missed_feedback_windows=1 did not kick "
+            "(members=%zu, fb=%" PRIu64 ")\n",
+            stats.ep.active_group_members, stats.ep.group_feedback_fallbacks);
+    goto Fail;
+  }
+
+  /* rejoin client_b so both are listening for slow-member tests */
+  client_b->simulated_flexicast_feedback_loss_rate = 0;
+  for (size_t i = 0; i < flow->member_count; i++) {
+    if (!flow->members[i].listening && flow->members[i].conn) {
+      if (!transport_flexicast_offer(server, flow->members[i].conn, &track,
+                                     flow->members[i].alias))
+        goto Fail;
+    }
+  }
+  for (int i = 0; i < 400; i++) {
+    drive(server, client_a, client_b);
+    if (transport_flexicast_listening_members(flow) == 2)
+      break;
+    usleep(5000);
+  }
+  if (transport_flexicast_listening_members(flow) != 2) {
+    fprintf(stderr, "policy test: client_b failed to rejoin\n");
+    goto Fail;
+  }
+
+  /* 5. slow-member relative ratio kicks only the slow member after sustain */
+  qlinq_group_policy_t slow_ratio = {.present =
+                                         QLINQ_GROUP_SLOW_MEMBER_RATIO |
+                                         QLINQ_GROUP_SLOW_MEMBER_SUSTAIN |
+                                         QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS,
+                                     .slow_member_ratio_percent = 50,
+                                     .slow_member_sustain_ms = 60,
+                                     .missed_feedback_windows = 0};
+  if (!transport_set_track_group_policy(server, &track, &slow_ratio))
+    goto Fail;
+  uint64_t fast_id = flow->members[0].conn->id;
+  uint64_t slow_id = flow->members[1].conn->id;
+  int64_t now = transport_now_ms(server);
+  uint64_t sample_epoch = 100;
+  quicly_flexicast_feedback_t fb_fast = {
+      .member_id = fast_id,
+      .epoch = sample_epoch,
+      .largest_acknowledged = 10,
+      .acked_packets = 10,
+      .acked_bytes = 12000,
+      .delivered_bytes = 12000,
+      .delivery_rate_bytes_per_second = 500000,
+      .delivery_rate_sample_epoch = sample_epoch,
+      .delivery_sample_flags = QUICLY_FLEXICAST_SAMPLE_VALID,
+      .latest_rtt_msec = 10,
+      .minimum_rtt_msec = 10,
+      .smoothed_rtt_msec = 10,
+      .rtt_sample_status = QUICLY_FLEXICAST_RTT_FRESH,
+      .now = now};
+  quicly_flexicast_feedback_t fb_slow = fb_fast;
+  fb_slow.member_id = slow_id;
+  fb_slow.delivery_rate_bytes_per_second = 20000;
+  flow->cc->type->on_feedback(flow->cc, &fb_fast);
+  flow->cc->type->on_feedback(flow->cc, &fb_slow);
+  transport_flexicast_tick(server);
+  (void)transport_get_stats(server, &stats);
+  if (stats.ep.group_slow_member_fallbacks != 0 ||
+      stats.ep.active_group_members != 2) {
+    fprintf(stderr, "policy test: slow member kicked before sustain elapsed\n");
+    goto Fail;
+  }
+  usleep(80000);
+  now = transport_now_ms(server);
+  sample_epoch++;
+  fb_fast.now = fb_slow.now = now;
+  fb_fast.epoch = fb_slow.epoch = sample_epoch;
+  fb_fast.delivery_rate_sample_epoch = fb_slow.delivery_rate_sample_epoch =
+      sample_epoch;
+  fb_fast.largest_acknowledged = fb_slow.largest_acknowledged = 20;
+  flow->cc->type->on_feedback(flow->cc, &fb_fast);
+  flow->cc->type->on_feedback(flow->cc, &fb_slow);
+  drive(server, client_a, client_b);
+  (void)transport_get_stats(server, &stats);
+  if (stats.ep.group_slow_member_fallbacks != 1 ||
+      stats.ep.active_group_members != 1 || !flow->members[0].listening ||
+      flow->members[1].listening) {
+    fprintf(stderr,
+            "policy test: relative slow-member eviction failed "
+            "(slow_fb=%" PRIu64 ", members=%zu)\n",
+            stats.ep.group_slow_member_fallbacks,
+            stats.ep.active_group_members);
+    goto Fail;
+  }
+  /* evicted slow member still receives publications via unicast fallback */
+  a_state.received = b_state.received = false;
+  obj.group_id = 3;
+  obj.object_id = 1;
+  if (!transport_publish(server, &obj))
+    goto Fail;
+  for (int i = 0; i < 200 && (!a_state.received || !b_state.received); i++) {
+    drive(server, client_a, client_b);
+    usleep(2000);
+  }
+  if (!a_state.received || !b_state.received) {
+    fprintf(stderr,
+            "policy test: post-slow-eviction unicast delivery failed\n");
+    goto Fail;
+  }
+
+  /* 6. absolute floor evicts even the sole remaining listener after sustain */
+  qlinq_group_policy_t abs_floor = {
+      .present =
+          QLINQ_GROUP_SLOW_MEMBER_MIN_RATE | QLINQ_GROUP_SLOW_MEMBER_RATIO |
+          QLINQ_GROUP_SLOW_MEMBER_SUSTAIN | QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS,
+      .slow_member_min_rate_bytes_per_second = 1000000,
+      .slow_member_ratio_percent = 0,
+      .slow_member_sustain_ms = 50,
+      .missed_feedback_windows = 0};
+  if (!transport_set_track_group_policy(server, &track, &abs_floor))
+    goto Fail;
+  now = transport_now_ms(server);
+  sample_epoch++;
+  fb_fast.now = now;
+  fb_fast.epoch = fb_fast.delivery_rate_sample_epoch = sample_epoch;
+  fb_fast.largest_acknowledged = 30;
+  flow->cc->type->on_feedback(flow->cc, &fb_fast);
+  transport_flexicast_tick(server);
+  usleep(70000);
+  now = transport_now_ms(server);
+  sample_epoch++;
+  fb_fast.now = now;
+  fb_fast.epoch = fb_fast.delivery_rate_sample_epoch = sample_epoch;
+  fb_fast.largest_acknowledged = 40;
+  flow->cc->type->on_feedback(flow->cc, &fb_fast);
+  drive(server, client_a, client_b);
+  (void)transport_get_stats(server, &stats);
+  if (stats.ep.group_slow_member_fallbacks != 2 ||
+      stats.ep.active_group_members != 0) {
+    fprintf(stderr,
+            "policy test: absolute floor did not evict sole listener "
+            "(slow_fb=%" PRIu64 ", members=%zu)\n",
+            stats.ep.group_slow_member_fallbacks,
+            stats.ep.active_group_members);
+    goto Fail;
+  }
+
+  printf("===FLEXICAST GROUP POLICY OK===\n");
+  transport_destroy(client_b);
+  transport_destroy(client_a);
+  transport_destroy(server);
+  return 0;
+
+Fail:
+  if (client_b)
+    transport_destroy(client_b);
+  if (client_a)
+    transport_destroy(client_a);
+  if (server)
+    transport_destroy(server);
+  return 1;
+}
+
 int main(int argc, char **argv) {
   const char *mode = argc == 2 ? argv[1] : NULL;
+  if (argc == 2 && strcmp(mode, "--policy") == 0)
+    return run_group_policy_tests();
   if (argc == 2 && strcmp(mode, "--membership") == 0)
     return run_membership_lifecycle(false);
   if (argc == 2 && strcmp(mode, "--membership6") == 0)
@@ -1599,6 +1944,7 @@ int main(int argc, char **argv) {
       usleep(5000);
     }
     if (source_stats.flexicast_feedback_fallbacks != 1 ||
+        source_stats.ep.group_feedback_fallbacks != 1 ||
         source_stats.ep.active_group_members != 1) {
       fprintf(stderr,
               "missing PATH_ACK did not demote one member (fallbacks=%" PRIu64

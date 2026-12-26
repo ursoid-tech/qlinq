@@ -264,8 +264,11 @@ typedef struct {
   qlinq_effective_repair_policy_t effective;
   qlinq_route_policy_t route_config;
   qlinq_route_policy_t route_effective;
+  qlinq_group_policy_t group_config;
+  qlinq_effective_group_policy_t group_effective;
   bool repair_active;
   bool route_active;
+  bool group_active;
   bool active;
 } transport_track_policy_t;
 
@@ -475,6 +478,8 @@ struct transport_t {
   qlinq_repair_mode_t repair_mode;
   qlinq_repair_policy_t repair_policy_config;
   qlinq_effective_repair_policy_t repair_policy;
+  qlinq_group_policy_t group_policy_config;
+  qlinq_effective_group_policy_t group_policy;
   qlinq_route_policy_t route_policy;
   qlinq_uplink_policy_t uplink_policies[TRANSPORT_MAX_PATHS];
   transport_rate_bucket_t uplink_rate_buckets[TRANSPORT_MAX_PATHS];
@@ -1274,6 +1279,19 @@ void transport_clear_directional_track_route_policy(
 bool transport_get_directional_track_route_policy(
     const transport_t *t, const moq_track_id_t *track_id,
     qlinq_route_policy_t *effective, transport_track_direction_t direction);
+bool transport_set_directional_track_group_policy(
+    transport_t *t, const moq_track_id_t *track_id,
+    const qlinq_group_policy_t *policy, transport_track_direction_t direction);
+void transport_clear_directional_track_group_policy(
+    transport_t *t, const moq_track_id_t *track_id,
+    transport_track_direction_t direction);
+bool transport_get_directional_track_group_policy(
+    const transport_t *t, const moq_track_id_t *track_id,
+    qlinq_effective_group_policy_t *effective,
+    transport_track_direction_t direction);
+qlinq_effective_group_policy_t transport_effective_group_policy_for_track(
+    const transport_t *t, const moq_track_id_t *track_id,
+    transport_track_direction_t direction);
 
 static inline size_t transport_fec_track_scan_limit(const transport_t *t) {
   if (t->fec_track_high_water != 0)

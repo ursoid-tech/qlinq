@@ -48,6 +48,7 @@ typedef struct transport_flexicast_member_t {
   bool recovery_baseline_pending;
   uint64_t acknowledged_delivery_epoch;
   int64_t first_unacknowledged_ms; /* zero when no active delivery debt */
+  int64_t slow_since_ms;           /* zero when not violating slow thresholds */
   /* Stable queue tags still owed to this member, including across rekeys. */
   uint64_t pending_queue_tags[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS];
   int64_t dispatch_retry_at_ms;
@@ -126,6 +127,7 @@ typedef struct transport_flexicast_flow_t {
   int64_t dispatch_retry_at_ms;
   uint64_t active_queue_tags[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS];
   int64_t last_payload_sent_ms;
+  qlinq_effective_group_policy_t policy;
   quicly_flexicast_cc_config_t cc_config;
   uint64_t cc_membership_epoch;
   int64_t cc_idle_ready_at_ms;
@@ -187,6 +189,8 @@ void transport_flexicast_unsubscribe(transport_t *t, transport_conn_t *conn,
                                      const moq_track_id_t *track);
 void transport_flexicast_remove_connection(transport_t *t,
                                            transport_conn_t *conn);
+void transport_flexicast_on_policy_updated(transport_t *t,
+                                           const moq_track_id_t *track);
 void transport_flexicast_interface_removed(transport_t *t, uint8_t ip_version,
                                            const uint8_t *address,
                                            uint32_t interface_index);
@@ -255,6 +259,10 @@ bool tf_enqueue_payload_deadline(transport_t *, transport_flexicast_flow_t *,
                                  transport_deadline_meta_t deadline,
                                  uint64_t min_transit_us);
 void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow);
+void tf_refresh_pacer(transport_t *t, transport_flexicast_flow_t *flow,
+                      int64_t now);
+int64_t tf_member_slow_deadline(const transport_flexicast_flow_t *flow,
+                                const transport_flexicast_member_t *member);
 
 #else /* !QUICLY_HAVE_FLEXICAST */
 
@@ -279,6 +287,7 @@ typedef struct {
   void (*unsubscribe)(transport_t *t, transport_conn_t *conn,
                       const moq_track_id_t *track);
   void (*remove_connection)(transport_t *t, transport_conn_t *conn);
+  void (*on_policy_updated)(transport_t *t, const moq_track_id_t *track);
   void (*interface_added)(transport_t *t, uint8_t ip_version,
                           const uint8_t *address, uint32_t interface_index);
   void (*interface_removed)(transport_t *t, uint8_t ip_version,

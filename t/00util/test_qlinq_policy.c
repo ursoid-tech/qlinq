@@ -218,6 +218,203 @@ static void test_stream_policy_lifecycle(void) {
   qlinq_context_destroy(context);
 }
 
+static void test_group_policy_lifecycle(void) {
+  /* standalone validation and resolution */
+  qlinq_group_policy_t gp;
+  qlinq_effective_group_policy_t eff;
+  char err[128];
+  qlinq_group_policy_init(&gp);
+  assert(qlinq_group_policy_validate(&gp, err, sizeof(err)));
+  assert(qlinq_group_policy_resolve(&gp, NULL, &eff, err, sizeof(err)));
+  assert(eff.enabled && eff.mode == QLINQ_GROUP_MODE_ALLOW);
+  assert(eff.startup_rate_bytes_per_second ==
+         QLINQ_GROUP_DEFAULT_STARTUP_RATE_BPS);
+  assert(eff.minimum_rate_bytes_per_second == QLINQ_GROUP_DEFAULT_MIN_RATE_BPS);
+  assert(eff.maximum_rate_bytes_per_second == QLINQ_GROUP_DEFAULT_MAX_RATE_BPS);
+  assert(eff.feedback_timeout_ms == QLINQ_GROUP_DEFAULT_FEEDBACK_TIMEOUT_MS);
+  assert(eff.missed_feedback_windows ==
+         QLINQ_GROUP_DEFAULT_MISSED_FEEDBACK_WINDOWS);
+  assert(eff.ready_timeout_ms == 3U * QLINQ_GROUP_DEFAULT_FEEDBACK_TIMEOUT_MS);
+  assert(eff.rekey_holdoff_ms == QLINQ_GROUP_DEFAULT_REKEY_HOLDOFF_MS);
+  assert(eff.max_transitions_per_sec ==
+         QLINQ_GROUP_DEFAULT_MAX_TRANSITIONS_PER_SEC);
+  assert(eff.receiver_join_wait_ms ==
+         QLINQ_GROUP_DEFAULT_RECEIVER_JOIN_WAIT_MS);
+  assert(eff.slow_member_min_rate_bytes_per_second == 0 &&
+         eff.slow_member_ratio_percent == 0 &&
+         eff.slow_member_sustain_ms ==
+             3U * QLINQ_GROUP_DEFAULT_FEEDBACK_TIMEOUT_MS);
+
+  /* invalid values rejected */
+  qlinq_group_policy_t bad = {.present = (1U << 30)};
+  assert(!qlinq_group_policy_validate(&bad, err, sizeof(err)));
+  bad = (qlinq_group_policy_t){.present = QLINQ_GROUP_MODE, .mode = 2};
+  assert(!qlinq_group_policy_validate(&bad, err, sizeof(err)));
+  bad = (qlinq_group_policy_t){.present = QLINQ_GROUP_STARTUP_RATE,
+                               .startup_rate_bytes_per_second = 0};
+  assert(!qlinq_group_policy_validate(&bad, err, sizeof(err)));
+  bad = (qlinq_group_policy_t){.present = QLINQ_GROUP_MIN_RATE,
+                               .minimum_rate_bytes_per_second = 0};
+  assert(!qlinq_group_policy_validate(&bad, err, sizeof(err)));
+  bad = (qlinq_group_policy_t){.present = QLINQ_GROUP_MAX_RATE,
+                               .maximum_rate_bytes_per_second = 0};
+  assert(!qlinq_group_policy_validate(&bad, err, sizeof(err)));
+  bad = (qlinq_group_policy_t){.present = QLINQ_GROUP_FEEDBACK_TIMEOUT,
+                               .feedback_timeout_ms = 0};
+  assert(!qlinq_group_policy_validate(&bad, err, sizeof(err)));
+  bad = (qlinq_group_policy_t){.present = QLINQ_GROUP_SLOW_MEMBER_RATIO,
+                               .slow_member_ratio_percent = 100};
+  assert(!qlinq_group_policy_validate(&bad, err, sizeof(err)));
+  bad = (qlinq_group_policy_t){.present = QLINQ_GROUP_SLOW_MEMBER_SUSTAIN,
+                               .slow_member_sustain_ms = 0};
+  assert(!qlinq_group_policy_validate(&bad, err, sizeof(err)));
+  bad = (qlinq_group_policy_t){.present =
+                                   QLINQ_GROUP_MIN_RATE | QLINQ_GROUP_MAX_RATE,
+                               .minimum_rate_bytes_per_second = 20000,
+                               .maximum_rate_bytes_per_second = 10000};
+  assert(!qlinq_group_policy_validate(&bad, err, sizeof(err)));
+  bad = (qlinq_group_policy_t){.present = QLINQ_GROUP_SLOW_MEMBER_MIN_RATE |
+                                          QLINQ_GROUP_MAX_RATE,
+                               .slow_member_min_rate_bytes_per_second = 50000,
+                               .maximum_rate_bytes_per_second = 40000};
+  assert(!qlinq_group_policy_validate(&bad, err, sizeof(err)));
+
+  /* explicit zero disables optional eviction/churn/wait limits */
+  qlinq_group_policy_t disable_all = {
+      .present =
+          QLINQ_GROUP_AGGREGATE_RATE | QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS |
+          QLINQ_GROUP_READY_TIMEOUT | QLINQ_GROUP_REKEY_HOLDOFF |
+          QLINQ_GROUP_MAX_TRANSITIONS_PER_SEC | QLINQ_GROUP_RECEIVER_JOIN_WAIT |
+          QLINQ_GROUP_SLOW_MEMBER_MIN_RATE | QLINQ_GROUP_SLOW_MEMBER_RATIO};
+  assert(
+      qlinq_group_policy_resolve(&disable_all, NULL, &eff, err, sizeof(err)));
+  assert(eff.missed_feedback_windows == 0 && eff.ready_timeout_ms == 0 &&
+         eff.rekey_holdoff_ms == 0 && eff.max_transitions_per_sec == 0 &&
+         eff.receiver_join_wait_ms == 0 &&
+         eff.slow_member_min_rate_bytes_per_second == 0 &&
+         eff.slow_member_ratio_percent == 0);
+
+  /* unset startup clamps cleanly when only max or min is narrowed */
+  qlinq_group_policy_t narrow = {.present = QLINQ_GROUP_MAX_RATE |
+                                            QLINQ_GROUP_FEEDBACK_TIMEOUT,
+                                 .maximum_rate_bytes_per_second = 16000,
+                                 .feedback_timeout_ms = 400};
+  assert(qlinq_group_policy_resolve(&narrow, NULL, &eff, err, sizeof(err)));
+  assert(eff.startup_rate_bytes_per_second == 16000 &&
+         eff.ready_timeout_ms == 1200 && eff.slow_member_sustain_ms == 1200);
+
+  /* endpoint + stream API lifecycle, legacy fallback, and direction rules */
+  qlinq_context_t *context = qlinq_context_create(NULL);
+  assert(context);
+  qlinq_endpoint_config_t config =
+      qlinq_test_endpoint_config(true, 19942, NULL);
+  config.group_delivery.enabled = true;
+  config.group_delivery.minimum_rate_bytes_per_second = 12000;
+  config.group_delivery.feedback_timeout_ms = 500;
+  config.group_policy = (qlinq_group_policy_t){
+      .present = QLINQ_GROUP_MAX_RATE | QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS,
+      .maximum_rate_bytes_per_second = 250000,
+      .missed_feedback_windows = 5};
+  qlinq_endpoint_t *endpoint = qlinq_listen(context, &config);
+  assert(endpoint);
+
+  qlinq_group_policy_t got_ep;
+  assert(qlinq_endpoint_get_group_policy(endpoint, &got_ep));
+  assert(got_ep.present == config.group_policy.present &&
+         got_ep.missed_feedback_windows == 5);
+
+  /* publish stream inherits legacy group_delivery + endpoint group_policy */
+  qlinq_stream_config_t pub_cfg = {
+      .name = "group-pub",
+      .content_type = QLINQ_CONTENT_VIDEO,
+      .delivery = QLINQ_DELIVERY_RATELESS,
+      .repair_policy = {.present = QLINQ_REPAIR_MAX_EXTRA,
+                        .max_extra_percent = 40},
+      .group_policy = {.present = QLINQ_GROUP_SLOW_MEMBER_RATIO |
+                                  QLINQ_GROUP_SLOW_MEMBER_SUSTAIN,
+                       .slow_member_ratio_percent = 45,
+                       .slow_member_sustain_ms = 900}};
+  qlinq_stream_t *pub = qlinq_publish(endpoint, &pub_cfg);
+  assert(pub);
+  qlinq_group_policy_t got_st;
+  assert(qlinq_stream_get_group_policy(pub, &got_st, &eff));
+  assert(eff.enabled && eff.minimum_rate_bytes_per_second == 12000 &&
+         eff.maximum_rate_bytes_per_second == 250000 &&
+         eff.feedback_timeout_ms == 500 && eff.missed_feedback_windows == 5 &&
+         eff.slow_member_ratio_percent == 45 &&
+         eff.slow_member_sustain_ms == 900);
+
+  /* reliable streams reject non-zero group policy */
+  qlinq_stream_config_t rel_cfg = {.name = "group-rel",
+                                   .content_type = QLINQ_CONTENT_DATA,
+                                   .delivery = QLINQ_DELIVERY_RELIABLE,
+                                   .group_policy = pub_cfg.group_policy};
+  assert(!qlinq_publish(endpoint, &rel_cfg));
+  assert(qlinq_context_last_status(context) == QLINQ_STATUS_INVALID);
+  rel_cfg.group_policy = (qlinq_group_policy_t){0};
+  qlinq_stream_t *rel = qlinq_publish(endpoint, &rel_cfg);
+  assert(rel);
+  assert(qlinq_stream_set_group_policy(rel, &pub_cfg.group_policy) ==
+         QLINQ_STATUS_INVALID);
+  assert(qlinq_stream_get_group_policy(rel, NULL, &eff) && !eff.enabled);
+  qlinq_stream_close(rel);
+
+  /* aggregate_rate and receiver_join_wait rejected on publish stream */
+  qlinq_group_policy_t agg_only = {.present = QLINQ_GROUP_AGGREGATE_RATE,
+                                   .aggregate_rate_bytes_per_second = 100000};
+  assert(qlinq_stream_set_group_policy(pub, &agg_only) == QLINQ_STATUS_INVALID);
+  qlinq_group_policy_t join_wait = {.present = QLINQ_GROUP_RECEIVER_JOIN_WAIT,
+                                    .receiver_join_wait_ms = 1234};
+  assert(qlinq_stream_set_group_policy(pub, &join_wait) ==
+         QLINQ_STATUS_INVALID);
+
+  /* subscribe stream allows mode + receiver_join_wait, rejects source knobs */
+  qlinq_stream_config_t sub_cfg = {.name = "group-sub",
+                                   .content_type = QLINQ_CONTENT_VIDEO,
+                                   .delivery = QLINQ_DELIVERY_DATAGRAM,
+                                   .group_policy = join_wait};
+  qlinq_stream_t *sub = qlinq_subscribe(endpoint, &sub_cfg);
+  assert(sub && qlinq_stream_get_group_policy(sub, &got_st, &eff));
+  assert(eff.receiver_join_wait_ms == 1234);
+  qlinq_group_policy_t src_only = {.present = QLINQ_GROUP_MIN_RATE,
+                                   .minimum_rate_bytes_per_second = 8000};
+  assert(qlinq_stream_set_group_policy(sub, &src_only) == QLINQ_STATUS_INVALID);
+  qlinq_group_policy_t sub_uni = {.present = QLINQ_GROUP_MODE,
+                                  .mode = QLINQ_GROUP_MODE_UNICAST_ONLY};
+  assert(qlinq_stream_set_group_policy(sub, &sub_uni) == QLINQ_STATUS_OK);
+  assert(qlinq_stream_get_group_policy(sub, NULL, &eff) && !eff.enabled &&
+         eff.mode == QLINQ_GROUP_MODE_UNICAST_ONLY);
+
+  /* clearing stream group policy preserves coexisting repair policy */
+  qlinq_group_policy_t clear_gp = {0};
+  qlinq_effective_repair_policy_t rep_eff;
+  assert(qlinq_stream_set_group_policy(pub, &clear_gp) == QLINQ_STATUS_OK);
+  assert(qlinq_stream_get_repair_policy(pub, NULL, &rep_eff) &&
+         rep_eff.max_extra_percent == 40);
+
+  /* live endpoint update rejects conflict with stream min > new endpoint max */
+  qlinq_group_policy_t pub_hi_min = {.present = QLINQ_GROUP_MIN_RATE,
+                                     .minimum_rate_bytes_per_second = 50000};
+  assert(qlinq_stream_set_group_policy(pub, &pub_hi_min) == QLINQ_STATUS_OK);
+  qlinq_group_policy_t ep_low_max = {.present = QLINQ_GROUP_MAX_RATE,
+                                     .maximum_rate_bytes_per_second = 30000};
+  assert(qlinq_endpoint_set_group_policy(endpoint, &ep_low_max) ==
+         QLINQ_STATUS_INVALID);
+  qlinq_group_policy_t ep_ok = {.present = QLINQ_GROUP_MAX_RATE |
+                                           QLINQ_GROUP_AGGREGATE_RATE,
+                                .maximum_rate_bytes_per_second = 200000,
+                                .aggregate_rate_bytes_per_second = 150000};
+  assert(qlinq_endpoint_set_group_policy(endpoint, &ep_ok) == QLINQ_STATUS_OK);
+  assert(qlinq_stream_get_group_policy(pub, NULL, &eff));
+  assert(eff.minimum_rate_bytes_per_second == 50000 &&
+         eff.maximum_rate_bytes_per_second == 200000 &&
+         eff.aggregate_rate_bytes_per_second == 150000);
+
+  qlinq_stream_close(pub);
+  qlinq_stream_close(sub);
+  qlinq_context_destroy(context);
+}
+
 typedef struct {
   qlinq_context_t *ctx;
   uint8_t preferred_uplink;
@@ -869,6 +1066,7 @@ static void test_scheduler_contract_and_enforcement(void) {
 
 int main(void) {
   test_stream_policy_lifecycle();
+  test_group_policy_lifecycle();
   test_scheduler_contract_and_enforcement();
   qlinq_context_t *context = qlinq_context_create(NULL);
   assert(context);

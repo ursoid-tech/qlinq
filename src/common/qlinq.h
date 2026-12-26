@@ -14,6 +14,7 @@
 #ifndef QLINQ_H
 #define QLINQ_H
 
+#include "group_policy.h"
 #include "repair_policy.h"
 
 #include <stdbool.h>
@@ -342,6 +343,8 @@ typedef struct {
   void *socket_user_data;
   /* default repair policy for FEC streams on this endpoint */
   qlinq_repair_policy_t repair_policy;
+  /* default group delivery policy for Flexicast streams on this endpoint */
+  qlinq_group_policy_t group_policy;
   /* test-only packet loss simulation percentage (0..100; 0 disables) */
   uint8_t simulated_loss_rate;
   /* opt into the experimental internal Cuback congestion controller */
@@ -376,6 +379,8 @@ typedef struct {
   const char *name;
   /* optional per-stream repair policy override */
   qlinq_repair_policy_t repair_policy;
+  /* optional per-stream group policy override */
+  qlinq_group_policy_t group_policy;
   /* reorder FEC coding objects before delivery on subscribed DATA streams */
   bool ordered_delivery;
   /* subscribe only one ready peer at a time; fail over on disconnect */
@@ -503,6 +508,8 @@ typedef struct {
   uint64_t group_packets_received;
   uint64_t group_native_packets_sent;
   uint64_t group_fallbacks;
+  uint64_t group_feedback_fallbacks;
+  uint64_t group_slow_member_fallbacks;
   uint64_t group_rekeys;
   size_t active_group_flows;
   size_t active_group_members;
@@ -820,6 +827,17 @@ qlinq_stream_set_route_policy(qlinq_stream_t *stream,
 bool qlinq_stream_get_route_policy(qlinq_stream_t *stream,
                                    qlinq_route_policy_t *configured,
                                    qlinq_route_policy_t *effective);
+bool qlinq_endpoint_get_group_policy(qlinq_endpoint_t *endpoint,
+                                     qlinq_group_policy_t *configured);
+qlinq_status_t
+qlinq_endpoint_set_group_policy(qlinq_endpoint_t *endpoint,
+                                const qlinq_group_policy_t *policy);
+qlinq_status_t
+qlinq_stream_set_group_policy(qlinq_stream_t *stream,
+                              const qlinq_group_policy_t *policy);
+bool qlinq_stream_get_group_policy(qlinq_stream_t *stream,
+                                   qlinq_group_policy_t *configured,
+                                   qlinq_effective_group_policy_t *effective);
 qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                                       const qlinq_record_t *record);
 /* reliable records only; skips subscribers with full queues so PARTIAL means

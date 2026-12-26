@@ -1848,6 +1848,102 @@ void transport_group_cc_mcbbr_set_hints(quicly_flexicast_cc_t *cc,
   quicly_flexicast_cc_normalize_output(&s->super);
 }
 
+void transport_group_cc_mcbbr_update_config(
+    quicly_flexicast_cc_t *cc, const quicly_flexicast_cc_config_t *config,
+    int64_t now) {
+  if (!transport_group_cc_mcbbr_is(cc) || !config)
+    return;
+  group_mcbbr_t *s = (group_mcbbr_t *)cc;
+  if (config->startup_rate_bytes_per_second != 0)
+    s->config.startup_rate_bytes_per_second =
+        config->startup_rate_bytes_per_second;
+  if (config->minimum_rate_bytes_per_second != 0)
+    s->config.minimum_rate_bytes_per_second =
+        config->minimum_rate_bytes_per_second;
+  if (config->maximum_rate_bytes_per_second != 0)
+    s->config.maximum_rate_bytes_per_second =
+        config->maximum_rate_bytes_per_second;
+  if (config->feedback_timeout_msec != 0)
+    s->config.feedback_timeout_msec = config->feedback_timeout_msec;
+  s->super.config.startup_rate_bytes_per_second =
+      s->config.startup_rate_bytes_per_second;
+  s->super.config.maximum_rate_bytes_per_second =
+      s->config.maximum_rate_bytes_per_second;
+  s->super.config.feedback_timeout_msec = s->config.feedback_timeout_msec;
+  s->super.config.minimum_rate_bytes_per_second =
+      (s->hints.aggregate_rate_limit_bytes_per_second &&
+       s->hints.aggregate_rate_limit_bytes_per_second <
+           s->config.minimum_rate_bytes_per_second)
+          ? s->hints.aggregate_rate_limit_bytes_per_second
+          : s->config.minimum_rate_bytes_per_second;
+  s->rate = bound_config(s, s->rate);
+  if (s->bw_hi != 0)
+    s->bw_hi = bound_config(s, s->bw_hi);
+  if (s->delivery_outstanding) {
+    int64_t deadline = after(s->last_timeout, control_flight(s, now));
+    if (deadline < s->next_timeout)
+      s->next_timeout = deadline;
+  }
+  output(s, s->leader_id, 0);
+  quicly_flexicast_cc_normalize_output(&s->super);
+}
+
+static bool peer_is_degraded(const group_mcbbr_t *s, const mcbbr_peer_t *m) {
+  return m->degraded != 0 || m->bloated_last || m->policer_rate != 0 ||
+         (m->ceiling != 0 && m->ceiling < s->rate);
+}
+
+bool transport_group_cc_mcbbr_get_cohort_info(
+    const quicly_flexicast_cc_t *cc, transport_group_cc_cohort_info_t *info) {
+  if (!transport_group_cc_mcbbr_is(cc) || !info)
+    return false;
+  const group_mcbbr_t *s = (const group_mcbbr_t *)cc;
+  bool other_seen = false;
+  bool peers_clean = true;
+  for (size_t i = 0; i < s->occupied; i++) {
+    const mcbbr_peer_t *m = &s->peers[i];
+    if (!m->active || m->id == s->leader_id || !m->feedback_seen)
+      continue;
+    other_seen = true;
+    if (peer_is_degraded(s, m)) {
+      peers_clean = false;
+      break;
+    }
+  }
+  *info = (transport_group_cc_cohort_info_t){.group_rate = s->rate,
+                                             .bw_hi = s->bw_hi,
+                                             .limiting_member_id = s->leader_id,
+                                             .peers_clean =
+                                                 other_seen && peers_clean};
+  return true;
+}
+
+bool transport_group_cc_mcbbr_get_member_info(
+    const quicly_flexicast_cc_t *cc, uint64_t member_id,
+    transport_group_cc_member_info_t *info) {
+  if (!transport_group_cc_mcbbr_is(cc) || !info)
+    return false;
+  memset(info, 0, sizeof(*info));
+  const group_mcbbr_t *s = (const group_mcbbr_t *)cc;
+  const mcbbr_peer_t *m = find((group_mcbbr_t *)s, member_id);
+  if (!m)
+    return true;
+  uint64_t eff = m->recent_delivery;
+  if (m->ceiling != 0 && (eff == 0 || m->ceiling < eff))
+    eff = m->ceiling;
+  if (m->policer_rate != 0 && (eff == 0 || m->policer_rate < eff))
+    eff = m->policer_rate;
+  *info =
+      (transport_group_cc_member_info_t){.active = m->active,
+                                         .feedback_seen = m->feedback_seen,
+                                         .effective_rate = eff,
+                                         .recent_delivery = m->recent_delivery,
+                                         .ceiling = m->ceiling,
+                                         .policer_rate = m->policer_rate,
+                                         .degraded = peer_is_degraded(s, m)};
+  return true;
+}
+
 bool transport_group_cc_mcbbr_get_trace_state(
     const quicly_flexicast_cc_t *cc, uint64_t id,
     transport_group_cc_trace_state_t *t) {

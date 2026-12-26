@@ -107,6 +107,7 @@ typedef struct {
   const char *flexicast_group;
   uint16_t flexicast_port;
   const char *flexicast_interface;
+  qlinq_group_policy_t group_policy;
   uint32_t initial_cwnd_packets;
   size_t max_udp_payload_size;
   uint32_t jumpstart_packets;
@@ -210,6 +211,21 @@ static void show_help(FILE *out, const char *program) {
       "  --flexicast                 enable Flexicast group delivery\n"
       "  --flexicast-group GROUP --flexicast-port PORT\n"
       "  --flexicast-interface ADDRESS\n"
+      "  --group-startup-rate BPS    Flexicast startup pacing rate\n"
+      "  --group-min-rate BPS        Flexicast minimum pacing rate\n"
+      "  --group-max-rate BPS        Flexicast maximum pacing rate\n"
+      "  --group-aggregate-rate BPS  Flexicast aggregate rate cap (0: none)\n"
+      "  --group-feedback-timeout-ms MS\n"
+      "                              Flexicast feedback window (default: "
+      "1000)\n"
+      "  --group-missed-feedback-windows N\n"
+      "                              missed windows before kick (default: 3; "
+      "0: off)\n"
+      "  --group-slow-min-rate BPS   evict member below rate floor (0: off)\n"
+      "  --group-slow-ratio-percent PCT\n"
+      "                              evict member below cohort %% (1..99; "
+      "0: off)\n"
+      "  --group-slow-sustain-ms MS  sustain time before slow-member kick\n"
       "  --initial-cwnd N            initial window packets (default: 4096)\n"
       "  --udp-payload N             maximum UDP payload, 1200..1500 bytes "
       "(default: 1280; must fit the path MTU)\n"
@@ -899,7 +915,16 @@ static bool parse_options(int argc, char **argv, options_t *options) {
         strcmp(arg, "--message-size") == 0 ||
         strcmp(arg, "--send-batch") == 0 || strcmp(arg, "--batch") == 0 ||
         strcmp(arg, "--mbps") == 0 || strcmp(arg, "--interval-ms") == 0 ||
-        strcmp(arg, "--pv-ms") == 0 || strcmp(arg, "--loss") == 0)
+        strcmp(arg, "--pv-ms") == 0 || strcmp(arg, "--loss") == 0 ||
+        strcmp(arg, "--group-startup-rate") == 0 ||
+        strcmp(arg, "--group-min-rate") == 0 ||
+        strcmp(arg, "--group-max-rate") == 0 ||
+        strcmp(arg, "--group-aggregate-rate") == 0 ||
+        strcmp(arg, "--group-feedback-timeout-ms") == 0 ||
+        strcmp(arg, "--group-missed-feedback-windows") == 0 ||
+        strcmp(arg, "--group-slow-min-rate") == 0 ||
+        strcmp(arg, "--group-slow-ratio-percent") == 0 ||
+        strcmp(arg, "--group-slow-sustain-ms") == 0)
       bridge_incompatible = true;
     if (strncmp(arg, "--upstream-", 11) == 0 ||
         strncmp(arg, "--downstream-", 13) == 0)
@@ -971,6 +996,51 @@ static bool parse_options(int argc, char **argv, options_t *options) {
     } else if (strcmp(arg, "--flexicast-interface") == 0) {
       options->flexicast_interface = value;
       options->enable_flexicast = true;
+    } else if (strcmp(arg, "--group-startup-rate") == 0) {
+      if (!cli_parse_u64(value, UINT64_MAX, &parsed) || parsed == 0)
+        goto invalid;
+      options->group_policy.present |= QLINQ_GROUP_STARTUP_RATE;
+      options->group_policy.startup_rate_bytes_per_second = parsed;
+    } else if (strcmp(arg, "--group-min-rate") == 0) {
+      if (!cli_parse_u64(value, UINT64_MAX, &parsed) || parsed == 0)
+        goto invalid;
+      options->group_policy.present |= QLINQ_GROUP_MIN_RATE;
+      options->group_policy.minimum_rate_bytes_per_second = parsed;
+    } else if (strcmp(arg, "--group-max-rate") == 0) {
+      if (!cli_parse_u64(value, UINT64_MAX, &parsed) || parsed == 0)
+        goto invalid;
+      options->group_policy.present |= QLINQ_GROUP_MAX_RATE;
+      options->group_policy.maximum_rate_bytes_per_second = parsed;
+    } else if (strcmp(arg, "--group-aggregate-rate") == 0) {
+      if (!cli_parse_u64(value, UINT64_MAX, &parsed))
+        goto invalid;
+      options->group_policy.present |= QLINQ_GROUP_AGGREGATE_RATE;
+      options->group_policy.aggregate_rate_bytes_per_second = parsed;
+    } else if (strcmp(arg, "--group-feedback-timeout-ms") == 0) {
+      if (!cli_parse_u64(value, UINT32_MAX, &parsed) || parsed == 0)
+        goto invalid;
+      options->group_policy.present |= QLINQ_GROUP_FEEDBACK_TIMEOUT;
+      options->group_policy.feedback_timeout_ms = (uint32_t)parsed;
+    } else if (strcmp(arg, "--group-missed-feedback-windows") == 0) {
+      if (!cli_parse_u64(value, UINT32_MAX, &parsed))
+        goto invalid;
+      options->group_policy.present |= QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS;
+      options->group_policy.missed_feedback_windows = (uint32_t)parsed;
+    } else if (strcmp(arg, "--group-slow-min-rate") == 0) {
+      if (!cli_parse_u64(value, UINT64_MAX, &parsed))
+        goto invalid;
+      options->group_policy.present |= QLINQ_GROUP_SLOW_MEMBER_MIN_RATE;
+      options->group_policy.slow_member_min_rate_bytes_per_second = parsed;
+    } else if (strcmp(arg, "--group-slow-ratio-percent") == 0) {
+      if (!cli_parse_u64(value, 99, &parsed))
+        goto invalid;
+      options->group_policy.present |= QLINQ_GROUP_SLOW_MEMBER_RATIO;
+      options->group_policy.slow_member_ratio_percent = (uint8_t)parsed;
+    } else if (strcmp(arg, "--group-slow-sustain-ms") == 0) {
+      if (!cli_parse_u64(value, UINT32_MAX, &parsed) || parsed == 0)
+        goto invalid;
+      options->group_policy.present |= QLINQ_GROUP_SLOW_MEMBER_SUSTAIN;
+      options->group_policy.slow_member_sustain_ms = (uint32_t)parsed;
     } else if (strcmp(arg, "--initial-cwnd") == 0) {
       if (!cli_parse_u64(value, 65535, &parsed) || parsed == 0)
         goto invalid;
@@ -1096,6 +1166,12 @@ static bool parse_options(int argc, char **argv, options_t *options) {
     }
   }
 
+  if (options->group_policy.present != 0) {
+    qlinq_effective_group_policy_t effective_group;
+    if (!qlinq_group_policy_resolve(&options->group_policy, NULL,
+                                    &effective_group, NULL, 0))
+      goto invalid;
+  }
   if (options->network_mode == NETWORK_BRIDGE) {
     if (bridge_incompatible)
       goto invalid;
@@ -1502,6 +1578,7 @@ static int run_app(const options_t *options) {
   config.group_delivery.interface_address = options->flexicast_interface
                                                 ? options->flexicast_interface
                                                 : options->group_interface;
+  config.group_policy = options->group_policy;
   config.multihome = options->multihome;
   const char *default_bind =
       num_remotes > 0

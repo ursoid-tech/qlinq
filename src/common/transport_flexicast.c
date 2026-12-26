@@ -726,6 +726,7 @@ static void set_member_listening(transport_flexicast_flow_t *flow,
     flow->listening_count++;
     member->acknowledged_delivery_epoch = flow->delivery_epoch;
     member->first_unacknowledged_ms = 0;
+    member->slow_since_ms = 0;
     member->dispatch_retry_at_ms = 0;
   } else {
     if (flow->listening_count == 0)
@@ -740,6 +741,7 @@ static void set_member_listening(transport_flexicast_flow_t *flow,
     }
     member->acknowledged_delivery_epoch = flow->delivery_epoch;
     member->first_unacknowledged_ms = 0;
+    member->slow_since_ms = 0;
   }
   member->listening = listening;
   member->conn->transport->flexicast.cohort_count = 0;
@@ -804,15 +806,18 @@ member_delivery_debt(const transport_flexicast_flow_t *flow,
 
 static uint64_t
 feedback_demotion_timeout_ms(const transport_flexicast_flow_t *flow) {
+  uint32_t windows = flow->policy.missed_feedback_windows;
+  if (windows == 0)
+    return 0;
   uint64_t feedback_interval = flow->cc_config.feedback_timeout_msec != 0
                                    ? flow->cc_config.feedback_timeout_msec
-                                   : 1000U;
+                                   : QLINQ_GROUP_DEFAULT_FEEDBACK_TIMEOUT_MS;
   uint64_t ack_interval = flow->ack_delay_msec != 0
                               ? flow->ack_delay_msec
                               : QUICLY_DEFAULT_MAX_ACK_DELAY;
   uint64_t interval =
       feedback_interval > ack_interval ? feedback_interval : ack_interval;
-  return interval * TRANSPORT_FLEXICAST_MISSED_FEEDBACK_WINDOWS;
+  return interval > UINT64_MAX / windows ? UINT64_MAX : interval * windows;
 }
 
 int64_t
@@ -822,9 +827,30 @@ tf_member_feedback_deadline(const transport_flexicast_flow_t *flow,
       member->first_unacknowledged_ms <= 0)
     return INT64_MAX;
   uint64_t interval = feedback_demotion_timeout_ms(flow);
+  if (interval == 0)
+    return INT64_MAX;
   return interval > (uint64_t)(INT64_MAX - member->first_unacknowledged_ms)
              ? INT64_MAX
              : member->first_unacknowledged_ms + (int64_t)interval;
+}
+
+static bool slow_eviction_active(const transport_flexicast_flow_t *flow) {
+  return flow && (flow->policy.slow_member_min_rate_bytes_per_second != 0 ||
+                  (flow->policy.slow_member_ratio_percent != 0 &&
+                   flow->listening_count >= 2));
+}
+
+int64_t tf_member_slow_deadline(const transport_flexicast_flow_t *flow,
+                                const transport_flexicast_member_t *member) {
+  if (!member || !member->listening || member->slow_since_ms <= 0 ||
+      !slow_eviction_active(flow))
+    return INT64_MAX;
+  uint64_t sustain = flow->policy.slow_member_sustain_ms;
+  if (sustain == 0)
+    return INT64_MAX;
+  return sustain > (uint64_t)(INT64_MAX - member->slow_since_ms)
+             ? INT64_MAX
+             : member->slow_since_ms + (int64_t)sustain;
 }
 
 int64_t tf_cc_deadline(const transport_flexicast_flow_t *flow) {
@@ -929,6 +955,7 @@ static void on_source_member_state(quicly_flexicast_source_t *source,
     t->stats.flexicast_control_frames_throttled++;
   else if (reason == QUICLY_FLEXICAST_MEMBER_EVENT_READY_TIMEOUT) {
     t->stats.ep.group_fallbacks++;
+    t->stats.ep.group_feedback_fallbacks++;
     t->stats.flexicast_feedback_fallbacks++;
   } else if (reason == QUICLY_FLEXICAST_MEMBER_EVENT_REKEY_FAILED) {
     t->stats.ep.group_fallbacks++;
@@ -1001,12 +1028,11 @@ static bool create_source_session(transport_t *t,
                              : QUICLY_FLEXICAST_MAX_PACKET_SIZE,
       .packet_reordering_threshold = 3,
       .now = now,
-      .policy = {.rekey_holdoff_msec = TRANSPORT_FLEXICAST_REKEY_HOLDOFF_MS,
+      .policy = {.rekey_holdoff_msec = flow->policy.rekey_holdoff_ms,
                  .rekey_on_join = 1,
-                 .ready_timeout_msec =
-                     3U * flow->cc_config.feedback_timeout_msec,
+                 .ready_timeout_msec = flow->policy.ready_timeout_ms,
                  .max_transitions_per_sec =
-                     TRANSPORT_FLEXICAST_MEMBER_TRANSITIONS_PER_SECOND},
+                     flow->policy.max_transitions_per_sec},
       .callbacks = {.on_member_state = on_source_member_state,
                     .on_rekey = on_source_rekey},
       .cb_ctx = flow};
@@ -1086,6 +1112,11 @@ static bool maybe_join_receiver_flow(transport_t *t,
       !flow->announcement_received || !flow->control_conn ||
       !flow->control_conn->fc_receiver)
     return flow->join_sent;
+  qlinq_effective_group_policy_t pol =
+      transport_effective_group_policy_for_track(t, &flow->track_id,
+                                                 TRANSPORT_TRACK_RECEIVE);
+  if (!pol.enabled)
+    return true;
   if (flow->ack_path_id == 0)
     return false;
   quicly_flexicast_flow_id_t wire_id = flexicast_wire_id(flow->flow_id);
@@ -1097,10 +1128,13 @@ static bool maybe_join_receiver_flow(transport_t *t,
     return true;
   }
   if (ret == QUICLY_FLEXICAST_ERROR_SEND_WINDOW) {
+    if (pol.receiver_join_wait_ms == 0)
+      return true;
     int64_t now = transport_now_ms(t);
+    int64_t wait_ms = (int64_t)pol.receiver_join_wait_ms;
     if (flow->ack_path_wait_deadline_ms == 0)
       flow->ack_path_wait_deadline_ms =
-          now > INT64_MAX - 5000 ? INT64_MAX : now + 5000;
+          now > INT64_MAX - wait_ms ? INT64_MAX : now + wait_ms;
     if (now >= flow->ack_path_wait_deadline_ms) {
       flow->multicast_unavailable = true;
       t->stats.ep.group_fallbacks++;
@@ -1343,6 +1377,11 @@ bool transport_flexicast_offer(transport_t *t, transport_conn_t *conn,
       !quicly_flexicast_is_negotiated(conn->quic) ||
       (track->flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
     return false;
+  qlinq_effective_group_policy_t pol =
+      transport_effective_group_policy_for_track(t, track,
+                                                 TRANSPORT_TRACK_SEND);
+  if (!pol.enabled)
+    return false;
 
   transport_flexicast_flow_t *flow = find_source_cohort(t, track);
   bool created_flow = false;
@@ -1356,22 +1395,17 @@ bool transport_flexicast_offer(transport_t *t, transport_conn_t *conn,
     flow->key_epoch = 1;
     flow->next_bind_epoch = 1;
     flow->track_id = *track;
+    flow->policy = pol;
     flow->cc_config.maximum_members = flow->member_capacity;
     flow->cc_config.startup_rate_bytes_per_second =
-        t->flexicast_cc_startup_rate != 0 ? t->flexicast_cc_startup_rate
-                                          : 64U * 1024U;
+        pol.startup_rate_bytes_per_second;
     flow->cc_config.minimum_rate_bytes_per_second =
-        t->flexicast_cc_minimum_rate != 0 ? t->flexicast_cc_minimum_rate
-                                          : 2U * 1024U;
+        pol.minimum_rate_bytes_per_second;
     flow->cc_config.maximum_rate_bytes_per_second =
-        t->flexicast_cc_maximum_rate != 0 ? t->flexicast_cc_maximum_rate
-                                          : 1024U * 1024U * 1024U;
+        pol.maximum_rate_bytes_per_second;
     flow->cc_config.maximum_datagram_size =
         (uint32_t)t->limits.max_udp_payload_bytes;
-    flow->cc_config.feedback_timeout_msec =
-        t->flexicast_cc_feedback_timeout_ms != 0
-            ? t->flexicast_cc_feedback_timeout_ms
-            : 1000U;
+    flow->cc_config.feedback_timeout_msec = pol.feedback_timeout_ms;
     uint64_t candidate_id = 0;
     do {
       t->tls_ctx.random_bytes(&candidate_id, sizeof(candidate_id));
@@ -1780,6 +1814,234 @@ bool transport_flexicast_member_is_listening(
   return member_map_find(flow, conn, &slot) && flow->members[slot].listening;
 }
 
+static int compare_u64_asc(const void *lhs, const void *rhs) {
+  uint64_t a = *(const uint64_t *)lhs, b = *(const uint64_t *)rhs;
+  return (a > b) - (a < b);
+}
+
+static void reset_flow_slow_timers(transport_flexicast_flow_t *flow) {
+  for (size_t i = 0; i < flow->member_count; i++)
+    flow->members[i].slow_since_ms = 0;
+}
+
+static void evaluate_slow_members(transport_t *t,
+                                  transport_flexicast_flow_t *flow,
+                                  int64_t now) {
+  if (!slow_eviction_active(flow)) {
+    reset_flow_slow_timers(flow);
+    return;
+  }
+  transport_group_cc_cohort_info_t cohort;
+  if (!transport_group_cc_mcbbr_get_cohort_info(flow->cc, &cohort))
+    return;
+
+  uint64_t floor = flow->policy.slow_member_min_rate_bytes_per_second;
+  uint8_t ratio_pct = flow->policy.slow_member_ratio_percent;
+  uint32_t sustain_ms = flow->policy.slow_member_sustain_ms;
+
+  transport_group_cc_member_info_t infos[TRANSPORT_HARD_MAX_CONNECTIONS];
+  size_t count = flow->member_count;
+  if (count > TRANSPORT_HARD_MAX_CONNECTIONS)
+    count = TRANSPORT_HARD_MAX_CONNECTIONS;
+  for (size_t i = 0; i < count; i++) {
+    transport_flexicast_member_t *m = &flow->members[i];
+    if (!m->listening || !m->conn) {
+      memset(&infos[i], 0, sizeof(infos[i]));
+      m->slow_since_ms = 0;
+      continue;
+    }
+    (void)transport_group_cc_mcbbr_get_member_info(flow->cc, m->conn->id,
+                                                   &infos[i]);
+  }
+
+  transport_flexicast_member_t *victim = NULL;
+  bool victim_is_limiting = false;
+  uint64_t victim_rate = UINT64_MAX;
+  int64_t victim_since = INT64_MAX;
+
+  for (size_t i = 0; i < count; i++) {
+    transport_flexicast_member_t *m = &flow->members[i];
+    if (!m->listening || !m->conn)
+      continue;
+    const transport_group_cc_member_info_t *mi = &infos[i];
+    if (!mi->active || !mi->feedback_seen) {
+      m->slow_since_ms = 0;
+      continue;
+    }
+    bool is_limiting = m->conn->id == cohort.limiting_member_id;
+    uint64_t member_rate = mi->effective_rate;
+    if (is_limiting && cohort.group_rate != 0 &&
+        (member_rate == 0 || cohort.group_rate < member_rate))
+      member_rate = cohort.group_rate;
+
+    bool below_floor = floor != 0 && member_rate != 0 && member_rate < floor;
+    bool below_ratio = false;
+    if (ratio_pct != 0 && flow->listening_count >= 2 && member_rate != 0) {
+      uint64_t others[TRANSPORT_HARD_MAX_CONNECTIONS];
+      size_t other_count = 0;
+      for (size_t j = 0; j < count; j++) {
+        if (j == i || !flow->members[j].listening || !infos[j].active ||
+            !infos[j].feedback_seen)
+          continue;
+        uint64_t r = infos[j].recent_delivery != 0 ? infos[j].recent_delivery
+                                                   : infos[j].effective_rate;
+        if (r != 0)
+          others[other_count++] = r;
+      }
+      uint64_t reference = 0;
+      if (other_count != 0) {
+        qsort(others, other_count, sizeof(*others), compare_u64_asc);
+        reference = others[other_count / 2];
+      }
+      if (is_limiting && cohort.peers_clean && cohort.bw_hi > reference)
+        reference = cohort.bw_hi;
+      if (reference != 0 &&
+          (__uint128_t)member_rate * 100U < (__uint128_t)reference * ratio_pct)
+        below_ratio = true;
+    }
+
+    if (below_floor || below_ratio) {
+      if (m->slow_since_ms == 0)
+        m->slow_since_ms = now;
+      if (now - m->slow_since_ms >= (int64_t)sustain_ms) {
+        bool take =
+            !victim || (is_limiting && !victim_is_limiting) ||
+            (is_limiting == victim_is_limiting &&
+             (member_rate < victim_rate ||
+              (member_rate == victim_rate && m->slow_since_ms < victim_since)));
+        if (take) {
+          victim = m;
+          victim_is_limiting = is_limiting;
+          victim_rate = member_rate;
+          victim_since = m->slow_since_ms;
+        }
+      }
+    } else {
+      m->slow_since_ms = 0;
+    }
+  }
+
+  if (victim && victim->conn && victim->conn->quic) {
+    (void)quicly_flexicast_source_evict(flow->source_session,
+                                        victim->conn->quic, now);
+    t->stats.ep.group_fallbacks++;
+    t->stats.ep.group_slow_member_fallbacks++;
+    t->stats.flexicast_slow_member_fallbacks++;
+    /* reset remaining sustain timers so mcbbr can recover before re-judging */
+    reset_flow_slow_timers(flow);
+  }
+}
+
+static void withdraw_source_flow(transport_t *t,
+                                 transport_flexicast_flow_t *flow,
+                                 int64_t now) {
+  while (flow->member_count > 0)
+    (void)member_remove(flow, &flow->members[flow->member_count - 1U]);
+  if (flow->source_session)
+    quicly_flexicast_source_withdraw(flow->source_session, now);
+  retire_flow_id(t, flow->flow_id, flow->next_bind_epoch);
+  if (flow->source_session && quicly_flexicast_source_get_first_timeout(
+                                  flow->source_session, now) != INT64_MAX) {
+    flow->withdrawing = true;
+    flow->native_multicast = false;
+    (void)tf_clear_flow_queue(flow);
+  } else {
+    release_flow(t, flow);
+  }
+}
+
+void transport_flexicast_on_policy_updated(transport_t *t,
+                                           const moq_track_id_t *track) {
+  if (!t || !t->flexicast_enabled)
+    return;
+  int64_t now = transport_now_ms(t);
+  if (!t->is_server) {
+    for (size_t f = 0; f < t->flexicast.capacity; f++) {
+      transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
+      if (!flow->active || flow->source)
+        continue;
+      if (track && (!flow->binding_received ||
+                    !transport_track_id_equal(&flow->track_id, track)))
+        continue;
+      qlinq_effective_group_policy_t pol =
+          flow->binding_received
+              ? transport_effective_group_policy_for_track(
+                    t, &flow->track_id, TRANSPORT_TRACK_RECEIVE)
+              : t->group_policy;
+      flow->policy = pol;
+      if (!pol.enabled) {
+        if (flow->join_sent && flow->control_conn &&
+            flow->control_conn->fc_receiver) {
+          quicly_flexicast_flow_id_t wire_id = flexicast_wire_id(flow->flow_id);
+          (void)quicly_flexicast_receiver_leave(flow->control_conn->fc_receiver,
+                                                &wire_id);
+        }
+        flow->ack_path_wait_deadline_ms = 0;
+      } else {
+        flow->ack_path_wait_deadline_ms = 0;
+        if (flow->binding_received && flow->announcement_received &&
+            !flow->join_sent && !flow->multicast_unavailable)
+          (void)maybe_join_receiver_flow(t, flow);
+      }
+    }
+    return;
+  }
+
+  for (size_t f = 0; f < t->flexicast.capacity; f++) {
+    transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
+    if (!flow->active || !flow->source || flow->withdrawing)
+      continue;
+    if (track && !transport_track_id_equal(&flow->track_id, track))
+      continue;
+    qlinq_effective_group_policy_t pol =
+        transport_effective_group_policy_for_track(t, &flow->track_id,
+                                                   TRANSPORT_TRACK_SEND);
+    flow->policy = pol;
+    if (!pol.enabled) {
+      withdraw_source_flow(t, flow, now);
+      continue;
+    }
+    flow->cc_config.startup_rate_bytes_per_second =
+        pol.startup_rate_bytes_per_second;
+    flow->cc_config.minimum_rate_bytes_per_second =
+        pol.minimum_rate_bytes_per_second;
+    flow->cc_config.maximum_rate_bytes_per_second =
+        pol.maximum_rate_bytes_per_second;
+    flow->cc_config.feedback_timeout_msec = pol.feedback_timeout_ms;
+    transport_group_cc_mcbbr_update_config(flow->cc, &flow->cc_config, now);
+    t->flexicast.cohort_count = 0;
+    tf_refresh_pacer(t, flow, now);
+    if (!slow_eviction_active(flow))
+      reset_flow_slow_timers(flow);
+  }
+
+  /* re-offer flexicast for eligible subscribers on tracks switched to ALLOW */
+  size_t conn_count = transport_connection_count(t);
+  for (size_t c = 0; c < conn_count; c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    if (!conn || !conn->quic || !conn->protocol_ready || !conn->authenticated ||
+        quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+      continue;
+    for (size_t s = 0; s < conn->send_subscriptions.capacity; s++) {
+      const track_subscription_t *sub = &conn->send_subscriptions.entries[s];
+      if (!sub->active || (sub->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
+        continue;
+      if (track && !transport_track_id_equal(&sub->track_id, track))
+        continue;
+      qlinq_effective_group_policy_t pol =
+          transport_effective_group_policy_for_track(t, &sub->track_id,
+                                                     TRANSPORT_TRACK_SEND);
+      if (!pol.enabled)
+        continue;
+      transport_flexicast_flow_t *existing =
+          find_source_cohort(t, &sub->track_id);
+      if (existing && member_find(existing, conn))
+        continue;
+      (void)transport_flexicast_offer(t, conn, &sub->track_id, sub->alias);
+    }
+  }
+}
+
 void transport_flexicast_tick(transport_t *t) {
   if (!t || !t->flexicast_enabled)
     return;
@@ -1843,8 +2105,10 @@ void transport_flexicast_tick(transport_t *t) {
       (void)quicly_flexicast_source_evict(flow->source_session,
                                           member->conn->quic, now);
       t->stats.ep.group_fallbacks++;
+      t->stats.ep.group_feedback_fallbacks++;
       t->stats.flexicast_feedback_fallbacks++;
     }
+    evaluate_slow_members(t, flow, now);
     tf_drain_paced_payloads(t, flow);
   }
 }
@@ -1895,6 +2159,7 @@ static const qlinq_fc_ops_t fc_ops = {
     .remove_member = transport_flexicast_remove_member,
     .unsubscribe = transport_flexicast_unsubscribe,
     .remove_connection = transport_flexicast_remove_connection,
+    .on_policy_updated = transport_flexicast_on_policy_updated,
     .interface_added = transport_flexicast_interface_added,
     .interface_removed = transport_flexicast_interface_removed,
     .receive_bind = transport_flexicast_receive_bind,

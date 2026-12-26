@@ -43,9 +43,34 @@ void transport_group_cc_mcbbr_on_packet_submitted(quicly_flexicast_cc_t *cc,
                                                   uint32_t physical_fanout,
                                                   int64_t now);
 void transport_group_cc_mcbbr_on_delivery_clear(quicly_flexicast_cc_t *cc);
+typedef struct {
+  uint64_t group_rate;
+  uint64_t bw_hi;
+  uint64_t limiting_member_id;
+  bool peers_clean;
+} transport_group_cc_cohort_info_t;
+
+typedef struct {
+  bool active;
+  bool feedback_seen;
+  uint64_t effective_rate;
+  uint64_t recent_delivery;
+  uint64_t ceiling;
+  uint64_t policer_rate;
+  bool degraded;
+} transport_group_cc_member_info_t;
+
 void transport_group_cc_mcbbr_set_hints(quicly_flexicast_cc_t *cc,
                                         const transport_group_cc_hints_t *hints,
                                         int64_t now);
+void transport_group_cc_mcbbr_update_config(
+    quicly_flexicast_cc_t *cc, const quicly_flexicast_cc_config_t *config,
+    int64_t now);
+bool transport_group_cc_mcbbr_get_cohort_info(
+    const quicly_flexicast_cc_t *cc, transport_group_cc_cohort_info_t *info);
+bool transport_group_cc_mcbbr_get_member_info(
+    const quicly_flexicast_cc_t *cc, uint64_t member_id,
+    transport_group_cc_member_info_t *info);
 bool transport_group_cc_mcbbr_get_trace_state(
     const quicly_flexicast_cc_t *cc, uint64_t member_id,
     transport_group_cc_trace_state_t *state);

@@ -285,6 +285,7 @@ typedef struct {
   uint64_t fec_duplicate_objects_suppressed;
   uint64_t flexicast_acks_received;
   uint64_t flexicast_feedback_fallbacks;
+  uint64_t flexicast_slow_member_fallbacks;
   uint64_t flexicast_control_frames_throttled;
   uint64_t flexicast_paced_packets;
   uint64_t flexicast_pacing_delays;
@@ -357,6 +358,16 @@ bool transport_set_track_route_policy(transport_t *t,
 bool transport_get_track_route_policy(const transport_t *t,
                                       const moq_track_id_t *track_id,
                                       qlinq_route_policy_t *effective);
+bool transport_set_group_policy(transport_t *t,
+                                const qlinq_group_policy_t *policy);
+bool transport_get_group_policy(const transport_t *t,
+                                qlinq_group_policy_t *policy);
+bool transport_set_track_group_policy(transport_t *t,
+                                      const moq_track_id_t *track_id,
+                                      const qlinq_group_policy_t *policy);
+bool transport_get_track_group_policy(
+    const transport_t *t, const moq_track_id_t *track_id,
+    qlinq_effective_group_policy_t *effective);
 
 typedef struct {
   size_t subscribers;
