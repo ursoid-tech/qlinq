@@ -1544,15 +1544,18 @@ void qlinq_endpoint_close(qlinq_endpoint_t *endpoint) {
   }
 }
 
-bool qlinq_validate_stream_config(
-    const qlinq_stream_config_t *config,
-    const qlinq_repair_policy_t *endpoint_policy) {
+bool qlinq_validate_stream_config(const qlinq_stream_config_t *config,
+                                  const qlinq_repair_policy_t *endpoint_policy,
+                                  const qlinq_group_policy_t *endpoint_group,
+                                  bool publish) {
   if (!config || !config->name || config->name[0] == '\0' ||
       strlen(config->name) >= QLINQ_STREAM_NAME_CAPACITY ||
       !content_type_valid(config->content_type) ||
       !qlinq_delivery_valid(config->delivery) ||
       !qlinq_route_policy_valid(&config->route_policy) ||
-      !qlinq_group_policy_validate(&config->group_policy, NULL, 0) ||
+      !transport_group_policy_allowed_for_direction(
+          &config->group_policy,
+          publish ? TRANSPORT_TRACK_SEND : TRANSPORT_TRACK_RECEIVE) ||
       (config->group_policy.present != 0 &&
        config->delivery == QLINQ_DELIVERY_RELIABLE) ||
       (config->repair_policy.present != 0 &&
@@ -1560,8 +1563,11 @@ bool qlinq_validate_stream_config(
         config->delivery == QLINQ_DELIVERY_RELIABLE)))
     return false;
   qlinq_effective_repair_policy_t effective_policy;
+  qlinq_effective_group_policy_t effective_group;
   return qlinq_repair_policy_resolve(endpoint_policy, &config->repair_policy,
-                                     &effective_policy, NULL, 0);
+                                     &effective_policy, NULL, 0) &&
+         transport_resolve_group_policy(endpoint_group, &config->group_policy,
+                                        &effective_group, NULL, 0);
 }
 
 void qlinq_stream_to_track(const qlinq_stream_config_t *config,
@@ -1594,13 +1600,9 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
     return NULL;
 
   if (!endpoint->active || !endpoint->transport ||
-      !qlinq_validate_stream_config(config, &endpoint->repair_policy) ||
-      (config->group_policy.present != 0 &&
-       ((config->group_policy.present & QLINQ_GROUP_ENDPOINT_ONLY_FIELDS) ||
-        (config->group_policy.present &
-         ~(direction == QLINQ_STREAM_PUBLISH
-               ? QLINQ_GROUP_PUBLISH_STREAM_FIELDS
-               : QLINQ_GROUP_SUBSCRIBE_STREAM_FIELDS)))) ||
+      !qlinq_validate_stream_config(config, &endpoint->repair_policy,
+                                    &endpoint->transport->group_policy_config,
+                                    direction == QLINQ_STREAM_PUBLISH) ||
       (config->route_policy.enabled &&
        (endpoint->transport->flexicast_enabled ||
         !endpoint->transport->drive_host.supports_egress_confinement)) ||
@@ -1608,13 +1610,6 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
        endpoint->transport->has_scheduler_ops &&
        !transport_scheduler_allows_delivery(&endpoint->transport->scheduler_ops,
                                             config->delivery))) {
-    set_status(endpoint->context, QLINQ_STATUS_INVALID);
-    return NULL;
-  }
-  qlinq_effective_group_policy_t effective_group;
-  if (!qlinq_group_policy_resolve(&endpoint->transport->group_policy_config,
-                                  &config->group_policy, &effective_group, NULL,
-                                  0)) {
     set_status(endpoint->context, QLINQ_STATUS_INVALID);
     return NULL;
   }

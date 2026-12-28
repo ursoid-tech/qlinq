@@ -107,8 +107,11 @@ static bool validate_leg(const qlinq_bridge_leg_config_t *leg,
        (ep->security.private_key_file == NULL)))
     return false;
 
+  qlinq_group_policy_t group =
+      transport_merge_group_policy(&ep->group_delivery, &ep->group_policy);
   if ((is_upstream && leg->listen && ep->limits.max_connections > 1) ||
-      !qlinq_validate_stream_config(st, &ep->repair_policy) ||
+      !qlinq_validate_stream_config(st, &ep->repair_policy, &group,
+                                    !is_upstream) ||
       (st->route_policy.enabled && ep->group_delivery.enabled) ||
       (!is_upstream &&
        !transport_scheduler_allows_delivery(ep->scheduler_ops, st->delivery)))

@@ -44,20 +44,19 @@ void transport_group_cc_mcbbr_on_packet_submitted(quicly_flexicast_cc_t *cc,
                                                   int64_t now);
 void transport_group_cc_mcbbr_on_delivery_clear(quicly_flexicast_cc_t *cc);
 typedef struct {
-  uint64_t group_rate;
   uint64_t bw_hi;
   uint64_t limiting_member_id;
-  bool peers_clean;
+  uint64_t delivery_version;
 } transport_group_cc_cohort_info_t;
 
 typedef struct {
   bool active;
   bool feedback_seen;
-  uint64_t effective_rate;
   uint64_t recent_delivery;
-  uint64_t ceiling;
-  uint64_t policer_rate;
-  bool degraded;
+  int64_t delivery_at;
+  int64_t delivery_since;
+  uint64_t delivery_low, delivery_high;
+  uint32_t freshness_ms;
 } transport_group_cc_member_info_t;
 
 void transport_group_cc_mcbbr_set_hints(quicly_flexicast_cc_t *cc,
@@ -71,6 +70,8 @@ bool transport_group_cc_mcbbr_get_cohort_info(
 bool transport_group_cc_mcbbr_get_member_info(
     const quicly_flexicast_cc_t *cc, uint64_t member_id,
     transport_group_cc_member_info_t *info);
+/* start the next observation range at each peer's current rate */
+void transport_group_cc_mcbbr_reset_delivery_ranges(quicly_flexicast_cc_t *cc);
 bool transport_group_cc_mcbbr_get_trace_state(
     const quicly_flexicast_cc_t *cc, uint64_t member_id,
     transport_group_cc_trace_state_t *state);

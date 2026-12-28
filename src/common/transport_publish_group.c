@@ -364,9 +364,7 @@ bool tp_track_has_listening_flexicast(const transport_t *t,
   if (t->flexicast_enabled && t->is_server && fc) {
     for (size_t f = 0; f < t->flexicast.capacity; f++) {
       const transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
-      if (flow->active && flow->source &&
-          transport_track_id_equal(&flow->track_id, track_id) &&
-          fc->listening_members(flow) != 0)
+      if (tf_publishes_track(flow, track_id))
         return true;
     }
   }

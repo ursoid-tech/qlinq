@@ -944,9 +944,7 @@ bool transport_flexicast_track_ready(transport_t *t,
     return false;
   for (size_t i = 0; i < t->flexicast.capacity; i++) {
     transport_flexicast_flow_t *flow = &t->flexicast.flows[i];
-    if (!flow->active || !flow->source || flow->withdrawing ||
-        !transport_track_id_equal(&flow->track_id, track) ||
-        transport_flexicast_listening_members(flow) == 0)
+    if (!tf_publishes_track(flow, track))
       continue;
     refresh_pacer_at(t, flow, transport_now_ms(t));
     if (flow->data_queue.count >=
@@ -976,10 +974,9 @@ int64_t transport_flexicast_get_first_timeout(transport_t *t) {
     if (!flow->active || flow->source)
       continue;
     if (flow->binding_received && flow->announcement_received &&
-        !flow->join_sent && !flow->multicast_unavailable &&
-        transport_effective_group_policy_for_track(t, &flow->track_id,
-                                                   TRANSPORT_TRACK_RECEIVE)
-            .enabled) {
+        !flow->join_sent && !flow->remote_leave &&
+        !flow->multicast_unavailable && !flow->join_credit_expired &&
+        flow->policy.enabled) {
       int64_t retry = now > INT64_MAX - 10 ? INT64_MAX : now + 10;
       if (retry < first_timeout)
         first_timeout = retry;
@@ -1002,10 +999,7 @@ int64_t transport_flexicast_get_first_timeout(transport_t *t) {
       int64_t feedback_deadline = tf_member_feedback_deadline(flow, member);
       if (feedback_deadline < first_timeout)
         first_timeout = feedback_deadline;
-      int64_t slow_deadline = tf_member_slow_deadline(flow, member);
-      if (slow_deadline < first_timeout)
-        first_timeout = slow_deadline;
-      if (member->offer_bind_pending) {
+      if (flow->policy.enabled && member->offer_bind_pending) {
         int64_t retry = now > INT64_MAX - 10 ? INT64_MAX : now + 10;
         if (retry < first_timeout)
           first_timeout = retry;

@@ -1599,7 +1599,58 @@ static void probebw_up_rate_scaled_rtt_guard(void) {
   transport_group_cc_mcbbr_free(cc);
 }
 
+static void live_config_and_delivery_freshness(void) {
+  fixture_t w = create();
+  quicly_flexicast_cc_config_t cfg = {.startup_rate_bytes_per_second = 10000,
+                                      .feedback_timeout_msec = 100};
+  transport_group_cc_mcbbr_update_config(w.cc, &cfg, w.now);
+  assert(rate(w.cc) == 10000);
+  transport_group_cc_mcbbr_on_submitted(w.cc, w.now);
+  quicly_flexicast_cc_on_timeout(w.cc, w.now + 100);
+  quicly_flexicast_cc_on_timeout(w.cc, w.now + 200);
+  cfg.feedback_timeout_msec = 5000;
+  transport_group_cc_mcbbr_update_config(w.cc, &cfg, w.now + 201);
+  assert(w.cc->output.next_timeout >= w.now + 5000);
+  w.now += 300;
+  quicly_flexicast_cc_on_timeout(w.cc, w.now);
+  assert(rate(w.cc) == 10000);
+  quicly_flexicast_feedback_t f = input(&w, 1, 10, 100);
+  submit(&w, &f);
+  transport_group_cc_member_info_t info;
+  assert(transport_group_cc_mcbbr_get_member_info(w.cc, 1, &info));
+  assert(info.feedback_seen && info.delivery_at == 0);
+  f = input(&w, 1, 10, 100);
+  sample(&f, 1000);
+  submit(&w, &f);
+  assert(transport_group_cc_mcbbr_get_member_info(w.cc, 1, &info));
+  assert(info.delivery_at == w.now && info.delivery_since == w.now);
+  assert(info.delivery_high == 1000 && info.delivery_low == 1000);
+  int64_t first = info.delivery_since;
+  f = input(&w, 1, 10, 100);
+  sample(&f, 2000);
+  submit(&w, &f);
+  assert(transport_group_cc_mcbbr_get_member_info(w.cc, 1, &info));
+  assert(info.delivery_since == first);
+  assert(info.delivery_high == 2000 && info.delivery_low == 1000);
+  transport_group_cc_mcbbr_reset_delivery_ranges(w.cc);
+  assert(transport_group_cc_mcbbr_get_member_info(w.cc, 1, &info));
+  assert(info.delivery_high == 2000 && info.delivery_low == 2000);
+  f = input(&w, 1, 10, 6000);
+  sample(&f, 1000);
+  submit(&w, &f);
+  assert(transport_group_cc_mcbbr_get_member_info(w.cc, 1, &info));
+  assert(info.delivery_since == w.now);
+  quicly_flexicast_cc_on_epoch_reset(w.cc, w.now);
+  uint64_t learned = rate(w.cc);
+  cfg.startup_rate_bytes_per_second = learned + 10000;
+  transport_group_cc_mcbbr_update_config(w.cc, &cfg, w.now);
+  assert(rate(w.cc) == learned);
+  assert(w.cc->config.startup_rate_bytes_per_second == 10000);
+  transport_group_cc_mcbbr_free(w.cc);
+}
+
 int main(void) {
+  live_config_and_delivery_freshness();
   bounded_recovery();
   for (unsigned m = 0; m < 6; m++)
     no_unsupported_growth(m);

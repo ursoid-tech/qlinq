@@ -125,9 +125,7 @@ static bool subblock_k_feasible(transport_t *t, const moq_object_t *obj,
   if (t->flexicast_enabled && t->is_server && fc) {
     for (size_t f = 0; f < t->flexicast.capacity; f++) {
       transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
-      if (!flow->active || !flow->source ||
-          !transport_track_id_equal(&flow->track_id, &obj->track_id) ||
-          fc->listening_members(flow) == 0)
+      if (!tf_publishes_track(flow, &obj->track_id))
         continue;
       if (k > QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY)
         return false;
@@ -378,9 +376,7 @@ static bool subblock_deadline_terminally_unsendable(
   if (t->flexicast_enabled && t->is_server && fc) {
     for (size_t f = 0; f < t->flexicast.capacity; f++) {
       const transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
-      if (flow->active && flow->source &&
-          transport_track_id_equal(&flow->track_id, &track_obj->track_id) &&
-          fc->listening_members(flow) != 0 &&
+      if (tf_publishes_track(flow, &track_obj->track_id) &&
           tp_flexicast_flow_matches_meta(t, flow, &track_obj->track_id,
                                          &cmeta) &&
           flow->data_queue.count != 0)
@@ -908,9 +904,7 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
   if (t->flexicast_enabled && t->is_server && fc) {
     for (size_t f = 0; f < t->flexicast.capacity; f++) {
       transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
-      if (!flow->active || !flow->source ||
-          !transport_track_id_equal(&flow->track_id, &obj->track_id) ||
-          fc->listening_members(flow) == 0 ||
+      if (!tf_publishes_track(flow, &obj->track_id) ||
           !tp_flexicast_flow_matches_meta(t, flow, &obj->track_id, meta))
         continue;
       uint16_t sent_symbols = 0;

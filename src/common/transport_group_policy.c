@@ -66,15 +66,20 @@ bool qlinq_group_policy_validate(const qlinq_group_policy_t *p, char *error,
   return true;
 }
 
-bool qlinq_group_policy_resolve(const qlinq_group_policy_t *endpoint,
-                                const qlinq_group_policy_t *stream,
-                                qlinq_effective_group_policy_t *effective,
-                                char *error, size_t capacity) {
+static bool resolve_group_policy(bool allow_legacy,
+                                 const qlinq_group_policy_t *endpoint,
+                                 const qlinq_group_policy_t *stream,
+                                 qlinq_effective_group_policy_t *effective,
+                                 char *error, size_t capacity) {
   if (!effective)
     return invalid(error, capacity, "missing effective group policy output");
   if (!qlinq_group_policy_validate(endpoint, error, capacity) ||
       !qlinq_group_policy_validate(stream, error, capacity))
     return false;
+
+  if (stream && (stream->present & QLINQ_GROUP_ENDPOINT_ONLY_FIELDS))
+    return invalid(error, capacity,
+                   "endpoint-only group policy field on stream");
 
   qlinq_group_policy_t merged = {
       .mode = QLINQ_GROUP_MODE_ALLOW,
@@ -91,6 +96,13 @@ bool qlinq_group_policy_resolve(const qlinq_group_policy_t *endpoint,
       .slow_member_min_rate_bytes_per_second = 0,
       .slow_member_ratio_percent = 0,
       .slow_member_sustain_ms = 0};
+
+  bool legacy_startup = allow_legacy && endpoint &&
+                        !(endpoint->present & QLINQ_GROUP_STARTUP_RATE) &&
+                        endpoint->startup_rate_bytes_per_second != 0;
+  if (legacy_startup)
+    merged.startup_rate_bytes_per_second =
+        endpoint->startup_rate_bytes_per_second;
 
   const qlinq_group_policy_t *layers[] = {endpoint, stream};
   for (size_t i = 0; i < 2; i++) {
@@ -121,12 +133,14 @@ bool qlinq_group_policy_resolve(const qlinq_group_policy_t *endpoint,
 
   /* clamp default startup rate when only min or max was explicitly narrowed */
   if (!(merged.present & QLINQ_GROUP_STARTUP_RATE)) {
-    if (merged.startup_rate_bytes_per_second <
-        merged.minimum_rate_bytes_per_second)
+    if ((!legacy_startup || !(merged.present & QLINQ_GROUP_MIN_RATE)) &&
+        merged.startup_rate_bytes_per_second <
+            merged.minimum_rate_bytes_per_second)
       merged.startup_rate_bytes_per_second =
           merged.minimum_rate_bytes_per_second;
-    if (merged.startup_rate_bytes_per_second >
-        merged.maximum_rate_bytes_per_second)
+    if ((!legacy_startup || !(merged.present & QLINQ_GROUP_MAX_RATE)) &&
+        merged.startup_rate_bytes_per_second >
+            merged.maximum_rate_bytes_per_second)
       merged.startup_rate_bytes_per_second =
           merged.maximum_rate_bytes_per_second;
   }
@@ -171,4 +185,22 @@ bool qlinq_group_policy_resolve(const qlinq_group_policy_t *endpoint,
   if (error && capacity)
     error[0] = '\0';
   return true;
+}
+
+bool qlinq_group_policy_resolve(const qlinq_group_policy_t *endpoint,
+                                const qlinq_group_policy_t *stream,
+                                qlinq_effective_group_policy_t *effective,
+                                char *error, size_t capacity) {
+  return resolve_group_policy(false, endpoint, stream, effective, error,
+                              capacity);
+}
+
+/* internal merged policies retain raw legacy startup without its explicit bit
+ */
+bool transport_resolve_group_policy(const qlinq_group_policy_t *endpoint,
+                                    const qlinq_group_policy_t *stream,
+                                    qlinq_effective_group_policy_t *effective,
+                                    char *error, size_t capacity) {
+  return resolve_group_policy(true, endpoint, stream, effective, error,
+                              capacity);
 }

@@ -34,10 +34,19 @@ subtest 'qlinq-app group policy CLI validation' => sub {
         '--group-feedback-timeout-ms 0 --help',
         '--group-slow-ratio-percent 100 --help',
         '--group-slow-sustain-ms 0 --help',
-        '--listen 4444 --input /dev/null --auth-token t --insecure-no-verify --flexicast --group-min-rate 20000 --group-max-rate 10000',
     ) {
         system("./qlinq-app $bad >/dev/null 2>&1");
         isnt($?, 0, "rejects invalid group policy CLI: $bad");
     }
+
+    my $listen = './qlinq-app --listen 4444 --input /dev/null --auth-token t '
+               . '--insecure-no-verify --flexicast';
+    my $invalid = `$listen --group-min-rate 20000 --group-max-rate 10000 2>&1`;
+    isnt($?, 0, 'rejects inverted rate bounds');
+    like($invalid, qr/minimum rate exceeds maximum rate/,
+         'cross-field validation reports the policy error');
+    my $valid = `$listen --group-min-rate 10000 --group-max-rate 20000 2>&1`;
+    like($valid, qr/TLS identity is required/,
+         'valid limits reach the subsequent TLS identity check');
 };
 done_testing;

@@ -478,6 +478,8 @@ struct transport_t {
   qlinq_repair_mode_t repair_mode;
   qlinq_repair_policy_t repair_policy_config;
   qlinq_effective_repair_policy_t repair_policy;
+  qlinq_group_delivery_config_t group_policy_legacy;
+  qlinq_group_policy_t group_policy_configured;
   qlinq_group_policy_t group_policy_config;
   qlinq_effective_group_policy_t group_policy;
   qlinq_route_policy_t route_policy;
@@ -1279,6 +1281,16 @@ void transport_clear_directional_track_route_policy(
 bool transport_get_directional_track_route_policy(
     const transport_t *t, const moq_track_id_t *track_id,
     qlinq_route_policy_t *effective, transport_track_direction_t direction);
+bool transport_group_policy_allowed_for_direction(
+    const qlinq_group_policy_t *policy, transport_track_direction_t direction);
+bool transport_resolve_group_policy(const qlinq_group_policy_t *endpoint,
+                                    const qlinq_group_policy_t *stream,
+                                    qlinq_effective_group_policy_t *effective,
+                                    char *error, size_t capacity);
+
+qlinq_group_policy_t
+transport_merge_group_policy(const qlinq_group_delivery_config_t *legacy,
+                             const qlinq_group_policy_t *policy);
 bool transport_set_directional_track_group_policy(
     transport_t *t, const moq_track_id_t *track_id,
     const qlinq_group_policy_t *policy, transport_track_direction_t direction);

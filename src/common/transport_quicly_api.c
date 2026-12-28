@@ -1388,9 +1388,8 @@ transport_get_receive_track_profile(const transport_t *t,
   return get_directional_track_profile(t, track_id, TRANSPORT_TRACK_RECEIVE);
 }
 
-static bool
-group_policy_allowed_for_direction(const qlinq_group_policy_t *policy,
-                                   transport_track_direction_t direction) {
+bool transport_group_policy_allowed_for_direction(
+    const qlinq_group_policy_t *policy, transport_track_direction_t direction) {
   if (!policy || policy->present == 0)
     return true;
   if (policy->present & QLINQ_GROUP_ENDPOINT_ONLY_FIELDS)
@@ -1423,8 +1422,10 @@ bool transport_set_group_policy(transport_t *t,
                                 const qlinq_group_policy_t *policy) {
   if (!transport_owner_ok(t) || !policy)
     return false;
+  qlinq_group_policy_t merged =
+      transport_merge_group_policy(&t->group_policy_legacy, policy);
   qlinq_effective_group_policy_t resolved;
-  if (!qlinq_group_policy_resolve(policy, NULL, &resolved, NULL, 0))
+  if (!transport_resolve_group_policy(&merged, NULL, &resolved, NULL, 0))
     return false;
   qlinq_effective_group_policy_t
       track_resolved[TRANSPORT_TRACK_DIRECTIONS]
@@ -1434,12 +1435,14 @@ bool transport_set_group_policy(transport_t *t,
     for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
       const transport_track_policy_t *entry = &t->track_policies[direction][i];
       if (entry->active && entry->group_active &&
-          !qlinq_group_policy_resolve(policy, &entry->group_config,
-                                      &track_resolved[direction][i], NULL, 0))
+          !transport_resolve_group_policy(&merged, &entry->group_config,
+                                          &track_resolved[direction][i], NULL,
+                                          0))
         return false;
     }
   }
-  t->group_policy_config = *policy;
+  t->group_policy_configured = *policy;
+  t->group_policy_config = merged;
   t->group_policy = resolved;
   sync_transport_group_fields(t);
   for (size_t direction = 0; direction < TRANSPORT_TRACK_DIRECTIONS;
@@ -1462,7 +1465,7 @@ bool transport_get_group_policy(const transport_t *t,
                                 qlinq_group_policy_t *policy) {
   if (!t || !transport_owner_ok((transport_t *)t) || !policy)
     return false;
-  *policy = t->group_policy_config;
+  *policy = t->group_policy_configured;
   return true;
 }
 
@@ -1474,11 +1477,11 @@ bool transport_set_directional_track_group_policy(
     return false;
   if (policy->present != 0 &&
       (transport_track_delivery(track_id->flags) == QLINQ_DELIVERY_RELIABLE ||
-       !group_policy_allowed_for_direction(policy, direction)))
+       !transport_group_policy_allowed_for_direction(policy, direction)))
     return false;
   qlinq_effective_group_policy_t effective;
-  if (!qlinq_group_policy_resolve(&t->group_policy_config, policy, &effective,
-                                  NULL, 0))
+  if (!transport_resolve_group_policy(&t->group_policy_config, policy,
+                                      &effective, NULL, 0))
     return false;
   effective.enabled =
       t->flexicast_enabled && effective.mode == QLINQ_GROUP_MODE_ALLOW;

@@ -343,8 +343,6 @@ typedef struct {
   void *socket_user_data;
   /* default repair policy for FEC streams on this endpoint */
   qlinq_repair_policy_t repair_policy;
-  /* default group delivery policy for Flexicast streams on this endpoint */
-  qlinq_group_policy_t group_policy;
   /* test-only packet loss simulation percentage (0..100; 0 disables) */
   uint8_t simulated_loss_rate;
   /* opt into the experimental internal Cuback congestion controller */
@@ -355,6 +353,8 @@ typedef struct {
   void *scheduler_user_data;
   /* Maximum concurrently scheduled native paths. Zero selects four. */
   uint8_t max_active_paths;
+  /* default group delivery policy for Flexicast streams on this endpoint */
+  qlinq_group_policy_t group_policy;
 } qlinq_endpoint_config_t;
 
 typedef struct {
@@ -379,14 +379,14 @@ typedef struct {
   const char *name;
   /* optional per-stream repair policy override */
   qlinq_repair_policy_t repair_policy;
-  /* optional per-stream group policy override */
-  qlinq_group_policy_t group_policy;
   /* reorder FEC coding objects before delivery on subscribed DATA streams */
   bool ordered_delivery;
   /* subscribe only one ready peer at a time; fail over on disconnect */
   bool single_publisher;
   /* optional per-stream route policy override */
   qlinq_route_policy_t route_policy;
+  /* optional per-stream group policy override */
+  qlinq_group_policy_t group_policy;
 } qlinq_stream_config_t;
 
 /* Payload bytes retain transport.h wire compatibility. FEC DATA records are
@@ -508,8 +508,6 @@ typedef struct {
   uint64_t group_packets_received;
   uint64_t group_native_packets_sent;
   uint64_t group_fallbacks;
-  uint64_t group_feedback_fallbacks;
-  uint64_t group_slow_member_fallbacks;
   uint64_t group_rekeys;
   size_t active_group_flows;
   size_t active_group_members;
@@ -644,6 +642,10 @@ typedef struct {
    * not end-to-end recovery latency; wholly missing prefixes are excluded */
   uint64_t fec_assembly_ms_total;
   uint64_t fec_assembly_ms_max;
+
+  /* breakdown of group_fallbacks by policy trigger */
+  uint64_t group_feedback_fallbacks;
+  uint64_t group_slow_member_fallbacks;
 } qlinq_endpoint_stats_t;
 
 typedef struct {

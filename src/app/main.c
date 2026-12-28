@@ -1168,9 +1168,13 @@ static bool parse_options(int argc, char **argv, options_t *options) {
 
   if (options->group_policy.present != 0) {
     qlinq_effective_group_policy_t effective_group;
+    char policy_error[128];
     if (!qlinq_group_policy_resolve(&options->group_policy, NULL,
-                                    &effective_group, NULL, 0))
+                                    &effective_group, policy_error,
+                                    sizeof(policy_error))) {
+      fprintf(stderr, "qlinq-app: %s\n", policy_error);
       goto invalid;
+    }
   }
   if (options->network_mode == NETWORK_BRIDGE) {
     if (bridge_incompatible)

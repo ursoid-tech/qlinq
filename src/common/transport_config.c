@@ -25,7 +25,6 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
       ep->remote_address_count > TRANSPORT_MAX_PATHS ||
       ep->path_interface_count > TRANSPORT_MAX_PATHS ||
       !qlinq_route_policy_valid(&ep->route_policy) ||
-      !qlinq_group_policy_validate(&ep->group_policy, NULL, 0) ||
       (ep->group_delivery.enabled &&
        (ep->route_policy.enabled || ep->scheduler_ops)) ||
       (ep->scheduler_ops &&
@@ -44,6 +43,11 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
       (ep->repair_mode != QLINQ_REPAIR_AUTO &&
        ep->repair_mode != QLINQ_REPAIR_INDEXED &&
        ep->repair_mode != QLINQ_REPAIR_RATELESS))
+    return false;
+  qlinq_group_policy_t merged =
+      transport_merge_group_policy(&ep->group_delivery, &ep->group_policy);
+  qlinq_effective_group_policy_t resolved;
+  if (!transport_resolve_group_policy(&merged, NULL, &resolved, NULL, 0))
     return false;
   for (size_t i = 0; i < ep->bind_address_count; i++) {
     if (!ep->bind_addresses[i])
@@ -192,4 +196,25 @@ bool transport_limits_resolve(const qlinq_limits_t *configured,
     return fail(error, error_capacity,
                 "max_packets_per_service exceeds hard limit");
   return true;
+}
+
+qlinq_group_policy_t
+transport_merge_group_policy(const qlinq_group_delivery_config_t *grp,
+                             const qlinq_group_policy_t *policy) {
+  qlinq_group_policy_t merged = *policy;
+#define INHERIT(bit, field)                                                    \
+  if (!(merged.present & (bit)) && grp->field != 0) {                          \
+    merged.present |= (bit);                                                   \
+    merged.field = grp->field;                                                 \
+  }
+  INHERIT(QLINQ_GROUP_MIN_RATE, minimum_rate_bytes_per_second)
+  INHERIT(QLINQ_GROUP_MAX_RATE, maximum_rate_bytes_per_second)
+  INHERIT(QLINQ_GROUP_AGGREGATE_RATE, aggregate_rate_bytes_per_second)
+  INHERIT(QLINQ_GROUP_FEEDBACK_TIMEOUT, feedback_timeout_ms)
+#undef INHERIT
+  /* only the legacy input can supply an implicit startup; keep its raw
+   * value until the resolver has applied the stream bounds */
+  if (!(policy->present & QLINQ_GROUP_STARTUP_RATE))
+    merged.startup_rate_bytes_per_second = grp->startup_rate_bytes_per_second;
+  return merged;
 }
