@@ -311,7 +311,8 @@ estimate_block_arrival_us(const path_state_t *states, const size_t *capacities,
     fp_t block_arr_fp = FP_ADD(
         min_start_fp, FP_DIV(FP_FROM_INT(data_symbols), active_rate_sum));
     if (block_arr_fp > 0)
-      return (uint64_t)(((fp_wide_t)block_arr_fp * UINT64_C(1000000)) / FP_ONE);
+      return qlinq_mul_div_u64((uint64_t)block_arr_fp, UINT64_C(1000000),
+                               (uint64_t)FP_ONE);
   }
   return 0;
 }

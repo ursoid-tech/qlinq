@@ -30,14 +30,16 @@ typedef struct {
 } path_state_t;
 
 static inline uint64_t fp_to_us(fp_t v) {
-  return v > 0 ? (uint64_t)(((fp_wide_t)v * UINT64_C(1000000)) / FP_ONE) : 0U;
+  return v > 0 ? qlinq_mul_div_u64((uint64_t)v, UINT64_C(1000000),
+                                   (uint64_t)FP_ONE)
+               : 0U;
 }
 
 static inline fp_t fp_from_us(uint64_t us) {
   uint64_t max_us = (uint64_t)FP_SAFE_WHOLE * UINT64_C(1000000);
   if (us >= max_us)
     return FP_FROM_INT(FP_SAFE_WHOLE);
-  return (fp_t)(((fp_wide_t)us * FP_ONE) / UINT64_C(1000000));
+  return (fp_t)qlinq_mul_div_u64(us, (uint64_t)FP_ONE, UINT64_C(1000000));
 }
 
 static inline path_t transport_path_default_sample(void) {

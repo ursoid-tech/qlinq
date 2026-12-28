@@ -146,10 +146,10 @@ void transport_assembler_observe_receive(transport_conn_t *conn,
   uint64_t elapsed = now_ms - conn->receive->assembler_rx_window_started_ms;
   if (elapsed == 0)
     return;
-  uint64_t rate =
-      conn->receive->assembler_rx_window_bytes > UINT64_MAX / 1000U
-          ? UINT64_MAX
-          : conn->receive->assembler_rx_window_bytes * 1000U / elapsed;
+  uint64_t window_bytes = (uint64_t)conn->receive->assembler_rx_window_bytes;
+  uint64_t rate = window_bytes > UINT64_MAX / 1000U
+                      ? UINT64_MAX
+                      : window_bytes * 1000U / elapsed;
   if (rate > conn->receive->assembler_rx_rate)
     conn->receive->assembler_rx_rate = rate;
   /* Bound the observation interval so a later sparse packet cannot dilute

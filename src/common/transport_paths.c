@@ -24,7 +24,7 @@ static path_t estimate_with_rtt(float rtt_ms, const quicly_path_stats_t *stats,
     }
     if (stats->sent > 0) {
       uint64_t lost = stats->lost < stats->sent ? stats->lost : stats->sent;
-      sample.p = (fp_t)((fp_wide_t)lost * FP_ONE / stats->sent);
+      sample.p = (fp_t)qlinq_mul_div_u64(lost, (uint64_t)FP_ONE, stats->sent);
     }
   }
   if (relative_owd > 0)
@@ -579,7 +579,7 @@ bool transport_path_measure(transport_path_measurement_t *m,
   if (sent != 0) {
     if (lost > sent)
       lost = sent;
-    m->recent_loss = (fp_t)((fp_wide_t)lost * FP_ONE / sent);
+    m->recent_loss = (fp_t)qlinq_mul_div_u64(lost, (uint64_t)FP_ONE, sent);
     double sample = (double)lost / (double)sent;
     double next =
         !m->loss_sampled ? sample : (0.875 * m->loss_ewma + 0.125 * sample);
@@ -589,8 +589,7 @@ bool transport_path_measure(transport_path_measurement_t *m,
     m->loss_sampled = true;
   }
   uint64_t delivered = stats->bytes_acked - m->baseline.bytes_acked;
-  fp_wide_t rate = (fp_wide_t)delivered * 1000 / elapsed;
-  uint64_t observed = rate > UINT64_MAX ? UINT64_MAX : (uint64_t)rate;
+  uint64_t observed = qlinq_mul_div_u64(delivered, UINT64_C(1000), elapsed);
   m->probe_rates[m->probe_cursor] = observed;
   m->probe_times[m->probe_cursor] = now_ms;
   m->probe_cursor = (m->probe_cursor + 1U) % 4U;
@@ -727,20 +726,22 @@ fp_t transport_path_probe_cap(const transport_path_measurement_t *m,
    * continue probing independent links. */
   if (!m->busy || !m->minimum_rtt || (uint64_t)rtt_ms <= m->minimum_rtt + slack)
     return ceiling;
-  fp_wide_t cap = (fp_wide_t)peak * FP_ONE / ((fp_wide_t)symbol_size + 80U);
-  return cap > ceiling ? ceiling : (cap > 0 ? (fp_t)cap : 1);
+  uint64_t cap = qlinq_mul_div_u64(peak, (uint64_t)FP_ONE,
+                                   (uint64_t)symbol_size + UINT64_C(80));
+  return cap > (uint64_t)ceiling ? ceiling : (cap > 0 ? (fp_t)cap : 1);
 }
 
 fp_t transport_path_admission_rate(fp_t estimate, fp_t ceiling) {
   if (estimate <= 0 || ceiling <= 0)
     return 0;
-  fp_wide_t probe = (fp_wide_t)estimate * 5 / 4;
-  return probe >= ceiling ? ceiling : (fp_t)probe;
+  uint64_t probe = qlinq_mul_div_u64((uint64_t)estimate, 5U, 4U);
+  return probe >= (uint64_t)ceiling ? ceiling : (fp_t)probe;
 }
 
 size_t transport_path_budget_burst(fp_t rate) {
-  fp_wide_t symbols =
-      ((fp_wide_t)(rate > 0 ? rate : FP_ONE) + 20 * FP_ONE - 1) / (20 * FP_ONE);
+  uint64_t r = (uint64_t)(rate > 0 ? rate : FP_ONE);
+  uint64_t step = UINT64_C(20) * (uint64_t)FP_ONE;
+  uint64_t symbols = r / step + (r % step != 0);
   size_t burst = symbols > SIZE_MAX ? SIZE_MAX : (size_t)symbols;
   if (burst < 8)
     burst = 8;
@@ -756,11 +757,12 @@ size_t transport_path_budget_update(transport_path_budget_t *budget, fp_t rate,
   /* stale clock observations cannot mint credit or erase previous debt; carry
    * sub-fixed-point drainage across calls, even at very small time steps */
   if (now_ns >= budget->at_ns) {
-    fp_wide_t numerator = (fp_wide_t)budget->rate * (now_ns - budget->at_ns) +
-                          budget->drain_remainder;
-    fp_wide_t drained = numerator / 1000000000U;
-    budget->drain_remainder = (uint64_t)(numerator % 1000000000U);
-    if (drained >= budget->debt) {
+    uint64_t rem = 0;
+    uint64_t drained = qlinq_mul_add_divmod_u64(
+        budget->rate > 0 ? (uint64_t)budget->rate : 0U, now_ns - budget->at_ns,
+        budget->drain_remainder, UINT64_C(1000000000), &rem);
+    budget->drain_remainder = rem;
+    if (budget->debt <= 0 || drained >= (uint64_t)budget->debt) {
       budget->debt = 0;
       budget->drain_remainder = 0;
     } else {
@@ -769,33 +771,34 @@ size_t transport_path_budget_update(transport_path_budget_t *budget, fp_t rate,
     budget->at_ns = now_ns;
     budget->rate = rate > 0 ? rate : 1;
   }
-  fp_wide_t whole = ((fp_wide_t)budget->debt + FP_ONE - 1) / FP_ONE;
-  return whole > (fp_wide_t)SIZE_MAX ? SIZE_MAX : (size_t)whole;
+  if (budget->debt <= 0)
+    return 0;
+  uint64_t debt = (uint64_t)budget->debt;
+  uint64_t whole = debt / (uint64_t)FP_ONE + (debt % (uint64_t)FP_ONE != 0);
+  return whole > SIZE_MAX ? SIZE_MAX : (size_t)whole;
 }
 
 void transport_path_budget_charge(transport_path_budget_t *budget) {
   if (budget)
-    budget->debt = fp_clamp_wide((fp_wide_t)budget->debt + FP_ONE);
+    budget->debt = fp_add(budget->debt, FP_ONE);
 }
 
 uint64_t transport_path_budget_wait(const transport_path_budget_t *budget,
                                     size_t burst, size_t symbols) {
   if (!budget || symbols > burst)
     return UINT64_MAX;
-  size_t headroom = burst - symbols;
-  if (headroom > (size_t)FP_MAX_WHOLE)
+  uint64_t headroom = (uint64_t)(burst - symbols);
+  if (headroom > FP_MAX_WHOLE)
     return 0;
   fp_t required = FP_FROM_INT(headroom);
   if (budget->debt <= required)
     return 0;
   if (budget->rate <= 0)
     return UINT64_MAX;
-  fp_wide_t needed = (fp_wide_t)budget->debt - required;
-  fp_wide_t num = needed * 1000000000U - budget->drain_remainder;
-  if (num <= 0)
-    return 0;
-  fp_wide_t ns = (num + budget->rate - 1) / budget->rate;
-  return ns <= 0 ? 0 : (ns > UINT64_MAX ? UINT64_MAX : (uint64_t)ns);
+  uint64_t needed = (uint64_t)(budget->debt - required);
+  return qlinq_mul_sub_div_ceil_u64(needed, UINT64_C(1000000000),
+                                    budget->drain_remainder,
+                                    (uint64_t)budget->rate);
 }
 
 bool transport_path_matches_local(const quicly_path_stats_t *stats,

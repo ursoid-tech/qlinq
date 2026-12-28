@@ -1293,7 +1293,7 @@ static void sched_apply_hysteresis_promotion(
       best_stby < TRANSPORT_MAX_SEND_PATHS && worst_c > 0 && worst_c < FP_MAX &&
       best_sc > 0 && best_sc < FP_MAX) {
     transport_sched_path_t *ps = &conn->sched_paths[best_stby];
-    if ((fp_wide_t)best_sc * 6 <= (fp_wide_t)worst_c * 5) {
+    if (qlinq_mul_le_mul_u64((uint64_t)best_sc, 6U, (uint64_t)worst_c, 5U)) {
       if (periodic_sample && ps->hysteresis_win_streak < UINT8_MAX)
         ps->hysteresis_win_streak++;
       if (ps->hysteresis_win_streak >= QLINQ_HYSTERESIS_WINDOW_STREAK) {

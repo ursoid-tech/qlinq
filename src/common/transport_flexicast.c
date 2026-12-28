@@ -1860,8 +1860,13 @@ static int32_t fc_member_loss_fp(const transport_flexicast_flow_t *flow,
   if (quicly_flexicast_get_member_stats(flow->crypto, member_id, &shared) ==
           QUICLY_FLEXICAST_OK &&
       (shared.delivered_packets || shared.lost_packets)) {
-    fp_wide_t total = (fp_wide_t)shared.delivered_packets + shared.lost_packets;
-    return (fp_t)((fp_wide_t)shared.lost_packets * FP_ONE / total);
+    uint64_t delivered = shared.delivered_packets;
+    uint64_t lost = shared.lost_packets;
+    if (UINT64_MAX - delivered < lost) {
+      delivered >>= 1;
+      lost >>= 1;
+    }
+    return (int32_t)qlinq_mul_div_u64(lost, (uint64_t)FP_ONE, delivered + lost);
   }
   return 0;
 }

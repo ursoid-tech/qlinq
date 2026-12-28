@@ -968,7 +968,7 @@ static size_t single_path_feasible_parity_cap(
         transport_now_ns(conn->transport), &qst);
   }
   fp_t srtt_fp =
-      srtt_us > 0 ? (fp_t)(((fp_wide_t)srtt_us * FP_ONE) / UINT64_C(1000000))
+      srtt_us > 0 ? fp_from_us(srtt_us)
       : (have_qst && isfinite(qst.rtt.smoothed) && qst.rtt.smoothed > 0.0f)
           ? FP_FROM_FLOAT(qst.rtt.smoothed / 1000.0f)
           : (st->l_ewma > 0 ? st->l_ewma * 2 : FP_ONE / 10);
