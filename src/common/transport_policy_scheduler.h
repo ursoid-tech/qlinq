@@ -90,7 +90,8 @@ static inline fp_t transport_policy_horizon_from_us(uint64_t remaining_us) {
   if (remaining_us == 0 ||
       remaining_us >= (uint64_t)FP_SAFE_WHOLE * UINT64_C(1000000))
     return FP_MAX;
-  fp_t horizon = (fp_t)(((fp_wide_t)remaining_us * FP_ONE) / UINT64_C(1000000));
+  fp_t horizon = (fp_t)qlinq_mul_div_u64(remaining_us, (uint64_t)FP_ONE,
+                                         UINT64_C(1000000));
   return horizon > 0 ? horizon : 1;
 }
 

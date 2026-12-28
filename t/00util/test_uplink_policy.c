@@ -360,9 +360,9 @@ static void run_cellular_cap_scenario(uint32_t wifi_loss_pct,
   uint64_t elapsed_ns = net.now_ns - win_start_ns;
   uint64_t cell_delta = server_cn.cell_bytes_sent - cell_start;
   uint64_t burst = st->sockets[1].egress.rate_bucket->burst_bytes;
-  uint64_t max_allowed = (uint64_t)(((__uint128_t)cell_cap_bps * elapsed_ns) /
-                                    UINT64_C(1000000000)) +
-                         burst + 1500ULL;
+  uint64_t max_allowed =
+      qlinq_mul_div_u64(cell_cap_bps, elapsed_ns, UINT64_C(1000000000)) +
+      burst + 1500ULL;
   printf("cellular_cap_under_wifi_loss(loss=%u%% cap=%llu B/s): "
          "elapsed_ms=%llu cell_bytes=%llu max_allowed=%llu wifi_bytes=%llu\n",
          wifi_loss_pct, (unsigned long long)cell_cap_bps,
