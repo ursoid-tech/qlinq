@@ -40,3 +40,10 @@ jobs:
 
       - name: Real TUN and multipath acceptance (isolated network namespaces)
         run: sudo QLINQ_REQUIRE_REAL_TUN=1 prove -I. -v t/04uplink_egress.t t/85tun_real.t
+
+      - name: Test portable math against native __int128
+        run: |
+          make -j$(nproc) CFLAGS="-O2 -DQLINQ_FORCE_PORTABLE_MATH" t/00util/test_transport_components t/00util/test_egress_errors t/00util/test_group_cc
+          ./t/00util/test_transport_components
+          ./t/00util/test_egress_errors
+          ./t/00util/test_group_cc

@@ -1335,14 +1335,15 @@ static int test_portable_math(void) {
     if (d == 0)
       d = 1U;
     qlinq_u128_t p = qlinq_u128_mul(a, b);
-    uint64_t pr = 0;
+    uint64_t pr = 0, mr = 0;
     uint64_t pq = qlinq_u128_divmod_u64(qlinq_u128_add_u64(p, add), d, &pr);
+    uint64_t mq = qlinq_mul_add_divmod_u64(a, b, add, d, &mr);
     __extension__ unsigned __int128 num =
         (__extension__(unsigned __int128) a) * b + add;
     __extension__ unsigned __int128 rq = num / d;
     uint64_t exp_q = rq > UINT64_MAX ? UINT64_MAX : (uint64_t)rq;
     uint64_t exp_r = rq > UINT64_MAX ? 0U : (uint64_t)(num % d);
-    CHECK(pq == exp_q && pr == exp_r,
+    CHECK(pq == exp_q && pr == exp_r && mq == exp_q && mr == exp_r,
           "random qlinq_u128_divmod_u64 matches native 128-bit");
   }
   for (size_t i = 0; i < ni; i++) {
