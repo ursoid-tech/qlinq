@@ -205,9 +205,7 @@ size_t transport_publish_collect_native_paths(
       bool measured = path->measurement.initialized &&
                       path->measurement.quic_path == mapped;
       fp_t relative_owd =
-          path->owd_initialized && path->telemetry_path == mapped
-              ? path->latest_owd_fp
-              : 0;
+          transport_slot_relative_owd_fp(path, mapped, admission_now);
       candidate->quic = mapped;
       candidate->payload_limit = limit;
       candidate->available = available;
@@ -2419,11 +2417,10 @@ bool tp_collect_flexicast_cohort_state(
                   : 0;
           size_t egress_bytes =
               include_live_queues ? t->sockets[physical].egress.bytes : 0;
-          path_t sample = transport_path_estimate(
-              &stats, queued, egress_bytes, symbol_size,
-              live->owd_initialized && live->telemetry_path == mapped
-                  ? live->latest_owd_fp
-                  : 0);
+          path_t sample =
+              transport_path_estimate(&stats, queued, egress_bytes, symbol_size,
+                                      transport_slot_relative_owd_fp(
+                                          live, mapped, transport_now_ns(t)));
           if (live->measurement.quic_path != mapped)
             memset(&state, 0, sizeof(state));
           transport_path_update_state(&state, &sample, false);

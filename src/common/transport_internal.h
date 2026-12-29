@@ -320,6 +320,7 @@ typedef struct {
   bool owd_initialized;
   size_t telemetry_path;
   fp_t latest_owd_fp;
+  uint64_t owd_at_ns;
   uint64_t owd_sample_seq;
   uint64_t last_telemetry_s_ns;
   uint64_t next_telemetry_pong_ns;
@@ -880,12 +881,17 @@ static inline bool transport_conn_resolve_quic_path(
   return true;
 }
 
+#define QLINQ_TRUE_RTT_MAX_AGE_NS UINT64_C(250000000)
+#define QLINQ_OWD_MAX_AGE_NS QLINQ_TRUE_RTT_MAX_AGE_NS
+
 static inline fp_t
 transport_slot_relative_owd_fp(const transport_conn_path_t *slot,
-                               size_t quic_path) {
-  return (slot && slot->owd_initialized && slot->telemetry_path == quic_path)
-             ? slot->latest_owd_fp
-             : 0;
+                               size_t quic_path, uint64_t now_ns) {
+  if (!slot || !slot->owd_initialized || slot->telemetry_path != quic_path ||
+      slot->owd_at_ns == 0 || now_ns < slot->owd_at_ns ||
+      now_ns - slot->owd_at_ns > QLINQ_OWD_MAX_AGE_NS)
+    return 0;
+  return slot->latest_owd_fp;
 }
 
 static inline transport_conn_path_t *
@@ -999,8 +1005,6 @@ transport_checkpoint_ack(const transport_conn_t *conn, uint8_t alias) {
   return state ? &state->checkpoint_ack : NULL;
 }
 
-#define QLINQ_TRUE_RTT_MAX_AGE_NS UINT64_C(250000000)
-
 static inline uint64_t transport_update_true_rtt_ewma(uint64_t prev_us,
                                                       uint64_t prev_at_ns,
                                                       uint64_t sample_us,
@@ -1102,13 +1106,25 @@ static inline void transport_conn_path_latency_us(
     srtt_us = owd_us * 2U;
     rttvar_us = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
   } else if (stats) {
+    uint64_t now_ns = t ? transport_now_ns(t) : 0U;
     bool has_owd =
         slot && slot->owd_initialized && slot->telemetry_path == quic_path;
-    srtt_us = (has_owd && t) ? transport_effective_tx_true_rtt_us(
-                                   slot->true_rtt_us, slot->true_rtt_at_ns,
-                                   transport_now_ns(t), stats)
-                             : transport_path_smoothed_rtt_us(stats);
-    owd_us = srtt_us / 2U + (has_owd ? fp_to_us(slot->latest_owd_fp) : 0U);
+    srtt_us = (has_owd && t)
+                  ? transport_effective_tx_true_rtt_us(
+                        slot->true_rtt_us, slot->true_rtt_at_ns, now_ns, stats)
+                  : transport_path_smoothed_rtt_us(stats);
+    fp_t rel_owd_fp =
+        t ? transport_slot_relative_owd_fp(slot, quic_path, now_ns) : 0;
+    uint64_t rel_owd_us = fp_to_us(rel_owd_fp);
+    uint64_t min_rtt_us = transport_path_min_rtt_us(stats);
+    uint64_t base_rtt_us =
+        (min_rtt_us > 0U && min_rtt_us < srtt_us) ? min_rtt_us : srtt_us;
+    uint64_t half_base_us = base_rtt_us / 2U;
+    uint64_t base_owd_us = rel_owd_us > UINT64_MAX - half_base_us
+                               ? UINT64_MAX
+                               : half_base_us + rel_owd_us;
+    uint64_t half_srtt_us = srtt_us / 2U;
+    owd_us = base_owd_us > half_srtt_us ? base_owd_us : half_srtt_us;
     rttvar_us = transport_path_rtt_var_us(stats);
   }
   if (out_owd_us)

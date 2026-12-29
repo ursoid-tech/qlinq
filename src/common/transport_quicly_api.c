@@ -572,9 +572,10 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
                      : (target ? QLINQ_PATH_DISCOVERED
                                : (t->is_server ? QLINQ_PATH_DISCOVERED
                                                : QLINQ_PATH_FAILED));
+  size_t mapped_path_idx = SIZE_MAX;
   if (target && target->quic) {
     quicly_path_stats_t path_stats;
-    size_t mapped_path_idx = transport_path_get_stats_by_local(
+    mapped_path_idx = transport_path_get_stats_by_local(
         target->quic, &t->sockets[path_idx].local_addr, &path_stats);
     if (quicly_get_state(target->quic) >= QUICLY_STATE_CLOSING) {
       stats->state = QLINQ_PATH_DRAINING;
@@ -597,10 +598,19 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
     }
   }
 
-  stats->relative_one_way_delay_ms =
-      target
-          ? (double)FP_TO_FLOAT(target->paths[path_idx].latest_owd_fp) * 1000.0
-          : 0.0;
+  fp_t rel_owd = 0;
+  if (target) {
+    const transport_conn_path_t *slot =
+        mapped_path_idx < TRANSPORT_MAX_SEND_PATHS
+            ? transport_conn_slot_for_native(target, path_idx, mapped_path_idx)
+            : &target->paths[path_idx];
+    size_t owd_path = mapped_path_idx < TRANSPORT_MAX_SEND_PATHS
+                          ? mapped_path_idx
+                          : slot->telemetry_path;
+    rel_owd =
+        transport_slot_relative_owd_fp(slot, owd_path, transport_now_ns(t));
+  }
+  stats->relative_one_way_delay_ms = (double)FP_TO_FLOAT(rel_owd) * 1000.0;
   stats->ewma_latency_ms =
       target
           ? (double)FP_TO_FLOAT(target->paths[path_idx].state.l_ewma) * 1000.0

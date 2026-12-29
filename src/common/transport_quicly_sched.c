@@ -743,9 +743,7 @@ quicly_error_t tq_path_scheduler_send(quicly_path_scheduler_t *scheduler,
     const transport_conn_path_t *physical_path =
         transport_conn_slot_for_native(conn, physical, path);
     fp_t relative_owd =
-        physical_path->owd_initialized && physical_path->telemetry_path == path
-            ? physical_path->latest_owd_fp
-            : 0;
+        transport_slot_relative_owd_fp(physical_path, path, now_ns);
     path_t sample = transport_path_estimate(
         &stats, quicly_get_num_datagram_frames_path(quic, path),
         t->sockets[physical].egress.bytes, symbol_size, relative_owd);
@@ -1050,7 +1048,7 @@ static fp_t sched_path_cost(const transport_conn_t *conn, size_t p,
   } else if (lat_us > 0 &&
              (sp->probe_rtt_us == 0 || st->acked > sp->prev_acked)) {
     uint64_t min_us = transport_path_min_rtt_us(st);
-    fp_t cur_owd = transport_slot_relative_owd_fp(slot_p, p);
+    fp_t cur_owd = transport_slot_relative_owd_fp(slot_p, p, now_ns);
     /* On quiet paths quicly's latest RTT can retain the 25 ms ACK delay. */
     if (min_us > 0 && lat_us >= min_us + UINT64_C(24500) &&
         lat_us <= min_us + UINT64_C(25500) && cur_owd <= FP_FROM_FLOAT(0.002f))
@@ -1702,6 +1700,7 @@ void transport_conn_observe_ecn(transport_t *t, transport_conn_t *conn,
 void tq_update_path_measurements(transport_t *t, uint64_t now) {
   if (now - t->last_pathflow_update >= QLINQ_PATHFLOW_UPDATE_MS) {
     t->last_pathflow_update = now;
+    uint64_t now_ns = transport_now_ns(t);
     /* Peer limits are unchanged throughout this synchronous update. Resolve
      * their common symbol size once, instead of scanning the cohort again
      * for each connection. */
@@ -1763,9 +1762,7 @@ void tq_update_path_measurements(transport_t *t, uint64_t now) {
           memset(&slot->budget, 0, sizeof(slot->budget));
         }
         fp_t relative_owd =
-            slot->owd_initialized && slot->telemetry_path == mapped
-                ? slot->latest_owd_fp
-                : 0;
+            transport_slot_relative_owd_fp(slot, mapped, now_ns);
         path_t sample = transport_path_estimate(
             &stats, queued, t->sockets[physical].egress.bytes, symbol_size,
             relative_owd);
