@@ -511,9 +511,11 @@ static void test_stale_owd_does_not_latch_finite_deadline(void) {
   uint64_t spike_r_ns =
       (uint64_t)((int64_t)spike_s_ns + base_min_ns + INT64_C(150000000));
   inject_telemetry_sample(sender, conn, 0, spike_s_ns, spike_r_ns);
+  quicly_path_stats_t qst;
+  assert(quicly_get_path_stats(conn->quic, 0, &qst) == 0);
   uint64_t spike_seq = slot->owd_sample_seq;
   uint64_t now_ns = transport_now_ns(sender);
-  fp_t fresh_owd = transport_slot_relative_owd_fp(slot, 0, now_ns);
+  fp_t fresh_owd = transport_slot_relative_owd_fp(slot, 0, now_ns, &qst);
   assert(fp_to_us(fresh_owd) >= UINT64_C(145000));
 
   /* fresh OWD must remain visible to path collection, EWMA, and stats API */
@@ -545,14 +547,13 @@ static void test_stale_owd_does_not_latch_finite_deadline(void) {
   assert(sender->stats.ep.publish_expired_before_wire == expired_before + 1U);
 
   /* advance past OWD max age with no telemetry replies */
-  advance(f, (unsigned)(QLINQ_OWD_MAX_AGE_NS / UINT64_C(1000000)) + 50U);
+  advance(f, (unsigned)(QLINQ_OWD_MIN_AGE_NS / UINT64_C(1000000)) + 50U);
   now_ns = transport_now_ns(sender);
-  assert(transport_slot_relative_owd_fp(slot, 0, now_ns) == 0);
+  assert(quicly_get_path_stats(conn->quic, 0, &qst) == 0);
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns, &qst) == 0);
   assert(transport_get_path_stats(sender, 0, &api_stats));
   assert(api_stats.relative_one_way_delay_ms == 0.0);
 
-  quicly_path_stats_t qst;
-  assert(quicly_get_path_stats(conn->quic, 0, &qst) == 0);
   uint64_t owd_us = 0, srtt_us = 0;
   transport_conn_path_latency_us(sender, conn, 0, 0, &qst, &owd_us, &srtt_us,
                                  NULL);
@@ -570,12 +571,13 @@ static void test_stale_owd_does_not_latch_finite_deadline(void) {
   advance(f, 50);
   assert(f->endpoints[1].endpoint.objects == 2);
   assert(slot->owd_sample_seq > spike_seq);
+  assert(quicly_get_path_stats(conn->quic, 0, &qst) == 0);
   assert(fp_to_us(transport_slot_relative_owd_fp(
-             slot, 0, transport_now_ns(sender))) < UINT64_C(20000));
+             slot, 0, transport_now_ns(sender), &qst)) < UINT64_C(20000));
   destroy_fixture(f);
 }
 
-/* relative OWD must anchor to min RTT rather than double-counting srtt */
+/* relative OWD must anchor to min RTT and scale expiry window with min RTT */
 static void test_owd_latency_anchors_to_min_rtt(void) {
   deadline_fixture_t *f = create_fixture(2);
   transport_t *sender = f->nodes[0].transport;
@@ -603,8 +605,34 @@ static void test_owd_latency_anchors_to_min_rtt(void) {
   assert(srtt_us == UINT64_C(28000));
   assert(owd_us >= UINT64_C(23900) && owd_us <= UINT64_C(24100));
 
+  /* spike-inflated srtt on an 8 ms path still expires at 250 ms floor */
+  stats.rtt.smoothed = 150.0f;
+  stats.rtt.latest = 150.0f;
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(200000000),
+                                        &stats) > 0);
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(260000000),
+                                        &stats) == 0);
+
+  /* high-RTT paths retain OWD for 4x min RTT, capped at 1 s */
+  stats.rtt.minimum = 150.0f;
+  stats.rtt.smoothed = 150.0f;
+  stats.rtt.latest = 150.0f;
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(500000000),
+                                        &stats) > 0);
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(650000000),
+                                        &stats) == 0);
+
+  stats.rtt.minimum = 400.0f;
+  stats.rtt.smoothed = 400.0f;
+  stats.rtt.latest = 400.0f;
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(950000000),
+                                        &stats) > 0);
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(1050000000),
+                                        &stats) == 0);
+
   /* reverse-path queueing still floors OWD at srtt / 2 */
   slot->latest_owd_fp = 0;
+  stats.rtt.minimum = 8.0f;
   stats.rtt.smoothed = 40.0f;
   stats.rtt.latest = 40.0f;
   transport_conn_path_latency_us(sender, conn, 0, 0, &stats, &owd_us, &srtt_us,

@@ -882,14 +882,31 @@ static inline bool transport_conn_resolve_quic_path(
 }
 
 #define QLINQ_TRUE_RTT_MAX_AGE_NS UINT64_C(250000000)
-#define QLINQ_OWD_MAX_AGE_NS QLINQ_TRUE_RTT_MAX_AGE_NS
+#define QLINQ_OWD_MIN_AGE_NS QLINQ_TRUE_RTT_MAX_AGE_NS
+#define QLINQ_OWD_MAX_AGE_NS UINT64_C(1000000000)
+
+static inline uint64_t
+transport_owd_max_age_ns(const quicly_path_stats_t *stats) {
+  uint64_t base_us = stats ? transport_path_min_rtt_us(stats) : 0U;
+  if (base_us == 0U && stats)
+    base_us = transport_path_smoothed_rtt_us(stats);
+  uint64_t scaled_ns = base_us > UINT64_MAX / UINT64_C(4000)
+                           ? QLINQ_OWD_MAX_AGE_NS
+                           : base_us * UINT64_C(4000);
+  if (scaled_ns < QLINQ_OWD_MIN_AGE_NS)
+    return QLINQ_OWD_MIN_AGE_NS;
+  if (scaled_ns > QLINQ_OWD_MAX_AGE_NS)
+    return QLINQ_OWD_MAX_AGE_NS;
+  return scaled_ns;
+}
 
 static inline fp_t
 transport_slot_relative_owd_fp(const transport_conn_path_t *slot,
-                               size_t quic_path, uint64_t now_ns) {
+                               size_t quic_path, uint64_t now_ns,
+                               const quicly_path_stats_t *stats) {
   if (!slot || !slot->owd_initialized || slot->telemetry_path != quic_path ||
       slot->owd_at_ns == 0 || now_ns < slot->owd_at_ns ||
-      now_ns - slot->owd_at_ns > QLINQ_OWD_MAX_AGE_NS)
+      now_ns - slot->owd_at_ns > transport_owd_max_age_ns(stats))
     return 0;
   return slot->latest_owd_fp;
 }
@@ -1114,7 +1131,7 @@ static inline void transport_conn_path_latency_us(
                         slot->true_rtt_us, slot->true_rtt_at_ns, now_ns, stats)
                   : transport_path_smoothed_rtt_us(stats);
     fp_t rel_owd_fp =
-        t ? transport_slot_relative_owd_fp(slot, quic_path, now_ns) : 0;
+        t ? transport_slot_relative_owd_fp(slot, quic_path, now_ns, stats) : 0;
     uint64_t rel_owd_us = fp_to_us(rel_owd_fp);
     uint64_t min_rtt_us = transport_path_min_rtt_us(stats);
     uint64_t base_rtt_us =

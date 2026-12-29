@@ -171,8 +171,8 @@ static bool subblock_k_feasible(transport_t *t, const moq_object_t *obj,
           transport_conn_slot_for_native(conn, geometry->physical, nat);
       bool measured =
           slot->measurement.initialized && slot->measurement.quic_path == nat;
-      fp_t rel_owd =
-          transport_slot_relative_owd_fp(slot, nat, transport_now_ns(t));
+      fp_t rel_owd = transport_slot_relative_owd_fp(
+          slot, nat, transport_now_ns(t), &geometry->stats);
       path_t sample = transport_path_estimate(&geometry->stats, 0, 0,
                                               estimate_symbol_size, rel_owd);
       sample.p =
