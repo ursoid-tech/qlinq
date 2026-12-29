@@ -326,6 +326,8 @@ typedef struct {
   uint64_t next_telemetry_pong_ns;
   uint64_t true_rtt_us;
   uint64_t true_rtt_at_ns;
+  uint64_t true_rtt_acked;
+  uint64_t true_rtt_base_srtt_us;
   bool state_overridden;
 } transport_conn_path_t;
 
@@ -1036,47 +1038,59 @@ transport_update_true_rtt_ewma(uint64_t prev_us, uint64_t prev_at_ns,
 }
 
 static inline uint64_t
-transport_effective_rx_true_rtt_us(const transport_rx_path_telemetry_t *rx,
-                                   uint64_t now_ns,
-                                   const quicly_path_stats_t *stats) {
+transport_effective_true_rtt_us(uint64_t true_rtt_us, uint64_t true_rtt_at_ns,
+                                uint64_t true_rtt_acked,
+                                uint64_t true_rtt_base_srtt_us, uint64_t now_ns,
+                                const quicly_path_stats_t *stats) {
   uint64_t quic_srtt_us = stats ? transport_path_smoothed_rtt_us(stats) : 0U;
-  if (!rx || rx->true_rtt_us == 0 || rx->true_rtt_at_ns == 0 ||
-      now_ns < rx->true_rtt_at_ns ||
-      now_ns - rx->true_rtt_at_ns > transport_telemetry_max_age_ns(stats))
+  if (true_rtt_us == 0 || true_rtt_at_ns == 0 || now_ns < true_rtt_at_ns ||
+      now_ns - true_rtt_at_ns > transport_telemetry_max_age_ns(stats))
     return quic_srtt_us;
-  if (stats && stats->acked > rx->true_rtt_acked && quic_srtt_us > 0) {
-    if (quic_srtt_us < rx->true_rtt_us)
+  if (stats && stats->acked > true_rtt_acked && quic_srtt_us > 0) {
+    if (quic_srtt_us < true_rtt_us)
       return quic_srtt_us;
     uint64_t min_us = transport_path_min_rtt_us(stats);
     uint64_t latest_us =
         (isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f)
             ? (uint64_t)((double)stats->rtt.latest * 1000.0 + 0.5)
             : 0U;
-    if (rx->true_rtt_base_srtt_us > 0 &&
-        quic_srtt_us > rx->true_rtt_base_srtt_us) {
-      uint64_t adj_us =
-          rx->true_rtt_us + (quic_srtt_us - rx->true_rtt_base_srtt_us);
+    if (true_rtt_base_srtt_us > 0 && quic_srtt_us > true_rtt_base_srtt_us) {
+      uint64_t delta_us = quic_srtt_us - true_rtt_base_srtt_us;
+      uint64_t adj_us = delta_us > UINT64_MAX - true_rtt_us
+                            ? UINT64_MAX
+                            : true_rtt_us + delta_us;
       return (latest_us > min_us + UINT64_C(25000) && quic_srtt_us > adj_us)
                  ? quic_srtt_us
                  : adj_us;
     }
-    if (latest_us > min_us + UINT64_C(25000) && quic_srtt_us > rx->true_rtt_us)
+    if (latest_us > min_us + UINT64_C(25000) && quic_srtt_us > true_rtt_us)
       return quic_srtt_us;
+  } else if (quic_srtt_us > 0 && quic_srtt_us < true_rtt_us) {
+    return quic_srtt_us;
   }
-  return rx->true_rtt_us;
+  return true_rtt_us;
 }
 
 static inline uint64_t
-transport_effective_tx_true_rtt_us(uint64_t true_rtt_us, uint64_t sample_at_ns,
+transport_effective_rx_true_rtt_us(const transport_rx_path_telemetry_t *rx,
                                    uint64_t now_ns,
                                    const quicly_path_stats_t *stats) {
-  uint64_t quic_srtt_us = stats ? transport_path_smoothed_rtt_us(stats) : 0U;
-  if (true_rtt_us == 0 || sample_at_ns == 0 || now_ns < sample_at_ns ||
-      now_ns - sample_at_ns > transport_telemetry_max_age_ns(stats))
-    return quic_srtt_us;
-  if (quic_srtt_us > 0 && quic_srtt_us < true_rtt_us)
-    return quic_srtt_us;
-  return true_rtt_us;
+  if (!rx)
+    return stats ? transport_path_smoothed_rtt_us(stats) : 0U;
+  return transport_effective_true_rtt_us(
+      rx->true_rtt_us, rx->true_rtt_at_ns, rx->true_rtt_acked,
+      rx->true_rtt_base_srtt_us, now_ns, stats);
+}
+
+static inline uint64_t
+transport_effective_tx_true_rtt_us(const transport_conn_path_t *slot,
+                                   uint64_t now_ns,
+                                   const quicly_path_stats_t *stats) {
+  if (!slot)
+    return stats ? transport_path_smoothed_rtt_us(stats) : 0U;
+  return transport_effective_true_rtt_us(
+      slot->true_rtt_us, slot->true_rtt_at_ns, slot->true_rtt_acked,
+      slot->true_rtt_base_srtt_us, now_ns, stats);
 }
 
 static inline bool transport_simulated_loss(transport_t *t, uint8_t rate) {
@@ -1126,8 +1140,7 @@ static inline void transport_conn_path_latency_us(
     bool has_owd =
         slot && slot->owd_initialized && slot->telemetry_path == quic_path;
     srtt_us = (has_owd && t)
-                  ? transport_effective_tx_true_rtt_us(
-                        slot->true_rtt_us, slot->true_rtt_at_ns, now_ns, stats)
+                  ? transport_effective_tx_true_rtt_us(slot, now_ns, stats)
                   : transport_path_smoothed_rtt_us(stats);
     fp_t rel_owd_fp =
         t ? transport_slot_relative_owd_fp(slot, quic_path, now_ns, stats) : 0;

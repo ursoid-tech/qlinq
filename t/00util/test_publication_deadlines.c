@@ -617,18 +617,33 @@ static void test_owd_latency_anchors_to_min_rtt(void) {
   stats.rtt.minimum = 150.0f;
   stats.rtt.smoothed = 175.0f;
   stats.rtt.latest = 175.0f;
+  stats.acked = 10;
+  slot->true_rtt_us = UINT64_C(150000);
+  slot->true_rtt_at_ns = now_ns;
+  slot->true_rtt_acked = 10;
+  slot->true_rtt_base_srtt_us = UINT64_C(175000);
   assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(500000000),
                                         &stats) > 0);
   assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(650000000),
                                         &stats) == 0);
-  assert(transport_effective_tx_true_rtt_us(UINT64_C(150000), now_ns,
-                                            now_ns + UINT64_C(500000000),
+  assert(transport_effective_tx_true_rtt_us(slot, now_ns + UINT64_C(500000000),
                                             &stats) == UINT64_C(150000));
-  assert(transport_effective_tx_true_rtt_us(UINT64_C(150000), now_ns,
-                                            now_ns + UINT64_C(650000000),
+  assert(transport_effective_tx_true_rtt_us(slot, now_ns + UINT64_C(650000000),
                                             &stats) == UINT64_C(175000));
+  /* rising QUIC srtt on newer ACKs is not masked during the extended window */
+  stats.acked = 11;
+  stats.rtt.smoothed = 260.0f;
+  stats.rtt.latest = 260.0f;
+  assert(transport_effective_tx_true_rtt_us(slot, now_ns + UINT64_C(500000000),
+                                            &stats) == UINT64_C(260000));
+  stats.acked = 10;
+  stats.rtt.smoothed = 175.0f;
+  stats.rtt.latest = 175.0f;
   transport_rx_path_telemetry_t rx = {.true_rtt_us = UINT64_C(150000),
-                                      .true_rtt_at_ns = now_ns};
+                                      .true_rtt_at_ns = now_ns,
+                                      .true_rtt_acked = 10,
+                                      .true_rtt_base_srtt_us =
+                                          UINT64_C(175000)};
   assert(transport_effective_rx_true_rtt_us(&rx, now_ns + UINT64_C(500000000),
                                             &stats) == UINT64_C(150000));
   assert(transport_effective_rx_true_rtt_us(&rx, now_ns + UINT64_C(650000000),
@@ -644,16 +659,20 @@ static void test_owd_latency_anchors_to_min_rtt(void) {
   stats.rtt.minimum = 400.0f;
   stats.rtt.smoothed = 425.0f;
   stats.rtt.latest = 425.0f;
+  slot->true_rtt_us = UINT64_C(400000);
+  slot->true_rtt_at_ns = now_ns;
+  slot->true_rtt_acked = 10;
+  slot->true_rtt_base_srtt_us = UINT64_C(425000);
   assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(950000000),
                                         &stats) > 0);
   assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(1050000000),
                                         &stats) == 0);
-  assert(transport_effective_tx_true_rtt_us(UINT64_C(400000), now_ns,
-                                            now_ns + UINT64_C(950000000),
+  assert(transport_effective_tx_true_rtt_us(slot, now_ns + UINT64_C(950000000),
                                             &stats) == UINT64_C(400000));
-  assert(transport_effective_tx_true_rtt_us(UINT64_C(400000), now_ns,
-                                            now_ns + UINT64_C(1050000000),
+  assert(transport_effective_tx_true_rtt_us(slot, now_ns + UINT64_C(1050000000),
                                             &stats) == UINT64_C(425000));
+  slot->true_rtt_us = 0;
+  slot->true_rtt_at_ns = 0;
 
   /* reverse-path queueing still floors OWD at srtt / 2 */
   slot->latest_owd_fp = 0;

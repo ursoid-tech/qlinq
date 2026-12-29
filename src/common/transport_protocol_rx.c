@@ -1139,6 +1139,8 @@ static bool receive_telemetry_datagram(transport_t *t, transport_conn_t *tconn,
         physical->true_rtt_us, physical->true_rtt_at_ns, tx_rtt_us, tel_now_ns,
         &path);
     physical->true_rtt_at_ns = tel_now_ns;
+    physical->true_rtt_acked = path.acked;
+    physical->true_rtt_base_srtt_us = transport_path_smoothed_rtt_us(&path);
   }
   if (r_ns >= UINT64_C(1000000) &&
       (rtt_changed_sharply || tel_now_ns >= physical->next_telemetry_pong_ns) &&
