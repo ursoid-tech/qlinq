@@ -510,6 +510,7 @@ static void check_shared_socket_repair_deadline(void) {
   physical->owd_initialized = true;
   physical->telemetry_path = paths[0];
   physical->latest_owd_fp = FP_FROM_INT(2);
+  physical->owd_at_ns = transport_now_ns(t);
   assert(physical->measurement.quic_path == paths[0]);
   inject_nack(conn->stream, alias, 1, 0, missing, 2);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0]) ==
@@ -528,6 +529,7 @@ static void check_shared_socket_repair_deadline(void) {
   conn->native_paths[paths[1]].owd_initialized = true;
   conn->native_paths[paths[1]].telemetry_path = paths[1];
   conn->native_paths[paths[1]].latest_owd_fp = FP_FROM_INT(2);
+  conn->native_paths[paths[1]].owd_at_ns = transport_now_ns(t);
   inject_nack(conn->stream, alias, 1, 0, missing, 1);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0]) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
@@ -850,6 +852,7 @@ int main(void) {
   physical->owd_initialized = true;
   physical->telemetry_path = paths[1];
   physical->latest_owd_fp = FP_FROM_INT(2);
+  physical->owd_at_ns = transport_now_ns(f.server.transport);
   update_measurements(&f);
   assert(physical->measurement.quic_path == paths[0]);
   assert(physical->state.l_ewma < FP_ONE);
@@ -882,6 +885,7 @@ int main(void) {
   physical->owd_initialized = true;
   physical->telemetry_path = paths[0];
   physical->latest_owd_fp = FP_FROM_INT(2);
+  physical->owd_at_ns = transport_now_ns(f.server.transport);
   uint8_t stale_dgram[16] = {0xa5};
   assert(transport_queue_datagram(
       f.server.conn, paths[0],
@@ -1016,6 +1020,7 @@ int main(void) {
     sconn->native_paths[spaths[1]].owd_initialized = true;
     sconn->native_paths[spaths[1]].telemetry_path = spaths[1];
     sconn->native_paths[spaths[1]].latest_owd_fp = FP_FROM_FLOAT(0.05f);
+    sconn->native_paths[spaths[1]].owd_at_ns = transport_now_ns(st);
     sconn->native_paths[spaths[1]].budget =
         (transport_path_budget_t){.debt = 3 * FP_ONE,
                                   .rate = FP_FROM_INT(1000),

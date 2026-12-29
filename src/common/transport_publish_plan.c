@@ -205,9 +205,7 @@ size_t transport_publish_collect_native_paths(
       bool measured = path->measurement.initialized &&
                       path->measurement.quic_path == mapped;
       fp_t relative_owd =
-          path->owd_initialized && path->telemetry_path == mapped
-              ? path->latest_owd_fp
-              : 0;
+          transport_slot_relative_owd_fp(path, mapped, admission_now, &stats);
       candidate->quic = mapped;
       candidate->payload_limit = limit;
       candidate->available = available;
@@ -2421,19 +2419,24 @@ bool tp_collect_flexicast_cohort_state(
               include_live_queues ? t->sockets[physical].egress.bytes : 0;
           path_t sample = transport_path_estimate(
               &stats, queued, egress_bytes, symbol_size,
-              live->owd_initialized && live->telemetry_path == mapped
-                  ? live->latest_owd_fp
-                  : 0);
+              transport_slot_relative_owd_fp(live, mapped, transport_now_ns(t),
+                                             &stats));
           if (live->measurement.quic_path != mapped)
             memset(&state, 0, sizeof(state));
           transport_path_update_state(&state, &sample, false);
           if (!include_live_queues)
             state.q_ewma = 0;
-          if (horizon != FP_MAX)
-            state.l_ewma =
-                isfinite(stats.rtt.smoothed) && stats.rtt.smoothed > 0.0f
-                    ? sample.l
-                    : 0;
+          if (horizon != FP_MAX) {
+            if (isfinite(stats.rtt.smoothed) && stats.rtt.smoothed > 0.0f) {
+              uint64_t owd_us = 0;
+              transport_conn_path_latency_us(t, member, physical, mapped,
+                                             &stats, &owd_us, NULL, NULL);
+              fp_t owd_fp = transport_policy_horizon_from_us(owd_us);
+              state.l_ewma = owd_fp == FP_MAX ? sample.l : owd_fp;
+            } else {
+              state.l_ewma = 0;
+            }
+          }
         }
         if (horizon != FP_MAX && state.l_ewma >= horizon)
           continue;

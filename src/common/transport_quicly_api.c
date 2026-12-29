@@ -572,13 +572,16 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
                      : (target ? QLINQ_PATH_DISCOVERED
                                : (t->is_server ? QLINQ_PATH_DISCOVERED
                                                : QLINQ_PATH_FAILED));
+  size_t mapped_path_idx = SIZE_MAX;
+  quicly_path_stats_t path_stats = {0};
+  bool have_path_stats = false;
   if (target && target->quic) {
-    quicly_path_stats_t path_stats;
-    size_t mapped_path_idx = transport_path_get_stats_by_local(
+    mapped_path_idx = transport_path_get_stats_by_local(
         target->quic, &t->sockets[path_idx].local_addr, &path_stats);
+    have_path_stats = mapped_path_idx < TRANSPORT_MAX_QUIC_PATHS;
     if (quicly_get_state(target->quic) >= QUICLY_STATE_CLOSING) {
       stats->state = QLINQ_PATH_DRAINING;
-    } else if (mapped_path_idx >= TRANSPORT_MAX_QUIC_PATHS) {
+    } else if (!have_path_stats) {
       stats->state = t->sockets[path_idx].open_pending ? QLINQ_PATH_OPENING
                                                        : QLINQ_PATH_DISCOVERED;
     } else if (!quicly_is_path_available(target->quic, mapped_path_idx)) {
@@ -597,10 +600,25 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
     }
   }
 
-  stats->relative_one_way_delay_ms =
-      target
-          ? (double)FP_TO_FLOAT(target->paths[path_idx].latest_owd_fp) * 1000.0
-          : 0.0;
+  fp_t rel_owd = 0;
+  if (target) {
+    const transport_conn_path_t *slot = &target->paths[path_idx];
+    if (mapped_path_idx < TRANSPORT_MAX_SEND_PATHS &&
+        (!slot->owd_initialized || slot->telemetry_path != mapped_path_idx)) {
+      const transport_conn_path_t *native_slot =
+          &target->native_paths[mapped_path_idx];
+      if (native_slot->owd_initialized &&
+          native_slot->telemetry_path == mapped_path_idx)
+        slot = native_slot;
+    }
+    size_t owd_path = mapped_path_idx < TRANSPORT_MAX_SEND_PATHS
+                          ? mapped_path_idx
+                          : slot->telemetry_path;
+    rel_owd =
+        transport_slot_relative_owd_fp(slot, owd_path, transport_now_ns(t),
+                                       have_path_stats ? &path_stats : NULL);
+  }
+  stats->relative_one_way_delay_ms = (double)FP_TO_FLOAT(rel_owd) * 1000.0;
   stats->ewma_latency_ms =
       target
           ? (double)FP_TO_FLOAT(target->paths[path_idx].state.l_ewma) * 1000.0

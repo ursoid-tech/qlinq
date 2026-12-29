@@ -1,7 +1,9 @@
 #include "transport_fixture.h"
 #include "transport_publish.h"
+#include "transport_quicly_internal.h"
 #include "transport_sim_host.h"
 #include "transport_stream.h"
+#include "transport_wire.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -461,8 +463,189 @@ static void test_rate_limited_admission(bool high_loss) {
   assert(blocks[0] == 0 && blocks[1] == 0);
 }
 
+static void inject_telemetry_sample(transport_t *t, transport_conn_t *conn,
+                                    uint8_t path_id, uint64_t send_time_ns,
+                                    uint64_t recv_time_ns) {
+  uint8_t packet[QLINQ_WIRE_TELEMETRY_SIZE];
+  qlinq_wire_telemetry_t telemetry = {.path_id = path_id,
+                                      .send_time_ns = send_time_ns,
+                                      .recv_time_ns = recv_time_ns};
+  assert(qlinq_wire_encode_telemetry(packet, sizeof(packet), &telemetry) ==
+         QLINQ_WIRE_OK);
+  t->receive_datagram.cb(&t->receive_datagram, conn->quic,
+                         ptls_iovec_init(packet, sizeof(packet)));
+}
+
+/* stale OWD spike must expire so finite-deadline streams cannot deadlock */
+static void test_stale_owd_does_not_latch_finite_deadline(void) {
+  deadline_fixture_t *f = create_fixture(2);
+  f->net.delay_ns = UINT64_C(4000000);
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO,
+                          .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
+                          .name = "owd-latch"};
+  subscribe(f, track);
+  transport_t *sender = f->nodes[0].transport;
+  transport_conn_t *conn = sender->conns[0];
+  assert(conn && conn->quic);
+
+  /* establish baseline RTT and telemetry on path 0 */
+  uint8_t payload[200] = {0x42};
+  moq_object_t warmup = {.track_id = track,
+                         .group_id = 1,
+                         .object_id = 0,
+                         .data = payload,
+                         .size = sizeof(payload),
+                         .deadline_mode = QLINQ_DEADLINE_FINITE,
+                         .deadline_budget_us = 100000};
+  assert(transport_publish_ex(sender, &warmup) == QLINQ_SEND_SENT);
+  advance(f, 50);
+  assert(f->endpoints[1].endpoint.objects == 1);
+
+  transport_conn_path_t *slot = transport_conn_slot_for_native(conn, 0, 0);
+  assert(slot && slot->owd_initialized && slot->telemetry_path == 0);
+  uint64_t base_s_ns = slot->last_telemetry_s_ns;
+  int64_t base_min_ns = slot->min_owd_ns;
+
+  /* inject a single 150 ms relative OWD spike */
+  uint64_t spike_s_ns = base_s_ns + UINT64_C(10000000);
+  uint64_t spike_r_ns =
+      (uint64_t)((int64_t)spike_s_ns + base_min_ns + INT64_C(150000000));
+  inject_telemetry_sample(sender, conn, 0, spike_s_ns, spike_r_ns);
+  quicly_path_stats_t qst;
+  assert(quicly_get_path_stats(conn->quic, 0, &qst) == 0);
+  uint64_t spike_seq = slot->owd_sample_seq;
+  uint64_t now_ns = transport_now_ns(sender);
+  fp_t fresh_owd = transport_slot_relative_owd_fp(slot, 0, now_ns, &qst);
+  assert(fp_to_us(fresh_owd) >= UINT64_C(145000));
+
+  /* fresh OWD must remain visible to path collection, EWMA, and stats API */
+  transport_publication_path_t paths[TRANSPORT_MAX_SEND_PATHS];
+  size_t path_count = transport_publish_collect_native_paths(
+      sender, conn, sizeof(payload),
+      QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(payload), now_ns, 0, paths);
+  assert(path_count == 1 && fp_to_us(paths[0].sample.l) >= UINT64_C(145000));
+
+  slot->state = (path_state_t){0};
+  sender->last_pathflow_update = 0;
+  tq_update_path_measurements(sender, (uint64_t)transport_now_ms(sender));
+  assert(fp_to_us(slot->state.l_ewma) >= UINT64_C(145000));
+
+  transport_path_stats_t api_stats;
+  assert(transport_get_path_stats(sender, 0, &api_stats));
+  assert(api_stats.relative_one_way_delay_ms >= 145.0);
+
+  /* while spike is fresh, 100 ms deadline admission must reject */
+  uint64_t expired_before = sender->stats.ep.publish_expired_before_wire;
+  moq_object_t blocked = {.track_id = track,
+                          .group_id = 2,
+                          .object_id = 0,
+                          .data = payload,
+                          .size = sizeof(payload),
+                          .deadline_mode = QLINQ_DEADLINE_FINITE,
+                          .deadline_budget_us = 100000};
+  assert(transport_publish_ex(sender, &blocked) == QLINQ_SEND_WOULD_BLOCK);
+  assert(sender->stats.ep.publish_expired_before_wire == expired_before + 1U);
+
+  /* advance past OWD max age with no telemetry replies */
+  advance(f, (unsigned)(QLINQ_OWD_MIN_AGE_NS / UINT64_C(1000000)) + 50U);
+  now_ns = transport_now_ns(sender);
+  assert(quicly_get_path_stats(conn->quic, 0, &qst) == 0);
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns, &qst) == 0);
+  assert(transport_get_path_stats(sender, 0, &api_stats));
+  assert(api_stats.relative_one_way_delay_ms == 0.0);
+
+  uint64_t owd_us = 0, srtt_us = 0;
+  transport_conn_path_latency_us(sender, conn, 0, 0, &qst, &owd_us, &srtt_us,
+                                 NULL);
+  assert(owd_us == srtt_us / 2U && owd_us < UINT64_C(50000));
+
+  /* transmission and telemetry must resume after staleness expiry */
+  moq_object_t recovered = {.track_id = track,
+                            .group_id = 3,
+                            .object_id = 0,
+                            .data = payload,
+                            .size = sizeof(payload),
+                            .deadline_mode = QLINQ_DEADLINE_FINITE,
+                            .deadline_budget_us = 100000};
+  assert(transport_publish_ex(sender, &recovered) == QLINQ_SEND_SENT);
+  advance(f, 50);
+  assert(f->endpoints[1].endpoint.objects == 2);
+  assert(slot->owd_sample_seq > spike_seq);
+  assert(quicly_get_path_stats(conn->quic, 0, &qst) == 0);
+  assert(fp_to_us(transport_slot_relative_owd_fp(
+             slot, 0, transport_now_ns(sender), &qst)) < UINT64_C(20000));
+  destroy_fixture(f);
+}
+
+/* relative OWD must anchor to min RTT and scale expiry window with min RTT */
+static void test_owd_latency_anchors_to_min_rtt(void) {
+  deadline_fixture_t *f = create_fixture(2);
+  transport_t *sender = f->nodes[0].transport;
+  transport_conn_t *conn = sender->conns[0];
+  transport_conn_path_t *slot = transport_conn_slot_for_native(conn, 0, 0);
+  assert(slot);
+
+  uint64_t now_ns = transport_now_ns(sender);
+  slot->state_overridden = false;
+  slot->owd_initialized = true;
+  slot->telemetry_path = 0;
+  slot->latest_owd_fp = FP_FROM_FLOAT(0.020f);
+  slot->owd_at_ns = now_ns;
+  slot->true_rtt_us = 0;
+  slot->true_rtt_at_ns = 0;
+
+  /* 8 ms min RTT + 20 ms forward queue -> 24 ms OWD, not 34 ms */
+  quicly_path_stats_t stats = {0};
+  stats.rtt.minimum = 8.0f;
+  stats.rtt.smoothed = 28.0f;
+  stats.rtt.latest = 28.0f;
+  uint64_t owd_us = 0, srtt_us = 0;
+  transport_conn_path_latency_us(sender, conn, 0, 0, &stats, &owd_us, &srtt_us,
+                                 NULL);
+  assert(srtt_us == UINT64_C(28000));
+  assert(owd_us >= UINT64_C(23900) && owd_us <= UINT64_C(24100));
+
+  /* spike-inflated srtt on an 8 ms path still expires at 250 ms floor */
+  stats.rtt.smoothed = 150.0f;
+  stats.rtt.latest = 150.0f;
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(200000000),
+                                        &stats) > 0);
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(260000000),
+                                        &stats) == 0);
+
+  /* high-RTT paths retain OWD for 4x min RTT, capped at 1 s */
+  stats.rtt.minimum = 150.0f;
+  stats.rtt.smoothed = 150.0f;
+  stats.rtt.latest = 150.0f;
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(500000000),
+                                        &stats) > 0);
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(650000000),
+                                        &stats) == 0);
+
+  stats.rtt.minimum = 400.0f;
+  stats.rtt.smoothed = 400.0f;
+  stats.rtt.latest = 400.0f;
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(950000000),
+                                        &stats) > 0);
+  assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(1050000000),
+                                        &stats) == 0);
+
+  /* reverse-path queueing still floors OWD at srtt / 2 */
+  slot->latest_owd_fp = 0;
+  stats.rtt.minimum = 8.0f;
+  stats.rtt.smoothed = 40.0f;
+  stats.rtt.latest = 40.0f;
+  transport_conn_path_latency_us(sender, conn, 0, 0, &stats, &owd_us, &srtt_us,
+                                 NULL);
+  assert(srtt_us == UINT64_C(40000));
+  assert(owd_us == UINT64_C(20000));
+  destroy_fixture(f);
+}
+
 int main(void) {
   test_expiry_during_path_collection();
+  test_stale_owd_does_not_latch_finite_deadline();
+  test_owd_latency_anchors_to_min_rtt();
   test_rate_limited_admission(true);
   test_rate_limited_admission(false);
   test_unsent_expiry(false, false);

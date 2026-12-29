@@ -1120,6 +1120,7 @@ static bool receive_telemetry_datagram(transport_t *t, transport_conn_t *tconn,
   physical->owd_initialized = true;
   physical->telemetry_path = telemetry.path_id;
   physical->latest_owd_fp = FP_FROM_INT(relative / 1000U) / 1000000;
+  physical->owd_at_ns = tel_now_ns;
   ++physical->owd_sample_seq;
   physical->last_telemetry_s_ns = s_ns;
   bool rtt_changed_sharply = false;
