@@ -546,8 +546,8 @@ static void test_stale_owd_does_not_latch_finite_deadline(void) {
   assert(transport_publish_ex(sender, &blocked) == QLINQ_SEND_WOULD_BLOCK);
   assert(sender->stats.ep.publish_expired_before_wire == expired_before + 1U);
 
-  /* advance past OWD max age with no telemetry replies */
-  advance(f, (unsigned)(QLINQ_OWD_MIN_AGE_NS / UINT64_C(1000000)) + 50U);
+  /* advance past telemetry freshness floor with no telemetry replies */
+  advance(f, (unsigned)(QLINQ_TELEMETRY_MIN_AGE_NS / UINT64_C(1000000)) + 50U);
   now_ns = transport_now_ns(sender);
   assert(quicly_get_path_stats(conn->quic, 0, &qst) == 0);
   assert(transport_slot_relative_owd_fp(slot, 0, now_ns, &qst) == 0);
@@ -613,22 +613,47 @@ static void test_owd_latency_anchors_to_min_rtt(void) {
   assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(260000000),
                                         &stats) == 0);
 
-  /* high-RTT paths retain OWD for 4x min RTT, capped at 1 s */
+  /* high-RTT paths retain OWD and true RTT for 4x min RTT, capped at 1 s */
   stats.rtt.minimum = 150.0f;
-  stats.rtt.smoothed = 150.0f;
-  stats.rtt.latest = 150.0f;
+  stats.rtt.smoothed = 175.0f;
+  stats.rtt.latest = 175.0f;
   assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(500000000),
                                         &stats) > 0);
   assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(650000000),
                                         &stats) == 0);
+  assert(transport_effective_tx_true_rtt_us(UINT64_C(150000), now_ns,
+                                            now_ns + UINT64_C(500000000),
+                                            &stats) == UINT64_C(150000));
+  assert(transport_effective_tx_true_rtt_us(UINT64_C(150000), now_ns,
+                                            now_ns + UINT64_C(650000000),
+                                            &stats) == UINT64_C(175000));
+  transport_rx_path_telemetry_t rx = {.true_rtt_us = UINT64_C(150000),
+                                      .true_rtt_at_ns = now_ns};
+  assert(transport_effective_rx_true_rtt_us(&rx, now_ns + UINT64_C(500000000),
+                                            &stats) == UINT64_C(150000));
+  assert(transport_effective_rx_true_rtt_us(&rx, now_ns + UINT64_C(650000000),
+                                            &stats) == UINT64_C(175000));
+  /* EWMA smooths within 4x min RTT and resets past expiry */
+  assert(transport_update_true_rtt_ewma(
+             UINT64_C(150000), now_ns, UINT64_C(190000),
+             now_ns + UINT64_C(500000000), &stats) == UINT64_C(160000));
+  assert(transport_update_true_rtt_ewma(
+             UINT64_C(150000), now_ns, UINT64_C(190000),
+             now_ns + UINT64_C(650000000), &stats) == UINT64_C(190000));
 
   stats.rtt.minimum = 400.0f;
-  stats.rtt.smoothed = 400.0f;
-  stats.rtt.latest = 400.0f;
+  stats.rtt.smoothed = 425.0f;
+  stats.rtt.latest = 425.0f;
   assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(950000000),
                                         &stats) > 0);
   assert(transport_slot_relative_owd_fp(slot, 0, now_ns + UINT64_C(1050000000),
                                         &stats) == 0);
+  assert(transport_effective_tx_true_rtt_us(UINT64_C(400000), now_ns,
+                                            now_ns + UINT64_C(950000000),
+                                            &stats) == UINT64_C(400000));
+  assert(transport_effective_tx_true_rtt_us(UINT64_C(400000), now_ns,
+                                            now_ns + UINT64_C(1050000000),
+                                            &stats) == UINT64_C(425000));
 
   /* reverse-path queueing still floors OWD at srtt / 2 */
   slot->latest_owd_fp = 0;

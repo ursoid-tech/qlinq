@@ -1041,7 +1041,7 @@ static fp_t sched_path_cost(const transport_conn_t *conn, size_t p,
   uint64_t lat_us = latest_path_rtt_us(st);
   if (slot_p && slot_p->owd_initialized && slot_p->telemetry_path == p &&
       slot_p->true_rtt_us > 0 && now_ns >= slot_p->true_rtt_at_ns &&
-      now_ns - slot_p->true_rtt_at_ns <= QLINQ_TRUE_RTT_MAX_AGE_NS) {
+      now_ns - slot_p->true_rtt_at_ns <= transport_telemetry_max_age_ns(st)) {
     sp->probe_rtt_us = slot_p->true_rtt_us;
     sp->probe_rtt_at_ns = slot_p->true_rtt_at_ns;
     sp->prev_acked = st->acked;
@@ -1054,7 +1054,7 @@ static fp_t sched_path_cost(const transport_conn_t *conn, size_t p,
         lat_us <= min_us + UINT64_C(25500) && cur_owd <= FP_FROM_FLOAT(0.002f))
       lat_us = min_us;
     sp->probe_rtt_us = transport_update_true_rtt_ewma(
-        sp->probe_rtt_us, sp->probe_rtt_at_ns, lat_us, now_ns);
+        sp->probe_rtt_us, sp->probe_rtt_at_ns, lat_us, now_ns, st);
     sp->probe_rtt_at_ns = now_ns;
     sp->prev_acked = st->acked;
   }
