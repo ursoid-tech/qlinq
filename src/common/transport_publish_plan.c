@@ -962,8 +962,7 @@ static size_t single_path_feasible_parity_cap(
   if (have_qst && slot && slot->owd_initialized &&
       slot->telemetry_path == path->quic && conn->transport) {
     srtt_us = transport_effective_tx_true_rtt_us(
-        slot->true_rtt_us, slot->true_rtt_at_ns,
-        transport_now_ns(conn->transport), &qst);
+        slot, transport_now_ns(conn->transport), &qst);
   }
   fp_t srtt_fp =
       srtt_us > 0 ? fp_from_us(srtt_us)

@@ -1062,12 +1062,14 @@ static bool receive_telemetry_datagram(transport_t *t, transport_conn_t *tconn,
       if (sample_us == 0)
         sample_us = 1U;
       transport_rx_path_telemetry_t *rx_tel = &tconn->rx_telemetry[rx_p];
-      rx_tel->true_rtt_us = transport_update_true_rtt_ewma(
-          rx_tel->true_rtt_us, rx_tel->true_rtt_at_ns, sample_us, tel_now_ns);
-      rx_tel->true_rtt_at_ns = tel_now_ns;
       quicly_path_stats_t rx_ws;
-      if (tconn->quic &&
-          quicly_get_path_stats(tconn->quic, rx_p, &rx_ws) == 0) {
+      bool have_rx_ws =
+          tconn->quic && quicly_get_path_stats(tconn->quic, rx_p, &rx_ws) == 0;
+      rx_tel->true_rtt_us = transport_update_true_rtt_ewma(
+          rx_tel->true_rtt_us, rx_tel->true_rtt_at_ns, sample_us, tel_now_ns,
+          have_rx_ws ? &rx_ws : NULL);
+      rx_tel->true_rtt_at_ns = tel_now_ns;
+      if (have_rx_ws) {
         rx_tel->true_rtt_acked = rx_ws.acked;
         rx_tel->true_rtt_base_srtt_us = transport_path_smoothed_rtt_us(&rx_ws);
       }
@@ -1134,8 +1136,11 @@ static bool receive_telemetry_datagram(transport_t *t, transport_conn_t *tconn,
          tx_rtt_us * 3U >= physical->true_rtt_us * 4U))
       rtt_changed_sharply = true;
     physical->true_rtt_us = transport_update_true_rtt_ewma(
-        physical->true_rtt_us, physical->true_rtt_at_ns, tx_rtt_us, tel_now_ns);
+        physical->true_rtt_us, physical->true_rtt_at_ns, tx_rtt_us, tel_now_ns,
+        &path);
     physical->true_rtt_at_ns = tel_now_ns;
+    physical->true_rtt_acked = path.acked;
+    physical->true_rtt_base_srtt_us = transport_path_smoothed_rtt_us(&path);
   }
   if (r_ns >= UINT64_C(1000000) &&
       (rtt_changed_sharply || tel_now_ns >= physical->next_telemetry_pong_ns) &&
