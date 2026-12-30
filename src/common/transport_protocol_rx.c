@@ -80,7 +80,9 @@ static bool receive_subscription_alive(transport_conn_t *conn, uint8_t alias,
     return false;
   transport_subscription_state_t *st =
       transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
-  return st && st->generation == generation;
+  uint16_t entry = conn->receive_subscriptions.alias_entry[alias];
+  return st && st->generation == generation && entry &&
+         !conn->receive_subscriptions.entries[entry - 1U].pending_unsubscribe;
 }
 
 static bool framed_assembler_live(transport_conn_t *conn,
@@ -243,6 +245,85 @@ static void completed_frame_remember(transport_conn_t *conn, uint8_t alias,
   conn->receive->completed_frames[idx].frame_id = frame_id;
 }
 
+static void emit_subblock_lost(transport_t *t, transport_conn_t *conn,
+                               const moq_track_id_t *track, uint64_t group,
+                               uint64_t frame) {
+  transport_event_t event = {
+      .type = TRANSPORT_EVENT_OBJECT_LOST,
+      .conn = conn,
+      .track_id = *track,
+      .loss_terminal = true,
+      .object = {.track_id = *track, .group_id = group, .object_id = frame}};
+  t->stats.ep.fec_objects_lost++;
+  transport_emit_event(t, &event);
+}
+
+void transport_clear_subblock_frame(transport_t *t, transport_conn_t *conn,
+                                    size_t slot) {
+  if (!conn->receive)
+    return;
+  t->assembler_memory_bytes -= conn->receive->subblock_frames[slot].total_bytes;
+  for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
+    free(conn->receive->subblock_frames[slot].slices[j]);
+  memset(&conn->receive->subblock_frames[slot], 0,
+         sizeof(conn->receive->subblock_frames[slot]));
+}
+
+int64_t transport_subblock_deadline(const transport_conn_t *conn) {
+  int64_t due = INT64_MAX;
+  if (!conn->receive)
+    return due;
+  for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
+    if (!conn->receive->subblock_frames[i].active)
+      continue;
+    int64_t last = conn->receive->subblock_frames[i].last_activity_ms;
+    int64_t timeout = conn->transport->fec_assembler_timeout_ms;
+    int64_t expires = last > INT64_MAX - timeout ? INT64_MAX : last + timeout;
+    if (conn->receive->subblock_frames[i].has_playout_deadline) {
+      uint64_t ns = conn->receive->subblock_frames[i].playout_expires_ns;
+      uint64_t ms = ns / UINT64_C(1000000) + (ns % UINT64_C(1000000) != 0);
+      if (ms < (uint64_t)expires)
+        expires = (int64_t)ms;
+    }
+    if (expires < due)
+      due = expires;
+  }
+  return due;
+}
+
+void transport_expire_subblock_frames(transport_t *t, transport_conn_t *conn,
+                                      int64_t now) {
+  if (!conn->receive)
+    return;
+  for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
+    if (!conn->receive->subblock_frames[i].active)
+      continue;
+    if (now - conn->receive->subblock_frames[i].last_activity_ms <
+            t->fec_assembler_timeout_ms &&
+        (!conn->receive->subblock_frames[i].has_playout_deadline ||
+         transport_now_ns(t) <
+             conn->receive->subblock_frames[i].playout_expires_ns))
+      continue;
+    completed_frame_remember(conn, conn->receive->subblock_frames[i].alias,
+                             conn->receive->subblock_frames[i].generation,
+                             conn->receive->subblock_frames[i].group_id,
+                             conn->receive->subblock_frames[i].frame_id);
+    moq_track_id_t track;
+    uint8_t alias = conn->receive->subblock_frames[i].alias;
+    uint64_t group = conn->receive->subblock_frames[i].group_id;
+    uint64_t frame = conn->receive->subblock_frames[i].frame_id;
+    bool mapped = transport_subscriptions_find_by_alias(
+                      &conn->receive_subscriptions, alias, &track) == 0;
+    transport_clear_subblock_frame(t, conn, i);
+    if (mapped) {
+      emit_subblock_lost(t, conn, &track, group, frame);
+      if (!conn->receive || !conn->quic ||
+          quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+        return;
+    }
+  }
+}
+
 static void deliver_subblock_slice(
     transport_t *t, transport_conn_t *tconn,
     const moq_track_id_t *resolved_track, uint8_t alias, uint64_t generation,
@@ -279,10 +360,7 @@ static void deliver_subblock_slice(
                              tconn->receive->subblock_frames[slot].generation,
                              tconn->receive->subblock_frames[slot].group_id,
                              tconn->receive->subblock_frames[slot].frame_id);
-    for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
-      free(tconn->receive->subblock_frames[slot].slices[j]);
-    memset(&tconn->receive->subblock_frames[slot], 0,
-           sizeof(tconn->receive->subblock_frames[slot]));
+    transport_clear_subblock_frame(t, tconn, slot);
   }
   if (!tconn->receive->subblock_frames[slot].active) {
     tconn->receive->subblock_frames[slot].active = true;
@@ -318,14 +396,14 @@ static void deliver_subblock_slice(
   if (slice_len > tconn->negotiated_limits.max_fec_record_bytes -
                       tconn->receive->subblock_frames[slot].total_bytes) {
     free(slice_buf);
-    for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
-      free(tconn->receive->subblock_frames[slot].slices[j]);
-    memset(&tconn->receive->subblock_frames[slot], 0,
-           sizeof(tconn->receive->subblock_frames[slot]));
+    transport_clear_subblock_frame(t, tconn, slot);
     t->stats.ep.malformed_datagrams++;
     tconn->malformed_datagrams++;
     return;
   }
+  t->assembler_memory_bytes += slice_len;
+  if (t->assembler_memory_bytes > t->assembler_peak_memory_bytes)
+    t->assembler_peak_memory_bytes = t->assembler_memory_bytes;
   tconn->receive->subblock_frames[slot].slices[sub_idx] = slice_buf;
   tconn->receive->subblock_frames[slot].slice_lens[sub_idx] = slice_len;
   tconn->receive->subblock_frames[slot].total_bytes += slice_len;
@@ -339,10 +417,9 @@ static void deliver_subblock_slice(
 
   size_t total_len = tconn->receive->subblock_frames[slot].total_bytes;
   if (total_len == 0 || !ensure_delivery_buffer(t, total_len)) {
-    for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
-      free(tconn->receive->subblock_frames[slot].slices[j]);
-    memset(&tconn->receive->subblock_frames[slot], 0,
-           sizeof(tconn->receive->subblock_frames[slot]));
+    transport_clear_subblock_frame(t, tconn, slot);
+    completed_frame_remember(tconn, alias, generation, group_id, frame_id);
+    emit_subblock_lost(t, tconn, resolved_track, group_id, frame_id);
     return;
   }
   size_t off = 0;
@@ -351,15 +428,13 @@ static void deliver_subblock_slice(
     if (slen > 0)
       memcpy(t->delivery_buffer + off,
              tconn->receive->subblock_frames[slot].slices[j], slen);
-    free(tconn->receive->subblock_frames[slot].slices[j]);
     off += slen;
   }
   bool kf = tconn->receive->subblock_frames[slot].is_keyframe;
   uint8_t prio = tconn->receive->subblock_frames[slot].priority;
   bool sb_has_dl = tconn->receive->subblock_frames[slot].has_playout_deadline;
   uint64_t sb_exp_ns = tconn->receive->subblock_frames[slot].playout_expires_ns;
-  memset(&tconn->receive->subblock_frames[slot], 0,
-         sizeof(tconn->receive->subblock_frames[slot]));
+  transport_clear_subblock_frame(t, tconn, slot);
   completed_frame_remember(tconn, alias, generation, group_id, frame_id);
 
   emit_fec_record_or_expired(t, tconn, resolved_track, group_id, frame_id,
@@ -410,9 +485,13 @@ static void resolve_symbol_playout_ns(const frame_assembler_t *asm_slot,
       asm_slot->playout_expires_ns, out_has_deadline, out_expires_ns);
 }
 
-/* unpack and emit any ready symbol-framed records; returns false on malformed
- */
-static bool scan_and_deliver_framed_symbols(
+typedef enum {
+  FEC_SCAN_MALFORMED,
+  FEC_SCAN_OK,
+  FEC_SCAN_RETRY
+} fec_scan_result_t;
+
+static fec_scan_result_t scan_and_deliver_framed_symbols(
     transport_t *t, transport_conn_t *tconn, frame_assembler_t *asm_slot,
     const moq_track_id_t *resolved_track, uint8_t alias, uint64_t generation,
     bool early_pass) {
@@ -429,10 +508,10 @@ static bool scan_and_deliver_framed_symbols(
     if (qlinq_wire_decode_symbol_frame(asm_slot->buffers[s],
                                        asm_slot->symbol_size, &probe, NULL,
                                        NULL) != QLINQ_WIRE_OK)
-      return false;
+      return FEC_SCAN_MALFORMED;
     if (probe.subblock) {
       if (early_pass || !asm_slot->k_known)
-        return true;
+        return FEC_SCAN_OK;
       size_t total_slice = 0;
       for (uint16_t j = 0; j < asm_slot->data_symbols; j++) {
         qlinq_wire_symbol_frame_t sf;
@@ -442,15 +521,17 @@ static bool scan_and_deliver_framed_symbols(
             !sf.subblock || sf.frame_id != probe.frame_id ||
             sf.subblock_index != probe.subblock_index ||
             sf.subblock_count != probe.subblock_count)
-          return false;
+          return FEC_SCAN_MALFORMED;
         total_slice += sf.content_len;
       }
       if (total_slice == 0 ||
           total_slice > tconn->negotiated_limits.max_fec_record_bytes)
-        return false;
+        return FEC_SCAN_MALFORMED;
+      if (!transport_make_receive_room(t, asm_slot, total_slice))
+        return FEC_SCAN_RETRY;
       uint8_t *slice_buf = malloc(total_slice);
       if (!slice_buf)
-        return true;
+        return FEC_SCAN_RETRY;
       size_t off = 0;
       for (uint16_t j = 0; j < asm_slot->data_symbols; j++) {
         qlinq_wire_symbol_frame_t sf;
@@ -473,7 +554,7 @@ static bool scan_and_deliver_framed_symbols(
                              group_id, probe.frame_id, probe.subblock_index,
                              probe.subblock_count, slice_buf, total_slice, kf,
                              prio, sb_dl, sb_exp);
-      return true;
+      return FEC_SCAN_OK;
     }
     break;
   }
@@ -490,12 +571,12 @@ static bool scan_and_deliver_framed_symbols(
                                        asm_slot->symbol_size, &sf, &content,
                                        NULL) != QLINQ_WIRE_OK ||
         sf.subblock)
-      return false;
+      return FEC_SCAN_MALFORMED;
 
     if (sf.kind == QLINQ_WIRE_SYM_WHOLE) {
       if (sf.content_len == 0 ||
           sf.content_len > tconn->negotiated_limits.max_fec_record_bytes)
-        return false;
+        return FEC_SCAN_MALFORMED;
       bool sym_has_dl = false;
       uint64_t sym_exp_ns = 0;
       resolve_symbol_playout_ns(asm_slot, sf.budget_delta_us, &sym_has_dl,
@@ -503,7 +584,7 @@ static bool scan_and_deliver_framed_symbols(
       bool expired = sym_has_dl && transport_now_ns(t) >= sym_exp_ns;
       if (!expired) {
         if (!ensure_delivery_buffer(t, sf.content_len))
-          return true;
+          return FEC_SCAN_RETRY;
         memcpy(t->delivery_buffer, content, sf.content_len);
       }
       asm_slot->delivered_mask[s] = true;
@@ -519,7 +600,7 @@ static bool scan_and_deliver_framed_symbols(
       }
       if (!framed_assembler_live(tconn, asm_slot, alias, generation, group_id,
                                  object_id))
-        return true;
+        return FEC_SCAN_OK;
       scan_limit =
           asm_slot->k_known ? asm_slot->data_symbols : asm_slot->total_symbols;
       s++;
@@ -529,7 +610,7 @@ static bool scan_and_deliver_framed_symbols(
     if (sf.kind == QLINQ_WIRE_SYM_MULTI_RECORD) {
       if (sf.content_len < QLINQ_WIRE_SUBRECORD_HEADER_SIZE ||
           sf.content_len > QLINQ_FEC_MAX_SYMBOL_SIZE)
-        return false;
+        return FEC_SCAN_MALFORMED;
       qlinq_wire_cursor_t check = {content, sf.content_len};
       uint64_t expires[QLINQ_MAX_COALESCED_SUBRECORDS];
       bool has_deadline[QLINQ_MAX_COALESCED_SUBRECORDS];
@@ -541,13 +622,13 @@ static bool scan_and_deliver_framed_symbols(
         if (!qlinq_wire_next_subrecord(&check, &rec, &rlen, &sdelta) ||
             rlen == 0 || rlen > tconn->negotiated_limits.max_fec_record_bytes ||
             sub_count >= QLINQ_MAX_COALESCED_SUBRECORDS)
-          return false;
+          return FEC_SCAN_MALFORMED;
         resolve_symbol_playout_ns(asm_slot, sdelta, &has_deadline[sub_count],
                                   &expires[sub_count]);
         sub_count++;
       }
       if (sub_count == 0)
-        return false;
+        return FEC_SCAN_MALFORMED;
       /* the application can reenter receive and recycle the assembler */
       uint8_t multi_copy[QLINQ_FEC_MAX_SYMBOL_SIZE];
       memcpy(multi_copy, content, sf.content_len);
@@ -565,11 +646,11 @@ static bool scan_and_deliver_framed_symbols(
             s, idx + 1U == sub_count ? 1U : 0U, known_k, true,
             has_deadline[idx], expires[idx], early_pass);
         if (!receive_subscription_alive(tconn, alias, generation))
-          return true;
+          return FEC_SCAN_OK;
       }
       if (!framed_assembler_live(tconn, asm_slot, alias, generation, group_id,
                                  object_id))
-        return true;
+        return FEC_SCAN_OK;
       scan_limit =
           asm_slot->k_known ? asm_slot->data_symbols : asm_slot->total_symbols;
       s++;
@@ -578,7 +659,7 @@ static bool scan_and_deliver_framed_symbols(
 
     if (sf.kind == QLINQ_WIRE_SYM_FRAG_START) {
       if (sf.content_len == 0)
-        return false;
+        return FEC_SCAN_MALFORMED;
       size_t total_frag = sf.content_len;
       uint16_t end_s = 0;
       bool found_end = false;
@@ -596,10 +677,10 @@ static bool scan_and_deliver_framed_symbols(
             sfe.subblock || sfe.content_len == 0 ||
             (sfe.kind != QLINQ_WIRE_SYM_FRAG_CONT &&
              sfe.kind != QLINQ_WIRE_SYM_FRAG_END))
-          return false;
+          return FEC_SCAN_MALFORMED;
         if (sfe.content_len >
             tconn->negotiated_limits.max_fec_record_bytes - total_frag)
-          return false;
+          return FEC_SCAN_MALFORMED;
         total_frag += sfe.content_len;
         if (sfe.kind == QLINQ_WIRE_SYM_FRAG_END) {
           end_s = e;
@@ -611,7 +692,7 @@ static bool scan_and_deliver_framed_symbols(
         continue;
       if (!found_end) {
         if (!early_pass && asm_slot->k_known)
-          return false;
+          return FEC_SCAN_MALFORMED;
         break;
       }
       bool frag_has_dl = false;
@@ -621,7 +702,7 @@ static bool scan_and_deliver_framed_symbols(
       bool expired = frag_has_dl && transport_now_ns(t) >= frag_exp_ns;
       if (!expired) {
         if (!ensure_delivery_buffer(t, total_frag))
-          return true;
+          return FEC_SCAN_RETRY;
         size_t off = 0;
         for (uint16_t j = s; j <= end_s; j++) {
           qlinq_wire_symbol_frame_t sfj;
@@ -647,7 +728,7 @@ static bool scan_and_deliver_framed_symbols(
       }
       if (!framed_assembler_live(tconn, asm_slot, alias, generation, group_id,
                                  object_id))
-        return true;
+        return FEC_SCAN_OK;
       scan_limit =
           asm_slot->k_known ? asm_slot->data_symbols : asm_slot->total_symbols;
       s = (uint16_t)(end_s + 1U);
@@ -656,10 +737,10 @@ static bool scan_and_deliver_framed_symbols(
 
     /* FRAG_CONT or FRAG_END waiting for an earlier missing FRAG_START */
     if (!early_pass && asm_slot->k_known)
-      return false;
+      return FEC_SCAN_MALFORMED;
     s++;
   }
-  return true;
+  return FEC_SCAN_OK;
 }
 
 static inline void assembler_open_gap(frame_assembler_t *asm_slot,
@@ -699,11 +780,13 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
                                    uint8_t track_id, uint64_t generation,
                                    bool rateless, bool rateless_data,
                                    bool grouped) {
-  if (!asm_slot || asm_slot->total_symbols == 0 || !asm_slot->k_known ||
+  if (!asm_slot || asm_slot->completion_dispatching ||
+      asm_slot->total_symbols == 0 || !asm_slot->k_known ||
       asm_slot->data_symbols == 0 ||
       asm_slot->received_count < asm_slot->data_symbols)
     return true;
 
+  asm_slot->delivery_retry_at_ms = 0;
   uint16_t data_symbols = asm_slot->data_symbols;
   uint16_t total_symbols = asm_slot->total_symbols;
   uint16_t symbol_size = asm_slot->symbol_size;
@@ -741,6 +824,7 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
           for (size_t i = 0; i < data_symbols; i++)
             asm_slot->received_mask[i] = true;
           asm_slot->received_count = data_symbols;
+          asm_slot->fec_decoded = true;
         }
       }
     }
@@ -764,28 +848,37 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
     return true;
   }
 
+  bool systematic = got_all_data && !asm_slot->fec_decoded;
   int64_t first_symbol_time_ms = asm_slot->first_symbol_time_ms;
   transport_subscription_state_t *sub_state = transport_subscriptions_get_state(
       &tconn->receive_subscriptions, track_id);
   if (asm_slot->symbol_framed) {
-    transport_rx_history_mark_terminal(sub_state, group_id, object_id);
-    bool ok = scan_and_deliver_framed_symbols(
+    asm_slot->completion_dispatching = true;
+    fec_scan_result_t ok = scan_and_deliver_framed_symbols(
         t, tconn, asm_slot, resolved_track, track_id, generation, false);
+    if (ok == FEC_SCAN_RETRY) {
+      asm_slot->completion_dispatching = false;
+      asm_slot->delivery_retry_at_ms = transport_now_ms(t) + 10;
+      return true;
+    }
+    if (ok == FEC_SCAN_OK &&
+        receive_subscription_alive(tconn, track_id, generation))
+      transport_rx_history_mark_terminal(sub_state, group_id, object_id);
     if (framed_assembler_live(tconn, asm_slot, track_id, generation, group_id,
                               object_id)) {
       transport_reset_assembler(t, asm_slot);
     }
-    if (!ok)
+    if (ok == FEC_SCAN_MALFORMED)
       return false;
     if (receive_subscription_alive(tconn, track_id, generation))
       transport_rx_history_complete(tconn, track_id, rateless_data, group_id,
                                     object_id);
-    record_fec_object_completed(t, got_all_data, first_symbol_time_ms);
+    record_fec_object_completed(t, systematic, first_symbol_time_ms);
     return true;
   }
 
   if (!ensure_delivery_buffer(t, original_size)) {
-    transport_reset_assembler(t, asm_slot);
+    asm_slot->delivery_retry_at_ms = transport_now_ms(t) + 10;
     return true;
   }
   uint8_t *full_data = t->delivery_buffer;
@@ -801,7 +894,6 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
   uint8_t completed_priority = asm_slot->priority;
   bool unframed_has_dl = asm_slot->has_playout_deadline;
   uint64_t unframed_exp_ns = asm_slot->playout_expires_ns;
-  transport_reset_assembler(t, asm_slot);
 
   if (grouped) {
     qlinq_wire_cursor_t check = {full_data, original_size};
@@ -810,24 +902,29 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
       const uint8_t *rec = NULL;
       size_t rlen = 0;
       if (!qlinq_wire_next_record(&check, &rec, &rlen) || rlen == 0 ||
-          rlen > tconn->negotiated_limits.max_fec_record_bytes)
+          rlen > tconn->negotiated_limits.max_fec_record_bytes) {
+        transport_reset_assembler(t, asm_slot);
         return false;
+      }
       rec_count++;
     }
-    if (rec_count == 0)
+    if (rec_count == 0) {
+      transport_reset_assembler(t, asm_slot);
       return false;
-    transport_rx_history_complete(tconn, track_id, rateless_data, group_id,
-                                  object_id);
-    record_fec_object_completed(t, got_all_data, first_symbol_time_ms);
+    }
     uint8_t *owned_copy = NULL;
     const uint8_t *walk_buf = full_data;
     if (rec_count > 1U) {
       owned_copy = malloc(original_size);
-      if (!owned_copy)
+      if (!owned_copy) {
+        asm_slot->delivery_retry_at_ms = transport_now_ms(t) + 10;
         return true;
+      }
       memcpy(owned_copy, full_data, original_size);
       walk_buf = owned_copy;
     }
+    transport_rx_history_mark_terminal(sub_state, group_id, object_id);
+    transport_reset_assembler(t, asm_slot);
     qlinq_wire_cursor_t cur = {walk_buf, original_size};
     for (size_t idx = 0; idx < rec_count; idx++) {
       const uint8_t *rec = NULL;
@@ -841,17 +938,51 @@ static bool try_complete_assembler(transport_t *t, transport_conn_t *tconn,
         break;
     }
     free(owned_copy);
+    if (receive_subscription_alive(tconn, track_id, generation))
+      transport_rx_history_complete(tconn, track_id, rateless_data, group_id,
+                                    object_id);
+    record_fec_object_completed(t, systematic, first_symbol_time_ms);
     return true;
   }
 
+  transport_reset_assembler(t, asm_slot);
   transport_rx_history_complete(tconn, track_id, rateless_data, group_id,
                                 object_id);
-  record_fec_object_completed(t, got_all_data, first_symbol_time_ms);
+  record_fec_object_completed(t, systematic, first_symbol_time_ms);
   emit_fec_record_or_expired(t, tconn, resolved_track, group_id, object_id,
                              full_data, original_size, kf, completed_priority,
                              0, 1U, 1U, false, unframed_has_dl, unframed_exp_ns,
                              false);
   return true;
+}
+
+void transport_retry_pending_delivery(transport_t *t, transport_conn_t *conn,
+                                      int64_t now) {
+  for (size_t i = transport_next_assembler(conn, 0);
+       i < t->limits.max_active_receive_objects_per_peer;
+       i = transport_next_assembler(conn, i + 1)) {
+    frame_assembler_t *slot = &conn->receive->assemblers[i];
+    if (!slot->delivery_retry_at_ms || now < slot->delivery_retry_at_ms)
+      continue;
+    moq_track_id_t track;
+    if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
+                                              slot->track_id, &track))
+      continue;
+    transport_subscription_state_t *state = transport_subscriptions_get_state(
+        &conn->receive_subscriptions, slot->track_id);
+    if (!state ||
+        !receive_subscription_alive(conn, slot->track_id, state->generation))
+      continue;
+    transport_track_profile_t profile =
+        transport_get_receive_track_profile(t, &track);
+    if (!try_complete_assembler(t, conn, slot, &track, slot->track_id,
+                                state->generation, profile.fec_rateless,
+                                profile.checkpoint_recovery,
+                                profile.grouped_records)) {
+      t->stats.ep.malformed_datagrams++;
+      conn->malformed_datagrams++;
+    }
+  }
 }
 
 bool transport_protocol_receive_block_frontier(transport_t *t,
@@ -1201,6 +1332,10 @@ void transport_protocol_receive_datagram(transport_conn_t *tconn,
     return;
   }
 
+  uint16_t receiving = tconn->receive_subscriptions.alias_entry[track_id];
+  if (receiving &&
+      tconn->receive_subscriptions.entries[receiving - 1U].pending_unsubscribe)
+    return;
   if ((resolved_track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0) {
     (void)transport_protocol_close_error(
         tconn, "protocol error: datagram on reliable track");

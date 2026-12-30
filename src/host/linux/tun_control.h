@@ -52,7 +52,9 @@ typedef struct {
   uint64_t stats_ms;
   uint64_t queue_ms;
   uint64_t parent_pid;
+  int shutdown_fd; /* managed worker pipe; enabled when parent_pid is set */
   const char *binds[QLINQ_MAX_PATHS];
+  const char *bind_interfaces[QLINQ_MAX_PATHS];
   size_t bind_count;
   const char *uplinks[QLINQ_MAX_PATHS];
   size_t uplink_count;

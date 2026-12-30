@@ -283,6 +283,8 @@ def main():
     p.add_argument('--output-dir', required=True)
     p.add_argument('--in-namespace', action='store_true', help=argparse.SUPPRESS)
     args = p.parse_args()
+    if args.mode == 'raw-udp' and args.scenario not in ('calibration', 'healthy'):
+        p.error('raw-udp supports the calibration and healthy scenarios')
     if args.seed is not None and not 1 <= args.seed <= 0xffffffff:
         p.error('seed must be in [1,4294967295]')
     if args.producer_queue is not None and not 1 <= args.producer_queue <= 1048576:

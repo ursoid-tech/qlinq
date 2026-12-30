@@ -88,7 +88,7 @@ static void test_per_peer_audio_headers(void) {
   moq_track_id_t track = transport_test_track(
       MOQ_TRACK_AUDIO, MOQ_TRACK_FLAG_FEC_ENABLED, "audio");
   media_rig_subscribe_ex(rig, track, 20U);
-  assert(!ptls_get_negotiated_protocol(quicly_get_tls(rig->ep[1].conn->quic)));
+  assert(transport_reliable_fences(rig->ep[1].conn));
   assert(tx->conns[0]->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC);
   assert(rig->ep[1].conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC);
 

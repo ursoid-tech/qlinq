@@ -45,6 +45,10 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
        ep->repair_mode != QLINQ_REPAIR_RATELESS))
     return false;
   for (size_t i = 0; i < ep->bind_address_count; i++) {
+    if (ep->bind_interface_names[i] &&
+        (!ep->bind_interface_names[i][0] ||
+         strlen(ep->bind_interface_names[i]) >= 64))
+      return false;
     if (!ep->bind_addresses[i])
       return false;
   }

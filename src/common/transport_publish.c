@@ -49,6 +49,7 @@ publish_reliable(transport_t *t, const moq_object_t *obj, bool independent) {
           open_failed++;
           continue;
         }
+        conn->reliable_stream_high_water = (uint64_t)sub->stream->stream_id + 1;
       }
       stream = sub->stream;
       ctx = stream->data;

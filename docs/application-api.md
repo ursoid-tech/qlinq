@@ -32,9 +32,10 @@ of its expected peer's DER-encoded SubjectPublicKeyInfo. A pin requires ordinary
 certificate verification to succeed, including name verification on the client.
 Both `tls_server_name` and `peer_spki_sha256` are copied during endpoint creation.
 
-`path_interface_names` / `path_interface_count` restrict hot-added paths to
-selected interfaces. Match initial bind addresses to the same interfaces;
-the allowlist does not configure OS routing.
+`path_interface_names` / `path_interface_count` restrict discovered paths to
+selected interfaces. To pin an explicit bind address to an interface, set
+`bind_interface_names[i]` alongside `bind_addresses[i]`. The transport
+requires that interface both at startup and when it restores the address.
 
 Set `multihome` to discover existing interfaces at startup. The optional
 `interface_callback` filters discovered interface/address pairs on the context's

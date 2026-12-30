@@ -99,7 +99,10 @@ connections, sockets, and caches.
 partial FEC objects; zero preserves the 2000 ms default. Expiration releases
 assembler memory and reports `TRANSPORT_EVENT_OBJECT_LOST`, including while
 outbound NACKs are rate limited. Poll deadlines include assembler expiration
-and deferred aggregate-budget retries.
+and deferred aggregate-budget retries. Decoded slices retained for incomplete
+video frames count toward `max_receive_memory_bytes` and expire at their
+playout deadline or this inactivity timeout. Completed blocks waiting for a
+delivery allocation remain unacknowledged and retry during service.
 
 `initial_rtt_ms` sets Quicly's initial RTT estimate, and
 `handshake_timeout_rtt_multiplier` sets its handshake timeout in RTT multiples.

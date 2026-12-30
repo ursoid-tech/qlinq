@@ -67,6 +67,7 @@ struct qlinq_stream {
   bool ordered_checkpoint_recovery;
   bool single_publisher;
   bool subscription_stopped;
+  bool subscription_activation_pending;
   bool has_end_bound;
   uint64_t end_group_id;
   uint64_t end_object_id;
@@ -796,6 +797,7 @@ static bool activate_stream_for_peer(qlinq_endpoint_t *endpoint,
   }
   if (!transport_subscribe_conn(endpoint->transport, connection,
                                 stream->track)) {
+    stream->subscription_activation_pending = true;
     if (stream->single_publisher && stream->active_sub_conn == connection)
       stream->active_sub_conn = NULL;
     if (report_error)
@@ -1707,7 +1709,7 @@ void qlinq_stream_close(qlinq_stream_t *stream) {
   stream->endpoint->service_pending = true;
   if (stream->direction == QLINQ_STREAM_SUBSCRIBE &&
       stream->endpoint->transport)
-    (void)transport_unsubscribe(stream->endpoint->transport, stream->track);
+    transport_unsubscribe_deferred(stream->endpoint->transport, stream->track);
   if (stream->endpoint->transport) {
     transport_track_direction_t policy_dir =
         stream->direction == QLINQ_STREAM_PUBLISH ? TRANSPORT_TRACK_SEND
@@ -1894,6 +1896,23 @@ static void service_endpoint(qlinq_endpoint_t *endpoint,
     if (stream->single_publisher && !conn_is_open(stream->active_sub_conn))
       failover_single_publisher(endpoint, stream,
                                 stream->active_sub_conn != NULL);
+    if (stream->state == QLINQ_STREAM_OPEN &&
+        stream->direction == QLINQ_STREAM_SUBSCRIBE &&
+        !stream->single_publisher && !stream->subscription_stopped &&
+        !endpoint->bridge_leg && stream->subscription_activation_pending) {
+      stream->subscription_activation_pending = false;
+      for (qlinq_peer_state_t *peer = endpoint->peers; peer;
+           peer = peer->next) {
+        if (!peer->ready || !conn_is_open(peer->connection))
+          continue;
+        const track_subscription_t *sub = transport_subscriptions_find_const(
+            &peer->connection->receive_subscriptions, &stream->track);
+        if (!sub || sub->pending_unsubscribe ||
+            sub->track_id.flags != stream->track.flags)
+          (void)activate_stream_for_peer(endpoint, stream, peer->connection,
+                                         false);
+      }
+    }
     if (!stream->ordered)
       continue;
     for (qlinq_stream_reorder_t *entry = stream->reorders; entry;) {

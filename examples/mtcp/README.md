@@ -107,7 +107,8 @@ sudo ./lab.sh server ip -br address
 `qm-server`, and `qm-router` network namespaces. Both endpoints have two virtual
 interfaces. Source routing makes the second client address use the second path,
 even when connecting to the server's first address. MPTCP setup adds a second
-subflow endpoint; qlinq binds the same two client interfaces directly. Host
+subflow endpoint. The qlinq driver binds both interfaces on each endpoint and validates
+each client path to the matching server address before measurement. Host
 routes and host sysctls are untouched. Existing lab state/namespaces are refused
 rather than reused. Only one lab and one trial may run at a time.
 

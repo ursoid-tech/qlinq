@@ -327,7 +327,7 @@ int main(void) {
                                 &frame) == QLINQ_WIRE_INVALID,
         "magic rejection");
   memcpy(corrupted, frame_buf, frame_len);
-  corrupted[3] = QLINQ_WIRE_BLOCK_FRONTIER + 1;
+  corrupted[3] = QLINQ_WIRE_RELIABLE_ALIAS_FENCE + 1;
   CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
                                 &frame) == QLINQ_WIRE_INVALID,
         "unassigned type rejection");

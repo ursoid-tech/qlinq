@@ -291,6 +291,7 @@ typedef struct {
   uint64_t bytes_received;
   transport_egress_t egress;
   size_t remote_index;
+  size_t configured_slot; /* slot + 1, zero for discovered paths */
   bool open_pending;
   uint64_t open_retry_at_ms;
 } transport_local_path_t;
@@ -420,6 +421,7 @@ struct transport_t {
   uint16_t bind_port; /* Stable while all local interfaces are unavailable. */
   struct sockaddr_storage configured_bind_addrs[TRANSPORT_MAX_PATHS];
   size_t num_configured_bind_addrs;
+  char configured_bind_interface_names[TRANSPORT_MAX_PATHS][64];
   char path_interface_names[TRANSPORT_MAX_PATHS][64];
   size_t num_path_interface_names;
   uint64_t topology_generation;
@@ -686,8 +688,14 @@ struct transport_conn_t {
   uint32_t id;
   transport_subscription_table_t send_subscriptions;
   transport_subscription_table_t receive_subscriptions;
+  /* reliable alias fences are enabled only by the negotiated ALPN */
+  uint64_t reliable_stream_high_water; /* largest locally opened ID + 1 */
+  uint64_t reliable_alias_cutoff[256]; /* obsolete remote stream ID + 1 */
+  uint64_t reliable_fence_cutoff[256];
+  bool reliable_fence_pending[256];
+  uint16_t reliable_fence_pending_count;
   bool quic_ready;
-  bool path_probe_handshake_confirmed;
+  bool handshake_confirmed;
   bool hello_sent;
   bool hello_received;
   bool protocol_ready;
@@ -1191,6 +1199,8 @@ void transport_assembler_observe_receive(transport_conn_t *conn,
                                          size_t payload_bytes);
 void transport_release_assembler(transport_t *t, frame_assembler_t *assembler);
 void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler);
+bool transport_make_receive_room(transport_t *t, const frame_assembler_t *keep,
+                                 size_t bytes);
 bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
                               uint16_t symbols, uint16_t symbol_size);
 void transport_conn_observe_ecn(transport_t *t, transport_conn_t *conn,
@@ -1293,6 +1303,7 @@ bool transport_limits_resolve(const qlinq_limits_t *configured,
                               qlinq_limits_t *resolved, char *error,
                               size_t error_capacity);
 void transport_probe_tick(transport_conn_t *conn, int64_t now_ms);
+bool transport_handshake_confirmed(transport_conn_t *conn);
 int64_t transport_probe_deadline(transport_conn_t *conn, int64_t now_ms);
 void transport_protocol_resume_deferred(transport_conn_t *conn);
 void transport_protocol_drain_deferred_repairs(transport_conn_t *conn);
@@ -1325,5 +1336,21 @@ static inline size_t transport_fec_track_scan_limit(const transport_t *t) {
     return t->fec_track_high_water;
   return t->fec_tracks[0].active ? TRANSPORT_HARD_MAX_SUBSCRIPTIONS : 0;
 }
+
+#define TRANSPORT_FENCE_ALPN "qlinq-v2-reliable-fence"
+static inline bool transport_reliable_fences(const transport_conn_t *conn) {
+  const char *protocol =
+      ptls_get_negotiated_protocol(quicly_get_tls(conn->quic));
+  return protocol && strcmp(protocol, TRANSPORT_FENCE_ALPN) == 0;
+}
+void transport_retry_reliable_fences(transport_t *t);
+void transport_retry_pending_delivery(transport_t *, transport_conn_t *,
+                                      int64_t);
+void transport_unsubscribe_deferred(transport_t *, moq_track_id_t);
+void transport_retry_unsubscribes(transport_t *t);
+void transport_clear_subblock_frame(transport_t *, transport_conn_t *, size_t);
+int64_t transport_subblock_deadline(const transport_conn_t *);
+void transport_expire_subblock_frames(transport_t *, transport_conn_t *,
+                                      int64_t);
 
 #endif

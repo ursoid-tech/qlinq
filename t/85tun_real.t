@@ -222,7 +222,10 @@ my $ok = eval {
         die "traffic did not recover after $label\n";
     };
 
-    $cli->(0, 'init', 'server', '--listen', '172.30.77.1:19888', '--uplink', 'br_srv',
+    # Exercise a privileged listener in the private server network namespace.
+    run_checked('sysctl', '-qw', 'net.ipv4.ip_unprivileged_port_start=1024');
+    my $listen_port = 888;
+    $cli->(0, 'init', 'server', '--listen', "172.30.77.1:$listen_port", '--uplink', 'br_srv',
            '--interface', 'qt_a', '--run-as', 'nobody');
     $cli->(1, 'init', 'client', '--invite', "$dir/server/invite.json",
            '--uplink', 'veth_b', '--uplink', 'veth_c',
@@ -342,6 +345,15 @@ my $ok = eval {
         }
         is($active_paths, 2, 'hot-added secondary uplink validated');
 
+        my $bound = 0;
+        for (1 .. 50) {
+            my $paths = decode_json($cli->(0, 'status', 'server', '--json'))->{paths} // [];
+            $bound = grep { ($_->{address} // '') eq '172.31.77.1' } @$paths;
+            last if $bound;
+            sleep(0.1);
+        }
+        ok($bound, 'worker bound the privileged port on a new local address after UID drop');
+
         my ($probe, $check_ingress);
         if ($audit_pbr) {
             # Each bridge port must see only its configured client source. The
@@ -353,7 +365,7 @@ my $ok = eval {
                 for my $pref (1, 2) {
                     run_checked('tc', 'filter', 'add', 'dev', $dev, 'ingress', 'pref', $pref,
                                 'protocol', 'ip', 'u32', 'match', 'ip', 'protocol', 17, '0xff',
-                                'match', 'ip', 'dport', 19888, '0xffff',
+                                'match', 'ip', 'dport', $listen_port, '0xffff',
                                 ($pref == 1 ? ('match', 'ip', 'src', "$src/32") : ()),
                                 'action', 'pass');
                 }

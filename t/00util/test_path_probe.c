@@ -43,11 +43,13 @@ static int sample_request(quicly_conn_t *quic, size_t path) {
 #define quicly_get_path_stats sample_path_stats
 #define quicly_is_path_available sample_available
 #define quicly_request_path_probe sample_request
+#define transport_handshake_confirmed sample_handshake_confirmed
 #define transport_probe_tick sample_probe_tick
 #define transport_probe_deadline sample_probe_deadline
 #include "../../src/common/transport_probe.c"
 #undef transport_probe_deadline
 #undef transport_probe_tick
+#undef transport_handshake_confirmed
 #undef quicly_request_path_probe
 #undef quicly_is_path_available
 #undef quicly_get_path_stats

@@ -64,7 +64,12 @@ static void init_fixture(fixture_t *f) {
   for (size_t i = 0; i < 2; i++) {
     transport_local_path_t *bound = &t->sockets[i];
     struct sockaddr_in address = {.sin_family = AF_INET};
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    uint32_t local_ip = INADDR_LOOPBACK;
+#ifdef __linux__
+    /* interface-compaction tests remove one address and retain the other */
+    local_ip += (uint32_t)i;
+#endif
+    address.sin_addr.s_addr = htonl(local_ip);
     memcpy(&bound->local_addr, &address, sizeof(address));
     bound->local_addr_len = sizeof(address);
     assert(!transport_engine_open_path(t, bound));

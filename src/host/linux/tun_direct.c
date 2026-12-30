@@ -54,6 +54,7 @@ typedef struct {
   const char *run_as;
   const char *peer_ip;
   const char *binds[QLINQ_MAX_PATHS];
+  const char *bind_interfaces[QLINQ_MAX_PATHS];
   size_t bind_count;
   const char *uplinks[QLINQ_MAX_PATHS];
   size_t uplink_count;
@@ -64,6 +65,7 @@ typedef struct {
   uint32_t path_probe_interval_ms;
   uint64_t queue_ms;
   uint64_t parent_pid;
+  int shutdown_fd;
   char peer[256];
   uint16_t port;
   uint64_t run_ms;
@@ -131,7 +133,8 @@ static void usage(FILE *out, const char *program) {
 static bool validate_options(const options_t *options, bool have_role);
 
 static bool parse_options(int argc, char **argv, options_t *options) {
-  *options = (options_t){.interface_name = "tun0",
+  *options = (options_t){.shutdown_fd = -1,
+                         .interface_name = "tun0",
                          .ip = "10.8.0.1/24",
                          .track = "tund/tun0",
                          .port = 8888,
@@ -287,23 +290,22 @@ static bool validate_options(const options_t *options, bool have_role) {
          (!options->run_ms || options->mock);
 }
 
-static bool drop_privileges(const char *name, bool keep_net_raw) {
+static bool drop_privileges(const char *name, bool keep_net_raw,
+                            bool keep_bind_service) {
   struct passwd *account = getpwnam(name);
-  if (!account) {
-    fprintf(stderr, "unknown user: %s\n", name);
-    return false;
-  }
-  if (account->pw_uid == 0) {
-    fprintf(stderr, "--run-as must name an unprivileged user\n");
+  if (!account || account->pw_uid == 0) {
+    fprintf(stderr, "--run-as must name an existing unprivileged user\n");
     return false;
   }
 #ifdef __linux__
-  if (keep_net_raw && prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0) {
+  bool keep_caps = keep_net_raw || keep_bind_service;
+  if (keep_caps && prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0) {
     perror("keeping capabilities");
     return false;
   }
 #else
   (void)keep_net_raw;
+  (void)keep_bind_service;
 #endif
   if (setgroups(0, NULL) != 0 || setgid(account->pw_gid) != 0 ||
       setuid(account->pw_uid) != 0) {
@@ -311,25 +313,56 @@ static bool drop_privileges(const char *name, bool keep_net_raw) {
     return false;
   }
 #ifdef __linux__
-  if (keep_net_raw) {
-    (void)prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0);
+  if (keep_caps) {
     struct __user_cap_header_struct hdr = {
         .version = _LINUX_CAPABILITY_VERSION_3, .pid = 0};
-    struct __user_cap_data_struct data[2] = {{0}};
-    if (syscall(SYS_capget, &hdr, data) == 0) {
-      uint32_t mask = (uint32_t)CAP_TO_MASK(CAP_NET_RAW);
-      uint32_t keep = data[CAP_TO_INDEX(CAP_NET_RAW)].permitted & mask;
-      memset(data, 0, sizeof(data));
-      data[CAP_TO_INDEX(CAP_NET_RAW)].permitted = keep;
-      data[CAP_TO_INDEX(CAP_NET_RAW)].effective = keep;
-      if (syscall(SYS_capset, &hdr, data) != 0) {
-        perror("retaining CAP_NET_RAW");
-        return false;
-      }
+    struct __user_cap_data_struct available[2] = {{0}}, data[2] = {{0}};
+    if (syscall(SYS_capget, &hdr, available) != 0) {
+      perror("reading retained capabilities");
+      return false;
+    }
+    if (keep_bind_service &&
+        !(available[CAP_TO_INDEX(CAP_NET_BIND_SERVICE)].permitted &
+          CAP_TO_MASK(CAP_NET_BIND_SERVICE))) {
+      fprintf(stderr, "privileged listener recovery requires permitted "
+                      "CAP_NET_BIND_SERVICE\n");
+      return false;
+    }
+    const int caps[] = {CAP_NET_RAW, CAP_NET_BIND_SERVICE};
+    const bool wanted[] = {keep_net_raw, keep_bind_service};
+    for (size_t i = 0; i < 2; i++) {
+      if (!wanted[i])
+        continue;
+      unsigned index = CAP_TO_INDEX(caps[i]);
+      uint32_t mask = (uint32_t)CAP_TO_MASK(caps[i]);
+      /* never add capabilities outside the original permitted set */
+      data[index].permitted |= available[index].permitted & mask;
+      data[index].effective |= available[index].permitted & mask;
+    }
+    if (syscall(SYS_capset, &hdr, data) != 0 ||
+        prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) != 0) {
+      perror("retaining network capabilities");
+      return false;
     }
   }
 #endif
   return true;
+}
+
+static bool listener_needs_bind_capability(const options_t *options) {
+  if (!options->listen)
+    return false;
+  unsigned first_unprivileged = 1024;
+#ifdef __linux__
+  FILE *file = fopen("/proc/sys/net/ipv4/ip_unprivileged_port_start", "r");
+  if (file) {
+    unsigned value;
+    if (fscanf(file, "%u", &value) == 1 && value <= 65536)
+      first_unprivileged = value;
+    fclose(file);
+  }
+#endif
+  return options->port < first_unprivileged;
 }
 
 static bool set_nonblocking(int fd) {
@@ -1035,6 +1068,7 @@ static int run_tunnel(const options_t *options) {
   bool ipv6_peer = !options->listen && strchr(options->peer, ':') != NULL;
   char uplink_binds[QLINQ_MAX_PATHS][INET6_ADDRSTRLEN];
   unsigned resolved = 0;
+  const char *resolved_interfaces[QLINQ_MAX_PATHS] = {0};
   if (!options->bind_count && options->uplink_count) {
     tc_config lookup = {.uplink_count = (unsigned)options->uplink_count};
     for (size_t i = 0; i < options->uplink_count; i++)
@@ -1043,6 +1077,9 @@ static int run_tunnel(const options_t *options) {
     bool found[QLINQ_MAX_PATHS];
     resolved = tc_addresses(&lookup, ipv6_peer ? AF_INET6 : AF_INET,
                             uplink_binds, found);
+    for (size_t i = 0, slot = 0; i < options->uplink_count; i++)
+      if (found[i])
+        resolved_interfaces[slot++] = options->uplinks[i];
     if (!resolved) {
       fprintf(stderr, "no selected uplink has a usable %s address\n",
               ipv6_peer ? "IPv6" : "IPv4");
@@ -1143,10 +1180,14 @@ static int run_tunnel(const options_t *options) {
     config.bind_address_count = options->bind_count;
     for (size_t i = 0; i < options->bind_count; i++)
       config.bind_addresses[i] = options->binds[i];
+    for (size_t i = 0; i < options->bind_count; i++)
+      config.bind_interface_names[i] = options->bind_interfaces[i];
   } else if (resolved) {
     config.bind_address_count = resolved;
     for (unsigned i = 0; i < resolved; i++)
       config.bind_addresses[i] = uplink_binds[i];
+    for (unsigned i = 0; i < resolved; i++)
+      config.bind_interface_names[i] = resolved_interfaces[i];
   }
   config.multihome = options->uplink_count > 0 && !options->mock;
   config.path_interface_count = options->uplink_count;
@@ -1180,7 +1221,8 @@ static int run_tunnel(const options_t *options) {
   /* load root-owned identity files and bind sockets before dropping uid;
    * no peer packets are serviced until privilege drop succeeds */
   if (!options->mock && geteuid() == 0 &&
-      !drop_privileges(options->run_as, options->uplink_count > 0)) {
+      !drop_privileges(options->run_as, options->uplink_count > 0,
+                       listener_needs_bind_capability(options))) {
     qlinq_context_destroy(context);
     close(tun_fd);
     return 1;
@@ -1236,6 +1278,12 @@ static int run_tunnel(const options_t *options) {
   int result = 0;
   while (!stopping &&
          (!options->run_ms || monotonic_ms() - started < options->run_ms)) {
+    if (options->parent_pid && options->shutdown_fd >= 0) {
+      struct pollfd shutdown = {.fd = options->shutdown_fd, .events = POLLIN};
+      if (poll(&shutdown, 1, 0) > 0 &&
+          (shutdown.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)))
+        break;
+    }
     short ready_events = 0;
     uint64_t turn_now = monotonic_us();
     expire_transmit(&tx, turn_now, max_age_us);
@@ -1543,6 +1591,7 @@ int tun_worker_run(const tun_worker_config_t *config) {
                        .stats_ms = config->stats_ms,
                        .queue_ms = config->queue_ms ? config->queue_ms : 100,
                        .parent_pid = config->parent_pid,
+                       .shutdown_fd = config->shutdown_fd,
                        .delivery = config->delivery,
                        .policy = config->policy,
                        .reliable_route_policy = config->reliable_route_policy,
@@ -1558,6 +1607,7 @@ int tun_worker_run(const tun_worker_config_t *config) {
   options.bind_count = config->bind_count;
   for (size_t i = 0; i < config->bind_count; i++) {
     options.binds[i] = config->binds[i];
+    options.bind_interfaces[i] = config->bind_interfaces[i];
     options.bind = config->binds[i];
   }
   options.uplink_count = config->uplink_count;

@@ -2008,7 +2008,9 @@ static void test_fixedrate_byte_pressure_incoming_bound(void) {
   bcfg.ordered_fec_data = true;
   bcfg.max_queued_records = 2048;
   bcfg.max_queued_bytes = 128U * 1024U * 1024U;
-  bcfg.upstream.endpoint.receive_object_timeout_ms = 5000;
+  /* filling 64 MiB can take several seconds; keep objects 1 and 2 pending
+   * until byte pressure triggers eviction, regardless of host load */
+  bcfg.upstream.endpoint.receive_object_timeout_ms = UINT32_MAX;
   bcfg.upstream.endpoint.limits.max_udp_payload_bytes = 1500;
   qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
   assert(bridge != NULL);

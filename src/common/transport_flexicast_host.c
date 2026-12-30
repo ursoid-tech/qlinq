@@ -2,6 +2,7 @@
 #include "transport_poll_host.h"
 #include "transport_flexicast.h"
 #include "portable_sockets.h"
+#include "fd_cloexec.h"
 #ifndef _WIN32
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -119,7 +120,7 @@ static int change_source_group(transport_t *t, int fd, uint8_t ip_version,
 
 static int open_receive_socket(uint8_t ip_version, uint16_t port) {
   int family = ip_version == 4 ? AF_INET : AF_INET6;
-  int fd = socket(family, SOCK_DGRAM, 0);
+  int fd = qlinq_socket_cloexec(family, SOCK_DGRAM, 0);
   if (fd < 0)
     return -1;
   /* ECN is optional; missing socket support must not disable delivery */

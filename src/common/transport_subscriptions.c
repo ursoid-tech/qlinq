@@ -193,7 +193,7 @@ void transport_subscriptions_confirm_peer_sync(
   uint64_t active_seq = table->entries[table->alias_entry[alias] - 1U].sub_seq;
   for (size_t i = 0; i <= UINT8_MAX; i++) {
     if (table->alias_entry[i] == 0 && table->retired_alias[i] &&
-        table->retired_seq[i] < active_seq)
+        !table->reliable_retired_alias[i] && table->retired_seq[i] < active_seq)
       table->retired_alias[i] = false;
   }
 }
@@ -205,6 +205,9 @@ void transport_subscriptions_remove(transport_subscription_table_t *table,
   for (size_t i = 0; i < table->capacity; i++) {
     track_subscription_t *entry = &table->entries[i];
     if (entry->active && track_matches(&entry->track_id, type, name)) {
+      if (entry->pending_unsubscribe && table->pending_unsubscribe_count)
+        table->pending_unsubscribe_count--;
+      entry->pending_unsubscribe = false;
       entry->active = false;
       if (table->active_count > 0)
         table->active_count--;

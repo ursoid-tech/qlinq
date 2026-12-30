@@ -395,6 +395,16 @@ static char *suffix(const char *name, const char *extension) {
   return result;
 }
 
+char *xfer_file_sidecar_path(const char *path, xfer_file_sidecar_t sidecar) {
+  static const char *const suffixes[] = {".qlinq-part", ".qlinq-meta",
+                                         ".qlinq-lock"};
+  if ((unsigned)sidecar >= XFER_FILE_SIDECAR_COUNT) {
+    errno = EINVAL;
+    return NULL;
+  }
+  return suffix(path, suffixes[sidecar]);
+}
+
 static bool open_destination_dir(xfer_file_t *file, const char *path,
                                  char *error, size_t cap) {
   char *copy = strdup(path);
@@ -417,15 +427,15 @@ static bool open_destination_dir(xfer_file_t *file, const char *path,
     return fail(error, cap, "invalid destination filename");
   }
   file->name = strdup(name);
-  file->part = suffix(name, ".qlinq-part");
-  file->meta = suffix(name, ".qlinq-meta");
+  file->part = xfer_file_sidecar_path(name, XFER_FILE_PART);
+  file->meta = xfer_file_sidecar_path(name, XFER_FILE_META);
   file->dirfd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   free(copy);
   if (!file->name || !file->part || !file->meta)
     return fail(error, cap, "allocating destination path");
   if (file->dirfd < 0)
     return syserr(error, cap, "open destination directory");
-  char *lock = suffix(file->name, ".qlinq-lock");
+  char *lock = xfer_file_sidecar_path(file->name, XFER_FILE_LOCK);
   if (lock == NULL)
     return fail(error, cap, "allocating lock path");
   file->lockfd =

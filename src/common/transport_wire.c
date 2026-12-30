@@ -144,7 +144,8 @@ bool qlinq_wire_next_subrecord(qlinq_wire_cursor_t *cursor,
 }
 
 bool qlinq_wire_frame_type_is_known(uint8_t type) {
-  return type >= QLINQ_WIRE_SUBSCRIBE && type <= QLINQ_WIRE_BLOCK_FRONTIER;
+  return type >= QLINQ_WIRE_SUBSCRIBE &&
+         type <= QLINQ_WIRE_RELIABLE_ALIAS_FENCE;
 }
 
 qlinq_wire_result_t

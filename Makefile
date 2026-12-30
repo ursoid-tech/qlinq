@@ -345,7 +345,7 @@ t/00util/test_tun_json: t/00util/test_tun_json.o src/host/linux/tun_json.o src/c
 check-tun-real: qlinq-tun $(TUN_PBR_OBSERVER)
 	QLINQ_REQUIRE_REAL_TUN=1 prove -I. -v t/85tun_real.t
 
-package-tun: qlinq-tun
+package-tun:
 	python3 scripts/package_tun.py
 
 examples/transit_benchmark: examples/transit_benchmark.o libqlinq.a
@@ -413,6 +413,10 @@ endif
 
 $(filter-out $(QUICLY_INTEGRATION_TEST) t/00util/test_multipath_failover t/00util/test_multipath_feedback t/00util/test_publication_limits t/00util/test_interleaved_receive,$(TRANSPORT_TESTS)): %: %.o $(COMMON_OBJS)
 	$(CC) -o $@ $^ $(LDFLAGS)
+
+ifeq ($(UNAME_S),Linux)
+t/00util/test_systematic_delivery: private override LDFLAGS += -Wl,--wrap=realloc,--wrap=malloc
+endif
 
 API_TESTS = t/00util/test_qlinq_policy \
 	t/00util/test_qlinq_bridge \

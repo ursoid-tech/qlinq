@@ -208,6 +208,9 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
   assembler->k_known = false;
   assembler->total_known = false;
   assembler->symbol_framed = false;
+  assembler->delivery_retry_at_ms = 0;
+  assembler->completion_dispatching = false;
+  assembler->fec_decoded = false;
   assembler->nack_sent = false;
   assembler->prefix_nack_only = false;
   assembler->gap_opened = false;
@@ -228,19 +231,19 @@ void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler) {
   assembler->origin_elapsed_ns = 0;
 }
 
-static void reclaim_pooled_assemblers(transport_t *t,
-                                      const frame_assembler_t *keep,
-                                      size_t additional_bytes) {
+static bool receive_allocation_fits(const transport_t *t, size_t bytes) {
   size_t limit = t->limits.max_receive_memory_bytes;
-  if (t->assembler_pool_bytes == 0)
-    return;
+  return t->assembler_memory_bytes <= limit &&
+         t->assembler_pool_bytes <= limit - t->assembler_memory_bytes &&
+         bytes <= limit - t->assembler_memory_bytes - t->assembler_pool_bytes;
+}
+
+bool transport_make_receive_room(transport_t *t, const frame_assembler_t *keep,
+                                 size_t bytes) {
+  if (receive_allocation_fits(t, bytes))
+    return true;
   size_t conn_count = transport_connection_count(t);
   for (size_t c = 0; c < conn_count && t->assembler_pool_bytes != 0; c++) {
-    if (t->assembler_memory_bytes <= limit &&
-        t->assembler_pool_bytes <= limit - t->assembler_memory_bytes &&
-        additional_bytes <=
-            limit - t->assembler_memory_bytes - t->assembler_pool_bytes)
-      return;
     transport_conn_t *conn = transport_connection_at(t, c);
     if (!conn || !conn->receive)
       continue;
@@ -249,13 +252,11 @@ static void reclaim_pooled_assemblers(transport_t *t,
       if (slot == keep || !slot->pooled)
         continue;
       transport_release_assembler(t, slot);
-      if (t->assembler_memory_bytes <= limit &&
-          t->assembler_pool_bytes <= limit - t->assembler_memory_bytes &&
-          additional_bytes <=
-              limit - t->assembler_memory_bytes - t->assembler_pool_bytes)
-        return;
+      if (receive_allocation_fits(t, bytes))
+        return true;
     }
   }
+  return false;
 }
 
 bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
@@ -299,17 +300,7 @@ bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
                                 : t->assembler_memory_bytes;
   /* reserve transient replacement bytes and reclaim idle pooled slots first */
   size_t additional_bytes = needs_allocation ? new_bytes : 0;
-  size_t limit = t->limits.max_receive_memory_bytes;
-  if (t->assembler_memory_bytes > limit ||
-      t->assembler_pool_bytes > limit - t->assembler_memory_bytes ||
-      additional_bytes >
-          limit - t->assembler_memory_bytes - t->assembler_pool_bytes) {
-    reclaim_pooled_assemblers(t, assembler, additional_bytes);
-  }
-  if (t->assembler_memory_bytes > limit ||
-      t->assembler_pool_bytes > limit - t->assembler_memory_bytes ||
-      additional_bytes >
-          limit - t->assembler_memory_bytes - t->assembler_pool_bytes) {
+  if (!transport_make_receive_room(t, assembler, additional_bytes)) {
     t->stats.ep.resource_limit_errors++;
     return false;
   }

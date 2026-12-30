@@ -55,7 +55,9 @@ cp "$HERE/.build/"{source.txt,library.sha256,driver.sha256,build.log,records} "$
     done
 } > "$OUT/environment.txt"
 for i in 1 2; do
-    ip netns exec qm-client ping -n -c 3 -i .1 -W 2 -I "10.231.$i.1" 10.232.1.2 > "$OUT/path$i-ping.txt"
+    peer=10.232.1.2
+    if [[ $MODE == qlinq ]]; then peer=10.232.$i.2; fi
+    ip netns exec qm-client ping -n -c 3 -i .1 -W 2 -I "10.231.$i.1" "$peer" > "$OUT/path$i-ping.txt"
 done
 ip netns exec qm-client ip -j -s link show > "$OUT/links-before.json"
 ip netns exec qm-router tc -j -s qdisc show > "$OUT/queues-before.json"
