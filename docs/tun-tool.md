@@ -23,8 +23,8 @@ sudo systemctl daemon-reload
 
 `make package-tun` produces a Linux tar archive containing the single executable,
 service template, sysusers definition and this guide. It is built for the build
-host's architecture and library ABI; test on the target distribution before
-deployment. This is an unsigned pilot artifact, not a cross-distribution binary.
+host's architecture and library ABI with portable codec targeting. Test this
+unsigned pilot artifact on the target distribution before deployment.
 The install target supports `DESTDIR` and `PREFIX` for packaging.
 
 To install the archive on a matching target, extract its `usr/local` tree at
@@ -226,7 +226,9 @@ Use `systemctl stop qlinq-tun@office` to stop a systemd-managed instance. Manual
 systemd supplies that supervision. `run office` remains in the foreground for
 other service managers. The native root supervisor owns the local control socket
 and forks the packet worker from the same executable; the worker drops privileges
-before processing peer traffic. Systemd supplies persistent crash/boot supervision.
+before processing peer traffic. A listener on a privileged port retains
+`CAP_NET_BIND_SERVICE` so it can reopen the port when an uplink returns.
+The supervisor requests worker shutdown over a dedicated pipe.
 
 ```sh
 sudo qlinq-tun diag office --json

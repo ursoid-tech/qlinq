@@ -45,7 +45,8 @@ a 20-byte metadata header followed by application data.
 | 14 | Object retire | Alias, group ID, and retired FEC object ID (17 bytes) |
 | 15 | Object retire ACK | Alias, group ID, and retired FEC object ID (17 bytes) |
 | 16 | Block frontier | Alias, group ID, object ID, final source-symbol count and group-end flag, followed by an eight-byte send timestamp and six-byte remaining budget (33 bytes) |
-| 17–255 | Reserved | Rejected by this version |
+| 17 | Reliable alias fence ACK | Alias and publisher stream-ID cutoff (9 bytes, negotiated via ALPN) |
+| 18–255 | Reserved | Rejected by this version |
 
 `HELLO` is the first frame on the bidirectional control stream in each
 direction. Application control frames and the public connected event are gated
@@ -117,6 +118,23 @@ completion marker. For checkpoint-capable peers it is the final checkpoint and
 uses the same ACK. The source protects cached objects from eviction until every
 subscribed capable peer has acknowledged them; a full 256-object protected
 cache applies publication backpressure instead of discarding repair state.
+
+Peers negotiate `qlinq-v2-reliable-fence` through TLS ALPN to enable reliable
+alias reuse. On reliable UNSUBSCRIBE, the publisher removes the subscription
+and queues frame 17 on its ordered control stream. The first payload byte is
+the alias. The next eight bytes encode one plus the highest reliable stream
+ID opened by the publisher, in network byte order. Zero means the publisher
+has never opened a reliable stream.
+
+The receiver reserves the alias until the ACK arrives. It can then reuse the
+alias and keeps the stream-ID cutoff until disconnect. It discards reliable
+records below the cutoff before looking up the alias, even if their stream
+first arrives after the ACK. An unsolicited or unnegotiated fence is a
+protocol error.
+
+With a legacy publisher, an updated receiver reserves closed reliable aliases
+until disconnect. Named subscriptions share 248 dynamic aliases. Reconnecting
+restores the pool if repeated closes exhaust it.
 
 Reliable-object metadata contains an alias, keyframe flag, priority, one
 reserved zero byte, 64-bit group ID, and 64-bit object ID. Each unidirectional
