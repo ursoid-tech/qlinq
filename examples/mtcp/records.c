@@ -194,8 +194,8 @@ static void run_qlinq(int paths, const char *cert, const char *key) {
   qlinq_endpoint_config_t cfg = {
       .port = PORT,
       .idle_timeout_ms = 30000,
-      .bind_address_count = sender ? (size_t)paths : 1,
-      .remote_address_count = sender ? 1 : 0,
+      .bind_address_count = (size_t)paths,
+      .remote_address_count = sender ? (size_t)paths : 0,
       .security = {.shared_secret = "isolated-comparison",
                    .shared_secret_size = 19,
                    .certificate_file = cert,
@@ -204,10 +204,11 @@ static void run_qlinq(int paths, const char *cert, const char *key) {
                    .verify_peer = true}};
   configure_policy(&cfg);
   cfg.bind_addresses[0] = sender ? "10.231.1.1" : "10.232.1.2";
-  cfg.bind_addresses[1] = "10.231.2.1";
+  cfg.bind_addresses[1] = sender ? "10.231.2.1" : "10.232.2.2";
   cfg.remote_addresses[0] = "10.232.1.2";
+  cfg.remote_addresses[1] = "10.232.2.2";
   cfg.path_interface_names[0] = sender ? "c1" : "s1";
-  cfg.path_interface_names[1] = "c2";
+  cfg.path_interface_names[1] = sender ? "c2" : "s2";
   cfg.path_interface_count = cfg.bind_address_count;
   /* explicit bounded stream budget; kernel and library accounting differ */
   cfg.limits.max_stream_egress_bytes = 4 * 1024 * 1024;
@@ -251,6 +252,14 @@ static void run_qlinq(int paths, const char *cert, const char *key) {
     }
     if (now_ns() >= start && !checked) {
       require(ready, "qlinq not ready at scheduled start");
+      if (sender) {
+        for (int i = 0; i < paths; i++) {
+          qlinq_path_info_t path = {0};
+          require(qlinq_endpoint_get_path(ep, (size_t)i, &path) &&
+                      path.state == QLINQ_PATH_ACTIVE,
+                  "qlinq path inactive at scheduled start");
+        }
+      }
       checked = 1;
     }
     if (!sender || !ready)

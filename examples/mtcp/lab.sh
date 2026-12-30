@@ -122,7 +122,7 @@ case $1 in
         fi
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
             -days 2 -subj /CN=isolated-comparison \
-            -addext subjectAltName=IP:10.232.1.2 \
+            -addext subjectAltName=IP:10.232.1.2,IP:10.232.2.2 \
             -addext extendedKeyUsage=serverAuth,clientAuth \
             -keyout "$STATE/key.pem" -out "$STATE/cert.pem" 2>/dev/null
         echo "Ready: $MODE / $PROFILE. Use ./run.sh, or ./lab.sh client|server COMMAND."
