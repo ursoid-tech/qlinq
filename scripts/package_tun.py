@@ -18,7 +18,7 @@ def main():
     archive = args.output / f"qlinq-tun-tool-linux-{platform.machine()}.tar.gz"
     with tempfile.TemporaryDirectory(prefix="qlinq-package-") as temporary:
         stage = Path(temporary)
-        subprocess.run(["make", "install-tun", f"DESTDIR={stage}", "PREFIX=/usr/local"],
+        subprocess.run(["make", "install-tun", "CODEC_TARGET=portable", f"DESTDIR={stage}", "PREFIX=/usr/local"],
                        cwd=root, check=True)
         docs = stage / "usr/local/share/doc/qlinq-tun"
         docs.mkdir(parents=True)

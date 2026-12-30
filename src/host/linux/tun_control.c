@@ -1,5 +1,6 @@
 #include "tun_control.h"
 #include "cli_parse.h"
+#include "fd_cloexec.h"
 #include "tun_metrics.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -318,7 +319,7 @@ static void log_line(const char *runtime, const char *line, const char *token) {
 }
 
 static int worker(const tc_args *a, const char *dir, const tc_config *c,
-                  pid_t parent) {
+                  pid_t parent, int shutdown_fd) {
   char cert[PATH_MAX], key[PATH_MAX], ca[PATH_MAX], track[64];
   if (!tc_path(cert, dir, "identity.crt") ||
       !tc_path(key, dir, "identity.key") || !tc_path(ca, dir, "peer.crt"))
@@ -345,6 +346,7 @@ static int worker(const tc_args *a, const char *dir, const tc_config *c,
                               .stats_ms = 500,
                               .queue_ms = c->queue_ms,
                               .parent_pid = (uint64_t)parent,
+                              .shutdown_fd = shutdown_fd,
                               .delivery = delivery,
                               .policy = &c->policy,
                               .reliable_route_policy = c->reliable_route_policy,
@@ -365,8 +367,13 @@ static int worker(const tc_args *a, const char *dir, const tc_config *c,
       tc_error("all selected uplinks disappeared during startup");
       return 1;
     }
-    for (unsigned i = 0; i < count; i++)
-      wcfg.binds[wcfg.bind_count++] = addresses[i];
+    for (unsigned i = 0; i < c->uplink_count; i++) {
+      if (!found[i])
+        continue;
+      wcfg.bind_interfaces[wcfg.bind_count] = c->uplinks[i];
+      wcfg.binds[wcfg.bind_count] = addresses[wcfg.bind_count];
+      wcfg.bind_count++;
+    }
     for (unsigned i = 0; i < c->route_count; i++)
       wcfg.routes[wcfg.route_count++] = c->routes[i];
     wcfg.run_as = c->run_as;
@@ -430,6 +437,7 @@ static void drain_worker_output(int *output, char *pending, size_t *used,
 
 static int serve(const tc_args *a, const char *dir, const tc_config *c) {
   int lock = -1, server = -1, output = -1, child_status = 0, result = 1;
+  int shutdown_pipe[2] = {-1, -1};
   pid_t child = -1;
   bool bound = false, reaped = false;
   tj_doc *doc = NULL;
@@ -461,8 +469,13 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
   if (chmod(address.sun_path, 0600) || listen(server, 8))
     goto done;
   int pipes[2];
-  if (pipe(pipes))
+  if (qlinq_pipe_cloexec(pipes))
     goto done;
+  if (qlinq_pipe_cloexec(shutdown_pipe)) {
+    close(pipes[0]);
+    close(pipes[1]);
+    goto done;
+  }
   fflush(NULL);
   pid_t supervisor = getpid();
   child = fork();
@@ -472,6 +485,7 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
     goto done;
   }
   if (child == 0) {
+    close(shutdown_pipe[1]);
     close(server);
     close(lock);
     close(pipes[0]);
@@ -479,10 +493,12 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
       _exit(1);
     if (pipes[1] > STDERR_FILENO)
       close(pipes[1]);
-    int code = worker(a, dir, c, supervisor);
+    int code = worker(a, dir, c, supervisor, shutdown_pipe[0]);
     fflush(NULL);
     _exit(code);
   }
+  close(shutdown_pipe[0]);
+  shutdown_pipe[0] = -1;
   close(pipes[1]);
   output = pipes[0];
   if (fcntl(output, F_SETFL, O_NONBLOCK) < 0)
@@ -513,12 +529,18 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
     if (waited < 0 && errno != EINTR)
       goto done;
     if (stop_requested && !signalled) {
-      kill(child, SIGTERM);
+      /* EOF on a dedicated pipe survives the worker's UID change */
+      close(shutdown_pipe[1]);
+      shutdown_pipe[1] = -1;
       signalled = true;
       stopped_at = tc_now_ms();
     }
-    if (signalled && tc_now_ms() - stopped_at > 5000)
-      kill(child, SIGKILL);
+    if (signalled && tc_now_ms() - stopped_at > 5000) {
+      if (kill(child, SIGKILL) != 0 && errno != ESRCH) {
+        tc_error("cannot stop transport worker: %s", strerror(errno));
+        goto done;
+      }
+    }
     struct pollfd fds[2] = {{.fd = server, .events = POLLIN},
                             {.fd = output, .events = POLLIN}};
     int ready = poll(fds, 2, 200);
@@ -589,12 +611,26 @@ static int serve(const tc_args *a, const char *dir, const tc_config *c) {
   if (result)
     tc_error("transport exited; see %s/tunnel.log", runtime);
 done:
+  if (shutdown_pipe[0] >= 0)
+    close(shutdown_pipe[0]);
+  if (shutdown_pipe[1] >= 0)
+    close(shutdown_pipe[1]);
   if (child > 0 && !reaped) {
-    kill(child, SIGTERM);
+    if (kill(child, SIGTERM) != 0 && errno != ESRCH)
+      tc_error("cannot signal transport worker: %s", strerror(errno));
     uint64_t until = tc_now_ms() + 5000;
+    bool killed = false;
     while (waitpid(child, &child_status, WNOHANG) == 0) {
-      if (tc_now_ms() >= until)
-        kill(child, SIGKILL);
+      if (tc_now_ms() >= until) {
+        if (killed)
+          break;
+        if (kill(child, SIGKILL) != 0 && errno != ESRCH) {
+          tc_error("cannot kill transport worker: %s", strerror(errno));
+          break;
+        }
+        killed = true;
+        until = tc_now_ms() + 1000;
+      }
       usleep(10000);
     }
   }
@@ -667,11 +703,21 @@ static int start(const tc_args *a, const char *dir, const tc_config *c,
     }
     usleep(50000);
   }
-  kill(child, SIGTERM);
+  if (kill(child, SIGTERM) != 0 && errno != ESRCH)
+    tc_error("cannot signal supervisor: %s", strerror(errno));
   uint64_t until = tc_now_ms() + 7000;
+  bool killed = false;
   while (waitpid(child, &status, WNOHANG) == 0) {
-    if (tc_now_ms() >= until)
-      kill(child, SIGKILL);
+    if (tc_now_ms() >= until) {
+      if (killed)
+        break;
+      if (kill(child, SIGKILL) != 0 && errno != ESRCH) {
+        tc_error("cannot kill supervisor: %s", strerror(errno));
+        break;
+      }
+      killed = true;
+      until = tc_now_ms() + 1000;
+    }
     usleep(10000);
   }
   tc_error("startup timed out; see %s/tunnel.log", runtime);
@@ -739,10 +785,14 @@ int tun_control_main(int argc, char **argv) {
     return 1;
   if (init)
     return tc_init(&a, dir);
-  tc_config config;
-  if (!tc_load(dir, &config))
-    return 1;
-  config.policy.media_detection |= a.media_detection;
+  tc_config config = {0};
+  bool live_only = !strcmp(a.action, "status") || !strcmp(a.action, "down") ||
+                   !strcmp(a.action, "metrics");
+  if (!live_only) {
+    if (!tc_load(dir, &config))
+      return 1;
+    config.policy.media_detection |= a.media_detection;
+  }
   if (!strcmp(a.action, "run"))
     return serve(&a, dir, &config);
   char *reply = calloc(TJ_MAX_BYTES + 1, 1);
@@ -766,6 +816,11 @@ int tun_control_main(int argc, char **argv) {
       return 1;
     }
     if (!status) {
+      if (live_only && !strcmp(a.action, "status") && !tc_load(dir, &config)) {
+        free(doc);
+        free(reply);
+        return 1;
+      }
       sprintf(reply, "{\"state\":\"stopped\",\"tls_group_policy\":\"%s\"}",
               qlinq_tls_group_policy_name(config.tls_group_policy));
       (void)tj_parse(doc, reply);

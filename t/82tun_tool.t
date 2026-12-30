@@ -199,6 +199,26 @@ with_fixture('lifecycle, reconnect, and redaction', sub {
     }
 });
 
+with_fixture('live control survives damaged saved configuration', sub {
+    my ($dir, $call, $status_of) = @_;
+    $call->(0, 'up', 'server', '--mock');
+    my $saved = slurp_raw("$dir/server/config.json");
+    write_raw("$dir/server/config.json", '{broken');
+    isnt($status_of->('server')->{state}, 'stopped', 'live status bypasses malformed config');
+    my (undef, $metrics) = $call->(0, 'metrics', 'server');
+    like($metrics, qr/qlinq_tun_running/, 'metrics uses live supervisor');
+    $call->(0, 'down', 'server');
+    ok(!-e "$dir/server/run/control.sock", 'shutdown channel stops worker and cleans socket');
+    write_raw("$dir/server/config.json", $saved);
+    is($status_of->('server')->{tls_group_policy},
+       decode_json($saved)->{tls_group_policy}, 'stopped status retains configured TLS policy');
+    $call->(0, 'up', 'server', '--mock');
+    unlink "$dir/server/config.json" or die "unlink config: $!";
+    isnt($status_of->('server')->{state}, 'stopped', 'live status bypasses missing config');
+    $call->(0, 'down', 'server');
+    write_raw("$dir/server/config.json", $saved);
+});
+
 with_fixture('missing peer and unknown identity', sub {
     my ($dir, $call) = @_;
     unlink "$dir/server/peer.crt" or die "unlink peer.crt: $!";
