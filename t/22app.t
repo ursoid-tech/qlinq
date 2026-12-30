@@ -31,4 +31,10 @@ subtest 'idle path probe command-line option' => sub {
     }
 };
 
+subtest 'CLI file and stream regressions' => sub {
+    my ($stderr, $stdout) = run_prog('python3 t/00util/test_app_regressions.py');
+    like($stdout, qr/CLI file identities.*passed/, 'safe files and responsive raw streams')
+        or diag($stderr);
+};
+
 done_testing;

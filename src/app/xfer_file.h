@@ -8,6 +8,14 @@
 #define XFER_FILE_HASH_SIZE 32
 
 typedef struct xfer_file xfer_file_t;
+typedef enum {
+  XFER_FILE_PART,
+  XFER_FILE_META,
+  XFER_FILE_LOCK,
+  XFER_FILE_SIDECAR_COUNT
+} xfer_file_sidecar_t;
+/* caller owns the returned path; works for a full path or basename */
+char *xfer_file_sidecar_path(const char *path, xfer_file_sidecar_t sidecar);
 /* progress callback invoked synchronously on caller thread */
 typedef bool (*xfer_file_progress_cb)(void *context, size_t bytes);
 
