@@ -9,6 +9,9 @@ static bool conn_control_stream_ready(transport_conn_t *conn,
          conn->stream && quicly_sendstate_is_open(&conn->stream->sendstate);
 }
 
+static bool unsubscribe_connection(transport_t *, transport_conn_t *,
+                                   const moq_track_id_t *);
+
 static bool subscribe_connection(transport_conn_t *conn,
                                  const moq_track_id_t *track_id) {
   if (!conn_control_stream_ready(conn, true))
@@ -21,6 +24,14 @@ static bool subscribe_connection(transport_conn_t *conn,
 
   const track_subscription_t *existing = transport_subscriptions_find_const(
       &conn->receive_subscriptions, track_id);
+  if (existing && existing->pending_unsubscribe) {
+    moq_track_id_t old_track = existing->track_id;
+    if (!unsubscribe_connection(conn->transport, conn, &old_track))
+      return false;
+    if (!transport_stream_can_accept(conn->stream, subscribe_len, false))
+      return false;
+    existing = NULL;
+  }
   if (existing && existing->track_id.flags != track_id->flags)
     return false;
   uint8_t alias = existing ? existing->alias : 0;
@@ -87,12 +98,13 @@ bool transport_subscribe(transport_t *t, moq_track_id_t track_id) {
 
 static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
                                    const moq_track_id_t *track_id) {
-  if (!conn_control_stream_ready(conn, true))
+  if (!conn)
     return false;
-
-  const track_subscription_t *subscription = transport_subscriptions_find_const(
-      &conn->receive_subscriptions, track_id);
+  track_subscription_t *subscription =
+      transport_subscriptions_find(&conn->receive_subscriptions, track_id);
   if (!subscription)
+    return false;
+  if (!conn_control_stream_ready(conn, true))
     return false;
   moq_track_id_t subscribed_track = subscription->track_id;
   uint8_t alias = subscription->alias;
@@ -119,16 +131,11 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
     for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
       if (conn->receive->subblock_frames[i].active &&
           conn->receive->subblock_frames[i].alias == alias) {
-        for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
-          free(conn->receive->subblock_frames[i].slices[j]);
-        memset(&conn->receive->subblock_frames[i], 0,
-               sizeof(conn->receive->subblock_frames[i]));
+        transport_clear_subblock_frame(t, conn, i);
       }
     }
   }
-  /* only subscriptions that can elicit peer control frames need alias
-   * retirement; ordinary reliable and non-flexicast media aliases can be
-   * reused immediately without exhausting the alias pool */
+  /* independent reliable streams can outlive ordered control-stream sync */
   transport_track_profile_t rx_profile =
       transport_get_receive_track_profile(t, &subscribed_track);
   bool needs_control_retire =
@@ -137,11 +144,50 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
        (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_REQUIRED) ==
            QLINQ_WIRE_CAP_FLEXICAST_REQUIRED &&
        (subscribed_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0);
-  if (needs_control_retire)
+  if (needs_control_retire ||
+      (subscribed_track.flags & MOQ_TRACK_FLAG_RELIABLE))
     transport_subscriptions_retire(&conn->receive_subscriptions, alias);
+  if (subscribed_track.flags & MOQ_TRACK_FLAG_RELIABLE)
+    conn->receive_subscriptions.reliable_retired_alias[alias] = true;
   transport_subscriptions_remove(&conn->receive_subscriptions,
                                  subscribed_track.type, subscribed_track.name);
   return true;
+}
+
+void transport_retry_unsubscribes(transport_t *t) {
+  for (size_t c = 0; c < transport_connection_count(t); c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    if (!conn || !conn->receive_subscriptions.pending_unsubscribe_count)
+      continue;
+    for (size_t i = 0; i < conn->receive_subscriptions.capacity; i++) {
+      track_subscription_t *sub = &conn->receive_subscriptions.entries[i];
+      if (sub->active && sub->pending_unsubscribe) {
+        moq_track_id_t track = sub->track_id;
+        (void)unsubscribe_connection(t, conn, &track);
+      }
+    }
+  }
+}
+
+/* public handles can close immediately; bridge callers retain synchronous try
+ * semantics */
+void transport_unsubscribe_deferred(transport_t *t, moq_track_id_t track) {
+  if (!transport_owner_ok(t) || !transport_track_id_valid(&track))
+    return;
+  for (size_t c = 0; c < transport_connection_count(t); c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    if (!conn)
+      continue;
+    track_subscription_t *sub =
+        transport_subscriptions_find(&conn->receive_subscriptions, &track);
+    if (!sub)
+      continue;
+    if (!sub->pending_unsubscribe) {
+      sub->pending_unsubscribe = true;
+      conn->receive_subscriptions.pending_unsubscribe_count++;
+    }
+    (void)unsubscribe_connection(t, conn, &track);
+  }
 }
 
 bool transport_unsubscribe(transport_t *t, moq_track_id_t track_id) {
@@ -1022,8 +1068,11 @@ int64_t transport_get_first_timeout(transport_t *t) {
     for (size_t i = 0; i < t->socket_count; i++) {
       if (t->sockets[i].open_pending &&
           t->sockets[i].open_retry_at_ms <= (uint64_t)INT64_MAX &&
-          (int64_t)t->sockets[i].open_retry_at_ms < first_timeout)
+          (int64_t)t->sockets[i].open_retry_at_ms < first_timeout) {
+        if (!transport_handshake_confirmed(t->client_conn))
+          break;
         first_timeout = (int64_t)t->sockets[i].open_retry_at_ms;
+      }
     }
   }
 

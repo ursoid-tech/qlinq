@@ -421,7 +421,9 @@ const char *transport_engine_open_path(transport_t *t,
   uplink_id = resolve_socket_uplink_id(t, path.interface_name, &path.local);
   if (restrict_egress &&
       (!t->drive_host.supports_egress_confinement || !path.egress_confined ||
-       path.interface_index == 0 || !path.interface_name[0])) {
+       path.interface_index == 0 || !path.interface_name[0] ||
+       (socket->restrict_egress && socket->interface_name[0] &&
+        strcmp(socket->interface_name, path.interface_name) != 0))) {
     t->host_callback_active = true;
     t->drive_host.close(t->drive_host.context, &path);
     t->host_callback_active = false;
@@ -533,22 +535,13 @@ static void try_open_pending_paths(transport_t *t, transport_conn_t *conn,
     return;
   }
 
-  bool handshake_confirmed = false;
   for (size_t local_index = 0; local_index < t->socket_count; local_index++) {
     if (!t->sockets[local_index].open_pending ||
         now < t->sockets[local_index].open_retry_at_ms)
       continue;
-    if (!handshake_confirmed) {
-      /* Application keys can exist before the peer receives ClientFinished.
-       * An early secondary probe can then be discarded without the primary
-       * path's reordered-handshake buffering, charging setup loss to its CC.
-       * Query only while a path is pending; established sends need no stats. */
-      quicly_stats_t stats;
-      if (quicly_get_stats(conn->quic, &stats) != 0 ||
-          stats.handshake_confirmed_msec == UINT64_MAX)
-        return;
-      handshake_confirmed = true;
-    }
+    /* early probes may be discarded before the peer receives ClientFinished */
+    if (!transport_handshake_confirmed(conn))
+      return;
     size_t remote_index = t->sockets[local_index].remote_index;
     if (!path_endpoint_families_match(t, local_index, remote_index)) {
       t->sockets[local_index].open_pending = false;
@@ -637,11 +630,16 @@ static bool start_client_connection(transport_t *t) {
     return false;
   }
 
+  static const ptls_iovec_t offered_protocol = {
+      (uint8_t *)TRANSPORT_FENCE_ALPN, sizeof(TRANSPORT_FENCE_ALPN) - 1};
+  ptls_handshake_properties_t handshake = {0};
+  handshake.client.negotiated_protocols.list = &offered_protocol;
+  handshake.client.negotiated_protocols.count = 1;
   int ret =
       quicly_connect(&conn->quic, &t->quic_ctx, t->server_name,
                      (struct sockaddr *)&t->remote_addrs[remote_index],
                      (struct sockaddr *)&t->sockets[0].local_addr, &t->next_cid,
-                     ptls_iovec_init(NULL, 0), NULL, NULL, NULL);
+                     ptls_iovec_init(NULL, 0), &handshake, NULL, NULL);
   if (ret != 0 || !conn->quic) {
     destroy_connection_subscriptions(conn);
     free(conn);
@@ -731,6 +729,21 @@ static bool validate_drive_config(const transport_config_t *config,
   return true;
 }
 
+static int select_fence_alpn(ptls_on_client_hello_t *self, ptls_t *tls,
+                             ptls_on_client_hello_parameters_t *params) {
+  (void)self;
+  for (size_t i = 0; i < params->negotiated_protocols.count; i++) {
+    ptls_iovec_t protocol = params->negotiated_protocols.list[i];
+    if (protocol.len == strlen(TRANSPORT_FENCE_ALPN) &&
+        memcmp(protocol.base, TRANSPORT_FENCE_ALPN, protocol.len) == 0)
+      return ptls_set_negotiated_protocol(tls, TRANSPORT_FENCE_ALPN,
+                                          protocol.len);
+  }
+  /* legacy clients offered no ALPN; keep their existing wire behavior */
+  return 0;
+}
+static ptls_on_client_hello_t fence_client_hello = {select_fence_alpn};
+
 static bool init_drive_quic_context(transport_t *t,
                                     const transport_config_t *config) {
   const qlinq_endpoint_config_t *ep = &config->ep;
@@ -739,6 +752,7 @@ static bool init_drive_quic_context(transport_t *t,
   /* setup cryptographic context */
   t->tls_ctx.random_bytes = ptls_openssl_random_bytes;
   t->tls_ctx.get_time = &ptls_get_time;
+  t->tls_ctx.on_client_hello = &fence_client_hello;
   if (!transport_tls_configure_groups(t, sec->tls_group_policy))
     return false;
   if (!transport_tls_configure_crypto_backend(t))
@@ -1164,6 +1178,14 @@ transport_t *transport_drive_create(const transport_config_t *config) {
     }
     t->configured_bind_addrs[t->num_configured_bind_addrs++] =
         socket->local_addr;
+    socket->configured_slot = i + 1;
+    if (ep->bind_interface_names[i]) {
+      socket->restrict_egress = true;
+      tq_copy_interface_name(t->configured_bind_interface_names[i],
+                             ep->bind_interface_names[i]);
+      tq_copy_interface_name(socket->interface_name,
+                             ep->bind_interface_names[i]);
+    }
     const char *error = transport_engine_open_path(t, socket);
     if (error) {
       transport_log(t, QLINQ_LOG_ERROR, "udp", 0, i, "%s for %s:%u: %s", error,
@@ -1211,10 +1233,8 @@ static void destroy_connection(transport_conn_t *conn) {
   if (conn->receive) {
     for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
-    for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
-      for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
-        free(conn->receive->subblock_frames[i].slices[j]);
-    }
+    for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++)
+      transport_clear_subblock_frame(t, conn, i);
     free(conn->receive);
   }
   destroy_connection_subscriptions(conn);
@@ -1306,9 +1326,9 @@ void transport_destroy(transport_t *t) {
   free(t);
 }
 
-static void add_interface(transport_t *t,
-                          const transport_interface_event_t *msg) {
-  size_t configured_index = configured_address_index(t, &msg->addr);
+static void add_interface_slot(transport_t *t,
+                               const transport_interface_event_t *msg,
+                               size_t configured_index) {
   bool configured = configured_index != SIZE_MAX;
   if ((!configured && !path_interface_allowed(t, msg->name)) ||
       t->socket_count >= TRANSPORT_MAX_PATHS)
@@ -1318,10 +1338,14 @@ static void add_interface(transport_t *t,
       IN6_IS_ADDR_LINKLOCAL(
           &((const struct sockaddr_in6 *)&msg->addr)->sin6_addr))
     return;
+  if (configured && t->configured_bind_interface_names[configured_index][0] &&
+      strcmp(t->configured_bind_interface_names[configured_index], msg->name))
+    return;
   for (size_t i = 0; i < t->socket_count; i++)
-    if (transport_address_equal(
-            (const struct sockaddr *)&t->sockets[i].local_addr,
-            (const struct sockaddr *)&msg->addr))
+    if (configured ? t->sockets[i].configured_slot == configured_index + 1
+                   : transport_address_equal(
+                         (const struct sockaddr *)&t->sockets[i].local_addr,
+                         (const struct sockaddr *)&msg->addr))
       return;
 
   char ip_str[64] = {0};
@@ -1345,6 +1369,9 @@ static void add_interface(transport_t *t,
 
   size_t local_index = t->socket_count;
   transport_local_path_t *socket = &t->sockets[local_index];
+  socket->configured_slot = configured ? configured_index + 1 : 0;
+  socket->restrict_egress =
+      configured && t->configured_bind_interface_names[configured_index][0];
   socket->local_addr = msg->addr;
   socket->local_addr_len = msg->addr_len;
   socket->interface_index = msg->index;
@@ -1374,6 +1401,21 @@ static void add_interface(transport_t *t,
                 "opened socket for local IP %s", ip_str);
 }
 
+static void add_interface(transport_t *t,
+                          const transport_interface_event_t *msg) {
+  bool configured = false;
+  for (size_t i = 0; i < t->num_configured_bind_addrs; i++) {
+    if (!transport_address_equal(
+            (const struct sockaddr *)&t->configured_bind_addrs[i],
+            (const struct sockaddr *)&msg->addr))
+      continue;
+    configured = true;
+    add_interface_slot(t, msg, i);
+  }
+  if (!configured)
+    add_interface_slot(t, msg, SIZE_MAX);
+}
+
 static void discard_connection(transport_conn_t *conn, quicly_error_t error,
                                const char *failure_reason);
 
@@ -1385,7 +1427,8 @@ static void remove_interface(transport_t *t,
                      : transport_address_equal(
                            (const struct sockaddr *)&t->sockets[i].local_addr,
                            (const struct sockaddr *)&msg->addr);
-    if (!match) {
+    if (!match || (msg->index && t->sockets[i].interface_index &&
+                   t->sockets[i].interface_index != msg->index)) {
       i++;
       continue;
     }
@@ -1408,8 +1451,6 @@ static void remove_interface(transport_t *t,
     if (t->socket_count == 0 && t->client_conn && t->reconnect_enabled)
       discard_connection(t->client_conn, QUICLY_TRANSPORT_ERROR_NO_VIABLE_PATH,
                          "all local interfaces removed");
-    if (msg->addr.ss_family != AF_UNSPEC)
-      break;
   }
 }
 
@@ -2144,6 +2185,8 @@ void transport_engine_end_turn(transport_t *t) {
     fc->tick(t);
   uint64_t now = transport_now_ms(t);
   tq_update_path_measurements(t, now);
+  transport_retry_unsubscribes(t);
+  transport_retry_reliable_fences(t);
   transport_recovery_tick(t, (int64_t)now);
   service_connections(t, now);
   t->tick_active = false;

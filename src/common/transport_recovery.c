@@ -1121,6 +1121,13 @@ void transport_recovery_sync_gap_deadlines(
   }
 }
 
+static bool receive_alias_pending_unsubscribe(const transport_conn_t *conn,
+                                              uint8_t alias) {
+  uint16_t entry = conn->receive_subscriptions.alias_entry[alias];
+  return entry != 0 &&
+         conn->receive_subscriptions.entries[entry - 1U].pending_unsubscribe;
+}
+
 void transport_recovery_flush_acks(transport_conn_t *conn) {
   if (!conn || !conn->authenticated || !conn->stream ||
       quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING ||
@@ -1128,7 +1135,7 @@ void transport_recovery_flush_acks(transport_conn_t *conn) {
     return;
   for (size_t i = 0; i < conn->receive_subscriptions.capacity; i++) {
     const track_subscription_t *sub = &conn->receive_subscriptions.entries[i];
-    if (!sub->active ||
+    if (!sub->active || sub->pending_unsubscribe ||
         !transport_get_receive_track_profile(conn->transport, &sub->track_id)
              .checkpoint_recovery)
       continue;
@@ -2191,7 +2198,7 @@ static void retire_due_objects(transport_conn_t *conn, int64_t now_ms,
     return;
   for (size_t i = 0; i < conn->receive_subscriptions.capacity && *budget; i++) {
     const track_subscription_t *sub = &conn->receive_subscriptions.entries[i];
-    if (!sub->active)
+    if (!sub->active || sub->pending_unsubscribe)
       continue;
     transport_track_profile_t profile =
         transport_get_receive_track_profile(conn->transport, &sub->track_id);
@@ -2690,7 +2697,8 @@ static bool tick_assembler_nacks(transport_t *t, transport_conn_t *conn,
             assembler_nack_due_ms(conn, asm_slot, now_nack_ms, now_ns))
       continue;
     moq_track_id_t resolved_track;
-    if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
+    if (receive_alias_pending_unsubscribe(conn, asm_slot->track_id) ||
+        transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
                                               asm_slot->track_id,
                                               &resolved_track) != 0)
       continue;
@@ -2772,12 +2780,14 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
     if (!conn || !conn->quic ||
         quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
       continue;
+    transport_retry_pending_delivery(t, conn, now_nack_ms);
+    transport_expire_subblock_frames(t, conn, now_nack_ms);
     if (conn->receive_subscriptions.active_count != 0) {
       transport_recovery_flush_acks(conn);
       for (size_t s = 0; s < conn->receive_subscriptions.capacity; s++) {
         const track_subscription_t *sub =
             &conn->receive_subscriptions.entries[s];
-        if (!sub->active)
+        if (!sub->active || sub->pending_unsubscribe)
           continue;
         if (transport_get_receive_track_profile(t, &sub->track_id)
                 .checkpoint_recovery)
@@ -2827,7 +2837,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
          slot++) {
       const track_subscription_t *sub =
           &conn->receive_subscriptions.entries[slot];
-      if (!sub->active)
+      if (!sub->active || sub->pending_unsubscribe)
         continue;
       transport_track_profile_t profile =
           transport_get_receive_track_profile(t, &sub->track_id);
@@ -2906,11 +2916,15 @@ static void deadline_for_assemblers(const transport_conn_t *conn, int64_t now,
     if (assembler->total_symbols == 0)
       continue;
     int64_t expires = assembler_deadline_ms(t, assembler);
+    if (assembler->delivery_retry_at_ms &&
+        assembler->delivery_retry_at_ms < expires)
+      expires = assembler->delivery_retry_at_ms;
     bool playout_expired = assembler_playout_expired(assembler, now_ns);
     if (playout_expired && now < expires)
       expires = now;
     moq_track_id_t track;
     bool has_track =
+        !receive_alias_pending_unsubscribe(conn, assembler->track_id) &&
         transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
                                               assembler->track_id, &track) == 0;
     transport_track_profile_t profile = {0};
@@ -3010,7 +3024,7 @@ int64_t transport_recovery_deadline_at(const transport_conn_t *conn,
   bool has_subs = conn->receive_subscriptions.active_count > 0;
   if (!has_assemblers && !has_subs)
     return INT64_MAX;
-  int64_t first_timeout = INT64_MAX;
+  int64_t first_timeout = transport_subblock_deadline(conn);
   bool retirement_ready = transport_stream_can_accept(
       conn->stream,
       QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_OBJECT_RETIRE_SIZE, false);
@@ -3029,7 +3043,7 @@ int64_t transport_recovery_deadline_at(const transport_conn_t *conn,
       (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) != 0;
   for (size_t i = 0; i < conn->receive_subscriptions.capacity; i++) {
     const track_subscription_t *sub = &conn->receive_subscriptions.entries[i];
-    if (!sub->active)
+    if (!sub->active || sub->pending_unsubscribe)
       continue;
     transport_track_profile_t profile =
         transport_get_receive_track_profile(t, &sub->track_id);

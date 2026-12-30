@@ -227,6 +227,13 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
       return transport_protocol_close_error(
           conn, "protocol error: track alias mismatch");
     uint8_t existing_alias = existing->alias;
+    if ((existing->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) &&
+        transport_reliable_fences(conn)) {
+      conn->reliable_fence_cutoff[alias] = conn->reliable_stream_high_water;
+      if (!conn->reliable_fence_pending[alias])
+        conn->reliable_fence_pending_count++;
+      conn->reliable_fence_pending[alias] = true;
+    }
     const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
     if (fc)
       fc->remove_member(t, conn, &parsed_track);
@@ -1553,6 +1560,26 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     transport_emit_event(t, &ev);
     return true;
   }
+  case QLINQ_WIRE_RELIABLE_ALIAS_FENCE: {
+    if (!conn->authenticated || !transport_reliable_fences(conn) ||
+        input.len != 9)
+      return transport_protocol_close_error(
+          conn, "protocol error: invalid reliable fence");
+    uint8_t alias = input.base[0];
+    uint64_t cutoff = 0;
+    for (size_t i = 1; i < 9; i++)
+      cutoff = (cutoff << 8) | input.base[i];
+    transport_subscription_table_t *table = &conn->receive_subscriptions;
+    if (!table->reliable_retired_alias[alias] || !table->retired_alias[alias] ||
+        table->alias_entry[alias] || cutoff > (UINT64_C(1) << 62))
+      return transport_protocol_close_error(
+          conn, "protocol error: unsolicited reliable fence");
+    if (cutoff > conn->reliable_alias_cutoff[alias])
+      conn->reliable_alias_cutoff[alias] = cutoff;
+    table->reliable_retired_alias[alias] = false;
+    table->retired_alias[alias] = false;
+    return true;
+  }
   case QLINQ_WIRE_SUBSCRIBE:
   case QLINQ_WIRE_UNSUBSCRIBE:
   case QLINQ_WIRE_KEYFRAME_REQUEST:
@@ -1703,9 +1730,22 @@ static void parse_track_stream_messages(transport_t *t, transport_conn_t *conn,
       ctx->alias_bound = true;
     }
 
+    /* fence covers streams first observed after the control ACK as well as
+     * already-buffered streams; never resolve an obsolete stream via a new
+     * alias */
+    if ((uint64_t)stream->stream_id < conn->reliable_alias_cutoff[alias]) {
+      consumed += frame.consumed;
+      continue;
+    }
     moq_track_id_t resolved_track = {0};
     if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
                                               alias, &resolved_track) == 0) {
+      uint16_t slot = conn->receive_subscriptions.alias_entry[alias];
+      if (slot &&
+          conn->receive_subscriptions.entries[slot - 1].pending_unsubscribe) {
+        consumed += frame.consumed;
+        continue;
+      }
       if ((resolved_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0) {
         (void)transport_protocol_close_error(
             conn, "protocol error: stream on datagram track");
@@ -1917,4 +1957,31 @@ void transport_protocol_setup(transport_t *t) {
   t->receive_flexicast.cb = on_receive_flexicast_frame;
   t->receive_flexicast_ack.cb = on_receive_flexicast_ack;
 #endif
+}
+
+/* control-stream queue pressure delays the ACK, never the safety barrier */
+void transport_retry_reliable_fences(transport_t *t) {
+  for (size_t c = 0; c < transport_connection_count(t); c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    if (!conn || conn->reliable_fence_pending_count == 0 || !conn->stream ||
+        !transport_reliable_fences(conn))
+      continue;
+    for (size_t alias = 0; alias < 256; alias++) {
+      if (!conn->reliable_fence_pending[alias])
+        continue;
+      uint8_t payload[9] = {(uint8_t)alias};
+      uint64_t cutoff = conn->reliable_fence_cutoff[alias];
+      for (size_t i = 0; i < 8; i++)
+        payload[i + 1] = (uint8_t)(cutoff >> (56 - i * 8));
+      if (!transport_stream_can_accept(conn->stream,
+                                       QLINQ_WIRE_FRAME_HEADER_SIZE + 9, false))
+        break;
+      if (!transport_stream_write_frame(conn->stream,
+                                        QLINQ_WIRE_RELIABLE_ALIAS_FENCE,
+                                        payload, sizeof(payload)))
+        break;
+      conn->reliable_fence_pending[alias] = false;
+      conn->reliable_fence_pending_count--;
+    }
+  }
 }

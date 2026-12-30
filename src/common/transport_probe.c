@@ -106,6 +106,17 @@ static size_t select_standby_probe_path(transport_conn_t *conn, int64_t now,
   return busy_fallback;
 }
 
+bool transport_handshake_confirmed(transport_conn_t *conn) {
+  if (!conn->handshake_confirmed) {
+    quicly_stats_t stats;
+    if (quicly_get_stats(conn->quic, &stats) != 0 ||
+        stats.handshake_confirmed_msec == UINT64_MAX)
+      return false;
+    conn->handshake_confirmed = true;
+  }
+  return true;
+}
+
 static int64_t probe_paths(transport_conn_t *conn, int64_t now, bool request) {
   transport_t *t = conn->transport;
   uint32_t base_interval = t->path_probe_interval_ms;
@@ -117,13 +128,8 @@ static int64_t probe_paths(transport_conn_t *conn, int64_t now, bool request) {
 
   /* Readiness can precede handshake confirmation. Do not leave requested
    * control traffic due before the native sender can emit its probe. */
-  if (!conn->path_probe_handshake_confirmed) {
-    quicly_stats_t stats;
-    if (quicly_get_stats(conn->quic, &stats) != 0 ||
-        stats.handshake_confirmed_msec == UINT64_MAX)
-      return INT64_MAX;
-    conn->path_probe_handshake_confirmed = true;
-  }
+  if (!transport_handshake_confirmed(conn))
+    return INT64_MAX;
 
   uint32_t interval =
       base_interval != 0 ? base_interval : QLINQ_STANDBY_PROBE_INTERVAL_MS;

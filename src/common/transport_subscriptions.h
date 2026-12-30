@@ -10,6 +10,7 @@ typedef struct {
   moq_track_id_t track_id;
   uint8_t alias;
   bool active;
+  bool pending_unsubscribe;
   bool scheduler_deferred;
   uint64_t sub_seq;
   uint64_t subblock_cohort_id;
@@ -25,9 +26,11 @@ typedef struct {
   uint8_t next_dynamic_alias;
   uint16_t alias_entry[UINT8_MAX + 1U]; /* entry index plus one */
   bool retired_alias[UINT8_MAX + 1U];
+  bool reliable_retired_alias[UINT8_MAX + 1U];
   uint8_t retired_type[UINT8_MAX + 1U];
   uint8_t retired_flags[UINT8_MAX + 1U];
   uint16_t active_count;
+  uint16_t pending_unsubscribe_count;
   uint64_t retired_seq[UINT8_MAX + 1U];
   transport_subscription_state_t *states[UINT8_MAX + 1U];
 } transport_subscription_table_t;

@@ -16,6 +16,7 @@ typedef struct {
 static bool fixture_open(void *context, transport_drive_path_t *path) {
   ifmon_fixture_t *f = context;
   f->opens++;
+  path->egress_confined = path->restrict_egress;
   if (!path->interface_index &&
       !transport_address_is_wildcard((struct sockaddr *)&path->local))
     path->interface_index = 7;
@@ -557,7 +558,36 @@ static void stable_uplink_identity_and_incarnation(void) {
   fixture_dispose(&f);
 }
 
+static void configured_stripes_and_nic_constraint(void) {
+  ifmon_fixture_t f;
+  const char *remotes[] = {"192.0.2.100", "192.0.2.101"};
+  fixture_init_addresses(&f, "192.0.2.7", "192.0.2.7", false, false, NULL,
+                         remotes, false);
+  struct sockaddr_storage address = f.transport->sockets[0].local_addr;
+  assert(transport_drive_interface(f.transport, false, &address, 7, "eth0"));
+  assert(f.transport->socket_count == 0);
+  f.transport->drive_host.supports_egress_confinement = true;
+  strcpy(f.transport->configured_bind_interface_names[0], "eth0");
+  strcpy(f.transport->configured_bind_interface_names[1], "eth0");
+  assert(transport_drive_interface(f.transport, true, &address, 8, "eth1"));
+  assert(f.transport->socket_count == 0);
+  assert(transport_drive_interface(f.transport, true, &address, 9, "eth0"));
+  assert(f.transport->socket_count == 2);
+  for (size_t i = 0; i < 2; i++) {
+    assert(f.transport->sockets[i].configured_slot == i + 1);
+    assert(f.transport->sockets[i].remote_index == i);
+  }
+  assert(transport_drive_interface(f.transport, true, &address, 9, "eth0"));
+  assert(f.transport->socket_count == 2);
+  assert(transport_drive_interface(f.transport, false, &address, 8, "eth1"));
+  assert(f.transport->socket_count == 2);
+  assert(transport_drive_interface(f.transport, false, &address, 9, "eth0"));
+  assert(f.transport->socket_count == 0);
+  fixture_dispose(&f);
+}
+
 int main(void) {
+  configured_stripes_and_nic_constraint();
   initial_loopback_policy();
   renamed_interface_policy();
   explicit_recovery("192.0.2.7", "192.0.2.8");

@@ -156,6 +156,12 @@ static bool run_startup(bool delay_primary) {
     fixture_tick(&f);
     quicly_stats_t stats;
     assert(quicly_get_stats(f.client.conn->quic, &stats) == 0);
+    /* delayed ClientFinished leaves the secondary path pending; its initial
+     * retry time (zero) must not supersede the handshake timer */
+    if (f.client.conn->quic_ready &&
+        f.client.transport->sockets[1].open_pending &&
+        stats.handshake_confirmed_msec == UINT64_MAX)
+      assert(transport_get_first_timeout(f.client.transport) > 0);
     quicly_path_stats_t secondary;
     size_t path = transport_path_get_stats_by_local(
         f.client.conn->quic, &f.client.transport->sockets[1].local_addr,

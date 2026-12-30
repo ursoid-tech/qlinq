@@ -2889,7 +2889,190 @@ static void test_reopened_retired_permutations(unsigned order[5], size_t depth,
     test_reopened_retired_permutations(order, depth + 1, used | (1U << e));
   }
 }
+#ifdef __linux__
+static bool fail_delivery_realloc;
+void *__real_realloc(void *, size_t);
+void *__wrap_realloc(void *ptr, size_t size) {
+  if (fail_delivery_realloc && size == 4096U)
+    return NULL;
+  return __real_realloc(ptr, size);
+}
+
+static bool fail_group_copy;
+void *__real_malloc(size_t);
+void *__wrap_malloc(size_t size) {
+  if (fail_group_copy && size == 124U)
+    return NULL;
+  return __real_malloc(size);
+}
+
+static void test_group_copy_allocation_retry(void) {
+  moq_track_id_t track;
+  uint8_t alias;
+  media_sim_rig_t *rig =
+      sd_setup_track(19894, 1472, 0, false, true, false, MOQ_TRACK_DATA,
+                     "group-copy-retry", &track, &alias);
+  uint8_t data[124] = {0, 60};
+  memset(data + 2, 0x31, 60);
+  data[62] = 0;
+  data[63] = 60;
+  memset(data + 64, 0x32, 60);
+  uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 64] = {0};
+  qlinq_wire_fec_header_t hdr = {.alias = alias,
+                                 .flags = 0,
+                                 .group_id = 1,
+                                 .object_id = 0,
+                                 .total_symbols = 2,
+                                 .data_symbols = 2,
+                                 .symbol_size = 64,
+                                 .original_size = sizeof(data),
+                                 .wire_payload_size = 0};
+  assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &hdr) ==
+         QLINQ_WIRE_OK);
+  memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, data, 64);
+  transport_protocol_receive_datagram(
+      rig->ep[1].conn, ptls_iovec_init(packet, sizeof(packet)), false);
+  hdr.symbol_index = 1;
+  hdr.wire_payload_size = 0;
+  assert(qlinq_wire_encode_fec_header(packet, sizeof(packet) - 4, &hdr) ==
+         QLINQ_WIRE_OK);
+  memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, data + 64, 60);
+  fail_group_copy = true;
+  transport_protocol_receive_datagram(
+      rig->ep[1].conn, ptls_iovec_init(packet, sizeof(packet) - 4), false);
+  assert(rig->delivered_count == 0);
+  assert(transport_find_assembler(rig->ep[1].conn, alias, 1, 0));
+  assert(!transport_rx_history_is_terminal(
+      transport_subscriptions_get_state(&rig->ep[1].conn->receive_subscriptions,
+                                        alias),
+      true, 1, 0));
+  fail_group_copy = false;
+  media_rig_step_ms_track(rig, 15, &track);
+  assert(rig->delivered_count == 2);
+  media_assert_delivered(rig, 0, data + 2, 60);
+  media_assert_delivered(rig, 1, data + 64, 60);
+  media_rig_destroy(rig);
+}
+
+static void test_delivery_allocation_retry(void) {
+  for (unsigned fragmented = 0; fragmented < 2; fragmented++) {
+    moq_track_id_t track;
+    uint8_t alias;
+    media_sim_rig_t *rig =
+        sd_setup_track(19891, 1472, 0, false, true, false, MOQ_TRACK_DATA,
+                       "allocation-retry", &track, &alias);
+    const uint8_t record[] = "retained until dispatch";
+    transport_t *rx = rig->ep[1].transport;
+    free(rx->delivery_buffer);
+    rx->delivery_buffer = NULL;
+    rx->delivery_buffer_capacity = 0;
+    fail_delivery_realloc = true;
+    if (fragmented) {
+      media_inject_framed_symbol(rig->ep[1].conn, alias, 1, 0, 0, 2, 2, 64,
+                                 false, false, QLINQ_WIRE_SYM_FRAG_START,
+                                 record, 10);
+      media_inject_framed_symbol(rig->ep[1].conn, alias, 1, 0, 1, 2, 2, 64,
+                                 false, true, QLINQ_WIRE_SYM_FRAG_END,
+                                 record + 10, sizeof(record) - 10);
+    } else {
+      sd_inject_whole(rig->ep[1].conn, alias, 1, 0, record, sizeof(record));
+    }
+    assert(rig->delivered_count == 0);
+    assert(transport_find_assembler(rig->ep[1].conn, alias, 1, 0) != NULL);
+    assert(!transport_rx_history_is_terminal(
+        transport_subscriptions_get_state(
+            &rig->ep[1].conn->receive_subscriptions, alias),
+        true, 1, 0));
+    fail_delivery_realloc = false;
+    media_rig_step_ms_track(rig, 15, &track);
+    assert(rig->delivered_count == 1);
+    media_assert_delivered(rig, 0, record, sizeof(record));
+    media_rig_destroy(rig);
+  }
+}
+
+#endif
+
+static void test_close_backpressure_retry(void) {
+  media_sim_rig_t *rig = media_rig_create(19892, 1472, 0, false, false);
+  moq_track_id_t track = transport_test_track(
+      MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE, "close-retry");
+  sd_subscribe(rig, track);
+  transport_t *rx = rig->ep[1].transport;
+  transport_conn_t *conn = rig->ep[1].conn;
+  size_t limit = rx->limits.max_stream_egress_bytes;
+  rx->limits.max_stream_egress_bytes = 0;
+  assert(!transport_unsubscribe(rx, track));
+  const track_subscription_t *sub =
+      transport_subscriptions_find_const(&conn->receive_subscriptions, &track);
+  assert(sub && !sub->pending_unsubscribe);
+  media_rig_step_ms_track(rig, 10, &track);
+  assert(
+      transport_subscriptions_find_const(&conn->receive_subscriptions, &track));
+  transport_unsubscribe_deferred(rx, track);
+  assert(sub->pending_unsubscribe &&
+         conn->receive_subscriptions.pending_unsubscribe_count == 1);
+  moq_track_id_t replacement = track;
+  replacement.flags = 0;
+  assert(!transport_subscribe(rx, replacement));
+  rx->limits.max_stream_egress_bytes = limit;
+  media_rig_step_ms_track(rig, 10, &track);
+  assert(!transport_subscriptions_find_const(&conn->receive_subscriptions,
+                                             &track));
+  assert(conn->receive_subscriptions.pending_unsubscribe_count == 0);
+  assert(transport_subscribe(rx, replacement));
+  media_rig_destroy(rig);
+}
+
+static void test_subblock_memory_expiration(void) {
+  moq_track_id_t track;
+  media_sim_rig_t *rig =
+      sd_setup_track(19893, 1472, 0, false, false, false, MOQ_TRACK_VIDEO,
+                     "subblock-expiration", &track, NULL);
+  rig->ep[0].transport->subblock_max_source_symbols = 4;
+  subblock_capture_t cap = {0};
+  rig->filter_ctx = &cap;
+  rig->filter = filter_capture_subblocks;
+  uint8_t frame[12000];
+  media_fill_pattern(frame, sizeof(frame), 4242);
+  moq_object_t obj = media_make_obj(track, 7, 55, frame, sizeof(frame));
+  obj.is_keyframe = true;
+  assert(transport_publish_ex(rig->ep[0].transport, &obj) == QLINQ_SEND_SENT);
+  media_rig_step_ms_track(rig, 10, &track);
+  rig->filter = NULL;
+  replay_subblock(rig, &cap, 0);
+  transport_t *rx = rig->ep[1].transport;
+  transport_conn_t *conn = rig->ep[1].conn;
+  size_t retained = 0;
+  for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++)
+    retained += conn->receive->subblock_frames[i].total_bytes;
+  assert(retained > 0 && rx->assembler_memory_bytes >= retained);
+  /* idle decoder storage can make room for the next slice without discarding
+   * slices already retained for this frame */
+  size_t available =
+      rx->limits.max_receive_memory_bytes - rx->assembler_memory_bytes;
+  assert(rx->assembler_pool_bytes > 0);
+  assert(transport_make_receive_room(rx, NULL, available));
+  assert(rx->assembler_pool_bytes == 0);
+  int64_t deadline = transport_subblock_deadline(conn);
+  assert(deadline != INT64_MAX);
+  size_t before = rx->assembler_memory_bytes;
+  transport_expire_subblock_frames(rx, conn, deadline);
+  assert(rx->assembler_memory_bytes == before - retained);
+  assert(transport_subblock_deadline(conn) == INT64_MAX);
+  replay_subblock(rig, &cap, 1);
+  replay_subblock(rig, &cap, 2);
+  assert(rig->delivered_count == 0);
+  media_rig_destroy(rig);
+}
+
 int main(void) {
+#ifdef __linux__
+  test_delivery_allocation_retry();
+  test_group_copy_allocation_retry();
+#endif
+  test_close_backpressure_retry();
+  test_subblock_memory_expiration();
   unsigned order[5];
   test_reopened_retired_permutations(order, 0, 0);
   test_partial_object_timeout();
