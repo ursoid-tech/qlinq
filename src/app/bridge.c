@@ -92,7 +92,8 @@ static void emit_bridge_stats(qlinq_bridge_t *bridge,
     fprintf(stats_output,
             "%" PRId64 "\t%s\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64
             "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%zu\t%zu\t%zu\t%u"
-            "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%zu\t%zu\t%" PRIu64 "\n",
+            "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%zu\t%zu\t%" PRIu64
+            "\t%" PRIu64 "\n",
             elapsed_ms, options->node_id ? options->node_id : "qlinq-bridge",
             s.records_received, s.bytes_received, s.records_forwarded,
             s.bytes_forwarded, s.records_dropped, s.track_ends_received,
@@ -101,7 +102,7 @@ static void emit_bridge_stats(qlinq_bridge_t *bridge,
             s.upstream_subscribed ? 1U : 0U, s.downstream_backpressure,
             s.upstream.group_packets_received,
             s.downstream.group_native_packets_sent, s.queued_records,
-            s.queued_bytes, s.records_partial);
+            s.queued_bytes, s.records_partial, s.records_expired);
     fflush(stats_output);
   } else {
     fprintf(stderr,
@@ -112,13 +113,15 @@ static void emit_bridge_stats(qlinq_bridge_t *bridge,
             ",\"queued_records\":%zu,\"upstream_connections\":%zu"
             ",\"downstream_connections\":%zu,\"downstream_subscribers\":%zu"
             ",\"upstream_subscribed\":%s,\"group_rx\":%" PRIu64
-            ",\"group_native_tx\":%" PRIu64 ",\"backpressure\":%" PRIu64 "}\n",
+            ",\"group_native_tx\":%" PRIu64 ",\"backpressure\":%" PRIu64
+            ",\"records_expired\":%" PRIu64 "}\n",
             s.records_received, s.bytes_received, s.records_forwarded,
             s.bytes_forwarded, s.records_partial, s.records_dropped,
             s.queued_records, s.upstream_connections, s.downstream_connections,
             s.downstream_subscribers, s.upstream_subscribed ? "true" : "false",
             s.upstream.group_packets_received,
-            s.downstream.group_native_packets_sent, s.downstream_backpressure);
+            s.downstream.group_native_packets_sent, s.downstream_backpressure,
+            s.records_expired);
   }
 }
 
@@ -140,7 +143,7 @@ int app_bridge_run(const app_bridge_options_t *options) {
             "downstream_subscribers\tupstream_subscribed\t"
             "downstream_backpressure\tgroup_packets_rx\t"
             "group_native_packets_tx\tqueued_records\tqueued_bytes\t"
-            "partial_records\n");
+            "partial_records\trecords_expired\n");
   }
 
   qlinq_bridge_config_t cfg = options->bridge;

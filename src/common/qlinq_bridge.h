@@ -33,6 +33,8 @@ typedef struct {
   size_t max_queued_bytes;
   qlinq_log_callback_t log_callback;
   void *log_user_data;
+  /* optional received-record cap; 0 means unlimited */
+  uint64_t receive_record_limit;
 } qlinq_bridge_config_t;
 
 typedef struct {

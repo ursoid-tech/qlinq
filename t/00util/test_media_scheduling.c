@@ -2856,6 +2856,57 @@ static void test_elapsed_admission_retry_preserves_subblock_resume(void) {
   ms_destroy_rig(rig);
 }
 
+/* a full fast path is transient pressure even when the idle alternate is
+ * too slow. the active-path cap must also leave usable alternates available */
+static void test_full_fast_path_deadline(bool usable_alternate) {
+  const char *ips[] = {"127.96.1.2", "127.96.2.2"};
+  ms_rig_t *rig = ms_create_rig(23501, "127.96.0.1", ips, 2U,
+                                usable_alternate ? 1U : 0U, 64U, 0U);
+  ms_set_link(rig, 0U, 2U, 2U, UINT64_C(12000000));
+  ms_set_link(rig, 1U, usable_alternate ? 8U : 45U, usable_alternate ? 8U : 45U,
+              UINT64_C(12000000));
+  moq_track_id_t track =
+      ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "full-fast-path", NULL, NULL);
+  ms_warm_multipath_probes(rig, 2U, 6U, 100U);
+  transport_t *t = rig->ep[0].transport;
+  transport_conn_t *conn = rig->ep[0].conn;
+  size_t capacity = quicly_get_max_datagram_frames_path(conn->quic, 0);
+  uint8_t filler = 0xff;
+  ptls_iovec_t frame = ptls_iovec_init(&filler, 1);
+  for (size_t i = quicly_get_num_datagram_frames_path(conn->quic, 0);
+       i < capacity; i++) {
+    quicly_send_datagram_frames_path(conn->quic, 0, &frame, 1);
+    assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == i + 1);
+  }
+  ms_rec_hdr_t payload = {
+      .magic = MS_MAGIC, .pub_ns = rig->net.now_ns, .budget_ns = 30 * MEDIA_MS};
+  moq_object_t object = {.track_id = track,
+                         .data = (uint8_t *)&payload,
+                         .size = sizeof(payload),
+                         .priority = 1};
+  transport_publication_attempt_t attempt = {.cutoff_ns = transport_now_ns(t) +
+                                                          30 * MEDIA_MS};
+  t->publication_attempt = &attempt;
+  qlinq_send_result_t result = transport_publish_ex(t, &object);
+  t->publication_attempt = NULL;
+  if (usable_alternate) {
+    assert(result == QLINQ_SEND_SENT);
+    assert(quicly_get_num_datagram_frames_path(conn->quic, 1) > 0);
+  } else {
+    assert(result == QLINQ_SEND_WOULD_BLOCK && !attempt.terminal);
+    ms_advance_ms(rig, 4);
+    t->publication_attempt = &attempt;
+    result = transport_publish_ex(t, &object);
+    t->publication_attempt = NULL;
+    assert(result == QLINQ_SEND_SENT);
+  }
+  ms_advance_ms(rig, 20);
+  assert(rig->rx_tracks[0].on_time == 1);
+  assert(rig->rx_tracks[0].lat_count == 1);
+  ms_destroy_rig(rig);
+}
+
 int main(int argc, char **argv) {
   const char *group = argc == 2 ? argv[1] : NULL;
   bool importance = !group || !strcmp(group, "importance");
@@ -2871,6 +2922,8 @@ int main(int argc, char **argv) {
     test_repair_and_fairness();
   }
   if (publication) {
+    test_full_fast_path_deadline(false);
+    test_full_fast_path_deadline(true);
     test_scheduler_consumes_deadline(false, false);
     test_scheduler_consumes_deadline(true, false);
     test_scheduler_consumes_deadline(false, true);

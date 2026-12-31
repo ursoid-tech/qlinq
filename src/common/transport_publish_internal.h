@@ -160,7 +160,7 @@ qlinq_send_result_t tp_publish_datagram_to_flexicast(
     size_t data_symbols, publication_symbols_t *cached,
     size_t *cached_total_symbols, uint16_t *sent_total_symbols,
     const publication_frame_meta_t *meta,
-    const transport_pending_group_t *group);
+    const transport_pending_group_t *group, bool *deadline_rejected);
 #endif
 qlinq_send_result_t tp_publish_datagram_to_conn(
     transport_t *t, transport_conn_t *conn, const moq_object_t *obj,

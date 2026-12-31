@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,6 +157,33 @@ static _Thread_local unsigned fail_poll_allocations;
 static _Thread_local bool fail_stream_allocation;
 static _Thread_local bool opening_stream;
 static _Thread_local bool pause_before_admission;
+static _Thread_local bool pause_after_stream_preflight;
+static _Thread_local bool legacy_checkpoint_peer;
+
+qlinq_wire_result_t __real_qlinq_wire_encode_hello(uint8_t *, size_t,
+                                                   const qlinq_wire_hello_t *);
+qlinq_wire_result_t
+__wrap_qlinq_wire_encode_hello(uint8_t *dst, size_t size,
+                               const qlinq_wire_hello_t *hello) {
+  qlinq_wire_hello_t copy = *hello;
+  if (legacy_checkpoint_peer && copy.role == QLINQ_WIRE_ROLE_CLIENT)
+    copy.capabilities &= ~QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS;
+  return __real_qlinq_wire_encode_hello(dst, size, &copy);
+}
+
+bool __real_transport_stream_can_accept_batch(quicly_stream_t *, size_t,
+                                              size_t *, size_t *);
+bool __wrap_transport_stream_can_accept_batch(quicly_stream_t *stream,
+                                              size_t frame, size_t *bytes,
+                                              size_t *vecs) {
+  bool accepted =
+      __real_transport_stream_can_accept_batch(stream, frame, bytes, vecs);
+  if (accepted && pause_after_stream_preflight) {
+    pause_after_stream_preflight = false;
+    usleep(80000);
+  }
+  return accepted;
+}
 static _Thread_local int *bridge_wait_ms;
 
 qlinq_send_result_t
@@ -1666,7 +1694,8 @@ static void test_expired_one_shot_at_limit(void) {
   cfg.eager_subscribe = true;
   cfg.ordered_fec_data = true;
   cfg.propagate_track_end = true;
-  cfg.record_limit = 1;
+  cfg.downstream.endpoint.limits.max_connections = 2;
+  cfg.receive_record_limit = 1;
   qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
   assert(bridge);
   wait_src_sub(&src, NULL, NULL, bridge, NULL, 300, 2, 0);
@@ -1691,11 +1720,24 @@ static void test_expired_one_shot_at_limit(void) {
   assert(st.records_expired == 1 && st.track_ends_received == 1);
   assert(!st.completed && st.track_ends_forwarded == 0);
 
+#ifdef __linux__
+  raw_rx_t legacy;
+  legacy_checkpoint_peer = true;
+  open_raw_rx(&legacy, 22155, false);
+  wait_raw_rx_done(NULL, &legacy, bridge, 0, 1, 90, 0, &st);
+  legacy_checkpoint_peer = false;
+  assert(st.downstream_subscribers == 1 && !st.completed);
+  assert(legacy.track_ends == 0 && st.track_ends_forwarded == 0);
+#endif
   raw_rx_t rx;
   open_raw_rx(&rx, 22155, false);
   wait_raw_rx_done(src.tp, &rx, bridge, 0, 1, 300, 0, &st);
   assert(st.completed && st.track_ends_forwarded == 1);
   assert(rx.records == 0 && rx.track_ends == 1);
+#ifdef __linux__
+  assert(st.downstream.track_ends_sent == 1);
+  transport_destroy(legacy.tp);
+#endif
   transport_destroy(rx.tp);
   qlinq_bridge_close(bridge);
   transport_destroy(src.tp);
@@ -3868,7 +3910,7 @@ static void test_deadline_relay_and_tightening(qlinq_content_type_t content) {
 }
 
 /* test fifo expiry reclamation, eviction without hol-block, and record_limit */
-static void test_deadline_fifo_expiry_and_limit(void) {
+static void test_deadline_fifo_expiry_and_limit(bool long_deadline) {
   qlinq_context_t *ctx = qlinq_context_create(NULL);
   assert(ctx != NULL);
 
@@ -3884,8 +3926,8 @@ static void test_deadline_fifo_expiry_and_limit(void) {
       make_bridge_cfg(make_ep(false, 19964, "dl-fifo"), st,
                       make_ep(true, 19965, "dl-fifo"), st);
   bcfg.eager_subscribe = true;
-  bcfg.max_queued_records = 1;
-  bcfg.record_limit = 2;
+  bcfg.max_queued_records = long_deadline ? 2 : 1;
+  bcfg.record_limit = 1;
   qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
   assert(bridge != NULL);
 
@@ -3911,15 +3953,18 @@ static void test_deadline_fifo_expiry_and_limit(void) {
   }
   assert(bstats.records_received == 1 && bstats.queued_records == 1);
 
-  /* let record 0 expire in the 1-slot fifo before sending record 1 */
-  usleep(60000);
+  /* exercise reclamation of an expired one-slot FIFO as well as two queued
+   * records whose deadlines expire independently */
+  if (!long_deadline)
+    usleep(60000);
 
   qlinq_record_t r1 = {.group_id = 1,
                        .sequence = 1,
                        .data = p1,
                        .size = sizeof(p1),
                        .deadline_mode = QLINQ_DEADLINE_FINITE,
-                       .deadline_budget_us = QLINQ_DEADLINE_MS(2000)};
+                       .deadline_budget_us = QLINQ_DEADLINE_MS(
+                           long_deadline ? (uint64_t)INT_MAX + 1000 : 2000)};
   assert(qlinq_stream_send(pub, &r1) == QLINQ_SEND_SENT);
   for (int i = 0; i < 200; i++) {
     pump_ctx_bridge(ctx, bridge, 2, true);
@@ -3927,8 +3972,14 @@ static void test_deadline_fifo_expiry_and_limit(void) {
     if (bstats.records_received == 2)
       break;
   }
-  assert(bstats.records_received == 2 && bstats.records_expired == 1 &&
-         bstats.records_dropped == 0 && bstats.queued_records == 1);
+  assert(bstats.records_received == 2 && bstats.records_dropped == 0);
+  if (long_deadline) {
+    assert(bstats.records_expired == 0 && bstats.queued_records == 2);
+    usleep(60000);
+    pump_ctx_bridge(ctx, bridge, 2, true);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+  }
+  assert(bstats.records_expired == 1 && bstats.queued_records == 1);
 
 #ifdef __linux__
   /* an earlier QUIC timer could mask an unbounded bridge wait. check the
@@ -3940,7 +3991,10 @@ static void test_deadline_fifo_expiry_and_limit(void) {
     for (int attempt = 0; attempt < 8 && requested == 0; attempt++)
       assert(qlinq_bridge_service(bridge, timeouts[i]) == QLINQ_STATUS_OK);
     bridge_wait_ms = NULL;
-    assert(requested > 0 && requested <= 2000);
+    if (long_deadline)
+      assert(requested == (timeouts[i] < 0 ? INT_MAX : timeouts[i]));
+    else
+      assert(requested > 0 && requested <= 2000);
   }
 #endif
 
@@ -4110,6 +4164,23 @@ static void test_deadline_reliable_downstream_compat(void) {
   assert(got_cnt == 1 && got_off == sizeof(p1));
   assert(memcmp(got_buf, p1, sizeof(p1)) == 0);
   assert(bstats.records_expired == 1 && bstats.records_forwarded == 1);
+#ifdef __linux__
+  /* cross the finite cutoff after reliable stream capacity preflight */
+  r1.sequence++;
+  r1.deadline_budget_us = QLINQ_DEADLINE_MS(40);
+  assert(qlinq_stream_send(pub, &r1) == QLINQ_SEND_SENT);
+  pause_after_stream_preflight = true;
+  for (int i = 0; i < 300; i++) {
+    pump_ctx_bridge(ctx, bridge, 2, false);
+    got_cnt += drain_rx_records(ctx, sub, got_buf, sizeof(got_buf), &got_off);
+    assert(qlinq_bridge_get_stats(bridge, &bstats));
+    if (!pause_after_stream_preflight && bstats.records_expired == 2)
+      break;
+  }
+  assert(!pause_after_stream_preflight);
+  assert(bstats.records_expired == 2 && bstats.records_forwarded == 1);
+  assert(got_cnt == 1 && got_off == sizeof(p1));
+#endif
 
   qlinq_bridge_close(bridge);
   qlinq_context_destroy(ctx);
@@ -4328,7 +4399,8 @@ int main(void) {
   test_deadline_relay_and_tightening(QLINQ_CONTENT_DATA);
   test_deadline_fifo_partial_resume();
   test_deadline_subblock_abort_advances_frame_id();
-  test_deadline_fifo_expiry_and_limit();
+  test_deadline_fifo_expiry_and_limit(false);
+  test_deadline_fifo_expiry_and_limit(true);
   test_deadline_path_unfeasible_no_hol_block();
   test_deadline_mixed_peer_scheduler_defer();
   test_deadline_reliable_downstream_compat();
