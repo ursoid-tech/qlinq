@@ -17,8 +17,10 @@
 typedef struct bridge_record {
   struct bridge_record *next;
   uint64_t group_id;
+  uint64_t playout_expires_ns;
   size_t size;
   bool keyframe;
+  bool has_playout_deadline;
   uint8_t priority;
   uint8_t data[];
 } bridge_record_t;
@@ -78,6 +80,7 @@ struct qlinq_bridge {
   uint64_t bytes_forwarded;
   uint64_t records_partial;
   uint64_t records_dropped;
+  uint64_t records_expired;
   uint64_t upstream_objects_lost;
   uint64_t downstream_backpressure;
   uint64_t upstream_subscriptions;
@@ -146,6 +149,51 @@ static void clear_queue(qlinq_bridge_t *bridge) {
   bridge->queued_bytes = 0;
 }
 
+static void pop_queue_head(qlinq_bridge_t *bridge) {
+  bridge_record_t *node = bridge->queue_head;
+  bridge->queue_head = node->next;
+  if (!bridge->queue_head)
+    bridge->queue_tail = NULL;
+  bridge->queued_records--;
+  bridge->queued_bytes -= node->size;
+  free(node);
+}
+
+static size_t sweep_expired_queue(qlinq_bridge_t *bridge, uint64_t now_ns) {
+  size_t swept = 0;
+  bridge_record_t **cursor = &bridge->queue_head;
+  bridge_record_t *prev = NULL;
+  while (*cursor) {
+    bridge_record_t *node = *cursor;
+    if (node->has_playout_deadline && now_ns >= node->playout_expires_ns) {
+      *cursor = node->next;
+      bridge->queued_records--;
+      bridge->queued_bytes -= node->size;
+      bridge->records_expired++;
+      free(node);
+      swept++;
+      continue;
+    }
+    prev = node;
+    cursor = &node->next;
+  }
+  bridge->queue_tail = prev;
+  return swept;
+}
+
+static uint64_t bridge_transient_block_sum(const transport_t *tp) {
+  if (!tp)
+    return 0;
+  return tp->stats.ep.publish_blocked_path_budget +
+         tp->stats.ep.publish_blocked_quic_datagram_queue +
+         tp->stats.ep.publish_blocked_cwnd +
+         tp->stats.ep.publish_blocked_sent_cache +
+         tp->stats.ep.publish_blocked_stream_sendbuf +
+         tp->stats.ep.publish_blocked_control_pending +
+         tp->stats.flexicast_pacing_backpressure +
+         tp->stats.ep.scheduler_defers;
+}
+
 static size_t downstream_subscriber_count(const qlinq_bridge_t *bridge) {
   transport_t *tp = qlinq_endpoint_transport(bridge->downstream_ep);
   transport_track_stats_t stats = {0};
@@ -179,7 +227,8 @@ static void maybe_latch_upstream_end(qlinq_bridge_t *bridge) {
 
 static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
                            const uint8_t *data, size_t size, bool keyframe,
-                           uint8_t priority) {
+                           uint8_t priority, bool has_playout_deadline,
+                           uint64_t playout_expires_ns) {
   if (bridge->record_limit != 0 &&
       bridge->records_received >= bridge->record_limit)
     return true;
@@ -191,6 +240,21 @@ static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
     bridge->failure_status = QLINQ_STATUS_INVALID;
     return false;
   }
+
+  transport_t *up_tp = qlinq_endpoint_transport(bridge->upstream_ep);
+  uint64_t now_ns =
+      up_tp ? transport_now_ns(up_tp) : transport_get_monotonic_ns();
+  if (has_playout_deadline && now_ns >= playout_expires_ns) {
+    bridge->records_received++;
+    bridge->bytes_received += size;
+    bridge->records_expired++;
+    bridge->service_pending = true;
+    return true;
+  }
+
+  if (bridge->queued_records >= bridge->max_queued_records ||
+      size > bridge->max_queued_bytes - bridge->queued_bytes)
+    (void)sweep_expired_queue(bridge, now_ns);
 
   size_t alloc_size = sizeof(bridge_record_t) + size;
   if (size > SIZE_MAX - sizeof(bridge_record_t) ||
@@ -217,8 +281,10 @@ static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
 
   node->next = NULL;
   node->group_id = group_id;
+  node->playout_expires_ns = has_playout_deadline ? playout_expires_ns : 0;
   node->size = size;
   node->keyframe = keyframe;
+  node->has_playout_deadline = has_playout_deadline;
   node->priority = priority;
   if (size != 0)
     memcpy(node->data, data, size);
@@ -250,8 +316,9 @@ static bool bridge_on_record(void *user_data, const qlinq_event_t *ev) {
                                  ev->record.sequence))
     return true;
   if (!enqueue_record(bridge, ev->record.group_id, ev->record.data,
-                      ev->record.size, ev->record.keyframe,
-                      ev->record.priority))
+                      ev->record.size, ev->record.keyframe, ev->record.priority,
+                      ev->record.has_playout_deadline,
+                      ev->record.playout_expires_ns))
     return false;
   maybe_latch_upstream_end(bridge);
   return true;
@@ -471,26 +538,81 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
   if (!bridge->downstream_stream || bridge->failed)
     return;
 
-  if (bridge->queued_records != 0 && downstream_subscriber_count(bridge) == 0) {
+  transport_t *down_tp = qlinq_endpoint_transport(bridge->downstream_ep);
+  uint64_t now_ns =
+      down_tp ? transport_now_ns(down_tp) : transport_get_monotonic_ns();
+  while (bridge->queue_head && bridge->queue_head->has_playout_deadline &&
+         now_ns >= bridge->queue_head->playout_expires_ns) {
+    pop_queue_head(bridge);
+    bridge->records_expired++;
+    bridge->service_pending = true;
+  }
+
+  if (bridge->queued_records == 0)
+    return;
+
+  if (downstream_subscriber_count(bridge) == 0) {
     bridge->downstream_blocked = true;
     return;
   }
 
-  bool lossless_downstream =
-      bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE ||
-      bridge->downstream_checkpoint_recovery;
+  uint64_t down_max_age_us = 0;
+  if (down_tp && bridge->downstream_delivery != QLINQ_DELIVERY_RELIABLE) {
+    transport_track_profile_t down_profile =
+        transport_get_track_profile(down_tp, &bridge->downstream_track);
+    if (down_profile.policy.enabled &&
+        down_profile.policy.max_object_age_ms != 0)
+      down_max_age_us =
+          (uint64_t)down_profile.policy.max_object_age_ms * UINT64_C(1000);
+  }
 
   for (size_t sent = 0; sent < BRIDGE_SEND_BATCH && bridge->queue_head;
        sent++) {
     bridge_record_t *node = bridge->queue_head;
+    if (node->has_playout_deadline) {
+      now_ns =
+          down_tp ? transport_now_ns(down_tp) : transport_get_monotonic_ns();
+      if (now_ns >= node->playout_expires_ns) {
+        pop_queue_head(bridge);
+        bridge->records_expired++;
+        bridge->service_pending = true;
+        continue;
+      }
+    }
+
     qlinq_record_t rec = {.group_id = node->group_id,
                           .sequence = bridge->next_downstream_object_id,
                           .data = node->data,
                           .size = node->size,
                           .keyframe = node->keyframe,
                           .priority = node->priority};
+    if (node->has_playout_deadline &&
+        bridge->downstream_delivery != QLINQ_DELIVERY_RELIABLE) {
+      uint64_t rem_ns = node->playout_expires_ns - now_ns;
+      uint64_t rem_us = rem_ns > UINT64_MAX - UINT64_C(999)
+                            ? UINT64_MAX / UINT64_C(1000)
+                            : (rem_ns + UINT64_C(999)) / UINT64_C(1000);
+      if (down_max_age_us != 0 && rem_us > down_max_age_us)
+        rem_us = down_max_age_us;
+      rec.deadline_mode = QLINQ_DEADLINE_FINITE;
+      rec.deadline_budget_us = rem_us;
+    }
+
+    uint64_t exp_before =
+        down_tp ? down_tp->stats.ep.publish_expired_before_wire : 0;
+    uint64_t blk_before = bridge_transient_block_sum(down_tp);
     qlinq_send_result_t res =
         qlinq_stream_send(bridge->downstream_stream, &rec);
+    bool expired_on_send =
+        down_tp && down_tp->stats.ep.publish_expired_before_wire > exp_before;
+    bool transient_block = bridge_transient_block_sum(down_tp) > blk_before;
+
+    if (res == QLINQ_SEND_WOULD_BLOCK && expired_on_send && !transient_block) {
+      pop_queue_head(bridge);
+      bridge->records_expired++;
+      bridge->service_pending = true;
+      continue;
+    }
     if (res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS) {
       if (res == QLINQ_SEND_WOULD_BLOCK)
         bridge->downstream_backpressure++;
@@ -498,6 +620,18 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
       bridge->service_pending = true;
       break;
     }
+    /* grouped rateless blocks retire with PARTIAL when they expire */
+    if (res == QLINQ_SEND_PARTIAL && bridge->downstream_grouped_data &&
+        expired_on_send) {
+      pop_queue_head(bridge);
+      bridge->records_expired++;
+      bridge->service_pending = true;
+      continue;
+    }
+    bool lossless_downstream =
+        bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE ||
+        (bridge->downstream_checkpoint_recovery &&
+         !node->has_playout_deadline && down_max_age_us == 0);
     if ((res == QLINQ_SEND_PARTIAL && lossless_downstream) ||
         (res != QLINQ_SEND_SENT && res != QLINQ_SEND_BUFFERED &&
          res != QLINQ_SEND_PARTIAL)) {
@@ -511,12 +645,7 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
     bridge->next_downstream_object_id++;
     bridge->records_forwarded++;
     bridge->bytes_forwarded += node->size;
-    bridge->queue_head = node->next;
-    if (!bridge->queue_head)
-      bridge->queue_tail = NULL;
-    bridge->queued_records--;
-    bridge->queued_bytes -= node->size;
-    free(node);
+    pop_queue_head(bridge);
     bridge->service_pending = true;
   }
 }
@@ -528,7 +657,7 @@ static void maybe_complete_downstream(qlinq_bridge_t *bridge) {
 
   maybe_latch_upstream_end(bridge);
   bool limit_reached = bridge->record_limit != 0 &&
-                       bridge->records_forwarded >= bridge->record_limit;
+                       bridge->records_received >= bridge->record_limit;
   bool end_settled =
       bridge->propagate_track_end && bridge->upstream_end_settled;
   if (!limit_reached && !end_settled)
@@ -790,6 +919,7 @@ bool qlinq_bridge_get_stats(qlinq_bridge_t *bridge,
   stats->records_dropped =
       bridge->records_dropped +
       qlinq_stream_reorder_records_dropped(bridge->upstream_stream);
+  stats->records_expired = bridge->records_expired;
   uint64_t live_lost = 0;
   if (bridge->upstream_stream) {
     qlinq_stream_stats_t up_st = {0};
