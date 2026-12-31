@@ -56,6 +56,9 @@ typedef struct transport_protocol_ops {
                                  bool independent);
   bool (*finish_track)(transport_t *t, const moq_track_id_t *track_id);
   bool (*is_track_ready)(transport_t *t, const moq_track_id_t *track_id);
+  bool (*is_track_settled)(const transport_t *t, const transport_conn_t *conn,
+                           const moq_track_id_t *track_id, uint64_t group_id,
+                           uint64_t object_id);
   size_t (*count_track_subscribers)(transport_t *t, transport_conn_t *conn,
                                     const moq_track_id_t *track_id);
   void (*on_publish_track)(transport_t *t, const moq_track_id_t *track_id,

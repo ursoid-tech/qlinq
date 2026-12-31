@@ -1166,6 +1166,13 @@ publish_record(transport_t *t, const moq_object_t *obj, bool independent) {
   moq_object_t effective_obj = *obj;
   qlinq_route_policy_resolve(&profile.route_policy, &obj->route_policy,
                              &effective_obj.route_policy);
+  if (t->protocol_ops && t->protocol_ops->publish) {
+    if ((obj->size > 0 && !obj->data) ||
+        (effective_obj.route_policy.enabled &&
+         !t->drive_host.supports_egress_confinement))
+      return QLINQ_SEND_INVALID;
+    return t->protocol_ops->publish(t, &effective_obj, independent);
+  }
   if (!profile.grouped_records &&
       (profile.fec_enabled || profile.fec_rateless)) {
     const transport_fec_track_state_t *state =
@@ -1242,25 +1249,11 @@ static qlinq_send_result_t publish(transport_t *t, const moq_object_t *obj,
 
 qlinq_send_result_t transport_publish_ex(transport_t *t,
                                          const moq_object_t *obj) {
-  if (t && t->protocol_ops && t->protocol_ops->publish) {
-    if (!transport_owner_ok(t) || !obj ||
-        !transport_track_id_valid(&obj->track_id) ||
-        (obj->size > 0 && !obj->data))
-      return QLINQ_SEND_INVALID;
-    return t->protocol_ops->publish(t, obj, false);
-  }
   return publish(t, obj, false);
 }
 
 qlinq_send_result_t transport_publish_independent(transport_t *t,
                                                   const moq_object_t *obj) {
-  if (t && t->protocol_ops && t->protocol_ops->publish) {
-    if (!transport_owner_ok(t) || !obj ||
-        !transport_track_id_valid(&obj->track_id) ||
-        (obj->size > 0 && !obj->data))
-      return QLINQ_SEND_INVALID;
-    return t->protocol_ops->publish(t, obj, true);
-  }
   return publish(t, obj, true);
 }
 

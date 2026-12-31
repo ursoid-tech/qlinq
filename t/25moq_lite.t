@@ -17,14 +17,13 @@ subtest 'moq-lite-07 endpoint isolation, fail-fast, delivery and mixed bridge' =
 };
 
 subtest 'qlinq-app CLI moq-lite-07 protocol validation' => sub {
-    my $rc = system('./qlinq-app', '--protocol', 'bogus', '--peer', '127.0.0.1:443',
-                    '--output', '/dev/null', '--allow-insecure');
-    ok($rc != 0, 'qlinq-app rejects unknown --protocol value');
-    $rc = system('./qlinq-app', '--network-mode', 'bridge',
-                 '--upstream-protocol', 'moq-lite-07', '--upstream-mode', 'rateless',
-                 '--upstream-peer', '127.0.0.1:1', '--downstream-listen', '2',
-                 '--allow-insecure', '--auth-token', 'tok');
-    ok($rc != 0, 'qlinq-app bridge rejects moq-lite-07 with rateless mode');
+    my $out = `./qlinq-app --protocol bogus --peer 127.0.0.1:443 --output /dev/null --insecure-no-verify 2>&1`;
+    ok($? != 0, 'qlinq-app rejects unknown --protocol value');
+    like($out, qr/invalid command line/, 'unknown --protocol rejected by CLI validation');
+
+    $out = `./qlinq-app --network-mode bridge --upstream-protocol moq-lite-07 --upstream-mode rateless --upstream-peer 127.0.0.1:1 --downstream-listen 2 --upstream-insecure-no-verify --downstream-insecure-no-verify --downstream-cert t/assets/cert.pem --downstream-key t/assets/key.pem --auth-token tok 2>&1`;
+    ok($? != 0, 'qlinq-app bridge rejects moq-lite-07 with rateless mode');
+    like($out, qr/invalid command line/, 'bridge moq-lite-07 + rateless rejected by CLI validation');
 };
 
 done_testing;

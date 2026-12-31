@@ -452,6 +452,12 @@ struct transport_t {
   char moq_session_path[256];
   moq_track_id_t pub_tracks[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
   size_t pub_track_count;
+  struct {
+    bool active;
+    char name[64];
+    uint64_t group_id;
+    uint64_t next_frame_index;
+  } lite_track_pos[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
   ptls_on_client_hello_t alpn_client_hello;
   ptls_iovec_t offered_alpn;
   qlinq_tls_group_policy_t tls_group_policy;

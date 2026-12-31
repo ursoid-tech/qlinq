@@ -609,7 +609,12 @@ static int test_mixed_protocol_bridge(void) {
                             QLINQ_DELIVERY_RELIABLE, QLINQ_PROTOCOL_V2,
                             QLINQ_DELIVERY_RELIABLE, false) != 0)
     return 1;
-  /* 3. moq-lite-07 datagram -> qlinq-2 datagram */
+  /* 3. moq-lite-07 reliable -> qlinq-2 rateless one-shot track-end */
+  if (run_mixed_bridge_case(22707, 22708, QLINQ_PROTOCOL_MOQ_LITE_07,
+                            QLINQ_DELIVERY_RELIABLE, QLINQ_PROTOCOL_V2,
+                            QLINQ_DELIVERY_RATELESS, true) != 0)
+    return 1;
+  /* 4. moq-lite-07 datagram -> qlinq-2 datagram */
   if (run_mixed_bridge_case(22705, 22706, QLINQ_PROTOCOL_MOQ_LITE_07,
                             QLINQ_DELIVERY_DATAGRAM, QLINQ_PROTOCOL_V2,
                             QLINQ_DELIVERY_DATAGRAM, false) != 0)
@@ -617,11 +622,202 @@ static int test_mixed_protocol_bridge(void) {
   return 0;
 }
 
+static int test_lite_review_regressions(void) {
+  const char *secret = "review-secret";
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  CHECK(ctx != NULL, "create review regression context");
+
+  /* tight total stream egress budget: 2 MiB control reserve + 128 KiB stream
+   * + 32 KiB room so a single 24 KiB frame fits for 1 subscriber but not 2 */
+  qlinq_endpoint_config_t srv_cfg =
+      qlinq_test_endpoint_config(true, 22720, secret);
+  srv_cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  srv_cfg.limits.max_reliable_record_bytes = 64U * 1024U;
+  srv_cfg.limits.max_stream_egress_bytes = 192U * 1024U;
+  srv_cfg.limits.max_total_stream_egress_bytes =
+      (2U * 1024U * 1024U) + (224U * 1024U);
+  qlinq_endpoint_t *srv = qlinq_listen(ctx, &srv_cfg);
+  CHECK(srv != NULL, "listen Lite server for review regressions");
+
+  qlinq_stream_config_t rsc = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "demo/fanout");
+  qlinq_stream_t *rpub = qlinq_publish(srv, &rsc);
+  CHECK(rpub != NULL, "publish reliable fanout track");
+
+  qlinq_stream_config_t dsc = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_DATAGRAM, "demo/dgram");
+  qlinq_stream_t *dpub = qlinq_publish(srv, &dsc);
+  CHECK(dpub != NULL, "publish datagram track");
+
+  qlinq_stream_config_t bsc = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "demo/blocked");
+  bsc.route_policy =
+      (qlinq_route_policy_t){.enabled = true, .allowed_uplinks = 0};
+  qlinq_stream_t *rpub_blocked = qlinq_publish(srv, &bsc);
+  CHECK(rpub_blocked != NULL, "publish blocked reliable track");
+
+  /* connect subscriber 1 */
+  qlinq_endpoint_config_t c1_cfg =
+      qlinq_test_endpoint_config(false, 22720, secret);
+  c1_cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  qlinq_endpoint_t *c1 = qlinq_connect(ctx, &c1_cfg);
+  CHECK(c1 != NULL, "connect Lite subscriber 1");
+  qlinq_stream_t *c1_rsub = qlinq_subscribe(c1, &rsc);
+  qlinq_stream_t *c1_dsub = qlinq_subscribe(c1, &dsc);
+  qlinq_stream_config_t c1_bsc = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "demo/blocked");
+  qlinq_stream_t *c1_bsub = qlinq_subscribe(c1, &c1_bsc);
+  CHECK(c1_rsub && c1_dsub && c1_bsub, "subscribe c1 reliable + datagram");
+
+  endpoint_obs_t so = {0}, o1 = {0}, o2 = {0};
+  for (unsigned i = 0; i < 400 && so.sub_joined < 3; i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service c1 join");
+    drain_events(ctx, srv, &so, c1, &o1);
+  }
+  CHECK(so.sub_joined >= 3, "c1 subscribed to all tracks");
+
+  /* conservative datagram max record size <= 1181 bytes */
+  size_t max_dg = qlinq_endpoint_get_datagram_symbol_size(srv);
+  CHECK(max_dg > 0 && max_dg <= 1181U,
+        "Lite datagram max record size accounts for worst-case header");
+
+  /* 1. Route policy allowed_uplinks = 0 blocks both datagram and reliable */
+  const uint8_t blocked_pay[] = "nope";
+  qlinq_record_t blocked_rec = {
+      .group_id = 0,
+      .sequence = 0,
+      .data = blocked_pay,
+      .size = sizeof(blocked_pay) - 1U,
+      .route_policy = {.enabled = true, .allowed_uplinks = 0},
+  };
+  CHECK(qlinq_stream_send(dpub, &blocked_rec) == QLINQ_SEND_WOULD_BLOCK,
+        "Lite datagram respects route policy allowed_uplinks=0");
+  qlinq_record_t blocked_rel = {.group_id = 0,
+                                .sequence = 0,
+                                .data = blocked_pay,
+                                .size = sizeof(blocked_pay) - 1U};
+  CHECK(qlinq_stream_send(rpub_blocked, &blocked_rel) == QLINQ_SEND_WOULD_BLOCK,
+        "Lite reliable respects stream route policy allowed_uplinks=0");
+  CHECK(!qlinq_stream_is_writable(rpub_blocked),
+        "Lite reliable is_writable false when route policy allows no uplink");
+
+  /* 2. Datagram backpressure returns WOULD_BLOCK (not INVALID) + is_writable */
+  const uint8_t dg_pay[32] = {0x77};
+  size_t dg_sent = 0;
+  qlinq_send_result_t dg_res = QLINQ_SEND_SENT;
+  for (size_t i = 0; i < 80; i++) {
+    qlinq_record_t drec = {
+        .sequence = i + 1U, .data = dg_pay, .size = sizeof(dg_pay)};
+    dg_res = qlinq_stream_send(dpub, &drec);
+    if (dg_res != QLINQ_SEND_SENT)
+      break;
+    dg_sent++;
+  }
+  CHECK(dg_sent == 64U && dg_res == QLINQ_SEND_WOULD_BLOCK,
+        "Lite datagram queue saturation returns WOULD_BLOCK after 64 sends");
+  CHECK(!qlinq_stream_is_writable(dpub),
+        "qlinq_stream_is_writable returns false when datagram queue is full");
+
+  /* 3. Late subscriber mid-group receives frame_start=1 (not 0 / keyframe) */
+  const uint8_t f0[] = "key0";
+  qlinq_record_t r0 = {.group_id = 1,
+                       .sequence = 0,
+                       .data = f0,
+                       .size = sizeof(f0) - 1U,
+                       .keyframe = true};
+  CHECK(qlinq_stream_send(rpub, &r0) == QLINQ_SEND_SENT,
+        "send group 1 frame 0 to c1");
+  bool c1_got_f0 = false;
+  for (unsigned i = 0; i < 300 && !c1_got_f0; i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "deliver frame 0 to c1");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.endpoint == c1 && ev.type == QLINQ_EVENT_RECORD &&
+          ev.delivery == QLINQ_DELIVERY_RELIABLE && ev.record.group_id == 1 &&
+          ev.record.sequence == 0)
+        c1_got_f0 = true;
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(c1_got_f0, "c1 received frame 0");
+
+  /* connect subscriber 2 mid-group */
+  qlinq_endpoint_config_t c2_cfg =
+      qlinq_test_endpoint_config(false, 22720, secret);
+  c2_cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  qlinq_endpoint_t *c2 = qlinq_connect(ctx, &c2_cfg);
+  CHECK(c2 != NULL, "connect Lite subscriber 2");
+  qlinq_stream_t *c2_rsub = qlinq_subscribe(c2, &rsc);
+  CHECK(c2_rsub != NULL, "subscribe c2 mid-group");
+  for (unsigned i = 0; i < 400 && so.sub_joined < 4; i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service c2 join");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.endpoint == srv && ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED)
+        so.sub_joined++;
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(so.sub_joined >= 4, "c2 subscribed mid-group");
+
+  const uint8_t f1[] = "delta1";
+  qlinq_record_t r1 = {.group_id = 1,
+                       .sequence = 1,
+                       .data = f1,
+                       .size = sizeof(f1) - 1U,
+                       .keyframe = false};
+  CHECK(qlinq_stream_send(rpub, &r1) == QLINQ_SEND_SENT,
+        "send group 1 frame 1 to c1 + c2");
+
+  bool c1_got_f1 = false, c2_got_f1 = false, c2_f1_keyframe = true;
+  for (unsigned i = 0; i < 400 && !(c1_got_f1 && c2_got_f1); i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "deliver frame 1");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_RECORD &&
+          ev.delivery == QLINQ_DELIVERY_RELIABLE) {
+        if (ev.endpoint == c1 && ev.record.group_id == 1 &&
+            ev.record.sequence == 1)
+          c1_got_f1 = true;
+        if (ev.endpoint == c2 && ev.record.group_id == 1 &&
+            ev.record.sequence == 1) {
+          c2_got_f1 = true;
+          c2_f1_keyframe = ev.record.keyframe;
+        }
+      }
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(c1_got_f1 && c2_got_f1 && !c2_f1_keyframe,
+        "late subscriber received frame 1 with sequence=1 and keyframe=false");
+
+  /* 4. Reliable fan-out all-recipient retryability under tight egress budget */
+  uint8_t *big = calloc(1, 56U * 1024U);
+  CHECK(big != NULL, "alloc fanout test payload");
+  qlinq_send_result_t fan_res = QLINQ_SEND_SENT;
+  for (unsigned k = 0; k < 6; k++) {
+    qlinq_record_t brec = {
+        .group_id = 1, .sequence = 2U + k, .data = big, .size = 56U * 1024U};
+    fan_res = qlinq_stream_send(rpub, &brec);
+    if (fan_res != QLINQ_SEND_SENT)
+      break;
+  }
+  free(big);
+  CHECK(fan_res == QLINQ_SEND_WOULD_BLOCK,
+        "ordinary reliable fan-out returns WOULD_BLOCK (not PARTIAL) when "
+        "endpoint budget cannot admit all subscribers");
+  (void)o2;
+
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
 int main(void) {
   if (portable_socket_init() != 0)
     return 1;
   int rc = test_fail_fast_contract() || test_cross_protocol_rejection() ||
-           test_lite_delivery_and_coexistence() || test_mixed_protocol_bridge();
+           test_lite_delivery_and_coexistence() ||
+           test_mixed_protocol_bridge() || test_lite_review_regressions();
   portable_socket_cleanup();
   if (!rc)
     puts("===MOQ LITE ENDPOINT OK===");

@@ -1981,15 +1981,237 @@ cleanup:
   return failed;
 }
 
+typedef struct {
+  size_t count;
+  uint8_t payloads[8];
+  size_t sizes[8];
+} lite_rx_obs_t;
+
+static void observe_lite_objects(void *data, const transport_event_t *event) {
+  lite_rx_obs_t *obs = data;
+  if (obs && event && event->type == TRANSPORT_EVENT_OBJECT && obs->count < 8) {
+    obs->sizes[obs->count] = event->object.size;
+    obs->payloads[obs->count] = (event->object.size > 0 && event->object.data)
+                                    ? event->object.data[0]
+                                    : 0;
+    obs->count++;
+  }
+}
+
+static int moq_lite_review_regressions(void) {
+  int failed = 0;
+  lite_rx_obs_t cobs = {0};
+  transport_config_t scfg = transport_test_loopback_config(
+      true, 19873, transport_test_ignore_event, NULL);
+  scfg.ep.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  transport_config_t ccfg =
+      transport_test_loopback_config(false, 19873, observe_lite_objects, &cobs);
+  ccfg.ep.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  transport_t *server = transport_create(&scfg);
+  transport_t *client = transport_create(&ccfg);
+  CHECK(server && client);
+
+  for (size_t i = 0; i < 1000; i++) {
+    transport_test_tick_pair(client, server, 0);
+    if (server->conn_count == 1 && client->client_conn &&
+        client->client_conn->quic_ready && server->conns[0]->quic_ready)
+      break;
+    usleep(1000);
+  }
+  CHECK(server->conn_count == 1 && server->conns[0] && client->client_conn);
+  transport_conn_t *sconn = server->conns[0];
+  transport_conn_t *cconn = client->client_conn;
+  sconn->authenticated = sconn->protocol_ready = true;
+  cconn->authenticated = cconn->protocol_ready = true;
+
+  /* 1. Timed GROUP arriving before TRACK_INFO buffers and decodes cleanly */
+  moq_track_id_t timed_track = {.type = MOQ_TRACK_DATA,
+                                .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                .name = "live/timed"};
+  CHECK(client->protocol_ops->subscribe(client, cconn, &timed_track));
+  /* find client's TRACK stream (client bidi stream opened for sub_id=1) */
+  quicly_stream_t *track_s = NULL;
+  for (uint64_t sid = 0; sid <= 16; sid += 4) {
+    quicly_stream_t *cand = quicly_get_stream(cconn->quic, sid);
+    if (cand && cand->data) {
+      transport_stream_ctx_t *sc = cand->data;
+      if (sc->proto_data && ((uint64_t *)((uint8_t *)sc->proto_data + 8))[0] ==
+                                MOQ_LITE_STREAM_BIDI_TRACK) {
+        track_s = cand;
+        break;
+      }
+    }
+  }
+  CHECK(track_s != NULL);
+
+  /* inject timed GROUP (frame 0 = 0x41, frame 1 ts_delta=5 payload=0x42)
+   * BEFORE TRACK_INFO arrives */
+  quicly_stream_t *grp_s = NULL;
+  CHECK(quicly_get_or_open_stream(cconn->quic, 39, &grp_s) == 0 && grp_s);
+  uint8_t gbuf[128];
+  size_t pos = 0, n = 0;
+  moq_lite_group_t grp = {
+      .subscribe_id = 1, .group_start = 10, .frame_start = 0};
+  CHECK(moq_lite_encode_varint(gbuf + pos, sizeof(gbuf) - pos,
+                               MOQ_LITE_STREAM_UNI_GROUP, &n) == MOQ_LITE_OK);
+  pos += n;
+  CHECK(moq_lite_encode_group(gbuf + pos, sizeof(gbuf) - pos, &grp, &n) ==
+        MOQ_LITE_OK);
+  pos += n;
+  /* frame 0: payload len 1 (encoded as 2), no ts_delta, byte 0x41 */
+  CHECK(moq_lite_encode_frame_header(gbuf + pos, sizeof(gbuf) - pos, 1, false,
+                                     0, false, 0, &n) == MOQ_LITE_OK);
+  pos += n;
+  gbuf[pos++] = 0x41;
+  /* frame 1: payload len 1 (encoded as 2), ts_delta=5, byte 0x42 */
+  CHECK(moq_lite_encode_frame_header(gbuf + pos, sizeof(gbuf) - pos, 1, true, 5,
+                                     false, 0, &n) == MOQ_LITE_OK);
+  pos += n;
+  gbuf[pos++] = 0x42;
+  CHECK(receive_bytes(grp_s, gbuf, pos));
+  /* must remain buffered until TRACK_INFO supplies timescale */
+  CHECK(cobs.count == 0);
+
+  moq_lite_track_info_t tinfo = {.publisher_priority = 128,
+                                 .timescale = 1000,
+                                 .compression = MOQ_LITE_COMPRESSION_NONE};
+  uint8_t ibuf[32];
+  size_t ilen = 0;
+  CHECK(moq_lite_encode_track_info(ibuf, sizeof(ibuf), &tinfo, &ilen) ==
+        MOQ_LITE_OK);
+  CHECK(receive_bytes(track_s, ibuf, ilen));
+  CHECK(cobs.count == 2 && cobs.sizes[0] == 1 && cobs.payloads[0] == 0x41 &&
+        cobs.sizes[1] == 1 && cobs.payloads[1] == 0x42);
+
+  /* 2. Identity pin mismatch rejected on SUBSCRIBE and DATAGRAMS */
+  uint8_t bad_id[32];
+  memset(bad_id, 'z', sizeof(bad_id));
+  uint8_t sbuf[256];
+  size_t tlen = 0, mlen = 0;
+  quicly_stream_t *bad_sub = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 40, &bad_sub) == 0 && bad_sub);
+  moq_lite_subscribe_t sub_bad_id = {
+      .subscribe_id = 100,
+      .target = {.broadcast_path = {(const uint8_t *)"live", 4},
+                 .identity = {bad_id, sizeof(bad_id)}},
+      .track_name = {(const uint8_t *)"v", 1},
+      .range_count = 1,
+      .ranges = {{.subscriber_priority = 128,
+                  .group_order = MOQ_LITE_GROUP_ORDER_ASCENDING,
+                  .start = {.type = MOQ_LITE_ANCHOR_NONE},
+                  .end = {.type = MOQ_LITE_ANCHOR_NONE}}},
+      .meta = 0,
+  };
+  CHECK(moq_lite_encode_varint(sbuf, sizeof(sbuf),
+                               MOQ_LITE_STREAM_BIDI_SUBSCRIBE,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_subscribe(sbuf + tlen, sizeof(sbuf) - tlen, &sub_bad_id,
+                                  &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(bad_sub, sbuf, tlen + mlen));
+  CHECK(quicly_get_state(sconn->quic) < QUICLY_STATE_CLOSING &&
+        quicly_sendstate_is_open(&bad_sub->sendstate) == 0);
+
+  quicly_stream_t *bad_dg = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 44, &bad_dg) == 0 && bad_dg);
+  moq_lite_datagrams_req_t dg_bad_id = {
+      .subscribe_id = 101,
+      .target = {.broadcast_path = {(const uint8_t *)"live", 4},
+                 .identity = {bad_id, sizeof(bad_id)}},
+      .track_name = {(const uint8_t *)"d", 1},
+      .subscriber_priority = 128,
+  };
+  CHECK(moq_lite_encode_varint(sbuf, sizeof(sbuf),
+                               MOQ_LITE_STREAM_BIDI_DATAGRAMS,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_datagrams_req(sbuf + tlen, sizeof(sbuf) - tlen,
+                                      &dg_bad_id, &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(bad_dg, sbuf, tlen + mlen));
+  CHECK(quicly_get_state(sconn->quic) < QUICLY_STATE_CLOSING &&
+        quicly_sendstate_is_open(&bad_dg->sendstate) == 0);
+
+  /* 3. Empty bounded range receives nothing; meta=1 omits payload bytes */
+  quicly_stream_t *empty_rng_s = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 48, &empty_rng_s) == 0 &&
+        empty_rng_s);
+  moq_lite_subscribe_t sub_empty = {
+      .subscribe_id = 102,
+      .target = {.broadcast_path = {(const uint8_t *)"live", 4}},
+      .track_name = {(const uint8_t *)"r", 1},
+      .range_count = 1,
+      .ranges = {{.subscriber_priority = 128,
+                  .group_order = MOQ_LITE_GROUP_ORDER_ASCENDING,
+                  .start = {.type = MOQ_LITE_ANCHOR_TIME, .timestamp = 10},
+                  .end = {.type = MOQ_LITE_ANCHOR_TIME, .timestamp = 5}}},
+      .meta = 0,
+  };
+  CHECK(moq_lite_encode_varint(sbuf, sizeof(sbuf),
+                               MOQ_LITE_STREAM_BIDI_SUBSCRIBE,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_subscribe(sbuf + tlen, sizeof(sbuf) - tlen, &sub_empty,
+                                  &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(empty_rng_s, sbuf, tlen + mlen));
+
+  const uint8_t pay16[] = "0123456789abcdef";
+  moq_object_t robj = {.track_id = {.type = MOQ_TRACK_DATA,
+                                    .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                    .name = "live/r"},
+                       .group_id = 7,
+                       .object_id = 0,
+                       .data = pay16,
+                       .size = sizeof(pay16) - 1U};
+  /* empty range does not match group 7 */
+  CHECK(transport_publish_ex(server, &robj) == QLINQ_SEND_NO_SUBSCRIBERS);
+
+  /* meta=1 subscription emits header only (never 16-byte payload) */
+  quicly_stream_t *meta_s = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 52, &meta_s) == 0 && meta_s);
+  moq_lite_subscribe_t sub_meta = {
+      .subscribe_id = 103,
+      .target = {.broadcast_path = {(const uint8_t *)"live", 4}},
+      .track_name = {(const uint8_t *)"m", 1},
+      .range_count = 1,
+      .ranges = {{.subscriber_priority = 128,
+                  .group_order = MOQ_LITE_GROUP_ORDER_ASCENDING,
+                  .start = {.type = MOQ_LITE_ANCHOR_NONE},
+                  .end = {.type = MOQ_LITE_ANCHOR_NONE}}},
+      .meta = 1,
+  };
+  CHECK(moq_lite_encode_varint(sbuf, sizeof(sbuf),
+                               MOQ_LITE_STREAM_BIDI_SUBSCRIBE,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_subscribe(sbuf + tlen, sizeof(sbuf) - tlen, &sub_meta,
+                                  &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(meta_s, sbuf, tlen + mlen));
+
+  uint8_t big_pay[256];
+  memset(big_pay, 0xaa, sizeof(big_pay));
+  moq_object_t mobj = {.track_id = {.type = MOQ_TRACK_DATA,
+                                    .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                    .name = "live/m"},
+                       .group_id = 1,
+                       .object_id = 0,
+                       .data = big_pay,
+                       .size = sizeof(big_pay)};
+  size_t before_bytes = server->stats.ep.stream_egress_bytes;
+  CHECK(transport_publish_ex(server, &mobj) == QLINQ_SEND_SENT);
+  /* header-only metadata frame uses far less than 256 bytes */
+  CHECK(server->stats.ep.stream_egress_bytes - before_bytes < 160U);
+
+cleanup:
+  transport_destroy(client);
+  transport_destroy(server);
+  return failed;
+}
+
 int main(void) {
   int failed =
       stream_emission_cursor() || ingress_compaction() ||
       protocol_ops_and_multi_control_streams() ||
-      moq_lite_session_edge_cases() || track_dispatch_consumption() ||
-      control_dispatch_consumption() || control_error_accounting() ||
-      checkpoint_ack_pressure() || repair_response_outcomes() ||
-      repair_queue_preflight(64, 24) || repair_queue_preflight(64, 1000) ||
-      repair_queue_preflight(63, 24) ||
+      moq_lite_session_edge_cases() || moq_lite_review_regressions() ||
+      track_dispatch_consumption() || control_dispatch_consumption() ||
+      control_error_accounting() || checkpoint_ack_pressure() ||
+      repair_response_outcomes() || repair_queue_preflight(64, 24) ||
+      repair_queue_preflight(64, 1000) || repair_queue_preflight(63, 24) ||
       repair_queue_preflight(64, QLINQ_FEC_MAX_TOTAL_SYMBOLS) ||
       repair_queue_preflight(63, QLINQ_FEC_MAX_TOTAL_SYMBOLS) ||
       deferred_repair_bounds_and_prune() ||

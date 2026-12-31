@@ -920,6 +920,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
   uint64_t parsed;
   bool mode_set = false, raw_options = false, transfer_timeout_set = false;
   bool track_set = false, bridge_only = false, bridge_incompatible = false;
+  bool message_size_set = false;
 
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
@@ -1157,6 +1158,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
           parsed == 0)
         goto invalid;
       options->message_size = (size_t)parsed;
+      message_size_set = true;
     } else if (strcmp(arg, "--count") == 0) {
       if (!cli_parse_u64(value, UINT64_MAX, &options->count_limit))
         goto invalid;
@@ -1235,8 +1237,13 @@ static bool parse_options(int argc, char **argv, options_t *options) {
     }
   }
 
-  if (options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 && !mode_set)
-    options->default_delivery = QLINQ_DELIVERY_RELIABLE;
+  if (options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07) {
+    if (!mode_set)
+      options->default_delivery = QLINQ_DELIVERY_RELIABLE;
+    if (options->default_delivery == QLINQ_DELIVERY_DATAGRAM &&
+        !message_size_set)
+      options->message_size = 1181;
+  }
   if ((options->cert_file == NULL) != (options->key_file == NULL) ||
       ((options->listen_port != 0 ||
         (options->protocol != QLINQ_PROTOCOL_MOQ_LITE_07 &&

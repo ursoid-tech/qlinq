@@ -2497,6 +2497,9 @@ bool qlinq_stream_recovery_settled(const qlinq_stream_t *stream,
   }
   if (!conn)
     return false;
+  if (tp->protocol_ops && tp->protocol_ops->is_track_settled)
+    return tp->protocol_ops->is_track_settled(tp, conn, &stream->track,
+                                              group_id, object_id);
   if (stream->ordered) {
     const qlinq_stream_reorder_t *entry =
         find_stream_reorder((qlinq_stream_t *)stream, (transport_conn_t *)conn);
