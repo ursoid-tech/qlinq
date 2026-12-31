@@ -2090,7 +2090,8 @@ static int moq_lite_review_regressions(void) {
   CHECK(cobs.count == 2 && cobs.sizes[0] == 1 && cobs.payloads[0] == 0x41 &&
         cobs.sizes[1] == 1 && cobs.payloads[1] == 0x42);
 
-  /* Timed GROUP_END is relative to last frame timestamp (10 + 5 + 5 = 20) */
+  /* timed GROUP_END is relative to last frame timestamp (10 + 5 + 5 = 20)
+   * and must wait for stream FIN before settling */
   quicly_stream_t *timed_ctrl = quicly_get_stream(cconn->quic, 0);
   CHECK(timed_ctrl != NULL);
   moq_lite_subscribe_start_t timed_start = {
@@ -2105,38 +2106,99 @@ static int moq_lite_review_regressions(void) {
         MOQ_LITE_OK);
   CHECK(receive_bytes(timed_ctrl, ibuf, ilen));
   client->protocol_ops->on_connection_service(client, cconn);
+  CHECK(cobs.track_ends == 0);
+  CHECK(receive_ingress_range(grp_s, (size_t)grp_s->recvstate.data_off,
+                              (const uint8_t *)"", 0, true));
+  grp_s->callbacks->on_receive(grp_s, 0, (const uint8_t *)"", 0);
+  client->protocol_ops->on_connection_service(client, cconn);
   CHECK(cobs.track_ends == 1 &&
         !quicly_sendstate_is_open(&timed_ctrl->sendstate));
 
-  /* Empty track with SUBSCRIBE_END(0) alone settles without SUBSCRIBE_START */
+  /* zero-duration single-frame group (end_delta=0) settles after FIN */
+  moq_track_id_t zero_track = {.type = MOQ_TRACK_DATA,
+                               .flags = MOQ_TRACK_FLAG_RELIABLE,
+                               .name = "live/zero"};
+  CHECK(client->protocol_ops->subscribe(client, cconn, &zero_track));
+  quicly_stream_t *zero_ctrl = quicly_get_stream(cconn->quic, 8);
+  quicly_stream_t *zero_meta = quicly_get_stream(cconn->quic, 12);
+  CHECK(zero_ctrl && zero_meta);
+  moq_lite_track_info_t zinfo = {.publisher_priority = 128,
+                                 .timescale = 1000,
+                                 .compression = MOQ_LITE_COMPRESSION_NONE};
+  CHECK(moq_lite_encode_track_info(ibuf, sizeof(ibuf), &zinfo, &ilen) ==
+        MOQ_LITE_OK);
+  CHECK(receive_bytes(zero_meta, ibuf, ilen));
+  CHECK(moq_lite_encode_subscribe_start(ibuf, sizeof(ibuf), &timed_start,
+                                        &ilen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(zero_ctrl, ibuf, ilen));
+  quicly_stream_t *zgrp_s = NULL;
+  CHECK(quicly_get_or_open_stream(cconn->quic, 47, &zgrp_s) == 0 && zgrp_s);
+  moq_lite_group_t zgrp = {
+      .subscribe_id = 2, .group_start = 10, .frame_start = 0};
+  pos = 0;
+  gbuf[pos++] = MOQ_LITE_STREAM_UNI_GROUP;
+  CHECK(moq_lite_encode_group(gbuf + pos, sizeof(gbuf) - pos, &zgrp, &n) ==
+        MOQ_LITE_OK);
+  pos += n;
+  CHECK(moq_lite_encode_frame_header(gbuf + pos, sizeof(gbuf) - pos, 1, false,
+                                     0, false, 0, &n) == MOQ_LITE_OK);
+  pos += n;
+  gbuf[pos++] = 0x55;
+  CHECK(moq_lite_encode_group_end(gbuf + pos, sizeof(gbuf) - pos, 0, &n) ==
+        MOQ_LITE_OK);
+  pos += n;
+  CHECK(receive_ingress_range(zgrp_s, 0, gbuf, pos, true));
+  zgrp_s->callbacks->on_receive(zgrp_s, 0, gbuf, 0);
+  moq_lite_subscribe_end_t zero_end = {.group_end = 11};
+  CHECK(moq_lite_encode_subscribe_end(ibuf, sizeof(ibuf), &zero_end, &ilen) ==
+        MOQ_LITE_OK);
+  CHECK(receive_bytes(zero_ctrl, ibuf, ilen));
+  client->protocol_ops->on_connection_service(client, cconn);
+  CHECK(cobs.track_ends == 2 && cobs.count == 3 && cobs.payloads[2] == 0x55);
+
+  /* empty track with SUBSCRIBE_END(0) alone settles without SUBSCRIBE_START */
   moq_track_id_t empty_track = {.type = MOQ_TRACK_DATA,
                                 .flags = MOQ_TRACK_FLAG_RELIABLE,
                                 .name = "live/empty"};
   CHECK(client->protocol_ops->subscribe(client, cconn, &empty_track));
-  quicly_stream_t *empty_ctrl = quicly_get_stream(cconn->quic, 8);
-  quicly_stream_t *empty_meta = quicly_get_stream(cconn->quic, 12);
+  quicly_stream_t *empty_ctrl = quicly_get_stream(cconn->quic, 16);
+  quicly_stream_t *empty_meta = quicly_get_stream(cconn->quic, 20);
   CHECK(empty_ctrl && empty_meta);
   moq_lite_subscribe_end_t empty_end = {.group_end = 0};
   CHECK(moq_lite_encode_subscribe_end(ibuf, sizeof(ibuf), &empty_end, &ilen) ==
         MOQ_LITE_OK);
   CHECK(receive_bytes(empty_ctrl, ibuf, ilen));
   client->protocol_ops->on_connection_service(client, cconn);
-  CHECK(cobs.track_ends == 2 &&
+  CHECK(cobs.track_ends == 3 &&
         !quicly_sendstate_is_open(&empty_ctrl->sendstate) &&
         !quicly_sendstate_is_open(&empty_meta->sendstate));
 
-  /* Datagram subscription closes send side on publisher FIN after INFO */
+  /* datagram subscription closes send side on publisher FIN after INFO and
+   * drops any datagrams arriving after TRACK_END */
   moq_track_id_t dg_fin_track = {
       .type = MOQ_TRACK_DATA, .flags = 0, .name = "live/dgfin"};
   CHECK(client->protocol_ops->subscribe(client, cconn, &dg_fin_track));
-  quicly_stream_t *dg_ctrl = quicly_get_stream(cconn->quic, 16);
+  quicly_stream_t *dg_ctrl = quicly_get_stream(cconn->quic, 24);
   CHECK(dg_ctrl != NULL);
   moq_lite_datagrams_info_t dinfo = {.publisher_priority = 128, .timescale = 0};
   CHECK(moq_lite_encode_datagrams_info(ibuf, sizeof(ibuf), &dinfo, &ilen) ==
         MOQ_LITE_OK);
   CHECK(receive_ingress_range(dg_ctrl, 0, ibuf, ilen, true));
   dg_ctrl->callbacks->on_receive(dg_ctrl, 0, ibuf, 0);
-  CHECK(!quicly_sendstate_is_open(&dg_ctrl->sendstate) && cobs.track_ends == 3);
+  CHECK(!quicly_sendstate_is_open(&dg_ctrl->sendstate) && cobs.track_ends == 4);
+  uint8_t late_dg[32];
+  size_t late_dg_len = 0;
+  uint8_t late_pay[1] = {0x99};
+  moq_lite_datagram_t dg_msg = {.type = MOQ_LITE_DGRAM_TYPE_TRACK,
+                                .subscribe_id = 4,
+                                .timestamp = 1,
+                                .payload = {late_pay, 1}};
+  CHECK(moq_lite_encode_datagram(late_dg, sizeof(late_dg),
+                                 MOQ_LITE_MAX_DATAGRAM_BYTES, &dg_msg,
+                                 &late_dg_len) == MOQ_LITE_OK);
+  client->protocol_ops->on_datagram(client, cconn,
+                                    ptls_iovec_init(late_dg, late_dg_len));
+  CHECK(cobs.count == 3);
 
   /* SUBSCRIBE_START can precede a NOT_SUPPORTED response to TRACK.
    * Buffered frames must still drain when the fallback becomes known. */
@@ -2144,8 +2206,8 @@ static int moq_lite_review_regressions(void) {
                              .flags = MOQ_TRACK_FLAG_RELIABLE,
                              .name = "live/fallback"};
   CHECK(client->protocol_ops->subscribe(client, cconn, &fallback));
-  quicly_stream_t *control = quicly_get_stream(cconn->quic, 20);
-  quicly_stream_t *metadata = quicly_get_stream(cconn->quic, 24);
+  quicly_stream_t *control = quicly_get_stream(cconn->quic, 28);
+  quicly_stream_t *metadata = quicly_get_stream(cconn->quic, 32);
   CHECK(control && metadata);
   moq_lite_subscribe_start_t start = {.range_start = {true, 0},
                                       .largest_type = MOQ_LITE_LARGEST_EMPTY};
@@ -2153,7 +2215,7 @@ static int moq_lite_review_regressions(void) {
         MOQ_LITE_OK);
   CHECK(receive_bytes(control, ibuf, ilen));
   CHECK(quicly_get_or_open_stream(cconn->quic, 43, &grp_s) == 0 && grp_s);
-  grp.subscribe_id = 4;
+  grp.subscribe_id = 5;
   pos = 0;
   gbuf[pos++] = MOQ_LITE_STREAM_UNI_GROUP;
   CHECK(moq_lite_encode_group(gbuf + pos, sizeof(gbuf) - pos, &grp, &n) ==
@@ -2164,11 +2226,11 @@ static int moq_lite_review_regressions(void) {
   pos += n;
   gbuf[pos++] = 0x43;
   CHECK(receive_bytes(grp_s, gbuf, pos));
-  CHECK(cobs.count == 2);
+  CHECK(cobs.count == 3);
   client->protocol_ops->on_stream_reset(
       client, cconn, metadata,
       QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(MOQ_LITE_STREAM_NOT_SUPPORTED));
-  CHECK(cobs.count == 3 && cobs.payloads[2] == 0x43);
+  CHECK(cobs.count == 4 && cobs.payloads[3] == 0x43);
 
   /* 2. Identity pin mismatch rejected on SUBSCRIBE and DATAGRAMS */
   uint8_t bad_id[32];
@@ -2283,6 +2345,160 @@ static int moq_lite_review_regressions(void) {
   CHECK(transport_publish_ex(server, &mobj) == QLINQ_SEND_SENT);
   /* header-only metadata frame uses far less than 256 bytes */
   CHECK(server->stats.ep.stream_egress_bytes - before_bytes < 160U);
+
+  /* 4. Future range does not advance publication state on widen or finish */
+  quicly_stream_t *fut_s = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 56, &fut_s) == 0 && fut_s);
+  moq_lite_subscribe_t sub_fut = {
+      .subscribe_id = 104,
+      .target = {.broadcast_path = {(const uint8_t *)"live", 4}},
+      .track_name = {(const uint8_t *)"fut", 3},
+      .range_count = 1,
+      .ranges = {{.subscriber_priority = 128,
+                  .group_order = MOQ_LITE_GROUP_ORDER_ASCENDING,
+                  .start = {.type = MOQ_LITE_ANCHOR_TIME, .timestamp = 10},
+                  .end = {.type = MOQ_LITE_ANCHOR_NONE}}},
+      .meta = 0,
+  };
+  CHECK(moq_lite_encode_varint(sbuf, sizeof(sbuf),
+                               MOQ_LITE_STREAM_BIDI_SUBSCRIBE,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_subscribe(sbuf + tlen, sizeof(sbuf) - tlen, &sub_fut,
+                                  &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(fut_s, sbuf, tlen + mlen));
+  moq_lite_subscribe_update_t widen = {
+      .remove_count = 1,
+      .remove_ids = {0},
+      .range_count = 1,
+      .ranges = {{.subscriber_priority = 128,
+                  .group_order = MOQ_LITE_GROUP_ORDER_ASCENDING,
+                  .start = {.type = MOQ_LITE_ANCHOR_NONE},
+                  .end = {.type = MOQ_LITE_ANCHOR_NONE}}},
+  };
+  CHECK(moq_lite_encode_subscribe_update(sbuf, sizeof(sbuf), &widen, &mlen) ==
+        MOQ_LITE_OK);
+  CHECK(receive_bytes(fut_s, sbuf, mlen));
+  moq_object_t fut_obj = {.track_id = {.type = MOQ_TRACK_DATA,
+                                       .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                       .name = "live/fut"},
+                          .group_id = 0,
+                          .object_id = 0,
+                          .data = pay16,
+                          .size = 4};
+  CHECK(transport_publish_ex(server, &fut_obj) == QLINQ_SEND_SENT);
+
+  quicly_stream_t *fut_empty_s = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 60, &fut_empty_s) == 0 &&
+        fut_empty_s);
+  moq_lite_subscribe_t sub_fut_empty = sub_fut;
+  sub_fut_empty.subscribe_id = 105;
+  sub_fut_empty.track_name = (moq_lite_bytes_t){(const uint8_t *)"fute", 4};
+  CHECK(moq_lite_encode_varint(sbuf, sizeof(sbuf),
+                               MOQ_LITE_STREAM_BIDI_SUBSCRIBE,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_subscribe(sbuf + tlen, sizeof(sbuf) - tlen,
+                                  &sub_fut_empty, &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(fut_empty_s, sbuf, tlen + mlen));
+  moq_track_id_t fute_track = {.type = MOQ_TRACK_DATA,
+                               .flags = MOQ_TRACK_FLAG_RELIABLE,
+                               .name = "live/fute"};
+  CHECK(server->protocol_ops->finish_track(server, &fute_track));
+  uint8_t ctrl_out[256];
+  size_t ctrl_len = sizeof(ctrl_out);
+  int wrote_all = 0;
+  fut_empty_s->callbacks->on_send_emit(fut_empty_s, 0, ctrl_out, &ctrl_len,
+                                       &wrote_all);
+  bool saw_end0 = false;
+  for (size_t off = 0; off < ctrl_len;) {
+    uint64_t mtype = 0;
+    moq_lite_bytes_t mbody = {0};
+    size_t used = 0;
+    CHECK(moq_lite_peek_typed_message(ctrl_out + off, ctrl_len - off, &mtype,
+                                      &mbody, &used) == MOQ_LITE_OK);
+    if (mtype == MOQ_LITE_SUBSCRIBE_END) {
+      moq_lite_subscribe_end_t ev_end = {0};
+      CHECK(moq_lite_decode_subscribe_end_body(mbody.data, mbody.len,
+                                               &ev_end) == MOQ_LITE_OK);
+      CHECK(ev_end.group_end == 0);
+      saw_end0 = true;
+    }
+    off += used;
+  }
+  CHECK(saw_end0);
+
+  /* 5. STOP_SENDING(EVICTED) abandons group (no duplicate stream, emits DROP)
+   */
+  quicly_stream_t *stop_s = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 64, &stop_s) == 0 && stop_s);
+  moq_lite_subscribe_t sub_stop = {
+      .subscribe_id = 106,
+      .target = {.broadcast_path = {(const uint8_t *)"live", 4}},
+      .track_name = {(const uint8_t *)"stop", 4},
+      .range_count = 1,
+      .ranges = {{.subscriber_priority = 128,
+                  .group_order = MOQ_LITE_GROUP_ORDER_ASCENDING,
+                  .start = {.type = MOQ_LITE_ANCHOR_NONE},
+                  .end = {.type = MOQ_LITE_ANCHOR_NONE}}},
+      .meta = 0,
+  };
+  CHECK(moq_lite_encode_varint(sbuf, sizeof(sbuf),
+                               MOQ_LITE_STREAM_BIDI_SUBSCRIBE,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_subscribe(sbuf + tlen, sizeof(sbuf) - tlen, &sub_stop,
+                                  &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(stop_s, sbuf, tlen + mlen));
+  uint64_t max_uni_before = 0;
+  for (uint64_t sid = 3; sid < 200; sid += 4) {
+    if (quicly_get_stream(sconn->quic, sid))
+      max_uni_before = sid;
+  }
+  moq_object_t stop_obj = {.track_id = {.type = MOQ_TRACK_DATA,
+                                        .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                        .name = "live/stop"},
+                           .group_id = 0,
+                           .object_id = 0,
+                           .data = pay16,
+                           .size = 4};
+  CHECK(transport_publish_ex(server, &stop_obj) == QLINQ_SEND_SENT);
+  quicly_stream_t *stop_gs = NULL;
+  for (uint64_t sid = max_uni_before + 4; sid < 200; sid += 4) {
+    quicly_stream_t *cand = quicly_get_stream(sconn->quic, sid);
+    if (cand) {
+      stop_gs = cand;
+      break;
+    }
+  }
+  CHECK(stop_gs != NULL);
+  server->protocol_ops->on_stream_stop_sending(
+      server, sconn, stop_gs,
+      QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(MOQ_LITE_STREAM_EVICTED));
+  /* next frame in group 0 must not open a second group-0 stream */
+  stop_obj.object_id = 1;
+  CHECK(transport_publish_ex(server, &stop_obj) == QLINQ_SEND_NO_SUBSCRIBERS);
+  /* advancing to group 1 succeeds and emits SUBSCRIBE_DROP [0, 1) */
+  stop_obj.group_id = 1;
+  stop_obj.object_id = 0;
+  CHECK(transport_publish_ex(server, &stop_obj) == QLINQ_SEND_SENT);
+  ctrl_len = sizeof(ctrl_out);
+  wrote_all = 0;
+  stop_s->callbacks->on_send_emit(stop_s, 0, ctrl_out, &ctrl_len, &wrote_all);
+  bool saw_drop01 = false;
+  for (size_t off = 0; off < ctrl_len;) {
+    uint64_t mtype = 0;
+    moq_lite_bytes_t mbody = {0};
+    size_t used = 0;
+    CHECK(moq_lite_peek_typed_message(ctrl_out + off, ctrl_len - off, &mtype,
+                                      &mbody, &used) == MOQ_LITE_OK);
+    if (mtype == MOQ_LITE_SUBSCRIBE_DROP) {
+      moq_lite_subscribe_span_t sp = {0};
+      CHECK(moq_lite_decode_subscribe_span_body(mtype, mbody.data, mbody.len,
+                                                &sp) == MOQ_LITE_OK);
+      if (sp.group_start == 0 && sp.group_end == 1)
+        saw_drop01 = true;
+    }
+    off += used;
+  }
+  CHECK(saw_drop01);
 
 cleanup:
   transport_destroy(client);

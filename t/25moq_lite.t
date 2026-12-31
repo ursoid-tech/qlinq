@@ -59,4 +59,40 @@ for my $case (qw(announce receive session)) {
     };
 }
 
+subtest 'moq-lite-07 reliable CLI preserves byte order under packet loss' => sub {
+    my ($in_fh, $in_path) = tempfile(UNLINK => 1);
+    my ($out_fh, $out_path) = tempfile(UNLINK => 1);
+    close $out_fh;
+    my $expected = '';
+    for my $i (0 .. 119) {
+        my $chunk = sprintf("REC-%04d-", $i) . ('x' x 1015);
+        $expected .= $chunk;
+        print {$in_fh} $chunk;
+    }
+    close $in_fh;
+    my $port = 29019;
+    my $pid = fork();
+    die "fork failed: $!" unless defined $pid;
+    if ($pid == 0) {
+        exec('./qlinq-app', '--protocol', 'moq-lite-07', '--mode', 'reliable',
+             '--listen', $port, '--cert', 't/assets/server.crt',
+             '--key', 't/assets/server.key', '--insecure-no-verify',
+             '--input', $in_path, '--message-size', '1024', '--loss', '6',
+             '--one-shot', '--drain-ms', '500') or die "exec failed: $!";
+    }
+    select(undef, undef, undef, 0.2);
+    my $cli_out = run_prog(
+        "./qlinq-app --protocol moq-lite-07 --mode reliable --peer 127.0.0.1:$port "
+      . "--insecure-no-verify --output $out_path --receive-count 120 --drain-ms 200"
+    );
+    waitpid($pid, 0);
+    is($?, 0, 'reliable MoQ Lite publisher exited cleanly under 6% loss');
+    open my $rfh, '<:raw', $out_path or die $!;
+    local $/;
+    my $got = <$rfh>;
+    close $rfh;
+    ok(defined $got && $got eq $expected,
+       'reliable MoQ Lite CLI output is byte-identical in order under 6% loss');
+};
+
 done_testing;

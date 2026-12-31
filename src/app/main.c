@@ -171,6 +171,8 @@ typedef struct {
   uint8_t *message;
   size_t pending_size;
   uint64_t sent_records;
+  uint64_t pub_group_id;
+  bool pub_group_used;
   uint64_t received_records;
   uint64_t received_bytes;
   size_t subscriptions;
@@ -339,6 +341,16 @@ static bool on_record(void *user_data, const qlinq_event_t *event) {
   return true;
 }
 
+static void app_advance_pub_group(app_t *app) {
+  if (!app || !app->pub_group_used)
+    return;
+  if (app->options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
+      app->options->default_delivery == QLINQ_DELIVERY_RELIABLE) {
+    app->pub_group_id++;
+    app->pub_group_used = false;
+  }
+}
+
 static void handle_app_events(app_t *app) {
   const options_t *options = app->options;
   qlinq_event_t event;
@@ -367,8 +379,10 @@ static void handle_app_events(app_t *app) {
       break;
     case QLINQ_EVENT_SUBSCRIBER_JOINED:
     case QLINQ_EVENT_SUBSCRIBER_LEFT:
+      app_advance_pub_group(app);
       break;
     case QLINQ_EVENT_PEER_DISCONNECTED:
+      app_advance_pub_group(app);
       if (app->xfer && event.peer_id == app->xfer_peer_id) {
         app->subscriptions = 0;
         app->xfer_peer_id = 0;
@@ -479,7 +493,7 @@ static void service_publish(app_t *app, int64_t now) {
     uint64_t group_id =
         (app->options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
          app->options->default_delivery == QLINQ_DELIVERY_RELIABLE)
-            ? app->sent_records
+            ? app->pub_group_id
             : 0;
     qlinq_record_t record = {.group_id = group_id,
                              .sequence = app->sent_records,
@@ -495,6 +509,7 @@ static void service_publish(app_t *app, int64_t now) {
       app->failed = true;
       break;
     }
+    app->pub_group_used = true;
     app->pending_size = 0;
     app->sent_records++;
     app->next_send_at = now + app->options->interval_ms;
@@ -1366,7 +1381,12 @@ static bool service_transfer(app_t *app, int64_t now) {
     if (!app_xfer_peek(app->xfer, &data, &size, &is_data) ||
         (is_data && now < app->next_send_at))
       break;
-    qlinq_record_t record = {.sequence = app->sent_records,
+    uint64_t group_id = (options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
+                         options->default_delivery == QLINQ_DELIVERY_RELIABLE)
+                            ? app->pub_group_id
+                            : 0;
+    qlinq_record_t record = {.group_id = group_id,
+                             .sequence = app->sent_records,
                              .data = data,
                              .size = size,
                              .priority = 1};
@@ -1378,6 +1398,7 @@ static bool service_transfer(app_t *app, int64_t now) {
       app->failed = true;
       return false;
     }
+    app->pub_group_used = true;
     app_xfer_consume(app->xfer);
     app->sent_records++;
     app->transfer_progress_at = now;

@@ -155,6 +155,38 @@ int main(void) {
   CHECK(inspect(c, 3, 1, 4, 4));
   CHECK(quicly_get_state(c->quic) < QUICLY_STATE_CLOSING);
   server->protocol_ops->on_publish_track(server, &track, true);
+  /* reopening a withdrawn broadcast mints a fresh broadcast identity */
+  {
+    quicly_stream_t *as = quicly_get_stream(c->quic, 7);
+    CHECK(as != NULL);
+    uint8_t abuf[8192];
+    size_t alen = sizeof(abuf), aoff = 0;
+    int aall = 0;
+    as->callbacks->on_send_emit(as, 0, abuf, &alen, &aall);
+    uint64_t atype = 0;
+    CHECK(moq_lite_decode_varint(abuf, alen, &atype, &aoff) == MOQ_LITE_OK);
+    char id3[33] = {0}, id4[33] = {0};
+    unsigned sidx = 0;
+    while (aoff < alen) {
+      moq_lite_bytes_t abody = {0};
+      size_t an = 0;
+      CHECK(moq_lite_peek_typed_message(abuf + aoff, alen - aoff, &atype,
+                                        &abody, &an) == MOQ_LITE_OK);
+      if (atype == MOQ_LITE_ANNOUNCE_START) {
+        moq_lite_announce_start_t st_msg = {0};
+        CHECK(moq_lite_decode_announce_start_body(abody.data, abody.len,
+                                                  &st_msg) == MOQ_LITE_OK);
+        sidx++;
+        if (sidx == 3 && st_msg.identity.len == 32)
+          memcpy(id3, st_msg.identity.data, 32);
+        else if (sidx == 4 && st_msg.identity.len == 32)
+          memcpy(id4, st_msg.identity.data, 32);
+      }
+      aoff += an;
+    }
+    CHECK(sidx == 4 && id3[0] != '\0' && id4[0] != '\0' &&
+          memcmp(id3, id4, 32) != 0);
+  }
   quicly_stream_t *listing = NULL;
   CHECK(quicly_get_or_open_stream(c->quic, 28, &listing) == 0 && listing);
   uint8_t wire[256];

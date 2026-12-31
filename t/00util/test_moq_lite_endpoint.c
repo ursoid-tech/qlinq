@@ -912,6 +912,53 @@ static int test_hybrid_admission_and_reopen(void) {
   }
   CHECK(got_p2, "subscriber received frame on reopened track");
 
+  /* 3. Publisher-only close tears down stale subscription cleanly */
+  qlinq_stream_close(pub2);
+  for (unsigned i = 0; i < 100; i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "drain pub-only close");
+    qlinq_test_drain_events(ctx);
+  }
+  qlinq_stream_t *pub3 = qlinq_publish(srv, &rsc);
+  CHECK(pub3 != NULL, "reopen publisher after pub-only close");
+  qlinq_stream_stats_t p3_stats = {0};
+  CHECK(qlinq_stream_get_stats(pub3, &p3_stats) && p3_stats.subscribers == 0,
+        "stale subscription removed on publisher-only close");
+  qlinq_stream_close(sub2);
+  qlinq_stream_t *sub3 = qlinq_subscribe(cli, &rsc);
+  CHECK(sub3 != NULL && qlinq_test_wait_joined(ctx, pub3, 300, 2),
+        "fresh subscriber joins reopened publisher");
+  CHECK(qlinq_stream_send(pub3, &r2) == QLINQ_SEND_SENT,
+        "publisher-only reopen delivers fresh group 0 cleanly");
+
+  /* 4. Datagram burst followed immediately by finish drains all 16 records */
+  qlinq_stream_config_t dsc = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_DATAGRAM, "demo/dgburst");
+  qlinq_stream_t *dpub = qlinq_publish(srv, &dsc);
+  qlinq_stream_t *dsub = qlinq_subscribe(cli, &dsc);
+  CHECK(dpub && dsub && qlinq_test_wait_joined(ctx, dpub, 300, 2),
+        "datagram burst subscriber joined");
+  for (unsigned k = 0; k < 16; k++) {
+    uint8_t dp[4] = {'d', 'g', (uint8_t)k, 0};
+    qlinq_record_t dr = {
+        .group_id = 0, .sequence = k, .data = dp, .size = sizeof(dp)};
+    CHECK(qlinq_stream_send(dpub, &dr) == QLINQ_SEND_SENT,
+          "queue datagram burst record");
+  }
+  CHECK(qlinq_stream_finish(dpub) == QLINQ_STATUS_OK,
+        "finish datagram track immediately after burst");
+  unsigned dg_rx = 0;
+  for (unsigned i = 0; i < 400 && dg_rx < 16; i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "drain datagram burst");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.endpoint == cli && ev.type == QLINQ_EVENT_RECORD &&
+          ev.stream == dsub)
+        dg_rx++;
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(dg_rx == 16, "all 16 queued datagrams delivered before FIN");
+
   qlinq_context_destroy(ctx);
   return 0;
 }
@@ -938,40 +985,102 @@ static int test_independent_frame_identity(void) {
           "join independent subscriber");
   }
   static uint8_t payload[120 * 1024];
-  /* Frame 0 -> both; frame 1 (120 KiB) -> partial (blocked subscriber aborts
-   * group 0 per section 5.2.3); frame 2 -> only non-blocked subscriber (never
-   * a second Group Stream for group 0); group 1 frame 0 -> both cleanly. */
-  for (int step = 0; step < 4; step++) {
-    uint64_t group = step < 3 ? 0U : 1U;
-    uint64_t seq = step < 3 ? (uint64_t)step : 0U;
-    payload[0] = (uint8_t)seq;
-    qlinq_record_t rec = {.group_id = group,
-                          .data = payload,
-                          .size = step == 1 ? sizeof(payload) : 1,
-                          .sequence = seq};
-    int res = qlinq_stream_send_independent(pub, &rec);
-    int expected_res = step == 1 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_SENT;
-    CHECK(res == expected_res, "independent publication admission result");
-    unsigned received = 0;
-    for (int j = 0; j < 100; j++) {
-      qlinq_service(ctx, 2);
-      qlinq_event_t ev;
-      while (qlinq_next_event(ctx, &ev)) {
-        if (ev.type == QLINQ_EVENT_RECORD) {
-          CHECK(
-              ev.record.group_id == group &&
+  /* consecutive sends without servicing between them: frame 0 -> both,
+   * frame 1 (120 KiB) -> partial (blocked subscriber aborts group 0 and
+   * emits SUBSCRIBE_DROP), frame 2 -> only unblocked subscriber, then
+   * group 1 frame 0 -> both, then miss group 2 frame 0 while group 1 is
+   * open -> group 2 frame 1 must NOT open partial group 2, then group 3
+   * frame 0 -> both, then finish -> both settle cleanly */
+  payload[0] = 0;
+  qlinq_record_t f0 = {
+      .group_id = 0, .data = payload, .size = 1, .sequence = 0};
+  CHECK(qlinq_stream_send_independent(pub, &f0) == QLINQ_SEND_SENT,
+        "independent group 0 frame 0 sent to both");
+  payload[0] = 1;
+  qlinq_record_t f1 = {
+      .group_id = 0, .data = payload, .size = sizeof(payload), .sequence = 1};
+  CHECK(qlinq_stream_send_independent(pub, &f1) == QLINQ_SEND_PARTIAL,
+        "consecutive independent group 0 frame 1 partial without servicing");
+  payload[0] = 2;
+  qlinq_record_t f2 = {
+      .group_id = 0, .data = payload, .size = 1, .sequence = 2};
+  CHECK(qlinq_stream_send_independent(pub, &f2) == QLINQ_SEND_SENT,
+        "group 0 frame 2 delivered only to unblocked subscriber");
+  for (int j = 0; j < 150; j++) {
+    qlinq_service(ctx, 2);
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_RECORD) {
+        CHECK(ev.record.group_id == 0 &&
                   ev.record.sequence == *(const uint8_t *)ev.record.data,
-              "payload identity retains its publication group and frame index");
-          received++;
-        }
-        qlinq_event_release(&ev);
+              "group 0 frames retain publication identity");
       }
+      qlinq_event_release(&ev);
     }
-    unsigned expected_rx = (step == 0 || step == 3) ? 2U : 1U;
-    CHECK(
-        received == expected_rx,
-        "blocked subscriber abandons incomplete group and resumes next group");
   }
+  payload[0] = 0;
+  qlinq_record_t g1f0 = {
+      .group_id = 1, .data = payload, .size = 1, .sequence = 0};
+  CHECK(qlinq_stream_send_independent(pub, &g1f0) == QLINQ_SEND_SENT,
+        "group 1 frame 0 sent to both");
+  /* miss group 2 frame 0 on one subscriber while group 1 is still active */
+  payload[0] = 0;
+  qlinq_record_t g2f0 = {
+      .group_id = 2, .data = payload, .size = sizeof(payload), .sequence = 0};
+  CHECK(qlinq_stream_send_independent(pub, &g2f0) == QLINQ_SEND_PARTIAL,
+        "group 2 frame 0 partial while blocked subscriber still has group 1");
+  for (int j = 0; j < 150; j++) {
+    qlinq_service(ctx, 2);
+    qlinq_test_drain_events(ctx);
+  }
+  /* group 2 frame 1 must NOT deliver to the subscriber that missed frame 0 */
+  payload[0] = 1;
+  qlinq_record_t g2f1 = {
+      .group_id = 2, .data = payload, .size = 1, .sequence = 1};
+  CHECK(qlinq_stream_send_independent(pub, &g2f1) == QLINQ_SEND_SENT,
+        "group 2 frame 1 skips subscriber that missed frame 0");
+  unsigned g2f1_rx = 0;
+  for (int j = 0; j < 100; j++) {
+    qlinq_service(ctx, 2);
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_RECORD && ev.record.group_id == 2 &&
+          ev.record.sequence == 1)
+        g2f1_rx++;
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(
+      g2f1_rx == 1,
+      "subscriber that missed group 2 frame 0 does not receive partial group");
+
+  payload[0] = 0;
+  qlinq_record_t g3f0 = {
+      .group_id = 3, .data = payload, .size = 1, .sequence = 0};
+  CHECK(qlinq_stream_send_independent(pub, &g3f0) == QLINQ_SEND_SENT,
+        "group 3 frame 0 sent to both");
+  unsigned g3_rx = 0;
+  for (int j = 0; j < 150 && g3_rx < 2; j++) {
+    qlinq_service(ctx, 2);
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_RECORD && ev.record.group_id == 3 &&
+          ev.record.sequence == 0)
+        g3_rx++;
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(g3_rx == 2, "both subscribers resume cleanly on group 3");
+  CHECK(qlinq_stream_finish(pub) == QLINQ_STATUS_OK,
+        "finish track after independent partial sends");
+  for (int j = 0; j < 200; j++) {
+    qlinq_service(ctx, 2);
+    qlinq_test_drain_events(ctx);
+  }
+  /* both clients must settle the track and close their subscribe streams */
+  qlinq_stream_stats_t pub_stats = {0};
+  CHECK(qlinq_stream_get_stats(pub, &pub_stats) && pub_stats.subscribers == 0,
+        "all subscribers completed track after independent partial sends");
   qlinq_context_destroy(ctx);
   return 0;
 }
