@@ -1681,8 +1681,13 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   stream->next = endpoint->streams;
   endpoint->streams = stream;
   endpoint->service_pending = true;
-  if (direction == QLINQ_STREAM_PUBLISH)
+  if (direction == QLINQ_STREAM_PUBLISH) {
     endpoint->context->writable_pending = true;
+    if (endpoint->transport && endpoint->transport->protocol_ops &&
+        endpoint->transport->protocol_ops->on_publish_track)
+      endpoint->transport->protocol_ops->on_publish_track(endpoint->transport,
+                                                          &track, true);
+  }
 
   bool activation_failed = false;
   if (direction == QLINQ_STREAM_SUBSCRIBE) {
@@ -1731,6 +1736,12 @@ void qlinq_stream_close(qlinq_stream_t *stream) {
   if (stream->direction == QLINQ_STREAM_SUBSCRIBE &&
       stream->endpoint->transport)
     transport_unsubscribe_deferred(stream->endpoint->transport, stream->track);
+  if (stream->direction == QLINQ_STREAM_PUBLISH &&
+      stream->endpoint->transport &&
+      stream->endpoint->transport->protocol_ops &&
+      stream->endpoint->transport->protocol_ops->on_publish_track)
+    stream->endpoint->transport->protocol_ops->on_publish_track(
+        stream->endpoint->transport, &stream->track, false);
   if (stream->endpoint->transport) {
     transport_track_direction_t policy_dir =
         stream->direction == QLINQ_STREAM_PUBLISH ? TRANSPORT_TRACK_SEND

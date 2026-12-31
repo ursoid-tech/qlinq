@@ -75,6 +75,12 @@ typedef struct {
 } moq_lite_peer_prefix_t;
 
 typedef struct {
+  bool active;
+  uint64_t announce_id;
+  char broadcast[64];
+} moq_lite_local_announce_t;
+
+typedef struct {
   bool is_client;
   bool setup_sent;
   bool setup_received;
@@ -99,6 +105,8 @@ typedef struct {
   uint64_t evicted_peer_id_max;
   uint64_t peer_next_prefix_id;
   moq_lite_peer_prefix_t peer_prefixes[MOQ_LITE_MAX_PREFIXES];
+  uint64_t local_next_announce_id;
+  moq_lite_local_announce_t local_announces[MOQ_LITE_MAX_PREFIXES];
   uint8_t *peer_setup_token;
   size_t peer_setup_token_len;
   char identity[33];
@@ -807,6 +815,115 @@ static bool ensure_local_announce_stream(transport_conn_t *conn,
   return true;
 }
 
+static bool broadcast_matches_peer_prefixes(const moq_lite_conn_t *lite,
+                                            const uint8_t *bcast, size_t len) {
+  for (size_t k = 0; k < MOQ_LITE_MAX_PREFIXES; k++) {
+    if (lite->peer_prefixes[k].active &&
+        moq_lite_path_has_prefix(bcast, len,
+                                 (const uint8_t *)lite->peer_prefixes[k].prefix,
+                                 lite->peer_prefixes[k].prefix_len))
+      return true;
+  }
+  return false;
+}
+
+static void sync_local_announces(transport_t *t, transport_conn_t *conn,
+                                 moq_lite_conn_t *lite) {
+  if (!t || !conn || !lite || !conn->quic ||
+      quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING ||
+      !transport_tls_application_allowed(conn))
+    return;
+
+  /* withdraw announced broadcasts that no longer have a matching track or
+   * peer prefix */
+  for (size_t a = 0; a < MOQ_LITE_MAX_PREFIXES; a++) {
+    if (!lite->local_announces[a].active)
+      continue;
+    size_t blen = strlen(lite->local_announces[a].broadcast);
+    bool keep = broadcast_matches_peer_prefixes(
+        lite, (const uint8_t *)lite->local_announces[a].broadcast, blen);
+    if (keep) {
+      keep = false;
+      for (size_t i = 0; i < t->pub_track_count; i++) {
+        moq_lite_bytes_t b = {0}, tr = {0};
+        if (moq_lite_split_stream_name(t->pub_tracks[i].name, &b, &tr) &&
+            b.len == blen &&
+            (blen == 0 ||
+             memcmp(b.data, lite->local_announces[a].broadcast, blen) == 0)) {
+          keep = true;
+          break;
+        }
+      }
+    }
+    if (!keep) {
+      if (ensure_local_announce_stream(conn, lite)) {
+        moq_lite_announce_end_t end = {
+            .announce_id = lite->local_announces[a].announce_id, .lost = 0};
+        uint8_t ebuf[32];
+        size_t elen = 0;
+        if (moq_lite_encode_announce_end(ebuf, sizeof(ebuf), &end, &elen) ==
+            MOQ_LITE_OK)
+          (void)transport_stream_write_retained(
+              lite->local_announce_stream, false, ebuf, elen, NULL, 0, NULL, 0);
+      }
+      lite->local_announces[a].active = false;
+    }
+  }
+
+  /* advertise every unique matching published broadcast */
+  for (size_t i = 0; i < t->pub_track_count; i++) {
+    moq_lite_bytes_t b = {0}, tr = {0};
+    if (!moq_lite_split_stream_name(t->pub_tracks[i].name, &b, &tr) ||
+        b.len >= sizeof(lite->local_announces[0].broadcast))
+      continue;
+    if (!broadcast_matches_peer_prefixes(lite, b.data, b.len))
+      continue;
+    bool already = false;
+    size_t slot = MOQ_LITE_MAX_PREFIXES;
+    for (size_t a = 0; a < MOQ_LITE_MAX_PREFIXES; a++) {
+      if (lite->local_announces[a].active) {
+        if (strlen(lite->local_announces[a].broadcast) == b.len &&
+            (b.len == 0 ||
+             memcmp(lite->local_announces[a].broadcast, b.data, b.len) == 0)) {
+          already = true;
+          break;
+        }
+      } else if (slot == MOQ_LITE_MAX_PREFIXES) {
+        slot = a;
+      }
+    }
+    if (already || slot == MOQ_LITE_MAX_PREFIXES)
+      continue;
+    if (!ensure_local_announce_stream(conn, lite))
+      return;
+    moq_lite_announce_start_t start = {
+        .path_base = 0,
+        .path_keep = 0,
+        .suffix = b,
+        .identity = {(const uint8_t *)lite->identity, 32U},
+        .minted = 0,
+        .epoch = 1,
+        .claim = {.cost = 0,
+                  .above = 0,
+                  .flags = 0,
+                  .priority = 128,
+                  .chain_count = 0},
+    };
+    uint8_t sbuf[256];
+    size_t slen = 0;
+    if (moq_lite_encode_announce_start(sbuf, sizeof(sbuf), &start, &slen) ==
+            MOQ_LITE_OK &&
+        transport_stream_write_retained(lite->local_announce_stream, false,
+                                        sbuf, slen, NULL, 0, NULL, 0)) {
+      lite->local_announces[slot].active = true;
+      lite->local_announces[slot].announce_id = lite->local_next_announce_id++;
+      if (b.len > 0)
+        memcpy(lite->local_announces[slot].broadcast, b.data, b.len);
+      lite->local_announces[slot].broadcast[b.len] = '\0';
+    }
+  }
+}
+
 static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
                                moq_lite_conn_t *lite, quicly_stream_t *stream,
                                moq_lite_stream_t *st) {
@@ -903,6 +1020,7 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
           (void)transport_stream_write_retained(lite->local_announce_stream,
                                                 false, ok_buf, ok_len, NULL, 0,
                                                 NULL, 0);
+        sync_local_announces(t, conn, lite);
         for (size_t i = 0; i < added_count; i++) {
           uint8_t sbuf[24];
           size_t slen = 0;
@@ -1173,6 +1291,30 @@ static void handle_tracks_rx(transport_t *t, transport_conn_t *conn,
     return;
   }
   (void)lite;
+  for (size_t i = 0; i < t->pub_track_count; i++) {
+    moq_lite_bytes_t b = {0}, tr = {0};
+    if (!moq_lite_split_stream_name(t->pub_tracks[i].name, &b, &tr))
+      continue;
+    if (b.len != target.broadcast_path.len ||
+        (b.len > 0 && memcmp(b.data, target.broadcast_path.data, b.len) != 0))
+      continue;
+    bool is_dgram = transport_track_delivery(t->pub_tracks[i].flags) ==
+                    QLINQ_DELIVERY_DATAGRAM;
+    moq_lite_track_info_t ginfo = {.publisher_priority = 128,
+                                   .timescale = 0,
+                                   .compression = MOQ_LITE_COMPRESSION_NONE};
+    moq_lite_datagrams_info_t dinfo = {.publisher_priority = 128,
+                                       .timescale = 0};
+    uint8_t abuf[160];
+    size_t alen = 0;
+    if (moq_lite_encode_tracks_add(
+            abuf, sizeof(abuf),
+            is_dgram ? MOQ_LITE_TRACK_KIND_DATAGRAM : MOQ_LITE_TRACK_KIND_GROUP,
+            tr, is_dgram ? NULL : &ginfo, is_dgram ? &dinfo : NULL,
+            &alen) == MOQ_LITE_OK)
+      (void)transport_stream_write_retained(stream, false, abuf, alen, NULL, 0,
+                                            NULL, 0);
+  }
   uint8_t sbuf[16];
   size_t slen = 0;
   if (moq_lite_encode_synced(sbuf, sizeof(sbuf), false, 0, &slen) ==
@@ -2372,6 +2514,38 @@ static size_t lite_count_track_subscribers(transport_t *t,
   return count;
 }
 
+static void lite_on_publish_track(transport_t *t,
+                                  const moq_track_id_t *track_id, bool active) {
+  if (!t || !track_id)
+    return;
+  bool is_dgram =
+      transport_track_delivery(track_id->flags) == QLINQ_DELIVERY_DATAGRAM;
+  size_t found = TRANSPORT_HARD_MAX_SUBSCRIPTIONS;
+  for (size_t i = 0; i < t->pub_track_count; i++) {
+    bool entry_dgram = transport_track_delivery(t->pub_tracks[i].flags) ==
+                       QLINQ_DELIVERY_DATAGRAM;
+    if (entry_dgram == is_dgram &&
+        strcmp(t->pub_tracks[i].name, track_id->name) == 0) {
+      found = i;
+      break;
+    }
+  }
+  if (active) {
+    if (found == TRANSPORT_HARD_MAX_SUBSCRIPTIONS &&
+        t->pub_track_count < TRANSPORT_HARD_MAX_SUBSCRIPTIONS)
+      t->pub_tracks[t->pub_track_count++] = *track_id;
+  } else if (found < t->pub_track_count) {
+    t->pub_tracks[found] = t->pub_tracks[--t->pub_track_count];
+  }
+  size_t count = transport_connection_count(t);
+  for (size_t c = 0; c < count; c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+    if (conn && lite)
+      sync_local_announces(t, conn, lite);
+  }
+}
+
 static bool lite_on_shutdown(transport_t *t, transport_conn_t *conn,
                              const char *reason) {
   moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
@@ -2460,5 +2634,6 @@ const transport_protocol_ops_t qlinq_protocol_moq_lite_07_ops = {
     .finish_track = lite_finish_track,
     .is_track_ready = lite_is_track_ready,
     .count_track_subscribers = lite_count_track_subscribers,
+    .on_publish_track = lite_on_publish_track,
     .on_shutdown = lite_on_shutdown,
 };

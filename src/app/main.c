@@ -11,10 +11,12 @@
 #include "xfer.h"
 #include "xfer_file.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <netdb.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -62,6 +64,7 @@ typedef struct {
   const char *ca_file;
   const char *auth_token;
   const char *moq_path;
+  const char *tls_server_name;
   qlinq_protocol_t protocol;
   bool protocol_set;
   bool allow_insecure;
@@ -72,6 +75,7 @@ typedef struct {
   qlinq_protocol_t protocol;
   bool protocol_set;
   const char *moq_path;
+  const char *tls_server_name;
   const char *group;
   const char *group_interface;
   uint16_t group_port;
@@ -686,6 +690,41 @@ static bool parse_peer_list(const char *const *peers, size_t count,
   return true;
 }
 
+static bool resolve_peer_host(const char *host, char *ip_out, size_t ip_cap,
+                              char *sni_out, size_t sni_cap) {
+  struct in_addr v4;
+  struct in6_addr v6;
+  if (inet_pton(AF_INET, host, &v4) == 1 ||
+      inet_pton(AF_INET6, host, &v6) == 1) {
+    if (strlen(host) >= ip_cap)
+      return false;
+    strcpy(ip_out, host);
+    return true;
+  }
+  struct addrinfo hints = {0};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
+  struct addrinfo *res = NULL;
+  if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res)
+    return false;
+  bool ok = false;
+  for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    const void *src = NULL;
+    if (ai->ai_family == AF_INET)
+      src = &((const struct sockaddr_in *)ai->ai_addr)->sin_addr;
+    else if (ai->ai_family == AF_INET6)
+      src = &((const struct sockaddr_in6 *)ai->ai_addr)->sin6_addr;
+    if (src && inet_ntop(ai->ai_family, src, ip_out, (socklen_t)ip_cap)) {
+      if (sni_out && !sni_out[0] && strlen(host) < sni_cap)
+        strcpy(sni_out, host);
+      ok = true;
+      break;
+    }
+  }
+  freeaddrinfo(res);
+  return ok;
+}
+
 static bool parse_protocol_name(const char *value, qlinq_protocol_t *out) {
   if (!value || !out)
     return false;
@@ -709,6 +748,8 @@ static bool parse_bridge_leg_opt(bridge_leg_opts_t *leg, const char *suffix,
     leg->protocol_set = true;
   } else if (strcmp(suffix, "moq-path") == 0) {
     leg->moq_path = value;
+  } else if (strcmp(suffix, "tls-server-name") == 0) {
+    leg->tls_server_name = value;
   } else if (strcmp(suffix, "network-mode") == 0) {
     if (!parse_net_mode_leg(value, &leg->net_mode))
       return false;
@@ -1082,6 +1123,8 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       options->protocol_set = true;
     } else if (strcmp(arg, "--moq-path") == 0) {
       options->moq_path = value;
+    } else if (strcmp(arg, "--tls-server-name") == 0) {
+      options->tls_server_name = value;
     } else if (strcmp(arg, "--mode") == 0) {
       mode_set = true;
       if (!cli_parse_delivery(value, &options->default_delivery))
@@ -1637,6 +1680,7 @@ static int run_app(const options_t *options) {
   app_signals_install(NULL);
 
   char peer_hosts[QLINQ_MAX_PATHS][256];
+  char resolved_sni[256] = {0};
   memset(peer_hosts, 0, sizeof(peer_hosts));
   uint16_t port = options->listen_port;
   size_t num_remotes = options->num_peer_args;
@@ -1644,8 +1688,13 @@ static int run_app(const options_t *options) {
     port = 8888;
     for (size_t i = 0; i < num_remotes; i++) {
       uint16_t p = 8888;
-      if (!cli_parse_endpoint(options->peer_args[i], peer_hosts[i],
-                              sizeof(peer_hosts[i]), &p, NULL)) {
+      char parsed_host[256] = {0};
+      if (!cli_parse_endpoint(options->peer_args[i], parsed_host,
+                              sizeof(parsed_host), &p, NULL) ||
+          !resolve_peer_host(parsed_host, peer_hosts[i], sizeof(peer_hosts[i]),
+                             resolved_sni, sizeof(resolved_sni))) {
+        fprintf(stderr, "qlinq-app: unable to resolve peer %s\n",
+                options->peer_args[i]);
         app.failed = true;
         goto cleanup;
       }
@@ -1704,6 +1753,12 @@ static int run_app(const options_t *options) {
   config.security.trust_store_file = options->ca_file;
   config.security.verify_peer = options->verify_peer;
   config.security.allow_insecure_peer = options->allow_insecure;
+  if (options->verify_peer && num_remotes > 0) {
+    if (options->tls_server_name)
+      config.security.tls_server_name = options->tls_server_name;
+    else if (resolved_sni[0])
+      config.security.tls_server_name = resolved_sni;
+  }
   config.simulated_loss_rate = options->simulated_loss;
   config.reconnect_enabled = options->peer_arg != NULL;
   config.repair_mode = options->repair_mode;
@@ -1784,14 +1839,21 @@ cleanup:
 static bool configure_bridge_leg(qlinq_bridge_leg_config_t *dst,
                                  const bridge_leg_opts_t *leg,
                                  const options_t *options, bool is_downstream,
-                                 char peer_hosts[QLINQ_MAX_PATHS][256]) {
+                                 char peer_hosts[QLINQ_MAX_PATHS][256],
+                                 char resolved_sni[256]) {
   dst->listen = leg->listen_port != 0;
   uint16_t port = leg->listen_port;
   if (!dst->listen) {
-    if (!parse_peer_list(leg->peers, leg->num_peers, peer_hosts, &port))
+    char raw_hosts[QLINQ_MAX_PATHS][256];
+    memset(raw_hosts, 0, sizeof(raw_hosts));
+    if (!parse_peer_list(leg->peers, leg->num_peers, raw_hosts, &port))
       return false;
-    for (size_t i = 0; i < leg->num_peers; i++)
+    for (size_t i = 0; i < leg->num_peers; i++) {
+      if (!resolve_peer_host(raw_hosts[i], peer_hosts[i], sizeof(peer_hosts[i]),
+                             resolved_sni, 256))
+        return false;
       dst->endpoint.remote_addresses[i] = peer_hosts[i];
+    }
     dst->endpoint.remote_address_count = leg->num_peers;
     dst->endpoint.reconnect_enabled = true;
   }
@@ -1836,6 +1898,12 @@ static bool configure_bridge_leg(qlinq_bridge_leg_config_t *dst,
       leg->ca_file ? leg->ca_file : options->ca_file;
   dst->endpoint.security.allow_insecure_peer = insecure;
   dst->endpoint.security.verify_peer = !insecure;
+  if (!insecure && !dst->listen) {
+    const char *sni =
+        leg->tls_server_name ? leg->tls_server_name : options->tls_server_name;
+    dst->endpoint.security.tls_server_name =
+        sni ? sni : (resolved_sni[0] ? resolved_sni : NULL);
+  }
   dst->endpoint.security.tls_group_policy = options->tls_group_policy;
   if (leg->net_mode == NETWORK_MULTICAST) {
     dst->endpoint.group_delivery.enabled = true;
@@ -1853,7 +1921,9 @@ static bool configure_bridge_leg(qlinq_bridge_leg_config_t *dst,
 
 static int run_bridge_app(const options_t *options) {
   char peer_hosts[2][QLINQ_MAX_PATHS][256];
+  char resolved_sni[2][256];
   memset(peer_hosts, 0, sizeof(peer_hosts));
+  memset(resolved_sni, 0, sizeof(resolved_sni));
 
   app_bridge_options_t bopt = {0};
   bopt.node_id = options->node_id;
@@ -1875,10 +1945,11 @@ static int run_bridge_app(const options_t *options) {
   bopt.bridge.propagate_track_end = options->one_shot;
 
   if (!configure_bridge_leg(&bopt.bridge.upstream, &options->legs[LEG_UPSTREAM],
-                            options, false, peer_hosts[LEG_UPSTREAM]) ||
-      !configure_bridge_leg(&bopt.bridge.downstream,
-                            &options->legs[LEG_DOWNSTREAM], options, true,
-                            peer_hosts[LEG_DOWNSTREAM]))
+                            options, false, peer_hosts[LEG_UPSTREAM],
+                            resolved_sni[LEG_UPSTREAM]) ||
+      !configure_bridge_leg(
+          &bopt.bridge.downstream, &options->legs[LEG_DOWNSTREAM], options,
+          true, peer_hosts[LEG_DOWNSTREAM], resolved_sni[LEG_DOWNSTREAM]))
     return 1;
 
   bopt.upstream_cert_file =

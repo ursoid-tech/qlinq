@@ -450,6 +450,8 @@ struct transport_t {
   ptls_context_t tls_ctx;
   const transport_protocol_ops_t *protocol_ops;
   char moq_session_path[256];
+  moq_track_id_t pub_tracks[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
+  size_t pub_track_count;
   ptls_on_client_hello_t alpn_client_hello;
   ptls_iovec_t offered_alpn;
   qlinq_tls_group_policy_t tls_group_policy;
