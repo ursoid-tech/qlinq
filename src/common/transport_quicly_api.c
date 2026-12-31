@@ -976,6 +976,11 @@ int64_t transport_get_first_timeout(transport_t *t) {
       first_timeout = quic_deadline;
     if (quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
       continue;
+    if (t->protocol_ops && t->protocol_ops->connection_deadline) {
+      int64_t due = t->protocol_ops->connection_deadline(conn);
+      if (due < first_timeout)
+        first_timeout = due;
+    }
     if (!conn->quic_ready || conn->admission_retry_at_ns != 0 ||
         conn->deferred_repair_count != 0 ||
         quicly_has_datagram_frames(conn->quic))

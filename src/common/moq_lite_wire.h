@@ -469,6 +469,10 @@ moq_lite_result_t moq_lite_encode_tracks_req(uint8_t *buf, size_t cap,
 moq_lite_result_t moq_lite_decode_tracks_req(const uint8_t *buf, size_t len,
                                              moq_lite_target_t *target_out,
                                              size_t *consumed_out);
+moq_lite_result_t moq_lite_encode_tracks_remove(uint8_t *buf, size_t cap,
+                                                bool finished, uint64_t kind,
+                                                moq_lite_bytes_t track_name,
+                                                size_t *written_out);
 moq_lite_result_t moq_lite_encode_tracks_add(
     uint8_t *buf, size_t cap, uint64_t kind, moq_lite_bytes_t track_name,
     const moq_lite_track_info_t *group_info,

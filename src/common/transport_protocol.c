@@ -58,8 +58,13 @@ bool transport_protocol_send_hello(transport_conn_t *conn) {
 }
 
 void transport_protocol_maybe_emit_connected(transport_conn_t *conn) {
+  if (conn && conn->protocol_ready)
+    transport_protocol_emit_connected(conn);
+}
+
+void transport_protocol_emit_connected(transport_conn_t *conn) {
   if (!conn || conn->connected_emitted || !conn->quic_ready ||
-      !conn->protocol_ready || !transport_tls_application_allowed(conn))
+      !transport_tls_application_allowed(conn))
     return;
   conn->connected_emitted = true;
   transport_t *t = conn->transport;

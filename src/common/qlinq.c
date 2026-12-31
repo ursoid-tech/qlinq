@@ -1048,6 +1048,26 @@ static void on_transport_event(void *user_data,
       (void)queue_event(endpoint->context, &event, NULL, 0, NULL);
     break;
   }
+  case TRANSPORT_EVENT_SUBSCRIBE_FAILED: {
+    qlinq_stream_t *stream =
+        find_stream(endpoint, &source->track_id, QLINQ_STREAM_SUBSCRIBE);
+    if (!stream)
+      break;
+    if (stream->single_publisher && stream->active_sub_conn == source->conn) {
+      stream->active_sub_conn = NULL;
+      /* Do not automatically resubmit a rejected request on every tick. */
+      stream->subscription_stopped = true;
+    }
+    qlinq_event_t event = {.type = QLINQ_EVENT_ERROR,
+                           .endpoint = endpoint,
+                           .peer_id = peer_id(endpoint, source->conn),
+                           .status = QLINQ_STATUS_STATE};
+    fill_event_stream(&event, &source->track_id, stream);
+    set_status(endpoint->context, event.status);
+    (void)queue_event(endpoint->context, &event, NULL, 0,
+                      "subscription rejected by peer");
+    break;
+  }
   case TRANSPORT_EVENT_OBJECT:
   case TRANSPORT_EVENT_OBJECT_EXPIRED:
     queue_received_object(endpoint, source);
@@ -1606,6 +1626,10 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
       !qlinq_validate_stream_config(config, &endpoint->repair_policy) ||
       (is_lite && ((config->delivery != QLINQ_DELIVERY_RELIABLE &&
                     config->delivery != QLINQ_DELIVERY_DATAGRAM) ||
+                   (direction == QLINQ_STREAM_PUBLISH &&
+                    config->delivery == QLINQ_DELIVERY_DATAGRAM &&
+                    endpoint->transport->has_scheduler_ops &&
+                    endpoint->transport->scheduler_ops.plan_datagram) ||
                    config->repair_policy.present != 0 ||
                    !moq_lite_split_stream_name(config->name, NULL, NULL))) ||
       (config->route_policy.enabled &&

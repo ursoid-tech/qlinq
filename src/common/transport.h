@@ -75,7 +75,8 @@ typedef enum {
   TRANSPORT_EVENT_OBJECT_LOST,      /* packet group failed FEC recovery and was
                                        evicted */
   TRANSPORT_EVENT_TRACK_END,        /* publisher announced final track object */
-  TRANSPORT_EVENT_OBJECT_EXPIRED
+  TRANSPORT_EVENT_OBJECT_EXPIRED,
+  TRANSPORT_EVENT_SUBSCRIBE_FAILED /* peer rejected local subscription */
 } transport_event_type_t;
 
 typedef struct {

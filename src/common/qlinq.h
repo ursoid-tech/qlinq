@@ -353,6 +353,8 @@ typedef struct {
   bool experimental_cuback;
   /* default route policy for streams on this endpoint */
   qlinq_route_policy_t route_policy;
+  /* MoQ Lite datagram publishers do not support plan_datagram. Opening
+   * such a publisher with the hook configured returns QLINQ_STATUS_INVALID. */
   const qlinq_scheduler_ops_t *scheduler_ops;
   void *scheduler_user_data;
   /* Maximum concurrently scheduled native paths. Zero selects four. */

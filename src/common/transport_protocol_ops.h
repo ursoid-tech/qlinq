@@ -23,6 +23,8 @@ typedef struct transport_protocol_ops {
                              bool is_client);
   void (*on_connection_service)(transport_t *t, transport_conn_t *conn);
   void (*on_connection_close)(transport_t *t, transport_conn_t *conn);
+  /* Optional absolute service deadline in transport milliseconds. */
+  int64_t (*connection_deadline)(const transport_conn_t *conn);
   /* stream lifecycle hooks (invoked after TLS barrier passes for receive) */
   quicly_error_t (*on_stream_open)(transport_t *t, transport_conn_t *conn,
                                    quicly_stream_t *stream);

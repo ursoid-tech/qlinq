@@ -27,6 +27,10 @@ t/assets/
 /t/00util/test_ifmon
 /t/00util/test_interleaved_receive
 /t/00util/test_moq_lite_endpoint
+/t/00util/test_moq_lite_announce
+/t/00util/test_moq_lite_bridge
+/t/00util/test_moq_lite_receive
+/t/00util/test_moq_lite_session
 /t/00util/test_moq_lite_wire
 /t/00util/test_multipath
 /t/00util/test_multipath_failover

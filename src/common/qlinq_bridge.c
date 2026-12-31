@@ -635,6 +635,11 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
         bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE &&
         send_group_id < bridge->min_downstream_group_id)
       send_group_id = bridge->min_downstream_group_id;
+    /* Lite groups arrive independently. Coding groups belong to the v2
+     * output stream, whose admission requires monotonically increasing IDs. */
+    if (bridge->upstream_moq_lite && !bridge->downstream_moq_lite &&
+        bridge->downstream_grouped_data)
+      send_group_id = bridge->next_downstream_object_id;
     qlinq_record_t rec = {.group_id = send_group_id,
                           .sequence = bridge->next_downstream_object_id,
                           .data = node->data,

@@ -2034,9 +2034,11 @@ static int moq_lite_review_regressions(void) {
   for (uint64_t sid = 0; sid <= 16; sid += 4) {
     quicly_stream_t *cand = quicly_get_stream(cconn->quic, sid);
     if (cand && cand->data) {
-      transport_stream_ctx_t *sc = cand->data;
-      if (sc->proto_data && ((uint64_t *)((uint8_t *)sc->proto_data + 8))[0] ==
-                                MOQ_LITE_STREAM_BIDI_TRACK) {
+      uint8_t type = 0;
+      size_t len = 1;
+      int wrote_all = 0;
+      cand->callbacks->on_send_emit(cand, 0, &type, &len, &wrote_all);
+      if (len == 1 && type == MOQ_LITE_STREAM_BIDI_TRACK) {
         track_s = cand;
         break;
       }
@@ -2082,6 +2084,38 @@ static int moq_lite_review_regressions(void) {
   CHECK(receive_bytes(track_s, ibuf, ilen));
   CHECK(cobs.count == 2 && cobs.sizes[0] == 1 && cobs.payloads[0] == 0x41 &&
         cobs.sizes[1] == 1 && cobs.payloads[1] == 0x42);
+
+  /* SUBSCRIBE_START can precede a NOT_SUPPORTED response to TRACK.
+   * Buffered frames must still drain when the fallback becomes known. */
+  moq_track_id_t fallback = {.type = MOQ_TRACK_DATA,
+                             .flags = MOQ_TRACK_FLAG_RELIABLE,
+                             .name = "live/fallback"};
+  CHECK(client->protocol_ops->subscribe(client, cconn, &fallback));
+  quicly_stream_t *control = quicly_get_stream(cconn->quic, 8);
+  quicly_stream_t *metadata = quicly_get_stream(cconn->quic, 12);
+  CHECK(control && metadata);
+  moq_lite_subscribe_start_t start = {.range_start = {true, 0},
+                                      .largest_type = MOQ_LITE_LARGEST_EMPTY};
+  CHECK(moq_lite_encode_subscribe_start(ibuf, sizeof(ibuf), &start, &ilen) ==
+        MOQ_LITE_OK);
+  CHECK(receive_bytes(control, ibuf, ilen));
+  CHECK(quicly_get_or_open_stream(cconn->quic, 43, &grp_s) == 0 && grp_s);
+  grp.subscribe_id = 2;
+  pos = 0;
+  gbuf[pos++] = MOQ_LITE_STREAM_UNI_GROUP;
+  CHECK(moq_lite_encode_group(gbuf + pos, sizeof(gbuf) - pos, &grp, &n) ==
+        MOQ_LITE_OK);
+  pos += n;
+  CHECK(moq_lite_encode_frame_header(gbuf + pos, sizeof(gbuf) - pos, 1, false,
+                                     0, false, 0, &n) == MOQ_LITE_OK);
+  pos += n;
+  gbuf[pos++] = 0x43;
+  CHECK(receive_bytes(grp_s, gbuf, pos));
+  CHECK(cobs.count == 2);
+  client->protocol_ops->on_stream_reset(
+      client, cconn, metadata,
+      QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(MOQ_LITE_STREAM_NOT_SUPPORTED));
+  CHECK(cobs.count == 3 && cobs.payloads[2] == 0x43);
 
   /* 2. Identity pin mismatch rejected on SUBSCRIBE and DATAGRAMS */
   uint8_t bad_id[32];
@@ -2203,15 +2237,97 @@ cleanup:
   return failed;
 }
 
+static bool lite_test_subscribe(transport_conn_t *conn, uint64_t id,
+                                bool slice) {
+  quicly_stream_t *stream = NULL;
+  if (quicly_get_or_open_stream(conn->quic, 64 + 4 * id, &stream) != 0)
+    return false;
+  moq_lite_subscribe_t sub = {
+      .subscribe_id = id,
+      .target = {.broadcast_path = {(const uint8_t *)"live", 4}},
+      .track_name = {(const uint8_t *)"data", 4},
+      .range_count = 1,
+      .ranges = {{.subscriber_priority = 128,
+                  .group_order = MOQ_LITE_GROUP_ORDER_ASCENDING,
+                  .start = {.type = MOQ_LITE_ANCHOR_NONE},
+                  .end = {.type = MOQ_LITE_ANCHOR_NONE}}}};
+  if (slice) {
+    sub.ranges[0].start = (moq_lite_anchor_t){
+        .type = MOQ_LITE_ANCHOR_POSITION, .timestamp = 6, .frame = 1};
+    sub.ranges[0].end = (moq_lite_anchor_t){
+        .type = MOQ_LITE_ANCHOR_POSITION, .timestamp = 6, .frame = 2};
+  }
+  uint8_t buf[256] = {MOQ_LITE_STREAM_BIDI_SUBSCRIBE};
+  size_t len = 0;
+  return moq_lite_encode_subscribe(buf + 1, sizeof(buf) - 1, &sub, &len) ==
+             MOQ_LITE_OK &&
+         receive_bytes(stream, buf, len + 1);
+}
+
+static int moq_lite_publisher_regressions(bool slice) {
+  int failed = 0;
+  transport_fixture_t f = {0};
+  transport_config_t sc = transport_test_loopback_config(
+      true, 19878 + slice, fixture_event, &f.server);
+  transport_config_t cc = transport_test_loopback_config(
+      false, 19878 + slice, fixture_event, &f.client);
+  sc.ep.protocol = cc.ep.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  sc.ep.limits.max_stream_unsent_bytes = 8;
+  fixture_create_configs(&f, &sc, &cc);
+  moq_object_t obj = {.track_id = {.type = MOQ_TRACK_DATA,
+                                   .name = "live/data",
+                                   .flags = MOQ_TRACK_FLAG_RELIABLE},
+                      .group_id = slice ? 6 : 5,
+                      .data = (uint8_t *)"abc",
+                      .size = 3};
+  f.server.transport->protocol_ops->on_publish_track(f.server.transport,
+                                                     &obj.track_id, true);
+  CHECK(lite_test_subscribe(f.server.conn, 1, slice));
+  if (slice) {
+    CHECK(transport_publish_ex(f.server.transport, &obj) ==
+          QLINQ_SEND_NO_SUBSCRIBERS);
+    obj.object_id = 1;
+    CHECK(transport_publish_ex(f.server.transport, &obj) == QLINQ_SEND_SENT);
+    quicly_stream_t *group = NULL;
+    for (int64_t sid = 3; sid < 128; sid += 4) {
+      quicly_stream_t *candidate = quicly_get_stream(f.server.conn->quic, sid);
+      if (candidate && transport_stream_is_data(candidate))
+        group = candidate;
+    }
+    CHECK(group && quicly_sendstate_is_open(&group->sendstate));
+    size_t bytes =
+        ((transport_stream_ctx_t *)group->data)->streambuf.egress.bytes_written;
+    obj.object_id = 2;
+    CHECK(transport_publish_ex(f.server.transport, &obj) ==
+          QLINQ_SEND_NO_SUBSCRIBERS);
+    CHECK(!quicly_sendstate_is_open(&group->sendstate));
+    CHECK(((transport_stream_ctx_t *)group->data)
+              ->streambuf.egress.bytes_written == bytes);
+  } else {
+    CHECK(transport_publish_ex(f.server.transport, &obj) == QLINQ_SEND_SENT);
+    CHECK(lite_test_subscribe(f.server.conn, 2, false));
+    size_t frames = f.server.transport->stats.ep.stream_egress_frames;
+    obj.group_id = 6;
+    CHECK(transport_publish_ex(f.server.transport, &obj) ==
+          QLINQ_SEND_WOULD_BLOCK);
+    CHECK(f.server.transport->stats.ep.stream_egress_frames == frames);
+  }
+cleanup:
+  fixture_destroy(&f);
+  return failed;
+}
+
 int main(void) {
   int failed =
       stream_emission_cursor() || ingress_compaction() ||
       protocol_ops_and_multi_control_streams() ||
       moq_lite_session_edge_cases() || moq_lite_review_regressions() ||
-      track_dispatch_consumption() || control_dispatch_consumption() ||
-      control_error_accounting() || checkpoint_ack_pressure() ||
-      repair_response_outcomes() || repair_queue_preflight(64, 24) ||
-      repair_queue_preflight(64, 1000) || repair_queue_preflight(63, 24) ||
+      moq_lite_publisher_regressions(false) ||
+      moq_lite_publisher_regressions(true) || track_dispatch_consumption() ||
+      control_dispatch_consumption() || control_error_accounting() ||
+      checkpoint_ack_pressure() || repair_response_outcomes() ||
+      repair_queue_preflight(64, 24) || repair_queue_preflight(64, 1000) ||
+      repair_queue_preflight(63, 24) ||
       repair_queue_preflight(64, QLINQ_FEC_MAX_TOTAL_SYMBOLS) ||
       repair_queue_preflight(63, QLINQ_FEC_MAX_TOTAL_SYMBOLS) ||
       deferred_repair_bounds_and_prune() ||

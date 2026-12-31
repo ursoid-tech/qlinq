@@ -12,7 +12,7 @@
     }                                                                          \
   } while (0)
 
-int main(void) {
+static int run_reconnect(qlinq_protocol_t protocol, uint16_t port) {
   static const char secret[] = "qlinq-reconnect-secret";
   qlinq_context_t *context = qlinq_context_create(NULL);
   qlinq_endpoint_t *listener = NULL, *replacement = NULL, *client = NULL;
@@ -22,10 +22,11 @@ int main(void) {
   CHECK(context, "create context");
 
   qlinq_endpoint_config_t listener_config =
-      qlinq_test_endpoint_config(true, 18992, secret);
+      qlinq_test_endpoint_config(true, port, secret);
   listener_config.idle_timeout_ms = 500;
   qlinq_endpoint_config_t client_config =
-      qlinq_test_endpoint_config(false, 18992, secret);
+      qlinq_test_endpoint_config(false, port, secret);
+  client_config.protocol = listener_config.protocol = protocol;
   client_config.idle_timeout_ms = 500;
   client_config.reconnect_enabled = true;
   client_config.reconnect_initial_delay_ms = 10;
@@ -35,7 +36,10 @@ int main(void) {
   CHECK(listener && client, "create initial endpoints");
 
   qlinq_stream_config_t stream_config = qlinq_test_stream_config(
-      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_FIXEDRATE, "api/reconnect");
+      QLINQ_CONTENT_DATA,
+      protocol == QLINQ_PROTOCOL_MOQ_LITE_07 ? QLINQ_DELIVERY_RELIABLE
+                                             : QLINQ_DELIVERY_FIXEDRATE,
+      "api/reconnect");
   publisher = qlinq_publish(listener, &stream_config);
   subscription = qlinq_subscribe(client, &stream_config);
   CHECK(publisher && subscription, "create initial streams");
@@ -114,10 +118,17 @@ int main(void) {
   }
   CHECK(received, "exact delivery continues after reconnect");
 
-  printf("===QLINQ RECONNECT OK===\n");
   result = 0;
 
 Cleanup:
   qlinq_context_destroy(context);
   return result;
+}
+
+int main(void) {
+  if (run_reconnect(QLINQ_PROTOCOL_V2, 18992) ||
+      run_reconnect(QLINQ_PROTOCOL_MOQ_LITE_07, 29482))
+    return 1;
+  puts("===QLINQ RECONNECT OK===");
+  return 0;
 }

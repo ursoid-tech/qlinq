@@ -218,6 +218,18 @@ bool transport_stream_can_accept_batch(quicly_stream_t *stream,
   return stream_can_accept_reserved(stream, frame_len, true, bytes, vectors);
 }
 
+bool transport_stream_can_accept_new_batch(quicly_conn_t *conn,
+                                           size_t frame_len, size_t *bytes,
+                                           size_t *vectors) {
+  transport_stream_ctx_t ctx = {.role = TRANSPORT_STREAM_ROLE_DATA};
+  quicly_stream_t stream = {.conn = conn, .data = &ctx};
+  quicly_sendstate_init(&stream.sendstate);
+  bool ok =
+      stream_can_accept_reserved(&stream, frame_len, true, bytes, vectors);
+  quicly_sendstate_dispose(&stream.sendstate);
+  return ok;
+}
+
 static quicly_error_t flatten_frame(quicly_sendbuf_vec_t *vec, void *dst,
                                     size_t off, size_t len) {
   retained_frame_t *frame = vec->cbdata;

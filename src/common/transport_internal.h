@@ -1327,6 +1327,7 @@ void transport_protocol_on_rack_loss(transport_conn_t *conn, uint64_t sub_id,
                                      bool is_parity);
 void transport_protocol_setup(transport_t *t);
 bool transport_protocol_send_hello(transport_conn_t *conn);
+void transport_protocol_emit_connected(transport_conn_t *conn);
 void transport_protocol_maybe_emit_connected(transport_conn_t *conn);
 bool transport_protocol_close_error(transport_conn_t *conn, const char *reason);
 bool transport_protocol_receive_block_frontier(transport_t *t,

@@ -42,8 +42,10 @@ static void drain_events(qlinq_context_t *ctx, qlinq_endpoint_t *ep_a,
       obs = obs_a;
     else if (ev.endpoint == ep_b)
       obs = obs_b;
-    if (!obs)
+    if (!obs) {
+      qlinq_event_release(&ev);
       continue;
+    }
     switch (ev.type) {
     case QLINQ_EVENT_PEER_READY:
       obs->peer_ready++;
@@ -77,6 +79,7 @@ static void drain_events(qlinq_context_t *ctx, qlinq_endpoint_t *ep_a,
     default:
       break;
     }
+    qlinq_event_release(&ev);
   }
 }
 
@@ -319,14 +322,13 @@ static int test_lite_delivery_and_coexistence(void) {
                             : ev.endpoint == v_srv ? &vs
                             : ev.endpoint == v_cli ? &vc
                                                    : NULL;
-      if (!obs)
-        continue;
-      if (ev.type == QLINQ_EVENT_PEER_READY) {
+      if (obs && ev.type == QLINQ_EVENT_PEER_READY) {
         obs->peer_ready++;
         obs->last_peer_id = ev.peer_id;
-      } else if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED) {
+      } else if (obs && ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED) {
         obs->sub_joined++;
       }
+      qlinq_event_release(&ev);
     }
   }
   CHECK(ls.peer_ready == 1 && lc.peer_ready == 1 && ls.sub_joined == 2,
@@ -393,9 +395,7 @@ static int test_lite_delivery_and_coexistence(void) {
                             : ev.endpoint == v_srv ? &vs
                             : ev.endpoint == v_cli ? &vc
                                                    : NULL;
-      if (!obs)
-        continue;
-      if (ev.type == QLINQ_EVENT_RECORD && obs->record_count < 32U) {
+      if (obs && ev.type == QLINQ_EVENT_RECORD && obs->record_count < 32U) {
         size_t idx = obs->record_count++;
         obs->groups[idx] = ev.record.group_id;
         obs->seqs[idx] = ev.record.sequence;
@@ -405,6 +405,7 @@ static int test_lite_delivery_and_coexistence(void) {
                                    : 0;
         obs->deliveries[idx] = ev.delivery;
       }
+      qlinq_event_release(&ev);
     }
   }
 
@@ -718,7 +719,7 @@ static int test_lite_review_regressions(void) {
   CHECK(!qlinq_stream_is_writable(dpub),
         "qlinq_stream_is_writable returns false when datagram queue is full");
 
-  /* 3. Late subscriber mid-group receives frame_start=1 (not 0 / keyframe) */
+  /* 3. A late whole-group subscriber waits for a complete group. */
   const uint8_t f0[] = "key0";
   qlinq_record_t r0 = {.group_id = 1,
                        .sequence = 0,
@@ -769,8 +770,8 @@ static int test_lite_review_regressions(void) {
   CHECK(qlinq_stream_send(rpub, &r1) == QLINQ_SEND_SENT,
         "send group 1 frame 1 to c1 + c2");
 
-  bool c1_got_f1 = false, c2_got_f1 = false, c2_f1_keyframe = true;
-  for (unsigned i = 0; i < 400 && !(c1_got_f1 && c2_got_f1); i++) {
+  bool c1_got_f1 = false, c2_got_f1 = false;
+  for (unsigned i = 0; i < 100; i++) {
     CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "deliver frame 1");
     qlinq_event_t ev;
     while (qlinq_next_event(ctx, &ev)) {
@@ -782,14 +783,29 @@ static int test_lite_review_regressions(void) {
         if (ev.endpoint == c2 && ev.record.group_id == 1 &&
             ev.record.sequence == 1) {
           c2_got_f1 = true;
-          c2_f1_keyframe = ev.record.keyframe;
         }
       }
       qlinq_event_release(&ev);
     }
   }
-  CHECK(c1_got_f1 && c2_got_f1 && !c2_f1_keyframe,
-        "late subscriber received frame 1 with sequence=1 and keyframe=false");
+  CHECK(c1_got_f1 && !c2_got_f1,
+        "late whole-group subscriber skips the unavailable group prefix");
+  r0.group_id = 2;
+  CHECK(qlinq_stream_send(rpub, &r0) == QLINQ_SEND_SENT,
+        "start a complete group for both subscribers");
+  bool c2_got_next = false;
+  for (unsigned i = 0; i < 300 && !c2_got_next; i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK,
+          "deliver next complete group");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.endpoint == c2 && ev.type == QLINQ_EVENT_RECORD &&
+          ev.record.group_id == 2 && ev.record.sequence == 0)
+        c2_got_next = true;
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(c2_got_next, "late subscriber receives next group from frame zero");
 
   /* 4. Reliable fan-out all-recipient retryability under tight egress budget */
   uint8_t *big = calloc(1, 56U * 1024U);
@@ -797,7 +813,7 @@ static int test_lite_review_regressions(void) {
   qlinq_send_result_t fan_res = QLINQ_SEND_SENT;
   for (unsigned k = 0; k < 6; k++) {
     qlinq_record_t brec = {
-        .group_id = 1, .sequence = 2U + k, .data = big, .size = 56U * 1024U};
+        .group_id = 2, .sequence = 1U + k, .data = big, .size = 56U * 1024U};
     fan_res = qlinq_stream_send(rpub, &brec);
     if (fan_res != QLINQ_SEND_SENT)
       break;
@@ -812,12 +828,63 @@ static int test_lite_review_regressions(void) {
   return 0;
 }
 
+static int test_independent_frame_identity(void) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  qlinq_endpoint_config_t cfg = qlinq_test_endpoint_config(true, 22721, "test");
+  cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  cfg.limits.max_reliable_record_bytes = 128 * 1024;
+  cfg.limits.max_stream_egress_bytes = 200 * 1024;
+  cfg.limits.max_total_stream_egress_bytes = 2 * 1024 * 1024 + 224 * 1024;
+  qlinq_endpoint_t *server = qlinq_listen(ctx, &cfg);
+  qlinq_stream_config_t sc = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "live/data");
+  qlinq_stream_t *pub = qlinq_publish(server, &sc);
+  CHECK(pub, "publish independent track");
+  cfg = qlinq_test_endpoint_config(false, 22721, "test");
+  cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  qlinq_endpoint_t *clients[2];
+  for (int i = 0; i < 2; i++) {
+    clients[i] = qlinq_connect(ctx, &cfg);
+    CHECK(qlinq_subscribe(clients[i], &sc), "subscribe independent track");
+    CHECK(qlinq_test_wait_joined(ctx, pub, 300, 2),
+          "join independent subscriber");
+  }
+  static uint8_t payload[120 * 1024];
+  for (int frame = 0; frame < 3; frame++) {
+    payload[0] = frame;
+    qlinq_record_t rec = {.data = payload,
+                          .size = frame == 1 ? sizeof(payload) : 1,
+                          .sequence = frame};
+    int res = qlinq_stream_send_independent(pub, &rec);
+    CHECK(res == (frame == 1 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_SENT),
+          "independent publication admission result");
+    unsigned received = 0;
+    for (int j = 0; j < 100; j++) {
+      qlinq_service(ctx, 2);
+      qlinq_event_t ev;
+      while (qlinq_next_event(ctx, &ev)) {
+        if (ev.type == QLINQ_EVENT_RECORD) {
+          CHECK(ev.record.sequence == *(const uint8_t *)ev.record.data,
+                "payload identity retains its publication frame index");
+          received++;
+        }
+        qlinq_event_release(&ev);
+      }
+    }
+    CHECK(received == (frame == 1 ? 1U : 2U),
+          "independent subscribers receive every admitted frame");
+  }
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
 int main(void) {
   if (portable_socket_init() != 0)
     return 1;
   int rc = test_fail_fast_contract() || test_cross_protocol_rejection() ||
            test_lite_delivery_and_coexistence() ||
-           test_mixed_protocol_bridge() || test_lite_review_regressions();
+           test_mixed_protocol_bridge() || test_lite_review_regressions() ||
+           test_independent_frame_identity();
   portable_socket_cleanup();
   if (!rc)
     puts("===MOQ LITE ENDPOINT OK===");

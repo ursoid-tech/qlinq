@@ -3,6 +3,7 @@ use strict;
 use warnings;
 use Test::More;
 use t::Util;
+use File::Temp qw(tempfile);
 
 subtest 'moq-lite-07 standalone wire codec' => sub {
     my $out = run_prog('./t/00util/test_moq_lite_wire');
@@ -25,5 +26,37 @@ subtest 'qlinq-app CLI moq-lite-07 protocol validation' => sub {
     ok($? != 0, 'qlinq-app bridge rejects moq-lite-07 with rateless mode');
     like($out, qr/invalid command line/, 'bridge moq-lite-07 + rateless rejected by CLI validation');
 };
+
+subtest 'Lite CLI rejects invalid configuration before touching output' => sub {
+    my ($fh, $path) = tempfile(UNLINK => 1);
+    print {$fh} "sample-output\n";
+    close $fh;
+    for my $args ('--mode rateless', '--mode fixedrate',
+                  '--repair-mode indexed', '--moq-path invalid', '--track live/') {
+        my $out = `./qlinq-app --protocol moq-lite-07 $args --peer 127.0.0.1:443 --output $path 2>&1`;
+        ok($? != 0, "rejects $args");
+        like($out, qr/invalid command line/, 'rejected during parsing');
+        open my $read, '<', $path or die $!;
+        local $/;
+        is(<$read>, "sample-output\n", 'existing output preserved');
+        close $read;
+    }
+    my $out = `./qlinq-app --network-mode bridge --protocol moq-lite-07 --mode rateless --upstream-peer 127.0.0.1:443 --downstream-listen 29004 --downstream-cert t/assets/server.crt --downstream-key t/assets/server.key --insecure-no-verify 2>&1`;
+    ok($? != 0, 'global explicit incompatible mode rejected on Lite legs');
+    like($out, qr/invalid command line/, 'global mode validated before opening bridge');
+};
+
+subtest 'Lite reordered mixed bridges' => sub {
+    my $out = run_prog('./t/00util/test_moq_lite_bridge');
+    like($out, qr/===MOQ LITE BRIDGE OK===/,
+         'reordered groups forward through rateless and fixedrate outputs');
+};
+
+for my $case (qw(announce receive session)) {
+    subtest "moq-lite-07 $case" => sub {
+        run_prog("./t/00util/test_moq_lite_$case");
+        pass("$case regression checks passed");
+    };
+}
 
 done_testing;

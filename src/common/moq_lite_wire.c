@@ -1145,6 +1145,27 @@ moq_lite_result_t moq_lite_encode_tracks_add(
                          write_tracks_add_body, &ctx, written_out);
 }
 
+static moq_lite_result_t write_tracks_remove_body(writer_t *wr,
+                                                  const void *ctx) {
+  const tracks_add_ctx_t *m = ctx;
+  if (m->kind != MOQ_LITE_TRACK_KIND_GROUP &&
+      m->kind != MOQ_LITE_TRACK_KIND_DATAGRAM)
+    return MOQ_LITE_INVALID;
+  moq_lite_result_t r = wr_varint(wr, m->kind);
+  return r == MOQ_LITE_OK ? wr_string(wr, m->track_name) : r;
+}
+
+moq_lite_result_t moq_lite_encode_tracks_remove(uint8_t *buf, size_t cap,
+                                                bool finished, uint64_t kind,
+                                                moq_lite_bytes_t track_name,
+                                                size_t *written_out) {
+  tracks_add_ctx_t ctx = {.kind = kind, .track_name = track_name};
+  return encode_envelope(buf, cap, true,
+                         finished ? MOQ_LITE_TRACKS_FINISH
+                                  : MOQ_LITE_TRACKS_REMOVE,
+                         write_tracks_remove_body, &ctx, written_out);
+}
+
 typedef struct {
   bool has_prefix_id;
   uint64_t prefix_id;

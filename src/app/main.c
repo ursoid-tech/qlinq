@@ -6,6 +6,7 @@
 
 #include "bridge.h"
 #include "cli_parse.h"
+#include "moq_lite_wire.h"
 #include "qlinq.h"
 #include "qlinq_bridge.h"
 #include "xfer.h"
@@ -83,6 +84,7 @@ typedef struct {
   /* bridge per-leg options */
   bridge_leg_opts_t legs[2];
   qlinq_delivery_t default_delivery;
+  bool mode_set;
   bool eager_subscribe;
   bool unordered;
   bool wait_subscribers_set;
@@ -806,11 +808,23 @@ static bool parse_bridge_leg_opt(bridge_leg_opts_t *leg, const char *suffix,
   return true;
 }
 
+static bool valid_moq_path(const char *path, qlinq_protocol_t protocol,
+                           bool listener) {
+  if (!path || !path[0])
+    return true;
+  size_t len = strlen(path);
+  return protocol == QLINQ_PROTOCOL_MOQ_LITE_07 && !listener && len < 256 &&
+         path[0] == '/' && moq_lite_utf8_valid((const uint8_t *)path, len);
+}
+
 /* returns 1 if valid, 0 if invalid (print usage), -1 if error already printed
  */
 static int validate_bridge_options(options_t *options) {
   if (options->experimental_cuback ||
       (options->eager_subscribe && options->wait_subscribers_set))
+    return 0;
+
+  if (!valid_moq_path(options->moq_path, QLINQ_PROTOCOL_MOQ_LITE_07, false))
     return 0;
 
   bridge_leg_opts_t *up = &options->legs[LEG_UPSTREAM];
@@ -850,16 +864,20 @@ static int validate_bridge_options(options_t *options) {
     if (!leg->protocol_set)
       leg->protocol = options->protocol;
     if (!leg->mode_set)
-      leg->delivery = leg->protocol == QLINQ_PROTOCOL_MOQ_LITE_07
-                          ? QLINQ_DELIVERY_RELIABLE
-                          : options->default_delivery;
+      leg->delivery =
+          leg->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 && !options->mode_set
+              ? QLINQ_DELIVERY_RELIABLE
+              : options->default_delivery;
     if (leg->net_mode == NETWORK_MULTICAST &&
         (leg->delivery == QLINQ_DELIVERY_RELIABLE ||
          leg->protocol == QLINQ_PROTOCOL_MOQ_LITE_07))
       return 0;
+    if (!valid_moq_path(leg->moq_path, leg->protocol, leg->listen_port != 0))
+      return 0;
     if (leg->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
-        leg->delivery != QLINQ_DELIVERY_RELIABLE &&
-        leg->delivery != QLINQ_DELIVERY_DATAGRAM)
+        (options->repair_mode != QLINQ_REPAIR_AUTO ||
+         (leg->delivery != QLINQ_DELIVERY_RELIABLE &&
+          leg->delivery != QLINQ_DELIVERY_DATAGRAM)))
       return 0;
   }
 
@@ -918,7 +936,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
                          .verify_peer = true};
   options->auth_token = (const uint8_t *)getenv("QLINQ_AUTH_TOKEN");
   uint64_t parsed;
-  bool mode_set = false, raw_options = false, transfer_timeout_set = false;
+  bool raw_options = false, transfer_timeout_set = false;
   bool track_set = false, bridge_only = false, bridge_incompatible = false;
   bool message_size_set = false;
 
@@ -1137,7 +1155,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
     } else if (strcmp(arg, "--tls-server-name") == 0) {
       options->tls_server_name = value;
     } else if (strcmp(arg, "--mode") == 0) {
-      mode_set = true;
+      options->mode_set = true;
       if (!cli_parse_delivery(value, &options->default_delivery))
         goto invalid;
     } else if (strcmp(arg, "--repair-mode") == 0) {
@@ -1237,9 +1255,18 @@ static bool parse_options(int argc, char **argv, options_t *options) {
     }
   }
 
+  if (!valid_moq_path(options->moq_path, options->protocol,
+                      options->listen_port != 0))
+    goto invalid;
   if (options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07) {
-    if (!mode_set)
+    if (!options->mode_set)
       options->default_delivery = QLINQ_DELIVERY_RELIABLE;
+    if (!moq_lite_split_stream_name(options->track_name, NULL, NULL) ||
+        options->enable_flexicast || options->network_mode != NETWORK_P2P ||
+        options->repair_mode != QLINQ_REPAIR_AUTO ||
+        (options->default_delivery != QLINQ_DELIVERY_RELIABLE &&
+         options->default_delivery != QLINQ_DELIVERY_DATAGRAM))
+      goto invalid;
     if (options->default_delivery == QLINQ_DELIVERY_DATAGRAM &&
         !message_size_set)
       options->message_size = 1181;
@@ -1269,7 +1296,8 @@ static bool parse_options(int argc, char **argv, options_t *options) {
                "-") == 0 ||
         raw_options || options->max_connections > 1 ||
         options->track_name[0] == '\0' ||
-        (mode_set && options->default_delivery != QLINQ_DELIVERY_RELIABLE &&
+        (options->mode_set &&
+         options->default_delivery != QLINQ_DELIVERY_RELIABLE &&
          options->default_delivery != QLINQ_DELIVERY_FIXEDRATE &&
          options->default_delivery != QLINQ_DELIVERY_RATELESS)) {
       fprintf(stderr,
@@ -1280,7 +1308,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
     }
     if (!track_set)
       strcpy(options->track_name, "qlinq-app/xfer-v1");
-    if (!mode_set)
+    if (!options->mode_set)
       options->default_delivery = QLINQ_DELIVERY_RELIABLE;
     options->max_connections = 1;
   } else if (transfer_timeout_set) {
@@ -1290,7 +1318,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       options->auth_token ? strlen((const char *)options->auth_token) : 0;
   if (options->auth_token_len > UINT16_MAX ||
       (options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
-       options->auth_token_len > 65532U) ||
+       options->auth_token_len > MOQ_LITE_MAX_AUTH_TOKEN_BYTES) ||
       ((options->default_delivery == QLINQ_DELIVERY_FIXEDRATE ||
         options->default_delivery == QLINQ_DELIVERY_RATELESS) &&
        options->message_size > QLINQ_MAX_FEC_RECORD_BYTES))
@@ -1887,7 +1915,11 @@ static bool configure_bridge_leg(qlinq_bridge_leg_config_t *dst,
 
   dst->endpoint.protocol = leg->protocol;
   dst->endpoint.moq_session_path =
-      leg->moq_path ? leg->moq_path : options->moq_path;
+      leg->moq_path
+          ? leg->moq_path
+          : (leg->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 && !dst->listen
+                 ? options->moq_path
+                 : NULL);
   dst->endpoint.idle_timeout_ms = options->idle_timeout_ms;
   dst->endpoint.path_probe_interval_ms = options->path_probe_interval_ms;
   dst->endpoint.repair_mode = options->repair_mode;
