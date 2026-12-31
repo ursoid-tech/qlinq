@@ -39,6 +39,8 @@ struct moq_lite_pub_sub {
   bool has_active_group;
   uint64_t active_group_start;
   uint64_t next_group_start;
+  bool abandoned_group_valid;
+  uint64_t abandoned_group;
   uint64_t frames_in_group;
   bool started;
   bool ended;
@@ -638,7 +640,8 @@ static bool lite_rx_settled_through(const moq_lite_rx_sub_t *rs,
                                     uint64_t group_id) {
   if (rs->is_datagram)
     return true;
-  if (!rs->has_start || rs->settled_through < group_id || rs->pending_groups)
+  if ((group_id > 0 && !rs->has_start) || rs->settled_through < group_id ||
+      rs->pending_groups)
     return false;
   for (quicly_stream_t *gs = rs->group_streams; gs;) {
     moq_lite_stream_t *gst = lite_stream_state(gs);
@@ -674,6 +677,8 @@ static void lite_on_connection_service(transport_t *t, transport_conn_t *conn) {
       rs->end_emitted = true;
       if (rs->ctrl_stream)
         lite_fin_stream(rs->ctrl_stream);
+      if (rs->track_stream)
+        lite_fin_stream(rs->track_stream);
       transport_event_t ev = {
           .type = TRANSPORT_EVENT_TRACK_END,
           .conn = conn,
@@ -1057,6 +1062,13 @@ static void handle_auth_rx(transport_t *t, transport_conn_t *conn,
       memcpy(copy, tok, tok_len);
     }
     transport_stream_ingress_shift(stream, consumed);
+    /* ensure CONNECTED registers the peer before admission runs */
+    if (!conn->quic_ready && quicly_connection_is_ready(conn->quic))
+      conn->quic_ready = true;
+    if (!conn->connected_emitted) {
+      conn->negotiated_limits = t->limits;
+      transport_protocol_emit_connected(conn);
+    }
     transport_event_t ev = {
         .type = TRANSPORT_EVENT_AUTH,
         .conn = conn,
@@ -1858,20 +1870,57 @@ static void handle_subscribe_rx(transport_t *t, transport_conn_t *conn,
         st->sub_id = sub.subscribe_id;
         transport_stream_ingress_shift(stream, consumed);
 
+        /* resolve live range_start so late joins do not claim existing history
+         * never existed */
+        uint64_t live_group_start = 0;
+        bool track_has_pos = false;
+        uint64_t track_group = 0, track_frame = 0;
+        for (size_t k = 0; k < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; k++) {
+          if (t->lite_track_pos[k].active &&
+              strcmp(t->lite_track_pos[k].name, ps->track_id.name) == 0) {
+            track_has_pos = true;
+            track_group = t->lite_track_pos[k].group_id;
+            track_frame = t->lite_track_pos[k].next_frame_index;
+            live_group_start = track_frame > 0 ? track_group + 1U : track_group;
+            break;
+          }
+        }
+        bool have_min_start = false;
+        uint64_t min_start = 0;
         /* answer each initial range with SUBSCRIBE_START */
         for (size_t i = 0; i < sub.range_count; i++) {
+          uint64_t rstart = live_group_start;
+          if (sub.ranges[i].start.type == MOQ_LITE_ANCHOR_TIME) {
+            if (sub.ranges[i].start.timestamp > rstart)
+              rstart = sub.ranges[i].start.timestamp;
+          } else if (sub.ranges[i].start.type == MOQ_LITE_ANCHOR_POSITION) {
+            if (track_has_pos && sub.ranges[i].start.timestamp == track_group &&
+                sub.ranges[i].start.frame >= track_frame)
+              rstart = track_group;
+            else if (sub.ranges[i].start.timestamp > rstart)
+              rstart = sub.ranges[i].start.timestamp;
+          }
+          if (!have_min_start || rstart < min_start) {
+            have_min_start = true;
+            min_start = rstart;
+          }
           moq_lite_subscribe_start_t start = {
               .range_id = i,
-              .range_start = {true, 0},
-              .largest_type = MOQ_LITE_LARGEST_EMPTY,
+              .range_start = {true, rstart},
+              .largest_type = track_has_pos ? MOQ_LITE_LARGEST_VALUE
+                                            : MOQ_LITE_LARGEST_EMPTY,
+              .largest_group = track_group,
+              .largest_frame = track_frame > 0 ? track_frame - 1U : 0U,
+              .largest_ended = 0,
           };
-          uint8_t sbuf[32];
+          uint8_t sbuf[40];
           size_t slen = 0;
           if (moq_lite_encode_subscribe_start(sbuf, sizeof(sbuf), &start,
                                               &slen) == MOQ_LITE_OK)
             (void)transport_stream_write_retained(stream, false, sbuf, slen,
                                                   NULL, 0, NULL, 0);
         }
+        ps->next_group_start = have_min_start ? min_start : live_group_start;
         ps->started = true;
         transport_event_t ev = {.type = TRANSPORT_EVENT_SUBSCRIBE,
                                 .conn = conn,
@@ -2154,9 +2203,23 @@ static void handle_datagrams_rx(transport_t *t, transport_conn_t *conn,
   /* subscriber receiving DATAGRAMS_INFO */
   ptls_iovec_t in = transport_stream_ingress_get(stream);
   if (st->first_msg_parsed) {
-    if (in.len > 0)
+    if (in.len > 0) {
       lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
                          "trailing bytes after DATAGRAMS_INFO");
+      return;
+    }
+    if (quicly_recvstate_transfer_complete(&stream->recvstate)) {
+      lite_fin_stream(stream);
+      moq_lite_rx_sub_t *rs = find_rx_sub_by_id(lite, st->sub_id);
+      if (rs && !rs->end_emitted) {
+        rs->end_emitted = true;
+        transport_event_t ev = {.type = TRANSPORT_EVENT_TRACK_END,
+                                .conn = conn,
+                                .track_id = rs->track_id,
+                                .object = {.track_id = rs->track_id}};
+        transport_emit_event(t, &ev);
+      }
+    }
     return;
   }
   moq_lite_datagrams_info_t info = {0};
@@ -2179,6 +2242,18 @@ static void handle_datagrams_rx(transport_t *t, transport_conn_t *conn,
   if (rs) {
     rs->info_received = true;
     rs->timescale = info.timescale;
+  }
+  if (transport_stream_ingress_get(stream).len == 0 &&
+      quicly_recvstate_transfer_complete(&stream->recvstate)) {
+    lite_fin_stream(stream);
+    if (rs && !rs->end_emitted) {
+      rs->end_emitted = true;
+      transport_event_t ev = {.type = TRANSPORT_EVENT_TRACK_END,
+                              .conn = conn,
+                              .track_id = rs->track_id,
+                              .object = {.track_id = rs->track_id}};
+      transport_emit_event(t, &ev);
+    }
   }
 }
 
@@ -2294,12 +2369,15 @@ static void handle_group_rx(transport_t *t, transport_conn_t *conn,
         lite_group_error(conn, stream, MOQ_LITE_STREAM_MALFORMED_TRACK);
         return;
       }
-      if (fhdr.end_delta > UINT64_MAX - st->group_start) {
+      /* section 8.8.3: End Delta is relative to the last stream frame's
+       * timestamp (or Group Start if none/scale-less) */
+      uint64_t end_base = st->last_timestamp;
+      if (fhdr.end_delta > UINT64_MAX - end_base) {
         lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
                            "group end overflow");
         return;
       }
-      lite_settle(rs, st->group_start, st->group_start + fhdr.end_delta);
+      lite_settle(rs, st->group_start, end_base + fhdr.end_delta);
       lite_group_shift(stream, st, fhdr.header_len);
       st->group_ended = true;
       continue;
@@ -2966,6 +3044,20 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
         }
         continue;
       }
+      if (ps->abandoned_group_valid && ps->abandoned_group == obj->group_id)
+        continue;
+      if (ps->has_active_group && ps->active_group_start == obj->group_id &&
+          ps->frames_in_group != pub_frame_index) {
+        /* section 5.2.3: never open a second Group Stream for the same Group
+         * Start; abort this incomplete group and resume on the next group */
+        if (ps->group_stream)
+          lite_reset_stream(ps->group_stream, MOQ_LITE_STREAM_EVICTED);
+        ps->group_stream = NULL;
+        ps->has_active_group = false;
+        ps->abandoned_group_valid = true;
+        ps->abandoned_group = obj->group_id;
+        continue;
+      }
       /* A whole-group late join cannot provide the missing prefix. Explicit
        * position ranges may start a slice at their requested frame. */
       if (!ps->has_active_group && pub_frame_index != 0) {
@@ -2991,7 +3083,6 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
       size_t payload_bytes = ps->meta ? 0U : obj->size;
       bool open_new = !ps->has_active_group || !ps->group_stream ||
                       ps->active_group_start != obj->group_id ||
-                      ps->frames_in_group != pub_frame_index ||
                       !quicly_sendstate_is_open(&ps->group_stream->sendstate);
       uint8_t ghdr[48];
       size_t ghdr_len = 0;
@@ -3069,10 +3160,18 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
       size_t skip_len = 0;
       if (!ps->has_active_group && ps->ctrl_stream &&
           obj->group_id > ps->next_group_start) {
+        bool had_published =
+            (ps->abandoned_group_valid &&
+             ps->abandoned_group >= ps->next_group_start &&
+             ps->abandoned_group < obj->group_id) ||
+            (have_pos && t->lite_track_pos[pos_idx].active &&
+             t->lite_track_pos[pos_idx].group_id >= ps->next_group_start &&
+             t->lite_track_pos[pos_idx].group_id < obj->group_id);
+        uint64_t span_type =
+            had_published ? MOQ_LITE_SUBSCRIBE_DROP : MOQ_LITE_SUBSCRIBE_SKIP;
         moq_lite_subscribe_span_t span = {.group_start = ps->next_group_start,
                                           .group_end = obj->group_id};
-        if (moq_lite_encode_subscribe_span(skip, sizeof(skip),
-                                           MOQ_LITE_SUBSCRIBE_SKIP, &span,
+        if (moq_lite_encode_subscribe_span(skip, sizeof(skip), span_type, &span,
                                            &skip_len) != MOQ_LITE_OK ||
             !transport_stream_can_accept_batch(ps->ctrl_stream, skip_len,
                                                &reserved_bytes,
@@ -3167,6 +3266,7 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
       }
       ps->group_stream = gs;
       ps->has_active_group = true;
+      ps->abandoned_group_valid = false;
       ps->active_group_start = obj->group_id;
       if (obj->group_id + 1U > ps->next_group_start)
         ps->next_group_start = obj->group_id + 1U;
@@ -3186,6 +3286,30 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
   }
 
   if (sent > 0 && have_pos) {
+    /* if an independent send advanced the group while another subscriber
+     * missed this frame, abort that subscriber's active group stream so we
+     * never emit a gap or a duplicate Group Stream */
+    if (independent && blocked > 0) {
+      for (size_t c = 0; c < conn_count; c++) {
+        transport_conn_t *conn = transport_connection_at(t, c);
+        moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+        if (!lite)
+          continue;
+        for (moq_lite_pub_sub_t *ps = lite->pub_subs; ps; ps = ps->next) {
+          if (!ps->is_datagram && !ps->ended && ps->has_active_group &&
+              ps->active_group_start == obj->group_id &&
+              ps->frames_in_group == pub_frame_index &&
+              strcmp(ps->track_id.name, obj->track_id.name) == 0) {
+            if (ps->group_stream)
+              lite_reset_stream(ps->group_stream, MOQ_LITE_STREAM_EVICTED);
+            ps->group_stream = NULL;
+            ps->has_active_group = false;
+            ps->abandoned_group_valid = true;
+            ps->abandoned_group = obj->group_id;
+          }
+        }
+      }
+    }
     t->lite_track_pos[pos_idx].active = true;
     t->lite_track_pos[pos_idx].group_id = obj->group_id;
     t->lite_track_pos[pos_idx].next_frame_index = pub_frame_index + 1U;
@@ -3218,8 +3342,13 @@ static bool lite_finish_subscription(transport_t *t, moq_lite_pub_sub_t *ps) {
                                         .group_end = published_end};
       uint8_t buf[32];
       size_t len = 0;
-      if (moq_lite_encode_subscribe_span(buf, sizeof(buf),
-                                         MOQ_LITE_SUBSCRIBE_SKIP, &span,
+      uint64_t span_type =
+          (pos < TRANSPORT_HARD_MAX_SUBSCRIPTIONS &&
+           t->lite_track_pos[pos].active &&
+           t->lite_track_pos[pos].group_id >= ps->next_group_start)
+              ? MOQ_LITE_SUBSCRIBE_DROP
+              : MOQ_LITE_SUBSCRIBE_SKIP;
+      if (moq_lite_encode_subscribe_span(buf, sizeof(buf), span_type, &span,
                                          &len) != MOQ_LITE_OK ||
           !transport_stream_write_retained(ps->ctrl_stream, false, buf, len,
                                            NULL, 0, NULL, 0)) {
@@ -3396,6 +3525,15 @@ static void lite_update_track_listing(transport_t *t,
       t->pub_tracks[t->pub_track_count++] = *track_id;
   } else if (found < t->pub_track_count) {
     t->pub_tracks[found] = t->pub_tracks[--t->pub_track_count];
+    if (!is_dgram) {
+      for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
+        if (t->lite_track_pos[i].active &&
+            strcmp(t->lite_track_pos[i].name, track_id->name) == 0) {
+          memset(&t->lite_track_pos[i], 0, sizeof(t->lite_track_pos[i]));
+          break;
+        }
+      }
+    }
   }
   moq_lite_bytes_t broadcast = {0}, name = {0};
   if (!moq_lite_split_stream_name(track_id->name, &broadcast, &name))

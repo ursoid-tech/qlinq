@@ -476,7 +476,12 @@ static void service_publish(app_t *app, int64_t now) {
       }
     }
 
-    qlinq_record_t record = {.group_id = 0,
+    uint64_t group_id =
+        (app->options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
+         app->options->default_delivery == QLINQ_DELIVERY_RELIABLE)
+            ? app->sent_records
+            : 0;
+    qlinq_record_t record = {.group_id = group_id,
                              .sequence = app->sent_records,
                              .data = app->message,
                              .size = app->pending_size,

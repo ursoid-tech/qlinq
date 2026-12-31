@@ -828,6 +828,94 @@ static int test_lite_review_regressions(void) {
   return 0;
 }
 
+static bool always_accept_admission(void *user_data, uint32_t peer_id,
+                                    qlinq_bytes_t token) {
+  (void)peer_id;
+  (void)token;
+  unsigned *calls = user_data;
+  if (calls)
+    (*calls)++;
+  return true;
+}
+
+static int test_hybrid_admission_and_reopen(void) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  CHECK(ctx != NULL, "create hybrid admission context");
+
+  /* 1. Hybrid TLS preference with always-accept admission callback */
+  unsigned admit_calls = 0;
+  qlinq_endpoint_config_t srv_cfg =
+      qlinq_test_endpoint_config(true, 22723, "hyb-secret");
+  srv_cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  srv_cfg.security.tls_group_policy = QLINQ_TLS_GROUP_PREFER_HYBRID;
+  qlinq_endpoint_t *srv = qlinq_listen_with_admission(
+      ctx, &srv_cfg, always_accept_admission, &admit_calls);
+  CHECK(srv != NULL, "listen hybrid Lite server");
+
+  qlinq_endpoint_config_t cli_cfg =
+      qlinq_test_endpoint_config(false, 22723, "hyb-secret");
+  cli_cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  cli_cfg.security.tls_group_policy = QLINQ_TLS_GROUP_PREFER_HYBRID;
+  qlinq_endpoint_t *cli = qlinq_connect(ctx, &cli_cfg);
+  CHECK(cli != NULL, "connect hybrid Lite client");
+
+  endpoint_obs_t so = {0}, co = {0};
+  for (unsigned i = 0; i < 400 && (so.peer_ready == 0 || co.peer_ready == 0);
+       i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service hybrid auth");
+    drain_events(ctx, srv, &so, cli, &co);
+  }
+  CHECK(admit_calls == 1 && so.peer_ready == 1 && co.peer_ready == 1 &&
+            so.peer_rejected == 0 && co.peer_rejected == 0,
+        "hybrid Lite client admitted without premature rejection");
+
+  /* 2. Reopening a finished track resets lite_track_pos cleanly */
+  qlinq_stream_config_t rsc = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "demo/reopen");
+  qlinq_stream_t *pub1 = qlinq_publish(srv, &rsc);
+  qlinq_stream_t *sub1 = qlinq_subscribe(cli, &rsc);
+  CHECK(pub1 && sub1, "open initial reopen track");
+  CHECK(qlinq_test_wait_joined(ctx, pub1, 300, 2), "sub1 joined");
+
+  const uint8_t p1[] = "first";
+  qlinq_record_t r1 = {
+      .group_id = 5, .sequence = 0, .data = p1, .size = sizeof(p1) - 1U};
+  CHECK(qlinq_stream_send(pub1, &r1) == QLINQ_SEND_SENT, "send initial group");
+  CHECK(qlinq_stream_finish(pub1) == QLINQ_STATUS_OK, "finish initial track");
+  qlinq_stream_close(pub1);
+  qlinq_stream_close(sub1);
+  for (unsigned i = 0; i < 100; i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "drain closed track");
+    qlinq_test_drain_events(ctx);
+  }
+
+  qlinq_stream_t *pub2 = qlinq_publish(srv, &rsc);
+  qlinq_stream_t *sub2 = qlinq_subscribe(cli, &rsc);
+  CHECK(pub2 && sub2, "reopen track with same name");
+  CHECK(qlinq_test_wait_joined(ctx, pub2, 300, 2), "sub2 joined");
+  const uint8_t p2[] = "second";
+  qlinq_record_t r2 = {
+      .group_id = 0, .sequence = 0, .data = p2, .size = sizeof(p2) - 1U};
+  CHECK(qlinq_stream_send(pub2, &r2) == QLINQ_SEND_SENT,
+        "reopened track accepts fresh group 0 immediately");
+
+  bool got_p2 = false;
+  for (unsigned i = 0; i < 300 && !got_p2; i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "deliver reopened frame");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.endpoint == cli && ev.type == QLINQ_EVENT_RECORD &&
+          ev.record.group_id == 0 && ev.record.size == sizeof(p2) - 1U)
+        got_p2 = true;
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(got_p2, "subscriber received frame on reopened track");
+
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
 static int test_independent_frame_identity(void) {
   qlinq_context_t *ctx = qlinq_context_create(NULL);
   qlinq_endpoint_config_t cfg = qlinq_test_endpoint_config(true, 22721, "test");
@@ -850,29 +938,39 @@ static int test_independent_frame_identity(void) {
           "join independent subscriber");
   }
   static uint8_t payload[120 * 1024];
-  for (int frame = 0; frame < 3; frame++) {
-    payload[0] = frame;
-    qlinq_record_t rec = {.data = payload,
-                          .size = frame == 1 ? sizeof(payload) : 1,
-                          .sequence = frame};
+  /* Frame 0 -> both; frame 1 (120 KiB) -> partial (blocked subscriber aborts
+   * group 0 per section 5.2.3); frame 2 -> only non-blocked subscriber (never
+   * a second Group Stream for group 0); group 1 frame 0 -> both cleanly. */
+  for (int step = 0; step < 4; step++) {
+    uint64_t group = step < 3 ? 0U : 1U;
+    uint64_t seq = step < 3 ? (uint64_t)step : 0U;
+    payload[0] = (uint8_t)seq;
+    qlinq_record_t rec = {.group_id = group,
+                          .data = payload,
+                          .size = step == 1 ? sizeof(payload) : 1,
+                          .sequence = seq};
     int res = qlinq_stream_send_independent(pub, &rec);
-    CHECK(res == (frame == 1 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_SENT),
-          "independent publication admission result");
+    int expected_res = step == 1 ? QLINQ_SEND_PARTIAL : QLINQ_SEND_SENT;
+    CHECK(res == expected_res, "independent publication admission result");
     unsigned received = 0;
     for (int j = 0; j < 100; j++) {
       qlinq_service(ctx, 2);
       qlinq_event_t ev;
       while (qlinq_next_event(ctx, &ev)) {
         if (ev.type == QLINQ_EVENT_RECORD) {
-          CHECK(ev.record.sequence == *(const uint8_t *)ev.record.data,
-                "payload identity retains its publication frame index");
+          CHECK(
+              ev.record.group_id == group &&
+                  ev.record.sequence == *(const uint8_t *)ev.record.data,
+              "payload identity retains its publication group and frame index");
           received++;
         }
         qlinq_event_release(&ev);
       }
     }
-    CHECK(received == (frame == 1 ? 1U : 2U),
-          "independent subscribers receive every admitted frame");
+    unsigned expected_rx = (step == 0 || step == 3) ? 2U : 1U;
+    CHECK(
+        received == expected_rx,
+        "blocked subscriber abandons incomplete group and resumes next group");
   }
   qlinq_context_destroy(ctx);
   return 0;
@@ -884,7 +982,8 @@ int main(void) {
   int rc = test_fail_fast_contract() || test_cross_protocol_rejection() ||
            test_lite_delivery_and_coexistence() ||
            test_mixed_protocol_bridge() || test_lite_review_regressions() ||
-           test_independent_frame_identity();
+           test_independent_frame_identity() ||
+           test_hybrid_admission_and_reopen();
   portable_socket_cleanup();
   if (!rc)
     puts("===MOQ LITE ENDPOINT OK===");
