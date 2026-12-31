@@ -1178,26 +1178,42 @@ qlinq_send_result_t tp_group_record(transport_t *t, const moq_object_t *obj,
       !tp_track_group_within_lifetime(t, &obj->track_id, obj->group_id))
     return QLINQ_SEND_INVALID;
   size_t bucket_index;
+  transport_publication_attempt_t *attempt = t->publication_attempt;
+  t->publication_attempt = NULL;
   qlinq_send_result_t selection = select_group_bucket(t, obj, &bucket_index);
-  if (selection != QLINQ_SEND_SENT)
+  t->publication_attempt = attempt;
+  if (selection != QLINQ_SEND_SENT) {
+    if (selection == QLINQ_SEND_WOULD_BLOCK && attempt)
+      attempt->retryable = true;
     return selection;
+  }
   transport_pending_group_t *group = &t->pending_groups[bucket_index];
 
   for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; ++b) {
     transport_pending_group_t *other = &t->pending_groups[b];
     if (other != group && other->size && other->group_id < obj->group_id &&
-        transport_track_id_equal(&other->track_id, &obj->track_id) &&
-        !transport_publish_flush_group_bucket(t, b))
+        transport_track_id_equal(&other->track_id, &obj->track_id)) {
+      t->publication_attempt = NULL;
+      bool flushed = transport_publish_flush_group_bucket(t, b);
+      t->publication_attempt = attempt;
+      if (flushed)
+        continue;
+      if (attempt)
+        attempt->retryable = true;
       return QLINQ_SEND_WOULD_BLOCK;
+    }
   }
   transport_track_profile_t rec_profile =
       transport_get_track_profile(t, &obj->track_id);
   uint64_t rec_now_ns = transport_now_ns(t);
   uint64_t rec_expires_ns = 0;
-  if (!transport_repair_policy_record_expiry_ns(
-          &rec_profile.policy, obj->deadline_mode, obj->deadline_budget_us,
-          rec_now_ns, &rec_expires_ns))
+  if (attempt && attempt->cutoff_ns) {
+    rec_expires_ns = attempt->cutoff_ns;
+  } else if (!transport_repair_policy_record_expiry_ns(
+                 &rec_profile.policy, obj->deadline_mode,
+                 obj->deadline_budget_us, rec_now_ns, &rec_expires_ns)) {
     return QLINQ_SEND_INVALID;
+  }
 
   bool must_flush = false;
   if (group->size > 0) {
@@ -1245,18 +1261,29 @@ qlinq_send_result_t tp_group_record(transport_t *t, const moq_object_t *obj,
   if (must_flush) {
     bool switching_track =
         !transport_track_id_equal(&group->track_id, &obj->track_id);
+    t->publication_attempt = NULL;
     qlinq_send_result_t result =
         flush_group(t, group, NULL, switching_track, true);
+    t->publication_attempt = attempt;
     /* This record has not been admitted while an earlier group is pending,
      * even when that group has already reached some recipients. */
-    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL)
+    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_PARTIAL) {
+      if (attempt)
+        attempt->retryable = true;
       return QLINQ_SEND_WOULD_BLOCK;
+    }
     if (result != QLINQ_SEND_SENT && result != QLINQ_SEND_NO_SUBSCRIBERS)
       return QLINQ_SEND_FAILED;
     if (!tp_track_group_within_lifetime(t, &obj->track_id, obj->group_id))
       return QLINQ_SEND_INVALID;
   }
 
+  if (attempt && attempt->cutoff_ns &&
+      transport_sample_now_ns(t) >= attempt->cutoff_ns) {
+    attempt->terminal = true;
+    t->stats.ep.publish_expired_before_wire++;
+    return QLINQ_SEND_WOULD_BLOCK;
+  }
   uint64_t now = transport_now_ms(t);
   if (group->size == 0) {
     size_t count = transport_connection_count(t);
@@ -1344,8 +1371,11 @@ qlinq_send_result_t tp_group_record(transport_t *t, const moq_object_t *obj,
       return QLINQ_SEND_BUFFERED;
     }
     /* an expired block's object id is retired; the caller must not retry it */
-    if (result == QLINQ_SEND_SENT && expired)
+    if (result == QLINQ_SEND_SENT && expired) {
+      if (attempt)
+        attempt->terminal = true;
       return QLINQ_SEND_PARTIAL;
+    }
     return result == QLINQ_SEND_SENT && !expired ? QLINQ_SEND_SENT
                                                  : QLINQ_SEND_FAILED;
   }

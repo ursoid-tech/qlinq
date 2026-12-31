@@ -73,6 +73,12 @@ publish_reliable(transport_t *t, const moq_object_t *obj, bool independent) {
     }
     admitted[i] = true;
   }
+  if (t->publication_attempt && t->publication_attempt->cutoff_ns &&
+      transport_sample_now_ns(t) >= t->publication_attempt->cutoff_ns) {
+    t->publication_attempt->terminal = true;
+    t->stats.ep.publish_expired_before_wire++;
+    return QLINQ_SEND_WOULD_BLOCK;
+  }
   size_t delivered = 0;
   for (size_t i = first; i < end; i++) {
     if (!admitted[i])
@@ -448,6 +454,8 @@ static qlinq_send_result_t publish_subblocked_object(
             QLINQ_DEADLINE_DECODE_MARGIN_US) <= 0) {
       track_state->subblock_resume.active = false;
       t->stats.ep.publish_expired_before_wire++;
+      if (t->publication_attempt)
+        t->publication_attempt->terminal = true;
       return QLINQ_SEND_PARTIAL;
     }
     frame.has_finite_record = frame.expires_at_ns != 0;
@@ -627,6 +635,10 @@ static qlinq_send_result_t publish_subblocked_object(
                                          .subblock_cohort_id = cohort_id,
                                          .prev_block_k = 0};
     uint64_t attempt_now_ns = transport_now_ns(t);
+    if (t->publication_attempt) {
+      t->publication_attempt->terminal = false;
+      t->publication_attempt->retryable = false;
+    }
     qlinq_send_result_t last_res =
         tp_publish_object_ex(t, &sub_obj, fec_limit, &sub_meta, NULL);
     if (last_res == QLINQ_SEND_SENT || last_res == QLINQ_SEND_PARTIAL) {
@@ -652,6 +664,8 @@ static qlinq_send_result_t publish_subblocked_object(
               t, &sub_obj, cohort_id, frame.expires_at_ns, attempt_now_ns)) {
         memset(&track_state->subblock_resume, 0,
                sizeof(track_state->subblock_resume));
+        if (t->publication_attempt)
+          t->publication_attempt->terminal = true;
         return QLINQ_SEND_PARTIAL;
       }
       track_state->subblock_resume.origin_time_ns = frame.origin_time_ns;
@@ -668,6 +682,8 @@ static qlinq_send_result_t publish_subblocked_object(
       track_state->subblock_resume.subblock_count = (uint8_t)subblock_count;
       track_state->subblock_resume.next_subblock = (uint8_t)b;
       track_state->subblock_resume.had_partial = had_partial;
+      if (t->publication_attempt)
+        t->publication_attempt->retryable = true;
       return QLINQ_SEND_WOULD_BLOCK;
     }
     memset(&track_state->subblock_resume, 0,
@@ -687,6 +703,15 @@ static qlinq_send_result_t publish_subblocked_object(
          sizeof(track_state->subblock_resume));
   free(row_buf);
   return had_partial ? QLINQ_SEND_PARTIAL : QLINQ_SEND_SENT;
+}
+
+static void note_blocked_recipient(transport_publication_attempt_t *attempt) {
+  if (!attempt)
+    return;
+  if (attempt->recipient_terminal)
+    attempt->terminal = true;
+  else
+    attempt->retryable = true;
 }
 
 qlinq_send_result_t tp_publish_object_ex(transport_t *t,
@@ -728,10 +753,14 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
         .explicit_unlimited = retained->explicit_unlimited};
   } else if (!meta) {
     resolved.deadline.origin_time_ns = now_ns;
-    if (!transport_repair_policy_record_expiry_ns(
-            &profile.policy, obj->deadline_mode, obj->deadline_budget_us,
-            resolved.deadline.origin_time_ns, &resolved.deadline.expires_at_ns))
+    if (t->publication_attempt && t->publication_attempt->cutoff_ns) {
+      resolved.deadline.expires_at_ns = t->publication_attempt->cutoff_ns;
+    } else if (!transport_repair_policy_record_expiry_ns(
+                   &profile.policy, obj->deadline_mode, obj->deadline_budget_us,
+                   resolved.deadline.origin_time_ns,
+                   &resolved.deadline.expires_at_ns)) {
       return QLINQ_SEND_INVALID;
+    }
     resolved.deadline.explicit_unlimited =
         obj->deadline_mode == QLINQ_DEADLINE_NONE;
     resolved.deadline.has_finite_record = resolved.deadline.expires_at_ns != 0;
@@ -903,7 +932,9 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
     bool complete;
   } sent_flows[TRANSPORT_FLEXICAST_MAX_FLOWS];
   size_t sent_flow_count = 0;
-  bool flexicast_backpressure = false;
+  transport_flexicast_flow_t *blocked_flows[TRANSPORT_FLEXICAST_MAX_FLOWS];
+  size_t blocked_flow_count = 0;
+  bool shared_backpressure = false;
   const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
   if (t->flexicast_enabled && t->is_server && fc) {
     for (size_t f = 0; f < t->flexicast.capacity; f++) {
@@ -914,9 +945,14 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
           !tp_flexicast_flow_matches_meta(t, flow, &obj->track_id, meta))
         continue;
       uint16_t sent_symbols = 0;
+      bool fc_deadline_rejected = false;
+      if (t->publication_attempt) {
+        t->publication_attempt->recipient_terminal = false;
+      }
       qlinq_send_result_t result = tp_publish_datagram_to_flexicast(
           t, flow, obj, &profile, symbol_size, data_symbols, &cached_symbols,
-          &cached_total_symbols, &sent_symbols, meta, group);
+          &cached_total_symbols, &sent_symbols, meta, group,
+          &fc_deadline_rejected);
       if (result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) {
         if (sent_symbols > maximum_sent_symbols)
           maximum_sent_symbols = sent_symbols;
@@ -926,8 +962,12 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
         partially_queued |= result == QLINQ_SEND_PARTIAL;
       } else if (result == QLINQ_SEND_WOULD_BLOCK) {
         failure = QLINQ_SEND_WOULD_BLOCK;
-        flexicast_backpressure = true;
-        break;
+        note_blocked_recipient(t->publication_attempt);
+        blocked_flows[blocked_flow_count++] = flow;
+        if (!fc_deadline_rejected) {
+          shared_backpressure = true;
+          break;
+        }
       }
     }
   }
@@ -959,8 +999,14 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
     }
     /* Retain metadata for earlier shared deliveries, but do not bypass a
      * blocked shared queue by admitting this publication over unicast. */
-    if (flexicast_backpressure)
+    bool shared_blocked = false;
+    for (size_t f = 0; f < blocked_flow_count; f++)
+      shared_blocked |= fc->member_is_listening(blocked_flows[f], conn);
+    if (shared_backpressure || shared_blocked) {
+      if (shared_backpressure && !shared_blocked && t->publication_attempt)
+        t->publication_attempt->retryable = true;
       continue;
+    }
 #endif
     if (!symbol_framed &&
         obj->size > conn->negotiated_limits.max_fec_record_bytes) {
@@ -977,10 +1023,15 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
         symbol_framed ? symbol_size : estimate_symbol_size;
     /* admission observes mutable rate and pacing budgets for each recipient */
     uint64_t admission_now = transport_now_ns(t);
+    if (t->publication_attempt) {
+      t->publication_attempt->recipient_terminal = false;
+    }
     qlinq_send_result_t result = tp_publish_datagram_to_conn(
         t, conn, obj, &profile, symbol_size, conn_est_symbol_size, data_symbols,
         fixed_repair ? recipient_totals[c] : 0, &cached_symbols,
         &cached_total_symbols, &sent_symbols, meta, group, admission_now);
+    if (result == QLINQ_SEND_WOULD_BLOCK)
+      note_blocked_recipient(t->publication_attempt);
     if ((result == QLINQ_SEND_SENT || result == QLINQ_SEND_PARTIAL) &&
         sent_symbols > maximum_sent_symbols)
       maximum_sent_symbols = sent_symbols;
@@ -1070,8 +1121,11 @@ qlinq_send_result_t tp_publish_object_ex(transport_t *t,
     }
   }
 
-  if (partially_queued || (delivered > 0 && delivered != eligible))
+  if (partially_queued || (delivered > 0 && delivered != eligible)) {
+    if (t->publication_attempt)
+      t->publication_attempt->terminal = false;
     return QLINQ_SEND_PARTIAL;
+  }
   if (delivered == 0) {
     if (eligible == 0) {
       tp_publish_log_no_recipients(t, &obj->track_id);
@@ -1088,6 +1142,12 @@ publish_record(transport_t *t, const moq_object_t *obj, bool independent) {
       !transport_track_id_valid(&obj->track_id) ||
       !qlinq_route_policy_valid(&obj->route_policy))
     return QLINQ_SEND_INVALID;
+  if (t->publication_attempt && t->publication_attempt->cutoff_ns &&
+      transport_sample_now_ns(t) >= t->publication_attempt->cutoff_ns) {
+    t->publication_attempt->terminal = true;
+    t->stats.ep.publish_expired_before_wire++;
+    return QLINQ_SEND_WOULD_BLOCK;
+  }
   transport_track_profile_t profile =
       transport_get_track_profile(t, &obj->track_id);
   if (((independent || obj->target_peer_id) && !profile.reliable) ||
@@ -1118,6 +1178,9 @@ publish_record(transport_t *t, const moq_object_t *obj, bool independent) {
         tp_find_fec_track_state(t, &obj->track_id, false)
             ->subblock_resume.active = false;
         t->stats.ep.publish_expired_before_wire++;
+        if (t->publication_attempt) {
+          t->publication_attempt->terminal = true;
+        }
         return QLINQ_SEND_PARTIAL;
       }
       effective_obj.route_policy = state->subblock_resume.route_policy;
@@ -1141,6 +1204,10 @@ static qlinq_send_result_t publish(transport_t *t, const moq_object_t *obj,
                                    bool independent) {
   if (!transport_owner_ok(t))
     return QLINQ_SEND_INVALID;
+  if (t->publication_attempt) {
+    t->publication_attempt->terminal = false;
+    t->publication_attempt->retryable = false;
+  }
   qlinq_send_result_t result = publish_record(t, obj, independent);
   switch (result) {
   case QLINQ_SEND_SENT:
@@ -1182,6 +1249,17 @@ bool transport_publish(transport_t *t, const moq_object_t *obj) {
   qlinq_send_result_t result = transport_publish_ex(t, obj);
   return result == QLINQ_SEND_SENT || result == QLINQ_SEND_BUFFERED ||
          result == QLINQ_SEND_NO_SUBSCRIBERS;
+}
+
+bool transport_track_has_checkpoint_subscribers(transport_t *t,
+                                                moq_track_id_t track_id) {
+  if (!t)
+    return false;
+  for (size_t i = 0; i < transport_connection_count(t); i++)
+    if (tp_conn_is_checkpoint_subscriber(transport_connection_at(t, i),
+                                         &track_id, true))
+      return true;
+  return false;
 }
 
 bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
@@ -1320,4 +1398,16 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
       memset(state, 0, sizeof(*state));
   }
   return !found || succeeded;
+}
+
+bool transport_publish_retire_frame(transport_t *t, const moq_track_id_t *track,
+                                    uint64_t group_id, uint64_t frame_id) {
+  transport_fec_track_state_t *state = tp_find_fec_track_state(t, track, false);
+  if (state && state->subblock_resume.active &&
+      state->subblock_resume.group_id == group_id &&
+      state->subblock_resume.frame_id == frame_id) {
+    memset(&state->subblock_resume, 0, sizeof(state->subblock_resume));
+    return true;
+  }
+  return false;
 }

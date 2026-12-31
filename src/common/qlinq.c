@@ -1802,6 +1802,26 @@ static qlinq_send_result_t stream_send(qlinq_stream_t *stream,
   return result;
 }
 
+qlinq_send_result_t
+qlinq_stream_send_cutoff(qlinq_stream_t *stream, const qlinq_record_t *record,
+                         uint64_t cutoff_ns,
+                         transport_publication_attempt_t *attempt) {
+  if (!stream_access(stream))
+    return QLINQ_SEND_INVALID;
+  transport_t *t = stream->endpoint->transport;
+  if (!t)
+    return QLINQ_SEND_INVALID;
+  transport_publication_attempt_t local = {.cutoff_ns = cutoff_ns};
+  if (!attempt)
+    attempt = &local;
+  *attempt = local;
+  transport_publication_attempt_t *saved = t->publication_attempt;
+  t->publication_attempt = attempt;
+  qlinq_send_result_t result = stream_send(stream, record, false, 0);
+  t->publication_attempt = saved;
+  return result;
+}
+
 qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                                       const qlinq_record_t *record) {
   return stream_send(stream, record, false, 0);

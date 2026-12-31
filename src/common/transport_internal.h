@@ -385,6 +385,8 @@ typedef struct {
 } transport_receive_state_t;
 
 struct transport_t {
+  /* only internal bridge sends install an attempt for the duration of a call */
+  transport_publication_attempt_t *publication_attempt;
   transport_drive_host_t drive_host;
   bool host_callback_active, turn_active;
   void *host_context; /* optional owner of the public polling wrapper */

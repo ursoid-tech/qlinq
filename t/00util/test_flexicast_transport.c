@@ -225,6 +225,59 @@ static void test_mixed_group_retry(transport_t *server,
          memcmp(unicast->payload, payload, sizeof(payload)) == 0);
 }
 
+/* a cohort that cannot meet the cutoff must not consume the attempt's
+ * terminal state or block the independent fast unicast recipient */
+static void test_mixed_deadline(transport_t *server,
+                                flexicast_test_state_t *shared,
+                                flexicast_test_state_t *unicast,
+                                const moq_track_id_t *track) {
+  transport_flexicast_flow_t *flow = NULL;
+  for (size_t i = 0; i < server->flexicast.capacity; i++) {
+    transport_flexicast_flow_t *candidate = &server->flexicast.flows[i];
+    if (candidate->active && candidate->source &&
+        transport_track_id_equal(&candidate->track_id, track))
+      flow = candidate;
+  }
+  assert(flow && flow->listening_count == 1);
+  for (size_t i = 0; i < server->conn_count; i++) {
+    transport_conn_t *conn = server->conns[i];
+    bool listening = transport_flexicast_member_is_listening(flow, conn);
+    assert(transport_mock_native_path_state(server, conn, 0, 50000,
+                                            listening ? 250 : 1, 0));
+  }
+  static const uint8_t payload[] = "fast independent subscriber";
+  moq_object_t object = {.track_id = *track,
+                         .object_id = 1,
+                         .data = payload,
+                         .size = sizeof(payload)};
+  transport_publication_attempt_t attempt = {
+      .cutoff_ns = transport_now_ns(server) + UINT64_C(100000000)};
+  server->publication_attempt = &attempt;
+  qlinq_send_result_t result = transport_publish_ex(server, &object);
+  server->publication_attempt = NULL;
+  assert(result == QLINQ_SEND_PARTIAL && !attempt.terminal);
+  for (unsigned i = 0; i < 40; i++) {
+    drive(server, shared->transport, unicast->transport);
+    usleep(1000);
+  }
+  assert(shared->objects_received == 0);
+  assert(unicast->objects_received == 1);
+  assert(unicast->payload_size == sizeof(payload));
+  assert(memcmp(unicast->payload, payload, sizeof(payload)) == 0);
+
+  /* direct publication without publication_attempt must also reach unicast */
+  object.object_id = 2;
+  object.deadline_mode = QLINQ_DEADLINE_FINITE;
+  object.deadline_budget_us = QLINQ_DEADLINE_MS(100);
+  assert(transport_publish_ex(server, &object) == QLINQ_SEND_PARTIAL);
+  for (unsigned i = 0; i < 40; i++) {
+    drive(server, shared->transport, unicast->transport);
+    usleep(1000);
+  }
+  assert(shared->objects_received == 0);
+  assert(unicast->objects_received == 2);
+}
+
 static transport_config_t fc_config(bool server, bool ipv6, uint16_t port,
                                     const char *group, uint16_t group_port,
                                     const char *iface,
@@ -1099,7 +1152,9 @@ int main(int argc, char **argv) {
   bool mcbbr = mcbbr_native || mcbbr_replicated;
   bool native6 = argc == 2 && strcmp(mode, "--native6") == 0;
   bool native6_fallback = argc == 2 && strcmp(mode, "--native6-fallback") == 0;
-  bool mixed_retry = argc == 2 && strcmp(mode, "--mixed-retry") == 0;
+  bool mixed_deadline = argc == 2 && strcmp(mode, "--mixed-deadline") == 0;
+  bool mixed_retry =
+      mixed_deadline || (argc == 2 && strcmp(mode, "--mixed-retry") == 0);
   bool native_multicast =
       argc == 2 &&
       (mcbbr_native || strcmp(mode, "--native") == 0 || native6 ||
@@ -1118,7 +1173,7 @@ int main(int argc, char **argv) {
             "[--base|--mcbbr|--mcbbr-replicated|--native|--native6|"
             "--native6-fallback|--join-fallback|--ack-fallback|--pacing|"
             "--control-flood|--membership|--membership6|--unsubscribe|"
-            "--unsubscribe6|--mixed-retry]\n",
+            "--unsubscribe6|--mixed-retry|--mixed-deadline]\n",
             argv[0]);
     return 1;
   }
@@ -1234,9 +1289,10 @@ int main(int argc, char **argv) {
   }
 
   moq_track_id_t track = {
-      .type = mixed_retry ? MOQ_TRACK_DATA : MOQ_TRACK_VIDEO,
-      .flags =
-          ((ack_fallback || pacing || mcbbr) ? 0 : MOQ_TRACK_FLAG_FEC_ENABLED)};
+      .type = mixed_retry && !mixed_deadline ? MOQ_TRACK_DATA : MOQ_TRACK_VIDEO,
+      .flags = ((mixed_deadline || ack_fallback || pacing || mcbbr)
+                    ? 0
+                    : MOQ_TRACK_FLAG_FEC_ENABLED)};
   strcpy(track.name, mixed_retry ? "mixed-retry" : "shared-video");
   if (!transport_subscribe(client_a, track) ||
       !transport_subscribe(client_b, track)) {
@@ -1263,8 +1319,12 @@ int main(int argc, char **argv) {
   }
 
   if (mixed_retry) {
-    test_mixed_group_retry(server, &client_a_state, &client_b_state, &track);
-    puts("===FLEXICAST MIXED GROUP RETRY OK===");
+    if (mixed_deadline)
+      test_mixed_deadline(server, &client_a_state, &client_b_state, &track);
+    else
+      test_mixed_group_retry(server, &client_a_state, &client_b_state, &track);
+    puts(mixed_deadline ? "===FLEXICAST MIXED DEADLINE OK==="
+                        : "===FLEXICAST MIXED GROUP RETRY OK===");
     goto Success;
   }
 

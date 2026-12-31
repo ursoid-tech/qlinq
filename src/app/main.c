@@ -733,9 +733,7 @@ static bool parse_bridge_leg_opt(bridge_leg_opts_t *leg, const char *suffix,
  */
 static int validate_bridge_options(options_t *options) {
   if (options->experimental_cuback ||
-      (options->eager_subscribe && options->wait_subscribers_set) ||
-      (options->count_limit != 0 && options->receive_limit != 0 &&
-       options->count_limit != options->receive_limit))
+      (options->eager_subscribe && options->wait_subscribers_set))
     return 0;
 
   bridge_leg_opts_t *up = &options->legs[LEG_UPSTREAM];
@@ -1807,7 +1805,8 @@ static int run_bridge_app(const options_t *options) {
   uint64_t limit =
       options->count_limit != 0 ? options->count_limit : options->receive_limit;
   bopt.stop_on_limit = limit != 0;
-  bopt.bridge.record_limit = limit;
+  bopt.bridge.record_limit = options->count_limit;
+  bopt.bridge.receive_record_limit = options->receive_limit;
   bopt.bridge.eager_subscribe = options->eager_subscribe;
   bopt.bridge.min_downstream_subscribers =
       options->required_subscriptions ? options->required_subscriptions : 1U;
