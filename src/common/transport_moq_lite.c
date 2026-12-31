@@ -217,7 +217,8 @@ static bool write_typed_stream_open(quicly_stream_t *stream, uint64_t stype,
                                          msg_len, NULL, 0);
 }
 
-static bool send_setup_stream(transport_conn_t *conn, moq_lite_conn_t *lite) {
+static bool send_setup_stream(transport_t *t, transport_conn_t *conn,
+                              moq_lite_conn_t *lite) {
   if (lite->setup_sent || !transport_tls_application_allowed(conn))
     return true;
   quicly_stream_t *s = NULL;
@@ -237,7 +238,12 @@ static bool send_setup_stream(transport_conn_t *conn, moq_lite_conn_t *lite) {
       .has_implementation = true,
       .implementation = {(const uint8_t *)impl, sizeof(impl) - 1U},
   };
-  uint8_t buf[64];
+  if (lite->is_client && t && t->moq_session_path[0]) {
+    setup.has_path = true;
+    setup.path.data = (const uint8_t *)t->moq_session_path;
+    setup.path.len = strlen(t->moq_session_path);
+  }
+  uint8_t buf[384];
   size_t len = 0;
   if (moq_lite_encode_setup(buf, sizeof(buf), &setup, &len) != MOQ_LITE_OK) {
     lite_reset_stream(s, MOQ_LITE_STREAM_INTERNAL_ERROR);
@@ -337,7 +343,7 @@ static void lite_on_connection_service(transport_t *t, transport_conn_t *conn) {
   if (!lite || !conn->quic_ready || !transport_tls_application_allowed(conn))
     return;
   if (!lite->setup_sent)
-    (void)send_setup_stream(conn, lite);
+    (void)send_setup_stream(t, conn, lite);
   emit_connected_once(t, conn, lite);
   if (lite->auth_rejected) {
     bool auth_flushed =
@@ -476,11 +482,15 @@ static void revoke_peer_auth(transport_t *t, transport_conn_t *conn,
 
 static void lite_on_stream_reset(transport_t *t, transport_conn_t *conn,
                                  quicly_stream_t *stream, quicly_error_t err) {
-  (void)err;
   moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
   moq_lite_stream_t *st = lite_stream_state(stream);
   if (!lite || !st)
     return;
+  transport_log(t, QLINQ_LOG_DEBUG, "moq-lite", 0, SIZE_MAX,
+                "stream reset id=%llu type=0x%llx err=0x%llx",
+                (unsigned long long)stream->stream_id,
+                (unsigned long long)st->stream_type,
+                (unsigned long long)QUICLY_ERROR_GET_ERROR_CODE(err));
   if (st->is_uni && st->type_parsed &&
       (st->stream_type == MOQ_LITE_STREAM_UNI_SETUP ||
        st->stream_type == MOQ_LITE_STREAM_UNI_ANNOUNCE)) {
@@ -491,6 +501,17 @@ static void lite_on_stream_reset(transport_t *t, transport_conn_t *conn,
   if (!st->is_uni && st->type_parsed &&
       st->stream_type == MOQ_LITE_STREAM_BIDI_AUTH &&
       lite->auth_stream == stream) {
+    if (lite->is_client && !conn->authenticated) {
+      /* section 5.1.6: pre-reply reset means peer does not use in-band AUTH */
+      conn->authenticated = true;
+      conn->protocol_ready = true;
+      conn->negotiated_limits = t->limits;
+      transport_event_t ev = {.type = TRANSPORT_EVENT_AUTH_COMPLETE,
+                              .conn = conn,
+                              .auth = {.success = true}};
+      transport_emit_event(t, &ev);
+      return;
+    }
     /* grant withdrawal by peer resets uncovered subscriptions */
     revoke_peer_auth(t, conn, lite);
     return;
@@ -699,6 +720,18 @@ static void handle_auth_rx(transport_t *t, transport_conn_t *conn,
         return;
       }
       transport_stream_ingress_shift(stream, consumed);
+      if (err.error_code == MOQ_LITE_SESSION_NOT_SUPPORTED &&
+          !conn->authenticated) {
+        /* section 5.1.6: in-band auth unsupported; rely on session path/TLS */
+        conn->authenticated = true;
+        conn->protocol_ready = true;
+        conn->negotiated_limits = t->limits;
+        transport_event_t ev = {.type = TRANSPORT_EVENT_AUTH_COMPLETE,
+                                .conn = conn,
+                                .auth = {.success = true}};
+        transport_emit_event(t, &ev);
+        return;
+      }
       conn->authenticated = false;
       conn->protocol_ready = false;
       transport_event_t ev = {.type = TRANSPORT_EVENT_AUTH_COMPLETE,
@@ -774,8 +807,9 @@ static bool ensure_local_announce_stream(transport_conn_t *conn,
   return true;
 }
 
-static void handle_announce_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
-                               quicly_stream_t *stream, moq_lite_stream_t *st) {
+static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
+                               moq_lite_conn_t *lite, quicly_stream_t *stream,
+                               moq_lite_stream_t *st) {
   for (;;) {
     ptls_iovec_t in = transport_stream_ingress_get(stream);
     if (in.len == 0)
@@ -916,6 +950,11 @@ static void handle_announce_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
                            "invalid ANNOUNCE_START");
         return;
       }
+      transport_log(t, QLINQ_LOG_DEBUG, "moq-lite", 0, SIZE_MAX,
+                    "announce start base=%llu keep=%llu suffix=%.*s",
+                    (unsigned long long)start.path_base,
+                    (unsigned long long)start.path_keep, (int)start.suffix.len,
+                    start.suffix.data ? (const char *)start.suffix.data : "");
       transport_stream_ingress_shift(stream, consumed);
       break;
     }
@@ -957,8 +996,9 @@ static void handle_announce_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
   }
 }
 
-static void handle_track_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
-                            quicly_stream_t *stream, moq_lite_stream_t *st) {
+static void handle_track_rx(transport_t *t, transport_conn_t *conn,
+                            moq_lite_conn_t *lite, quicly_stream_t *stream,
+                            moq_lite_stream_t *st) {
   ptls_iovec_t in = transport_stream_ingress_get(stream);
   if (!st->is_local) {
     if (st->first_msg_parsed) {
@@ -1034,6 +1074,11 @@ static void handle_track_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
   }
   transport_stream_ingress_shift(stream, consumed);
   st->first_msg_parsed = true;
+  transport_log(
+      t, QLINQ_LOG_DEBUG, "moq-lite", 0, SIZE_MAX,
+      "track info sub_id=%llu prio=%u timescale=%llu comp=%llu",
+      (unsigned long long)st->sub_id, (unsigned)info.publisher_priority,
+      (unsigned long long)info.timescale, (unsigned long long)info.compression);
   moq_lite_rx_sub_t *rs = find_rx_sub_by_id(lite, st->sub_id);
   if (rs) {
     rs->info_received = true;
@@ -1044,11 +1089,65 @@ static void handle_track_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
   }
 }
 
-static void handle_tracks_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
-                             quicly_stream_t *stream, moq_lite_stream_t *st) {
+static void handle_tracks_rx(transport_t *t, transport_conn_t *conn,
+                             moq_lite_conn_t *lite, quicly_stream_t *stream,
+                             moq_lite_stream_t *st) {
+  if (st->is_local) {
+    for (;;) {
+      ptls_iovec_t in = transport_stream_ingress_get(stream);
+      if (in.len == 0)
+        return;
+      uint64_t mtype = 0;
+      moq_lite_bytes_t body = {0};
+      size_t consumed = 0;
+      moq_lite_result_t r = moq_lite_peek_typed_message(in.base, in.len, &mtype,
+                                                        &body, &consumed);
+      if (r == MOQ_LITE_NEED_MORE) {
+        if (quicly_recvstate_transfer_complete(&stream->recvstate))
+          lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+        return;
+      }
+      if (r != MOQ_LITE_OK) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid TRACKS response");
+        return;
+      }
+      if (mtype == MOQ_LITE_TRACKS_ADD || mtype == MOQ_LITE_TRACKS_REMOVE ||
+          mtype == MOQ_LITE_TRACKS_FINISH) {
+        uint64_t kind = 0, nlen = 0;
+        size_t c1 = 0, c2 = 0;
+        if (moq_lite_decode_varint(body.data, body.len, &kind, &c1) !=
+                MOQ_LITE_OK ||
+            moq_lite_decode_varint(body.data + c1, body.len - c1, &nlen, &c2) !=
+                MOQ_LITE_OK ||
+            nlen > body.len - c1 - c2) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "invalid TRACKS entry");
+          return;
+        }
+        transport_log(t, QLINQ_LOG_DEBUG, "moq-lite", 0, SIZE_MAX,
+                      "tracks msg=0x%llx kind=%llu name=%.*s",
+                      (unsigned long long)mtype, (unsigned long long)kind,
+                      (int)nlen, (const char *)(body.data + c1 + c2));
+      } else if (mtype == MOQ_LITE_TRACKS_SYNCED) {
+        if (body.len != 0) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "invalid TRACKS SYNCED");
+          return;
+        }
+        transport_log(t, QLINQ_LOG_DEBUG, "moq-lite", 0, SIZE_MAX,
+                      "tracks synced");
+      } else {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "unknown TRACKS response type");
+        return;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+    }
+  }
   ptls_iovec_t in = transport_stream_ingress_get(stream);
-  if (st->is_local || st->first_msg_parsed) {
-    if (!st->is_local && in.len > 0)
+  if (st->first_msg_parsed) {
+    if (in.len > 0)
       lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
                          "second TRACKS message");
     return;
@@ -1264,6 +1363,11 @@ static void handle_subscribe_rx(transport_t *t, transport_conn_t *conn,
           rs->track_stream = NULL;
         }
       }
+      transport_log(t, QLINQ_LOG_DEBUG, "moq-lite", 0, SIZE_MAX,
+                    "subscribe start sub_id=%llu range=%llu largest_type=%u",
+                    (unsigned long long)st->sub_id,
+                    (unsigned long long)start.range_id,
+                    (unsigned)start.largest_type);
       transport_stream_ingress_shift(stream, consumed);
     } else if (mtype == MOQ_LITE_SUBSCRIBE_END) {
       moq_lite_subscribe_end_t end = {0};
@@ -1483,6 +1587,11 @@ static void handle_group_rx(transport_t *t, transport_conn_t *conn,
     }
     transport_stream_ingress_shift(stream, consumed);
     st->first_msg_parsed = true;
+    transport_log(t, QLINQ_LOG_DEBUG, "moq-lite", 0, SIZE_MAX,
+                  "group rx sub_id=%llu group_start=%llu frame_start=%llu",
+                  (unsigned long long)grp.subscribe_id,
+                  (unsigned long long)grp.group_start,
+                  (unsigned long long)grp.frame_start);
     st->sub_id = grp.subscribe_id;
     st->group_start = grp.group_start;
     st->frame_start = grp.frame_start;
@@ -1625,6 +1734,10 @@ static void lite_on_stream_receive(transport_t *t, transport_conn_t *conn,
     transport_stream_ingress_shift(stream, consumed);
     st->type_parsed = true;
     st->stream_type = stype;
+    transport_log(t, QLINQ_LOG_DEBUG, "moq-lite", 0, SIZE_MAX,
+                  "rx stream id=%llu uni=%d type=0x%llx",
+                  (unsigned long long)stream->stream_id, (int)st->is_uni,
+                  (unsigned long long)stype);
 
     if (st->is_uni) {
       if (stype == MOQ_LITE_STREAM_UNI_SETUP) {
@@ -1673,7 +1786,7 @@ static void lite_on_stream_receive(transport_t *t, transport_conn_t *conn,
     if (st->stream_type == MOQ_LITE_STREAM_UNI_SETUP)
       handle_setup_rx(conn, lite, stream, st);
     else if (st->stream_type == MOQ_LITE_STREAM_UNI_ANNOUNCE)
-      handle_announce_rx(conn, lite, stream, st);
+      handle_announce_rx(t, conn, lite, stream, st);
     else if (st->stream_type == MOQ_LITE_STREAM_UNI_GROUP)
       handle_group_rx(t, conn, lite, stream, st);
     return;
@@ -1687,10 +1800,10 @@ static void lite_on_stream_receive(transport_t *t, transport_conn_t *conn,
     handle_goaway_rx(conn, lite, stream, st);
     break;
   case MOQ_LITE_STREAM_BIDI_TRACK:
-    handle_track_rx(conn, lite, stream, st);
+    handle_track_rx(t, conn, lite, stream, st);
     break;
   case MOQ_LITE_STREAM_BIDI_TRACKS:
-    handle_tracks_rx(conn, lite, stream, st);
+    handle_tracks_rx(t, conn, lite, stream, st);
     break;
   case MOQ_LITE_STREAM_BIDI_SUBSCRIBE:
     handle_subscribe_rx(t, conn, lite, stream, st);
@@ -1748,7 +1861,7 @@ static bool lite_send_auth(transport_t *t, transport_conn_t *conn,
     return false;
   if (token_len > MOQ_LITE_MAX_AUTH_TOKEN_BYTES || (token_len > 0 && !token))
     return false;
-  if (!lite->setup_sent && !send_setup_stream(conn, lite))
+  if (!lite->setup_sent && !send_setup_stream(t, conn, lite))
     return false;
 
   quicly_stream_t *s = NULL;
@@ -1787,7 +1900,7 @@ static bool lite_respond_auth(transport_t *t, transport_conn_t *conn,
   moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
   if (!lite || !lite->auth_stream || !transport_tls_application_allowed(conn))
     return false;
-  if (!lite->setup_sent && !send_setup_stream(conn, lite))
+  if (!lite->setup_sent && !send_setup_stream(t, conn, lite))
     return false;
 
   uint8_t buf[64];
@@ -2241,6 +2354,24 @@ static bool lite_is_track_ready(transport_t *t,
   return true;
 }
 
+static size_t lite_count_track_subscribers(transport_t *t,
+                                           transport_conn_t *conn,
+                                           const moq_track_id_t *track_id) {
+  (void)t;
+  moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+  if (!lite || !track_id)
+    return 0;
+  bool is_dgram =
+      transport_track_delivery(track_id->flags) == QLINQ_DELIVERY_DATAGRAM;
+  size_t count = 0;
+  for (const moq_lite_pub_sub_t *ps = lite->pub_subs; ps; ps = ps->next) {
+    if (ps->is_datagram == is_dgram && !ps->ended &&
+        strcmp(ps->track_id.name, track_id->name) == 0)
+      count++;
+  }
+  return count;
+}
+
 static bool lite_on_shutdown(transport_t *t, transport_conn_t *conn,
                              const char *reason) {
   moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
@@ -2328,5 +2459,6 @@ const transport_protocol_ops_t qlinq_protocol_moq_lite_07_ops = {
     .publish = lite_publish,
     .finish_track = lite_finish_track,
     .is_track_ready = lite_is_track_ready,
+    .count_track_subscribers = lite_count_track_subscribers,
     .on_shutdown = lite_on_shutdown,
 };

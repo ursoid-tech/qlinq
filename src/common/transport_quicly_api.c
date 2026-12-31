@@ -1091,10 +1091,15 @@ bool transport_get_track_stats(transport_t *t, const moq_track_id_t *track,
     transport_conn_t *conn = transport_connection_at(t, i);
     if (conn && conn->authenticated && conn->quic &&
         quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING) {
-      const track_subscription_t *sub =
-          transport_subscriptions_find_const(&conn->send_subscriptions, track);
-      if (sub && sub->track_id.flags == track->flags)
-        stats->subscribers++;
+      if (t->protocol_ops && t->protocol_ops->count_track_subscribers) {
+        stats->subscribers +=
+            t->protocol_ops->count_track_subscribers(t, conn, track);
+      } else {
+        const track_subscription_t *sub = transport_subscriptions_find_const(
+            &conn->send_subscriptions, track);
+        if (sub && sub->track_id.flags == track->flags)
+          stats->subscribers++;
+      }
     }
   }
   return true;

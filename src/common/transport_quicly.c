@@ -753,6 +753,9 @@ static bool init_drive_quic_context(transport_t *t,
   t->protocol_ops = transport_protocol_ops_for(ep->protocol);
   if (!t->protocol_ops)
     return false;
+  if (ep->moq_session_path && ep->moq_session_path[0])
+    snprintf(t->moq_session_path, sizeof(t->moq_session_path), "%s",
+             ep->moq_session_path);
   t->offered_alpn =
       ptls_iovec_init(t->protocol_ops->alpn, t->protocol_ops->alpn_len);
   /* setup cryptographic context */

@@ -47,6 +47,9 @@ struct qlinq_bridge {
   bool upstream_grouped_data;
   bool downstream_grouped_data;
   bool downstream_checkpoint_recovery;
+  bool upstream_moq_lite;
+  bool downstream_moq_lite;
+  uint64_t min_downstream_group_id;
 
   size_t subscriber_threshold;
   bool eager_subscribe;
@@ -118,6 +121,9 @@ static bool validate_leg(const qlinq_bridge_leg_config_t *leg,
 
   if ((is_upstream && leg->listen && ep->limits.max_connections > 1) ||
       !qlinq_validate_stream_config(st, &ep->repair_policy) ||
+      (ep->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
+       st->delivery != QLINQ_DELIVERY_RELIABLE &&
+       st->delivery != QLINQ_DELIVERY_DATAGRAM) ||
       (st->route_policy.enabled && ep->group_delivery.enabled) ||
       (!is_upstream &&
        !transport_scheduler_allows_delivery(ep->scheduler_ops, st->delivery)))
@@ -624,7 +630,12 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
       }
     }
 
-    qlinq_record_t rec = {.group_id = node->group_id,
+    uint64_t send_group_id = node->group_id;
+    if (bridge->downstream_moq_lite &&
+        bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE &&
+        send_group_id < bridge->min_downstream_group_id)
+      send_group_id = bridge->min_downstream_group_id;
+    qlinq_record_t rec = {.group_id = send_group_id,
                           .sequence = bridge->next_downstream_object_id,
                           .data = node->data,
                           .size = node->size,
@@ -632,7 +643,7 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
                           .priority = node->priority};
     uint64_t cutoff_ns =
         node->has_playout_deadline ? node->playout_expires_ns : 0;
-    if (node->has_playout_deadline &&
+    if (node->has_playout_deadline && !bridge->downstream_moq_lite &&
         bridge->downstream_delivery != QLINQ_DELIVERY_RELIABLE) {
       if (down_max_age_us) {
         uint64_t local_cutoff =
@@ -683,6 +694,10 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
     if (res == QLINQ_SEND_PARTIAL)
       bridge->records_partial++;
 
+    if (bridge->downstream_moq_lite &&
+        bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE &&
+        rec.group_id > bridge->min_downstream_group_id)
+      bridge->min_downstream_group_id = rec.group_id;
     bridge->next_downstream_object_id++;
     bridge->records_forwarded++;
     bridge->bytes_forwarded += node->size;
@@ -716,8 +731,9 @@ static void maybe_complete_downstream(qlinq_bridge_t *bridge) {
   transport_track_profile_t profile =
       transport_get_track_profile(down_tp, &bridge->downstream_track);
   bool ok = true;
-  if (profile.checkpoint_recovery) {
-    if (bridge->propagate_track_end && bridge->records_forwarded == 0 &&
+  if (profile.checkpoint_recovery || bridge->downstream_moq_lite) {
+    if (profile.checkpoint_recovery && bridge->propagate_track_end &&
+        bridge->records_forwarded == 0 &&
         !transport_track_has_checkpoint_subscribers(down_tp,
                                                     bridge->downstream_track))
       return;
@@ -756,10 +772,15 @@ qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config) {
   bridge->owner_thread = pthread_self();
   bridge->upstream_listen = config->upstream.listen;
   bridge->downstream_listen = config->downstream.listen;
+  bridge->upstream_moq_lite =
+      config->upstream.endpoint.protocol == QLINQ_PROTOCOL_MOQ_LITE_07;
+  bridge->downstream_moq_lite =
+      config->downstream.endpoint.protocol == QLINQ_PROTOCOL_MOQ_LITE_07;
   bridge->upstream_delivery = config->upstream.stream.delivery;
   bridge->downstream_delivery = config->downstream.stream.delivery;
   bridge->upstream_stream_cfg = config->upstream.stream;
-  bridge->upstream_stream_cfg.ordered_delivery = config->ordered_fec_data;
+  bridge->upstream_stream_cfg.ordered_delivery =
+      !bridge->upstream_moq_lite && config->ordered_fec_data;
   bridge->upstream_stream_cfg.single_publisher = true;
 
   qlinq_stream_to_track(&config->upstream.stream, &bridge->upstream_track);

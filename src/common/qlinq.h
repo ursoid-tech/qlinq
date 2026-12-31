@@ -362,6 +362,9 @@ typedef struct {
   const char *bind_interface_names[QLINQ_MAX_PATHS];
   /* wire protocol selection; zero selects QLINQ_PROTOCOL_V2 */
   qlinq_protocol_t protocol;
+  /* optional RFC 3986 path-abempty (with optional ?query) sent in client
+   * moq-lite-07 SETUP parameter 0x2 (Path); NULL or empty uses default path */
+  const char *moq_session_path;
 } qlinq_endpoint_config_t;
 
 typedef struct {

@@ -61,11 +61,17 @@ typedef struct {
   const char *key_file;
   const char *ca_file;
   const char *auth_token;
+  const char *moq_path;
+  qlinq_protocol_t protocol;
+  bool protocol_set;
   bool allow_insecure;
 } bridge_leg_opts_t;
 
 typedef struct {
   network_mode_t network_mode;
+  qlinq_protocol_t protocol;
+  bool protocol_set;
+  const char *moq_path;
   const char *group;
   const char *group_interface;
   uint16_t group_port;
@@ -680,10 +686,30 @@ static bool parse_peer_list(const char *const *peers, size_t count,
   return true;
 }
 
+static bool parse_protocol_name(const char *value, qlinq_protocol_t *out) {
+  if (!value || !out)
+    return false;
+  if (strcmp(value, "qlinq-2") == 0) {
+    *out = QLINQ_PROTOCOL_V2;
+    return true;
+  }
+  if (strcmp(value, "moq-lite-07") == 0) {
+    *out = QLINQ_PROTOCOL_MOQ_LITE_07;
+    return true;
+  }
+  return false;
+}
+
 static bool parse_bridge_leg_opt(bridge_leg_opts_t *leg, const char *suffix,
                                  const char *value, bool is_downstream) {
   uint64_t parsed;
-  if (strcmp(suffix, "network-mode") == 0) {
+  if (strcmp(suffix, "protocol") == 0) {
+    if (!parse_protocol_name(value, &leg->protocol))
+      return false;
+    leg->protocol_set = true;
+  } else if (strcmp(suffix, "moq-path") == 0) {
+    leg->moq_path = value;
+  } else if (strcmp(suffix, "network-mode") == 0) {
     if (!parse_net_mode_leg(value, &leg->net_mode))
       return false;
     leg->net_mode_set = true;
@@ -770,17 +796,28 @@ static int validate_bridge_options(options_t *options) {
 
   for (int i = 0; i < 2; i++) {
     bridge_leg_opts_t *leg = &options->legs[i];
+    if (!leg->protocol_set)
+      leg->protocol = options->protocol;
     if (!leg->mode_set)
-      leg->delivery = options->default_delivery;
+      leg->delivery = leg->protocol == QLINQ_PROTOCOL_MOQ_LITE_07
+                          ? QLINQ_DELIVERY_RELIABLE
+                          : options->default_delivery;
     if (leg->net_mode == NETWORK_MULTICAST &&
-        leg->delivery == QLINQ_DELIVERY_RELIABLE)
+        (leg->delivery == QLINQ_DELIVERY_RELIABLE ||
+         leg->protocol == QLINQ_PROTOCOL_MOQ_LITE_07))
+      return 0;
+    if (leg->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
+        leg->delivery != QLINQ_DELIVERY_RELIABLE &&
+        leg->delivery != QLINQ_DELIVERY_DATAGRAM)
       return 0;
   }
 
   uint64_t limit =
       options->count_limit != 0 ? options->count_limit : options->receive_limit;
   if (options->one_shot && limit == 0 &&
-      up->delivery != QLINQ_DELIVERY_RATELESS)
+      up->delivery != QLINQ_DELIVERY_RATELESS &&
+      !(up->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
+        up->delivery == QLINQ_DELIVERY_RELIABLE))
     return 0;
 
   bool bad_tls = (options->cert_file == NULL) != (options->key_file == NULL);
@@ -788,8 +825,9 @@ static int validate_bridge_options(options_t *options) {
     const bridge_leg_opts_t *leg = &options->legs[i];
     const char *cert = leg->cert_file ? leg->cert_file : options->cert_file;
     bool insecure = options->allow_insecure || leg->allow_insecure;
+    bool need_client_cert = leg->protocol != QLINQ_PROTOCOL_MOQ_LITE_07;
     if ((leg->cert_file == NULL) != (leg->key_file == NULL) ||
-        ((leg->listen_port != 0 || !insecure) && !cert))
+        ((leg->listen_port != 0 || (need_client_cert && !insecure)) && !cert))
       bad_tls = true;
   }
   if (bad_tls) {
@@ -800,11 +838,15 @@ static int validate_bridge_options(options_t *options) {
   }
 
   for (int i = 0; i < 2; i++) {
-    const char *auth = options->legs[i].auth_token
-                           ? options->legs[i].auth_token
-                           : (const char *)options->auth_token;
-    if (!auth || !auth[0] || strlen(auth) > UINT16_MAX)
+    const bridge_leg_opts_t *leg = &options->legs[i];
+    const char *auth =
+        leg->auth_token ? leg->auth_token : (const char *)options->auth_token;
+    if (leg->protocol == QLINQ_PROTOCOL_MOQ_LITE_07) {
+      if (auth && strlen(auth) > 65532U)
+        return 0;
+    } else if (!auth || !auth[0] || strlen(auth) > UINT16_MAX) {
       return 0;
+    }
   }
   return 1;
 }
@@ -1034,6 +1076,12 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       if (strlen(value) >= sizeof(options->track_name))
         goto invalid;
       strcpy(options->track_name, value);
+    } else if (strcmp(arg, "--protocol") == 0) {
+      if (!parse_protocol_name(value, &options->protocol))
+        goto invalid;
+      options->protocol_set = true;
+    } else if (strcmp(arg, "--moq-path") == 0) {
+      options->moq_path = value;
     } else if (strcmp(arg, "--mode") == 0) {
       mode_set = true;
       if (!cli_parse_delivery(value, &options->default_delivery))
@@ -1134,18 +1182,23 @@ static bool parse_options(int argc, char **argv, options_t *options) {
     }
   }
 
+  if (options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 && !mode_set)
+    options->default_delivery = QLINQ_DELIVERY_RELIABLE;
   if ((options->cert_file == NULL) != (options->key_file == NULL) ||
-      ((options->listen_port != 0 || options->verify_peer) &&
+      ((options->listen_port != 0 ||
+        (options->protocol != QLINQ_PROTOCOL_MOQ_LITE_07 &&
+         options->verify_peer)) &&
        options->cert_file == NULL)) {
     fprintf(stderr,
             "qlinq-app: a TLS identity is required; use both --cert and "
             "--key (insecure clients may omit both)\n");
     return false;
   }
+  bool need_auth = options->protocol != QLINQ_PROTOCOL_MOQ_LITE_07;
   if ((options->listen_port == 0) == (options->peer_arg == NULL) ||
       (!options->input_path && !options->output_path) ||
-      (options->one_shot && !options->input_path) || !options->auth_token ||
-      !options->auth_token[0])
+      (options->one_shot && !options->input_path) ||
+      (need_auth && (!options->auth_token || !options->auth_token[0])))
     goto invalid;
   if (options->streaming_source_hash &&
       (!options->transfer || !options->input_path))
@@ -1173,8 +1226,11 @@ static bool parse_options(int argc, char **argv, options_t *options) {
   } else if (transfer_timeout_set) {
     goto invalid;
   }
-  options->auth_token_len = strlen((const char *)options->auth_token);
+  options->auth_token_len =
+      options->auth_token ? strlen((const char *)options->auth_token) : 0;
   if (options->auth_token_len > UINT16_MAX ||
+      (options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
+       options->auth_token_len > 65532U) ||
       ((options->default_delivery == QLINQ_DELIVERY_FIXEDRATE ||
         options->default_delivery == QLINQ_DELIVERY_RATELESS) &&
        options->message_size > QLINQ_MAX_FEC_RECORD_BYTES))
@@ -1609,6 +1665,8 @@ static int run_app(const options_t *options) {
   }
 
   qlinq_endpoint_config_t config = {0};
+  config.protocol = options->protocol;
+  config.moq_session_path = options->moq_path;
   config.group_delivery.enabled =
       options->network_mode == NETWORK_MULTICAST || options->enable_flexicast;
   config.group_delivery.group_address =
@@ -1748,6 +1806,9 @@ static bool configure_bridge_leg(qlinq_bridge_leg_config_t *dst,
                  &dst->endpoint.bind_address_count, leg->binds, leg->num_binds,
                  options, ipv6_default ? "::" : "0.0.0.0");
 
+  dst->endpoint.protocol = leg->protocol;
+  dst->endpoint.moq_session_path =
+      leg->moq_path ? leg->moq_path : options->moq_path;
   dst->endpoint.idle_timeout_ms = options->idle_timeout_ms;
   dst->endpoint.path_probe_interval_ms = options->path_probe_interval_ms;
   dst->endpoint.repair_mode = options->repair_mode;
@@ -1765,8 +1826,8 @@ static bool configure_bridge_leg(qlinq_bridge_leg_config_t *dst,
   const char *auth =
       leg->auth_token ? leg->auth_token : (const char *)options->auth_token;
   bool insecure = options->allow_insecure || leg->allow_insecure;
-  dst->endpoint.security.shared_secret = auth;
-  dst->endpoint.security.shared_secret_size = strlen(auth);
+  dst->endpoint.security.shared_secret = auth ? auth : "";
+  dst->endpoint.security.shared_secret_size = auth ? strlen(auth) : 0;
   dst->endpoint.security.certificate_file =
       leg->cert_file ? leg->cert_file : options->cert_file;
   dst->endpoint.security.private_key_file =

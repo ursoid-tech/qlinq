@@ -1,5 +1,6 @@
 #include "moq_lite_wire.h"
 #include "portable_sockets.h"
+#include "qlinq_bridge.h"
 #include "qlinq_fixture.h"
 
 #include <stdio.h>
@@ -449,11 +450,164 @@ static int test_lite_delivery_and_coexistence(void) {
   return 0;
 }
 
+static int run_mixed_bridge_case(uint16_t up_port, uint16_t dn_port,
+                                 qlinq_protocol_t up_proto,
+                                 qlinq_delivery_t up_delivery,
+                                 qlinq_protocol_t dn_proto,
+                                 qlinq_delivery_t dn_delivery,
+                                 bool propagate_end) {
+  const char *secret = "bridge-secret";
+  const char *track = "demo/bridge";
+
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  CHECK(ctx != NULL, "create bridge test context");
+
+  qlinq_endpoint_config_t pub_cfg =
+      qlinq_test_endpoint_config(true, up_port, secret);
+  pub_cfg.protocol = up_proto;
+  qlinq_endpoint_t *pub_ep = qlinq_listen(ctx, &pub_cfg);
+  CHECK(pub_ep != NULL, "listen upstream publisher");
+  qlinq_stream_config_t pub_sc =
+      qlinq_test_stream_config(QLINQ_CONTENT_DATA, up_delivery, track);
+  qlinq_stream_t *pub_s = qlinq_publish(pub_ep, &pub_sc);
+  CHECK(pub_s != NULL, "publish upstream stream");
+
+  qlinq_bridge_config_t bcfg = {
+      .upstream = {.listen = false,
+                   .endpoint =
+                       qlinq_test_endpoint_config(false, up_port, secret),
+                   .stream = qlinq_test_stream_config(QLINQ_CONTENT_DATA,
+                                                      up_delivery, track)},
+      .downstream = {.listen = true,
+                     .endpoint =
+                         qlinq_test_endpoint_config(true, dn_port, secret),
+                     .stream = qlinq_test_stream_config(QLINQ_CONTENT_DATA,
+                                                        dn_delivery, track)},
+      .propagate_track_end = propagate_end,
+  };
+  bcfg.upstream.endpoint.protocol = up_proto;
+  bcfg.downstream.endpoint.protocol = dn_proto;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+  CHECK(bridge != NULL, "open mixed-protocol bridge");
+
+  qlinq_endpoint_config_t sub_cfg =
+      qlinq_test_endpoint_config(false, dn_port, secret);
+  sub_cfg.protocol = dn_proto;
+  qlinq_endpoint_t *sub_ep = qlinq_connect(ctx, &sub_cfg);
+  CHECK(sub_ep != NULL, "connect downstream subscriber");
+  qlinq_stream_config_t sub_sc =
+      qlinq_test_stream_config(QLINQ_CONTENT_DATA, dn_delivery, track);
+  qlinq_stream_t *sub_s = qlinq_subscribe(sub_ep, &sub_sc);
+  CHECK(sub_s != NULL, "subscribe downstream stream");
+
+  endpoint_obs_t po = {0}, so = {0};
+  qlinq_bridge_stats_t bstats = {0};
+  for (unsigned i = 0;
+       i < 400 && !(po.sub_joined >= 1 && bstats.downstream_subscribers >= 1 &&
+                    bstats.upstream_subscribed);
+       i++) {
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service bridge handshake");
+    CHECK(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK,
+          "bridge service handshake");
+    drain_events(ctx, pub_ep, &po, sub_ep, &so);
+    CHECK(qlinq_bridge_get_stats(bridge, &bstats), "bridge stats handshake");
+  }
+  CHECK(po.sub_joined >= 1 && bstats.downstream_subscribers >= 1 &&
+            bstats.upstream_subscribed,
+        "bridge established mixed-protocol upstream and downstream");
+
+  const uint8_t p0[] = "bridge-frame-0";
+  const uint8_t p1[] = "bridge-frame-1";
+  qlinq_record_t r0 = {.group_id = 0,
+                       .sequence = 0,
+                       .data = p0,
+                       .size = sizeof(p0) - 1U,
+                       .keyframe = true};
+  qlinq_record_t r1 = {.group_id = 1,
+                       .sequence = 1,
+                       .data = p1,
+                       .size = sizeof(p1) - 1U,
+                       .keyframe = true};
+  qlinq_send_result_t s0 = qlinq_stream_send(pub_s, &r0);
+  CHECK(s0 == QLINQ_SEND_SENT || s0 == QLINQ_SEND_BUFFERED,
+        "publish bridge record 0");
+  qlinq_send_result_t s1 = qlinq_stream_send(pub_s, &r1);
+  CHECK(s1 == QLINQ_SEND_SENT || s1 == QLINQ_SEND_BUFFERED,
+        "publish bridge record 1");
+  bool finish_sent = !propagate_end;
+  for (unsigned i = 0; i < 400; i++) {
+    if (!finish_sent) {
+      qlinq_status_t fst = qlinq_stream_finish(pub_s);
+      CHECK(fst == QLINQ_STATUS_OK || fst == QLINQ_STATUS_AGAIN,
+            "finish upstream bridge track");
+      if (fst == QLINQ_STATUS_OK)
+        finish_sent = true;
+    }
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service bridge forward");
+    CHECK(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK,
+          "bridge service forward");
+    drain_events(ctx, pub_ep, &po, sub_ep, &so);
+    CHECK(qlinq_bridge_get_stats(bridge, &bstats), "bridge stats forward");
+    if (finish_sent && so.record_count >= 2 &&
+        (!propagate_end || bstats.completed))
+      break;
+  }
+  CHECK(finish_sent, "upstream track finish succeeded");
+
+  CHECK(so.record_count == 2, "downstream subscriber received both records");
+  CHECK(so.sizes[0] == sizeof(p0) - 1U && so.sizes[1] == sizeof(p1) - 1U,
+        "downstream record sizes match");
+  CHECK(bstats.records_received == 2 && bstats.records_forwarded == 2,
+        "bridge forwarded both records");
+  if (propagate_end)
+    CHECK(bstats.completed && bstats.track_ends_forwarded == 1,
+          "bridge propagated track end to downstream");
+
+  qlinq_bridge_close(bridge);
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
+static int test_mixed_protocol_bridge(void) {
+  /* fail-fast: moq-lite-07 leg rejects RATELESS FEC delivery */
+  qlinq_bridge_config_t bad = {
+      .upstream = {.listen = false,
+                   .endpoint = qlinq_test_endpoint_config(false, 22690, "sec"),
+                   .stream = qlinq_test_stream_config(
+                       QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RATELESS, "demo/v")},
+      .downstream = {.listen = true,
+                     .endpoint = qlinq_test_endpoint_config(true, 22691, "sec"),
+                     .stream = qlinq_test_stream_config(QLINQ_CONTENT_DATA,
+                                                        QLINQ_DELIVERY_RATELESS,
+                                                        "demo/v")},
+  };
+  bad.downstream.endpoint.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  CHECK(qlinq_bridge_open(&bad) == NULL,
+        "bridge rejects moq-lite-07 leg with RATELESS delivery");
+
+  /* 1. qlinq-2 rateless FEC -> moq-lite-07 reliable + track end */
+  if (run_mixed_bridge_case(22701, 22702, QLINQ_PROTOCOL_V2,
+                            QLINQ_DELIVERY_RATELESS, QLINQ_PROTOCOL_MOQ_LITE_07,
+                            QLINQ_DELIVERY_RELIABLE, true) != 0)
+    return 1;
+  /* 2. moq-lite-07 reliable -> qlinq-2 reliable */
+  if (run_mixed_bridge_case(22703, 22704, QLINQ_PROTOCOL_MOQ_LITE_07,
+                            QLINQ_DELIVERY_RELIABLE, QLINQ_PROTOCOL_V2,
+                            QLINQ_DELIVERY_RELIABLE, false) != 0)
+    return 1;
+  /* 3. moq-lite-07 datagram -> qlinq-2 datagram */
+  if (run_mixed_bridge_case(22705, 22706, QLINQ_PROTOCOL_MOQ_LITE_07,
+                            QLINQ_DELIVERY_DATAGRAM, QLINQ_PROTOCOL_V2,
+                            QLINQ_DELIVERY_DATAGRAM, false) != 0)
+    return 1;
+  return 0;
+}
+
 int main(void) {
   if (portable_socket_init() != 0)
     return 1;
   int rc = test_fail_fast_contract() || test_cross_protocol_rejection() ||
-           test_lite_delivery_and_coexistence();
+           test_lite_delivery_and_coexistence() || test_mixed_protocol_bridge();
   portable_socket_cleanup();
   if (!rc)
     puts("===MOQ LITE ENDPOINT OK===");
