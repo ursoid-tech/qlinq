@@ -1,3 +1,4 @@
+#include "moq_lite_wire.h"
 #include "transport_internal.h"
 #include "transport_stream.h"
 #include "transport_scheduler.h"
@@ -43,7 +44,13 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
       (ep->repair_mode != QLINQ_REPAIR_AUTO &&
        ep->repair_mode != QLINQ_REPAIR_INDEXED &&
        ep->repair_mode != QLINQ_REPAIR_RATELESS) ||
-      ep->protocol != QLINQ_PROTOCOL_V2)
+      (ep->protocol != QLINQ_PROTOCOL_V2 &&
+       ep->protocol != QLINQ_PROTOCOL_MOQ_LITE_07))
+    return false;
+  if (ep->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
+      (ep->group_delivery.enabled || ep->repair_policy.present != 0 ||
+       ep->repair_mode != QLINQ_REPAIR_AUTO ||
+       ep->security.shared_secret_size > MOQ_LITE_MAX_AUTH_TOKEN_BYTES))
     return false;
   for (size_t i = 0; i < ep->bind_address_count; i++) {
     if (ep->bind_interface_names[i] &&

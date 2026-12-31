@@ -1145,8 +1145,10 @@ bool tq_stage_datagram(transport_conn_t *conn, size_t path_index,
   size_t live_limit = quicly_get_datagram_frame_mtu(conn->quic, path_index);
   if (live_limit == 0 || datagram.len > live_limit)
     return false;
+  bool is_v2 = !conn->transport || !conn->transport->protocol_ops ||
+               conn->transport->protocol_ops->protocol == QLINQ_PROTOCOL_V2;
   qlinq_wire_fec_header_t header;
-  bool is_fec = datagram.len >= QLINQ_WIRE_FEC_HEADER_BASE_SIZE &&
+  bool is_fec = is_v2 && datagram.len >= QLINQ_WIRE_FEC_HEADER_BASE_SIZE &&
                 qlinq_wire_decode_fec_header(datagram.base, datagram.len,
                                              &header) == QLINQ_WIRE_OK;
   if (is_fec) {
@@ -1173,7 +1175,7 @@ bool tq_stage_datagram(transport_conn_t *conn, size_t path_index,
     if ((header.remaining_budget_us != 0) != has_budget)
       return false;
   }
-  if (!is_fec) {
+  if (is_v2 && !is_fec) {
     deadline.importance_class = TRANSPORT_DGRAM_CRITICAL_CONTROL;
     deadline.evictable = false;
   } else if (deadline.is_repair) {

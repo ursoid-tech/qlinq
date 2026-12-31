@@ -46,6 +46,7 @@ typedef struct {
   transport_stream_role_t role;
   quicly_stream_t *control_next;
   bool control_linked;
+  void *proto_data;
   bool preface_sent;
   bool preface_received;
   uint64_t sub_id;

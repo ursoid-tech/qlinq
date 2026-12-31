@@ -1242,11 +1242,25 @@ static qlinq_send_result_t publish(transport_t *t, const moq_object_t *obj,
 
 qlinq_send_result_t transport_publish_ex(transport_t *t,
                                          const moq_object_t *obj) {
+  if (t && t->protocol_ops && t->protocol_ops->publish) {
+    if (!transport_owner_ok(t) || !obj ||
+        !transport_track_id_valid(&obj->track_id) ||
+        (obj->size > 0 && !obj->data))
+      return QLINQ_SEND_INVALID;
+    return t->protocol_ops->publish(t, obj, false);
+  }
   return publish(t, obj, false);
 }
 
 qlinq_send_result_t transport_publish_independent(transport_t *t,
                                                   const moq_object_t *obj) {
+  if (t && t->protocol_ops && t->protocol_ops->publish) {
+    if (!transport_owner_ok(t) || !obj ||
+        !transport_track_id_valid(&obj->track_id) ||
+        (obj->size > 0 && !obj->data))
+      return QLINQ_SEND_INVALID;
+    return t->protocol_ops->publish(t, obj, true);
+  }
   return publish(t, obj, true);
 }
 
@@ -1268,8 +1282,11 @@ bool transport_track_has_checkpoint_subscribers(transport_t *t,
 }
 
 bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
-  if (!transport_owner_ok(t) || !transport_track_id_valid(&track_id) ||
-      !transport_get_track_profile(t, &track_id).checkpoint_recovery)
+  if (!transport_owner_ok(t) || !transport_track_id_valid(&track_id))
+    return false;
+  if (t->protocol_ops && t->protocol_ops->finish_track)
+    return t->protocol_ops->finish_track(t, &track_id);
+  if (!transport_get_track_profile(t, &track_id).checkpoint_recovery)
     return false;
 
   uint64_t final_object_id = 0;

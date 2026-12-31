@@ -847,8 +847,10 @@ static int test_protocol_selector_validation(void) {
         "zero-initialized endpoint config defaults to QLINQ_PROTOCOL_V2");
 
   lcfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  lcfg.group_delivery.enabled = true;
   CHECK(qlinq_listen(ctx, &lcfg) == NULL,
-        "unimplemented QLINQ_PROTOCOL_MOQ_LITE_07 listener fails fast");
+        "Flexicast on QLINQ_PROTOCOL_MOQ_LITE_07 listener fails fast");
+  lcfg.group_delivery.enabled = false;
 
   lcfg.protocol = (qlinq_protocol_t)99;
   CHECK(qlinq_listen(ctx, &lcfg) == NULL,
@@ -856,9 +858,9 @@ static int test_protocol_selector_validation(void) {
 
   qlinq_endpoint_config_t ccfg =
       qlinq_test_endpoint_config(false, 19146, secret);
-  ccfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  ccfg.protocol = (qlinq_protocol_t)99;
   CHECK(qlinq_connect(ctx, &ccfg) == NULL,
-        "unimplemented QLINQ_PROTOCOL_MOQ_LITE_07 client fails fast");
+        "invalid protocol enum fails fast on connect");
 
   qlinq_context_destroy(ctx);
   return 0;

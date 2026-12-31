@@ -1,3 +1,4 @@
+#include "moq_lite_wire.h"
 #include "quicly/streambuf.h"
 #include "transport_fixture.h"
 #include "transport_recovery.h"
@@ -1674,7 +1675,12 @@ static int protocol_ops_and_multi_control_streams(void) {
         memcmp(v2->alpn, TRANSPORT_ALPN, v2->alpn_len) == 0);
   CHECK(v2->max_streams_bidi && v2->max_streams_bidi(t) == 1U);
   CHECK(v2->on_connection_service != NULL);
-  CHECK(transport_protocol_ops_for(QLINQ_PROTOCOL_MOQ_LITE_07) == NULL);
+  const transport_protocol_ops_t *lite =
+      transport_protocol_ops_for(QLINQ_PROTOCOL_MOQ_LITE_07);
+  CHECK(lite == &qlinq_protocol_moq_lite_07_ops &&
+        lite->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 && lite->alpn_len == 11U &&
+        memcmp(lite->alpn, "moq-lite-07", 11U) == 0 &&
+        lite->datagram_body_cap(t, conn) == 1200U);
   CHECK(transport_protocol_ops_for((qlinq_protocol_t)99) == NULL);
   CHECK(transport_protocol_datagram_overhead(t, conn) ==
         QLINQ_WIRE_FEC_HEADER_SIZE);
@@ -1688,7 +1694,10 @@ static int protocol_ops_and_multi_control_streams(void) {
   CHECK(cfg.protocol == QLINQ_PROTOCOL_V2);
   CHECK(transport_endpoint_config_valid(&cfg, true));
   cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  CHECK(transport_endpoint_config_valid(&cfg, true));
+  cfg.group_delivery.enabled = true;
   CHECK(!transport_endpoint_config_valid(&cfg, true));
+  cfg.group_delivery.enabled = false;
   cfg.protocol = (qlinq_protocol_t)99;
   CHECK(!transport_endpoint_config_valid(&cfg, true));
 
@@ -1773,14 +1782,181 @@ cleanup:
   return failed;
 }
 
+static int moq_lite_session_edge_cases(void) {
+  int failed = 0;
+  transport_config_t scfg = transport_test_loopback_config(
+      true, 19871, transport_test_ignore_event, NULL);
+  scfg.ep.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  transport_config_t ccfg = transport_test_loopback_config(
+      false, 19871, transport_test_ignore_event, NULL);
+  ccfg.ep.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  transport_t *server = transport_create(&scfg);
+  transport_t *client = transport_create(&ccfg);
+  CHECK(server && client);
+
+  for (size_t i = 0; i < 1000; i++) {
+    transport_test_tick_pair(client, server, 0);
+    if (server->conn_count == 1 && client->client_conn &&
+        client->client_conn->quic_ready && server->conns[0]->quic_ready)
+      break;
+    usleep(1000);
+  }
+  CHECK(server->conn_count == 1 && server->conns[0] && client->client_conn);
+  transport_conn_t *sconn = server->conns[0];
+  sconn->authenticated = true;
+  sconn->protocol_ready = true;
+
+  /* unknown stream type resets only that stream, keeping session open */
+  quicly_stream_t *unk = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 30, &unk) == 0 && unk);
+  uint8_t unk_type = 0x55;
+  CHECK(receive_bytes(unk, &unk_type, 1));
+  CHECK(quicly_get_state(sconn->quic) < QUICLY_STATE_CLOSING);
+
+  /* early / unknown Track Datagram drops silently without closing session */
+  uint8_t dg_buf[32];
+  size_t dg_len = 0;
+  const uint8_t dg_pay[] = "early";
+  moq_lite_datagram_t dg = {.type = MOQ_LITE_DGRAM_TYPE_TRACK,
+                            .subscribe_id = 999,
+                            .timestamp = 1,
+                            .payload = {dg_pay, sizeof(dg_pay) - 1U}};
+  CHECK(moq_lite_encode_datagram(dg_buf, sizeof(dg_buf), 1200, &dg, &dg_len) ==
+        MOQ_LITE_OK);
+  server->protocol_ops->on_datagram(server, sconn,
+                                    ptls_iovec_init(dg_buf, dg_len));
+  CHECK(quicly_get_state(sconn->quic) < QUICLY_STATE_CLOSING);
+
+  /* duplicate Subscribe ID across SUBSCRIBE and DATAGRAMS -> PROTOCOL_VIOLATION
+   */
+  uint8_t buf[256];
+  size_t tlen = 0, mlen = 0;
+  quicly_stream_t *sub_s = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 16, &sub_s) == 0 && sub_s);
+  moq_lite_subscribe_t sub = {
+      .subscribe_id = 42,
+      .target = {.broadcast_path = {(const uint8_t *)"live", 4}},
+      .track_name = {(const uint8_t *)"v", 1},
+      .range_count = 1,
+      .ranges = {{.subscriber_priority = 128,
+                  .group_order = MOQ_LITE_GROUP_ORDER_ASCENDING,
+                  .start = {.type = MOQ_LITE_ANCHOR_NONE},
+                  .end = {.type = MOQ_LITE_ANCHOR_NONE}}},
+      .meta = 0,
+  };
+  CHECK(moq_lite_encode_varint(buf, sizeof(buf), MOQ_LITE_STREAM_BIDI_SUBSCRIBE,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_subscribe(buf + tlen, sizeof(buf) - tlen, &sub,
+                                  &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(sub_s, buf, tlen + mlen));
+  CHECK(quicly_get_state(sconn->quic) < QUICLY_STATE_CLOSING);
+
+  /* backwards group_id rejected without corrupting active group */
+  const uint8_t frame_pay[] = "abc";
+  moq_object_t g5 = {.track_id = {.type = MOQ_TRACK_DATA,
+                                  .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                  .name = "live/v"},
+                     .group_id = 5,
+                     .object_id = 0,
+                     .data = frame_pay,
+                     .size = sizeof(frame_pay) - 1U};
+  CHECK(transport_publish_ex(server, &g5) == QLINQ_SEND_SENT);
+  g5.group_id = 4;
+  CHECK(transport_publish_ex(server, &g5) == QLINQ_SEND_INVALID);
+
+  /* truncated TRACK stream at FIN resets only that stream, not the session */
+  quicly_stream_t *trunc_s = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 24, &trunc_s) == 0 && trunc_s);
+  uint8_t trunc_track[] = {MOQ_LITE_STREAM_BIDI_TRACK, 20, 1, 'a'};
+  CHECK(receive_ingress_range(trunc_s, 0, trunc_track, sizeof(trunc_track),
+                              true));
+  trunc_s->callbacks->on_receive(trunc_s, 0, trunc_track, 0);
+  CHECK(quicly_get_state(sconn->quic) < QUICLY_STATE_CLOSING);
+  CHECK(quicly_sendstate_is_open(&trunc_s->sendstate) == 0);
+
+  /* duplicate Subscribe ID across SUBSCRIBE and DATAGRAMS -> PROTOCOL_VIOLATION
+   */
+  quicly_stream_t *dg_s = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 20, &dg_s) == 0 && dg_s);
+  moq_lite_datagrams_req_t dreq = {
+      .subscribe_id = 42, /* collides with SUBSCRIBE ID 42 */
+      .target = {.broadcast_path = {(const uint8_t *)"live", 4}},
+      .track_name = {(const uint8_t *)"d", 1},
+      .subscriber_priority = 128,
+  };
+  CHECK(moq_lite_encode_varint(buf, sizeof(buf), MOQ_LITE_STREAM_BIDI_DATAGRAMS,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_datagrams_req(buf + tlen, sizeof(buf) - tlen, &dreq,
+                                      &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(dg_s, buf, tlen + mlen));
+  CHECK(quicly_get_state(sconn->quic) >= QUICLY_STATE_CLOSING);
+  CHECK(QUICLY_ERROR_GET_ERROR_CODE(
+            quicly_get_close_reason(sconn->quic, NULL, NULL, NULL)) ==
+        MOQ_LITE_SESSION_PROTOCOL_VIOLATION);
+
+  /* malformed ANNOUNCE_UPDATE on client triggers PROTOCOL_VIOLATION */
+  quicly_stream_t *ann_s = NULL;
+  transport_conn_t *cconn = client->client_conn;
+  CHECK(quicly_get_or_open_stream(cconn->quic, 35, &ann_s) == 0 && ann_s);
+  /* STREAM_TYPE(0x3) + ANNOUNCE_UPDATE(0x2) + len(7) + invalid flags(0x80) */
+  const uint8_t bad_ann[] = {MOQ_LITE_STREAM_UNI_ANNOUNCE,
+                             MOQ_LITE_ANNOUNCE_UPDATE,
+                             7,
+                             0,
+                             1,
+                             1,
+                             0,
+                             0x80,
+                             128,
+                             0};
+  CHECK(receive_bytes(ann_s, bad_ann, sizeof(bad_ann)));
+  CHECK(quicly_get_state(cconn->quic) >= QUICLY_STATE_CLOSING);
+  CHECK(QUICLY_ERROR_GET_ERROR_CODE(
+            quicly_get_close_reason(cconn->quic, NULL, NULL, NULL)) ==
+        MOQ_LITE_SESSION_PROTOCOL_VIOLATION);
+  transport_destroy(client);
+  transport_destroy(server);
+  client = NULL;
+  server = NULL;
+
+  /* second pair: duplicate SETUP stream closes session with PROTOCOL_VIOLATION
+   */
+  server = transport_create(&scfg);
+  client = transport_create(&ccfg);
+  CHECK(server && client);
+  for (size_t i = 0; i < 1000; i++) {
+    transport_test_tick_pair(client, server, 0);
+    if (server->conn_count == 1 && client->client_conn &&
+        client->client_conn->quic_ready && server->conns[0]->quic_ready)
+      break;
+    usleep(1000);
+  }
+  CHECK(server->conn_count == 1 && server->conns[0] && client->client_conn);
+  quicly_stream_t *dup_setup = NULL;
+  cconn = client->client_conn;
+  CHECK(quicly_get_or_open_stream(cconn->quic, 31, &dup_setup) == 0 &&
+        dup_setup);
+  uint8_t setup_type = MOQ_LITE_STREAM_UNI_SETUP;
+  CHECK(receive_bytes(dup_setup, &setup_type, 1));
+  CHECK(quicly_get_state(cconn->quic) >= QUICLY_STATE_CLOSING);
+  CHECK(QUICLY_ERROR_GET_ERROR_CODE(
+            quicly_get_close_reason(cconn->quic, NULL, NULL, NULL)) ==
+        MOQ_LITE_SESSION_PROTOCOL_VIOLATION);
+cleanup:
+  transport_destroy(client);
+  transport_destroy(server);
+  return failed;
+}
+
 int main(void) {
   int failed =
       stream_emission_cursor() || ingress_compaction() ||
       protocol_ops_and_multi_control_streams() ||
-      track_dispatch_consumption() || control_dispatch_consumption() ||
-      control_error_accounting() || checkpoint_ack_pressure() ||
-      repair_response_outcomes() || repair_queue_preflight(64, 24) ||
-      repair_queue_preflight(64, 1000) || repair_queue_preflight(63, 24) ||
+      moq_lite_session_edge_cases() || track_dispatch_consumption() ||
+      control_dispatch_consumption() || control_error_accounting() ||
+      checkpoint_ack_pressure() || repair_response_outcomes() ||
+      repair_queue_preflight(64, 24) || repair_queue_preflight(64, 1000) ||
+      repair_queue_preflight(63, 24) ||
       repair_queue_preflight(64, QLINQ_FEC_MAX_TOTAL_SYMBOLS) ||
       repair_queue_preflight(63, QLINQ_FEC_MAX_TOTAL_SYMBOLS) ||
       deferred_repair_bounds_and_prune() ||

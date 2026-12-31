@@ -1,0 +1,2332 @@
+#include "transport_moq_lite.h"
+
+#include "moq_lite_wire.h"
+#include "transport_internal.h"
+#include "transport_quicly_internal.h"
+#include "transport_stream.h"
+#include "transport_tls.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define MOQ_LITE_RETIRED_PEER_IDS 256U
+#define MOQ_LITE_MAX_PREFIXES 32U
+
+typedef struct moq_lite_pub_sub moq_lite_pub_sub_t;
+typedef struct moq_lite_rx_sub moq_lite_rx_sub_t;
+typedef struct moq_lite_stream moq_lite_stream_t;
+
+struct moq_lite_pub_sub {
+  moq_lite_pub_sub_t *next;
+  uint64_t sub_id;
+  moq_track_id_t track_id;
+  bool is_datagram;
+  uint8_t subscriber_priority;
+  quicly_stream_t *ctrl_stream;
+  quicly_stream_t *group_stream;
+  bool has_active_group;
+  uint64_t active_group_start;
+  uint64_t next_group_start;
+  uint64_t frames_in_group;
+  bool started;
+  bool ended;
+  bool peer_fin;
+  size_t live_ranges;
+  uint64_t next_range_id;
+};
+
+struct moq_lite_rx_sub {
+  moq_lite_rx_sub_t *next;
+  uint64_t sub_id;
+  moq_track_id_t track_id;
+  bool is_datagram;
+  quicly_stream_t *ctrl_stream;
+  quicly_stream_t *track_stream;
+  bool info_received;
+  uint64_t timescale;
+  uint64_t compression;
+  bool has_start;
+  bool has_end_group;
+  uint64_t end_group;
+};
+
+struct moq_lite_stream {
+  bool is_uni;
+  bool is_local;
+  bool type_parsed;
+  uint64_t stream_type;
+  bool first_msg_parsed;
+  bool group_ended;
+  uint64_t sub_id;
+  uint64_t group_start;
+  uint64_t frame_start;
+  uint64_t frame_index;
+  uint64_t last_timestamp;
+  bool has_frame0;
+  bool announce_in_edit;
+};
+
+typedef struct {
+  bool active;
+  uint64_t prefix_id;
+  char prefix[MOQ_LITE_MAX_PATH_BYTES + 1U];
+  size_t prefix_len;
+  uint8_t hidden;
+} moq_lite_peer_prefix_t;
+
+typedef struct {
+  bool is_client;
+  bool setup_sent;
+  bool setup_received;
+  bool connected_emitted;
+  bool goaway_sent;
+  bool goaway_received;
+  bool auth_sent;
+  bool auth_received;
+  bool auth_rejected;
+  int64_t auth_reject_deadline_ms;
+  bool shutdown_pending;
+  int64_t shutdown_deadline_ms;
+  char shutdown_reason[64];
+  quicly_stream_t *goaway_stream;
+  quicly_stream_t *auth_stream;
+  quicly_stream_t *peer_announce_stream;
+  quicly_stream_t *local_announce_stream;
+  uint64_t next_local_sub_id;
+  uint64_t retired_peer_ids[MOQ_LITE_RETIRED_PEER_IDS];
+  size_t retired_peer_id_count;
+  size_t retired_peer_id_next;
+  uint64_t evicted_peer_id_max;
+  uint64_t peer_next_prefix_id;
+  moq_lite_peer_prefix_t peer_prefixes[MOQ_LITE_MAX_PREFIXES];
+  uint8_t *peer_setup_token;
+  size_t peer_setup_token_len;
+  char identity[33];
+  moq_lite_pub_sub_t *pub_subs;
+  size_t pub_sub_count;
+  moq_lite_rx_sub_t *rx_subs;
+  size_t rx_sub_count;
+} moq_lite_conn_t;
+
+static void lite_close_session(transport_conn_t *conn, uint64_t code,
+                               const char *reason) {
+  if (!conn || !conn->quic ||
+      quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+    return;
+  if (code == MOQ_LITE_SESSION_PROTOCOL_VIOLATION && conn->transport)
+    conn->transport->stats.ep.protocol_errors++;
+  (void)quicly_close(conn->quic, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(code),
+                     reason ? reason : "moq-lite error");
+}
+
+static void lite_reset_stream(quicly_stream_t *stream, uint64_t code) {
+  if (!stream || !stream->conn)
+    return;
+  quicly_error_t err = QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(code);
+  if (quicly_stream_has_send_side(quicly_is_client(stream->conn),
+                                  stream->stream_id) &&
+      quicly_sendstate_is_open(&stream->sendstate))
+    quicly_reset_stream(stream, err);
+  if (quicly_stream_has_receive_side(quicly_is_client(stream->conn),
+                                     stream->stream_id) &&
+      !quicly_recvstate_transfer_complete(&stream->recvstate))
+    quicly_request_stop(stream, err);
+}
+
+static void lite_fin_stream(quicly_stream_t *stream) {
+  if (!stream || !stream->conn)
+    return;
+  if (quicly_stream_has_send_side(quicly_is_client(stream->conn),
+                                  stream->stream_id) &&
+      quicly_sendstate_is_open(&stream->sendstate))
+    (void)quicly_streambuf_egress_shutdown(stream);
+}
+
+static moq_lite_stream_t *lite_stream_state(quicly_stream_t *stream) {
+  if (!stream || !stream->data)
+    return NULL;
+  transport_stream_ctx_t *ctx = stream->data;
+  return (moq_lite_stream_t *)ctx->proto_data;
+}
+
+static moq_lite_pub_sub_t *find_pub_sub_by_id(moq_lite_conn_t *lite,
+                                              uint64_t sub_id) {
+  for (moq_lite_pub_sub_t *ps = lite->pub_subs; ps; ps = ps->next) {
+    if (ps->sub_id == sub_id)
+      return ps;
+  }
+  return NULL;
+}
+
+static moq_lite_rx_sub_t *find_rx_sub_by_id(moq_lite_conn_t *lite,
+                                            uint64_t sub_id) {
+  for (moq_lite_rx_sub_t *rs = lite->rx_subs; rs; rs = rs->next) {
+    if (rs->sub_id == sub_id)
+      return rs;
+  }
+  return NULL;
+}
+
+static moq_lite_rx_sub_t *find_rx_sub_by_track(moq_lite_conn_t *lite,
+                                               const moq_track_id_t *track) {
+  bool is_dgram =
+      transport_track_delivery(track->flags) == QLINQ_DELIVERY_DATAGRAM;
+  for (moq_lite_rx_sub_t *rs = lite->rx_subs; rs; rs = rs->next) {
+    if (rs->is_datagram == is_dgram &&
+        strcmp(rs->track_id.name, track->name) == 0)
+      return rs;
+  }
+  return NULL;
+}
+
+static bool peer_sub_id_used(const moq_lite_conn_t *lite, uint64_t sub_id) {
+  for (const moq_lite_pub_sub_t *ps = lite->pub_subs; ps; ps = ps->next) {
+    if (ps->sub_id == sub_id)
+      return true;
+  }
+  if (lite->evicted_peer_id_max != 0 && sub_id <= lite->evicted_peer_id_max)
+    return true;
+  for (size_t i = 0; i < lite->retired_peer_id_count; i++) {
+    if (lite->retired_peer_ids[i] == sub_id)
+      return true;
+  }
+  return false;
+}
+
+static void record_retired_peer_sub_id(moq_lite_conn_t *lite, uint64_t sub_id) {
+  if (lite->retired_peer_id_count < MOQ_LITE_RETIRED_PEER_IDS) {
+    lite->retired_peer_ids[lite->retired_peer_id_count++] = sub_id;
+  } else {
+    uint64_t evicted = lite->retired_peer_ids[lite->retired_peer_id_next];
+    if (evicted > lite->evicted_peer_id_max)
+      lite->evicted_peer_id_max = evicted;
+    lite->retired_peer_ids[lite->retired_peer_id_next] = sub_id;
+    lite->retired_peer_id_next =
+        (lite->retired_peer_id_next + 1U) % MOQ_LITE_RETIRED_PEER_IDS;
+  }
+}
+
+static bool write_typed_stream_open(quicly_stream_t *stream, uint64_t stype,
+                                    const uint8_t *msg, size_t msg_len,
+                                    bool app_data) {
+  uint8_t tbuf[MOQ_LITE_MAX_VARINT_LEN];
+  size_t tlen = 0;
+  if (moq_lite_encode_varint(tbuf, sizeof(tbuf), stype, &tlen) != MOQ_LITE_OK)
+    return false;
+  return transport_stream_write_retained(stream, app_data, tbuf, tlen, msg,
+                                         msg_len, NULL, 0);
+}
+
+static bool send_setup_stream(transport_conn_t *conn, moq_lite_conn_t *lite) {
+  if (lite->setup_sent || !transport_tls_application_allowed(conn))
+    return true;
+  quicly_stream_t *s = NULL;
+  if (quicly_open_stream(conn->quic, &s, 1) != 0 || !s)
+    return false;
+  transport_stream_set_role(s, TRANSPORT_STREAM_ROLE_CONTROL);
+  moq_lite_stream_t *st = lite_stream_state(s);
+  if (st) {
+    st->is_local = true;
+    st->type_parsed = true;
+    st->stream_type = MOQ_LITE_STREAM_UNI_SETUP;
+  }
+  static const char impl[] = "qlinq/0.1";
+  moq_lite_setup_t setup = {
+      .has_probe = true,
+      .probe = 0,
+      .has_implementation = true,
+      .implementation = {(const uint8_t *)impl, sizeof(impl) - 1U},
+  };
+  uint8_t buf[64];
+  size_t len = 0;
+  if (moq_lite_encode_setup(buf, sizeof(buf), &setup, &len) != MOQ_LITE_OK) {
+    lite_reset_stream(s, MOQ_LITE_STREAM_INTERNAL_ERROR);
+    return false;
+  }
+  if (!write_typed_stream_open(s, MOQ_LITE_STREAM_UNI_SETUP, buf, len, false))
+    return false;
+  lite_fin_stream(s);
+  lite->setup_sent = true;
+  return true;
+}
+
+static void emit_connected_once(transport_t *t, transport_conn_t *conn,
+                                moq_lite_conn_t *lite) {
+  if (lite->connected_emitted || !conn->quic_ready ||
+      !transport_tls_application_allowed(conn))
+    return;
+  lite->connected_emitted = true;
+  conn->negotiated_limits = t->limits;
+  transport_event_t ev = {.type = TRANSPORT_EVENT_CONNECTED, .conn = conn};
+  transport_emit_event(t, &ev);
+}
+
+static void remove_pub_sub(transport_t *t, transport_conn_t *conn,
+                           moq_lite_conn_t *lite, moq_lite_pub_sub_t *target,
+                           bool emit_unsub) {
+  moq_lite_pub_sub_t **cur = &lite->pub_subs;
+  while (*cur) {
+    if (*cur == target) {
+      *cur = target->next;
+      if (lite->pub_sub_count > 0)
+        lite->pub_sub_count--;
+      break;
+    }
+    cur = &(*cur)->next;
+  }
+  record_retired_peer_sub_id(lite, target->sub_id);
+  if (target->group_stream) {
+    lite_reset_stream(target->group_stream, MOQ_LITE_STREAM_CANCELLED);
+    target->group_stream = NULL;
+  }
+  if (emit_unsub && t) {
+    transport_event_t ev = {.type = TRANSPORT_EVENT_UNSUBSCRIBE,
+                            .conn = conn,
+                            .track_id = target->track_id};
+    transport_emit_event(t, &ev);
+  }
+  free(target);
+}
+
+static void remove_rx_sub(moq_lite_conn_t *lite, moq_lite_rx_sub_t *target) {
+  moq_lite_rx_sub_t **cur = &lite->rx_subs;
+  while (*cur) {
+    if (*cur == target) {
+      *cur = target->next;
+      if (lite->rx_sub_count > 0)
+        lite->rx_sub_count--;
+      break;
+    }
+    cur = &(*cur)->next;
+  }
+  free(target);
+}
+
+static void generate_identity_hex(transport_t *t, char out[33]) {
+  static const char hex[] = "0123456789abcdef";
+  uint8_t raw[16] = {0};
+  if (t && t->tls_ctx.random_bytes) {
+    t->tls_ctx.random_bytes(raw, sizeof(raw));
+  } else {
+    for (size_t i = 0; i < sizeof(raw); i++)
+      raw[i] = (uint8_t)(i * 17U + 1U);
+  }
+  for (size_t i = 0; i < sizeof(raw); i++) {
+    out[i * 2U] = hex[raw[i] >> 4];
+    out[i * 2U + 1U] = hex[raw[i] & 0x0FU];
+  }
+  out[32] = '\0';
+}
+
+/* protocol lifecycle hooks */
+
+static bool lite_on_connection_open(transport_t *t, transport_conn_t *conn,
+                                    bool is_client) {
+  moq_lite_conn_t *lite = calloc(1, sizeof(*lite));
+  if (!lite)
+    return false;
+  lite->is_client = is_client;
+  lite->next_local_sub_id = 1U;
+  generate_identity_hex(t, lite->identity);
+  conn->proto_state = lite;
+  return true;
+}
+
+static void lite_on_connection_service(transport_t *t, transport_conn_t *conn) {
+  moq_lite_conn_t *lite = conn->proto_state;
+  if (!lite || !conn->quic_ready || !transport_tls_application_allowed(conn))
+    return;
+  if (!lite->setup_sent)
+    (void)send_setup_stream(conn, lite);
+  emit_connected_once(t, conn, lite);
+  if (lite->auth_rejected) {
+    bool auth_flushed =
+        !lite->auth_stream ||
+        quicly_sendstate_transfer_complete(&lite->auth_stream->sendstate);
+    if (auth_flushed || transport_now_ms(t) >= lite->auth_reject_deadline_ms)
+      lite_close_session(conn, MOQ_LITE_SESSION_UNAUTHORIZED, "unauthorized");
+  }
+  if (lite->shutdown_pending) {
+    bool goaway_flushed =
+        !lite->goaway_stream ||
+        quicly_sendstate_transfer_complete(&lite->goaway_stream->sendstate);
+    if (goaway_flushed || transport_now_ms(t) >= lite->shutdown_deadline_ms) {
+      lite->shutdown_pending = false;
+      (void)quicly_close(conn->quic, 0,
+                         lite->shutdown_reason[0] ? lite->shutdown_reason
+                                                  : "application shutdown");
+    }
+  }
+}
+
+static void lite_on_connection_close(transport_t *t, transport_conn_t *conn) {
+  (void)t;
+  moq_lite_conn_t *lite = conn->proto_state;
+  if (!lite)
+    return;
+  while (lite->pub_subs) {
+    moq_lite_pub_sub_t *ps = lite->pub_subs;
+    lite->pub_subs = ps->next;
+    free(ps);
+  }
+  while (lite->rx_subs) {
+    moq_lite_rx_sub_t *rs = lite->rx_subs;
+    lite->rx_subs = rs->next;
+    free(rs);
+  }
+  free(lite->peer_setup_token);
+  free(lite);
+  conn->proto_state = NULL;
+}
+
+static quicly_error_t lite_on_stream_open(transport_t *t,
+                                          transport_conn_t *conn,
+                                          quicly_stream_t *stream) {
+  (void)t;
+  (void)conn;
+  moq_lite_stream_t *st = calloc(1, sizeof(*st));
+  if (!st)
+    return PTLS_ERROR_NO_MEMORY;
+  st->is_uni = quicly_stream_is_unidirectional(stream->stream_id);
+  st->is_local = (quicly_stream_is_client_initiated(stream->stream_id) ==
+                  quicly_is_client(stream->conn));
+  ((transport_stream_ctx_t *)stream->data)->proto_data = st;
+  transport_stream_set_role(stream, TRANSPORT_STREAM_ROLE_UNCLASSIFIED);
+  return 0;
+}
+
+static void lite_on_stream_destroy(transport_t *t, transport_conn_t *conn,
+                                   quicly_stream_t *stream,
+                                   quicly_error_t err) {
+  (void)err;
+  moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+  if (lite) {
+    if (lite->auth_stream == stream)
+      lite->auth_stream = NULL;
+    if (lite->goaway_stream == stream)
+      lite->goaway_stream = NULL;
+    if (lite->peer_announce_stream == stream)
+      lite->peer_announce_stream = NULL;
+    if (lite->local_announce_stream == stream)
+      lite->local_announce_stream = NULL;
+    for (moq_lite_pub_sub_t *ps = lite->pub_subs; ps;) {
+      moq_lite_pub_sub_t *next = ps->next;
+      if (ps->group_stream == stream)
+        ps->group_stream = NULL;
+      if (ps->ctrl_stream == stream) {
+        ps->ctrl_stream = NULL;
+        remove_pub_sub(t, conn, lite, ps, false);
+      }
+      ps = next;
+    }
+    for (moq_lite_rx_sub_t *rs = lite->rx_subs; rs; rs = rs->next) {
+      if (rs->ctrl_stream == stream)
+        rs->ctrl_stream = NULL;
+      if (rs->track_stream == stream)
+        rs->track_stream = NULL;
+    }
+  }
+  if (stream->data) {
+    transport_stream_ctx_t *ctx = stream->data;
+    free(ctx->proto_data);
+    ctx->proto_data = NULL;
+  }
+}
+
+static void lite_on_stream_stop_sending(transport_t *t, transport_conn_t *conn,
+                                        quicly_stream_t *stream,
+                                        quicly_error_t err) {
+  (void)err;
+  moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+  moq_lite_stream_t *st = lite_stream_state(stream);
+  if (!lite || !st)
+    return;
+  if (st->is_uni && st->type_parsed &&
+      st->stream_type == MOQ_LITE_STREAM_UNI_ANNOUNCE &&
+      lite->local_announce_stream == stream) {
+    lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                       "announce stream stopped");
+    return;
+  }
+  for (moq_lite_pub_sub_t *ps = lite->pub_subs; ps;) {
+    moq_lite_pub_sub_t *next = ps->next;
+    if (ps->ctrl_stream == stream) {
+      ps->ctrl_stream = NULL;
+      remove_pub_sub(t, conn, lite, ps, true);
+    } else if (ps->group_stream == stream) {
+      ps->group_stream = NULL;
+    }
+    ps = next;
+  }
+}
+
+static void revoke_peer_auth(transport_t *t, transport_conn_t *conn,
+                             moq_lite_conn_t *lite) {
+  if (!lite || lite->is_client)
+    return;
+  conn->authenticated = false;
+  conn->protocol_ready = false;
+  while (lite->pub_subs) {
+    moq_lite_pub_sub_t *ps = lite->pub_subs;
+    if (ps->ctrl_stream)
+      lite_reset_stream(ps->ctrl_stream, MOQ_LITE_STREAM_UNAUTHORIZED);
+    remove_pub_sub(t, conn, lite, ps, true);
+  }
+}
+
+static void lite_on_stream_reset(transport_t *t, transport_conn_t *conn,
+                                 quicly_stream_t *stream, quicly_error_t err) {
+  (void)err;
+  moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+  moq_lite_stream_t *st = lite_stream_state(stream);
+  if (!lite || !st)
+    return;
+  if (st->is_uni && st->type_parsed &&
+      (st->stream_type == MOQ_LITE_STREAM_UNI_SETUP ||
+       st->stream_type == MOQ_LITE_STREAM_UNI_ANNOUNCE)) {
+    lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                       "control stream reset");
+    return;
+  }
+  if (!st->is_uni && st->type_parsed &&
+      st->stream_type == MOQ_LITE_STREAM_BIDI_AUTH &&
+      lite->auth_stream == stream) {
+    /* grant withdrawal by peer resets uncovered subscriptions */
+    revoke_peer_auth(t, conn, lite);
+    return;
+  }
+  for (moq_lite_pub_sub_t *ps = lite->pub_subs; ps;) {
+    moq_lite_pub_sub_t *next = ps->next;
+    if (ps->ctrl_stream == stream) {
+      lite_reset_stream(stream, MOQ_LITE_STREAM_CANCELLED);
+      ps->ctrl_stream = NULL;
+      remove_pub_sub(t, conn, lite, ps, true);
+    }
+    ps = next;
+  }
+}
+
+/* stream receive handlers */
+
+static void handle_setup_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
+                            quicly_stream_t *stream, moq_lite_stream_t *st) {
+  ptls_iovec_t in = transport_stream_ingress_get(stream);
+  if (st->first_msg_parsed) {
+    if (in.len > 0)
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "trailing bytes after SETUP");
+    return;
+  }
+  moq_lite_setup_t setup = {0};
+  size_t consumed = 0;
+  moq_lite_result_t r = moq_lite_decode_setup(in.base, in.len, !lite->is_client,
+                                              &setup, &consumed);
+  if (r == MOQ_LITE_NEED_MORE) {
+    if (quicly_recvstate_transfer_complete(&stream->recvstate))
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "truncated SETUP");
+    return;
+  }
+  if (r != MOQ_LITE_OK) {
+    lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                       "invalid SETUP");
+    return;
+  }
+  transport_stream_ingress_shift(stream, consumed);
+  st->first_msg_parsed = true;
+  if (setup.has_token && setup.token.len > 0 &&
+      setup.token.len <= MOQ_LITE_MAX_AUTH_TOKEN_BYTES) {
+    free(lite->peer_setup_token);
+    lite->peer_setup_token = malloc(setup.token.len);
+    if (lite->peer_setup_token) {
+      memcpy(lite->peer_setup_token, setup.token.data, setup.token.len);
+      lite->peer_setup_token_len = setup.token.len;
+    }
+  }
+  if (transport_stream_ingress_get(stream).len > 0)
+    lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                       "trailing bytes after SETUP");
+}
+
+static void handle_auth_rx(transport_t *t, transport_conn_t *conn,
+                           moq_lite_conn_t *lite, quicly_stream_t *stream,
+                           moq_lite_stream_t *st) {
+  ptls_iovec_t in = transport_stream_ingress_get(stream);
+  if (!st->is_local) {
+    /* server receiving client AUTH */
+    if (st->first_msg_parsed) {
+      if (in.len > 0) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "second AUTH message");
+        return;
+      }
+      if (quicly_recvstate_transfer_complete(&stream->recvstate) &&
+          lite->auth_stream == stream) {
+        /* section 5.1.6: opener closing its side withdraws the grant */
+        revoke_peer_auth(t, conn, lite);
+        lite_fin_stream(stream);
+      }
+      return;
+    }
+    moq_lite_auth_t auth = {0};
+    size_t consumed = 0;
+    moq_lite_result_t r =
+        moq_lite_decode_auth(in.base, in.len, &auth, &consumed);
+    if (r == MOQ_LITE_NEED_MORE) {
+      if (quicly_recvstate_transfer_complete(&stream->recvstate))
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "truncated AUTH");
+      return;
+    }
+    if (r != MOQ_LITE_OK) {
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "invalid AUTH");
+      return;
+    }
+    st->first_msg_parsed = true;
+    if (lite->auth_rejected) {
+      transport_stream_ingress_shift(stream, consumed);
+      lite_reset_stream(stream, MOQ_LITE_STREAM_UNAUTHORIZED);
+      return;
+    }
+    if (lite->auth_stream && lite->auth_stream != stream) {
+      /* single active AUTH grant per connection; reject extra stream cleanly */
+      transport_stream_ingress_shift(stream, consumed);
+      static const char msg_txt[] = "concurrent auth stream unsupported";
+      moq_lite_auth_error_t aerr = {
+          .error_code = MOQ_LITE_SESSION_NOT_SUPPORTED,
+          .reason = {(const uint8_t *)msg_txt, sizeof(msg_txt) - 1U},
+      };
+      uint8_t ebuf[64];
+      size_t elen = 0;
+      if (moq_lite_encode_auth_error(ebuf, sizeof(ebuf), &aerr, &elen) ==
+          MOQ_LITE_OK) {
+        (void)transport_stream_write_retained(stream, false, ebuf, elen, NULL,
+                                              0, NULL, 0);
+        lite_fin_stream(stream);
+      } else {
+        lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_SUPPORTED);
+      }
+      return;
+    }
+    lite->auth_received = true;
+    lite->auth_stream = stream;
+    const uint8_t *tok = auth.token.data;
+    size_t tok_len = auth.token.len;
+    if (tok_len == 0 && lite->peer_setup_token &&
+        lite->peer_setup_token_len > 0) {
+      tok = lite->peer_setup_token;
+      tok_len = lite->peer_setup_token_len;
+    }
+    /* copy token before shifting ingress buffer so callback sees stable view */
+    uint8_t *copy = NULL;
+    if (tok_len > 0) {
+      copy = malloc(tok_len);
+      if (!copy) {
+        lite_close_session(conn, MOQ_LITE_SESSION_INTERNAL_ERROR,
+                           "auth allocation failed");
+        return;
+      }
+      memcpy(copy, tok, tok_len);
+    }
+    transport_stream_ingress_shift(stream, consumed);
+    transport_event_t ev = {
+        .type = TRANSPORT_EVENT_AUTH,
+        .conn = conn,
+        .auth = {.token = copy, .token_len = tok_len, .success = false},
+    };
+    transport_emit_event(t, &ev);
+    free(copy);
+    if (transport_stream_ingress_get(stream).len > 0) {
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "second AUTH message");
+      return;
+    }
+    if (quicly_recvstate_transfer_complete(&stream->recvstate) &&
+        lite->auth_stream == stream && !lite->auth_rejected) {
+      revoke_peer_auth(t, conn, lite);
+      lite_fin_stream(stream);
+    }
+    return;
+  }
+
+  /* client receiving AUTH_OK / AUTH_ERROR */
+  for (;;) {
+    in = transport_stream_ingress_get(stream);
+    if (in.len == 0)
+      return;
+    uint64_t mtype = 0;
+    moq_lite_bytes_t body = {0};
+    size_t consumed = 0;
+    moq_lite_result_t r =
+        moq_lite_peek_typed_message(in.base, in.len, &mtype, &body, &consumed);
+    if (r == MOQ_LITE_NEED_MORE) {
+      if (quicly_recvstate_transfer_complete(&stream->recvstate))
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "truncated AUTH response");
+      return;
+    }
+    if (r != MOQ_LITE_OK) {
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "invalid AUTH response");
+      return;
+    }
+    if (mtype == MOQ_LITE_AUTH_OK) {
+      moq_lite_auth_ok_t ok = {0};
+      if (moq_lite_decode_auth_ok_body(body.data, body.len, &ok) !=
+          MOQ_LITE_OK) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid AUTH_OK");
+        return;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+      bool newly_authed = !conn->authenticated;
+      conn->authenticated = true;
+      conn->protocol_ready = true;
+      conn->negotiated_limits = t->limits;
+      if (newly_authed) {
+        transport_event_t ev = {.type = TRANSPORT_EVENT_AUTH_COMPLETE,
+                                .conn = conn,
+                                .auth = {.success = true}};
+        transport_emit_event(t, &ev);
+      }
+    } else if (mtype == MOQ_LITE_AUTH_ERROR) {
+      moq_lite_auth_error_t err = {0};
+      if (moq_lite_decode_auth_error_body(body.data, body.len, &err) !=
+          MOQ_LITE_OK) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid AUTH_ERROR");
+        return;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+      conn->authenticated = false;
+      conn->protocol_ready = false;
+      transport_event_t ev = {.type = TRANSPORT_EVENT_AUTH_COMPLETE,
+                              .conn = conn,
+                              .auth = {.success = false}};
+      transport_emit_event(t, &ev);
+      lite_close_session(
+          conn, err.error_code ? err.error_code : MOQ_LITE_SESSION_UNAUTHORIZED,
+          "auth rejected");
+      return;
+    } else {
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "unknown AUTH message type");
+      return;
+    }
+  }
+}
+
+static void handle_goaway_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
+                             quicly_stream_t *stream, moq_lite_stream_t *st) {
+  ptls_iovec_t in = transport_stream_ingress_get(stream);
+  if (st->first_msg_parsed) {
+    if (in.len > 0)
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "second GOAWAY");
+    return;
+  }
+  moq_lite_goaway_t ga = {0};
+  size_t consumed = 0;
+  moq_lite_result_t r =
+      moq_lite_decode_goaway(in.base, in.len, !lite->is_client, &ga, &consumed);
+  if (r == MOQ_LITE_NEED_MORE) {
+    if (in.len > 0 && quicly_recvstate_transfer_complete(&stream->recvstate))
+      lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+    return;
+  }
+  if (r != MOQ_LITE_OK) {
+    lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                       "invalid GOAWAY");
+    return;
+  }
+  transport_stream_ingress_shift(stream, consumed);
+  st->first_msg_parsed = true;
+  lite->goaway_received = true;
+  lite_fin_stream(stream);
+  if (transport_stream_ingress_get(stream).len > 0)
+    lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                       "second GOAWAY");
+}
+
+static bool ensure_local_announce_stream(transport_conn_t *conn,
+                                         moq_lite_conn_t *lite) {
+  if (lite->local_announce_stream &&
+      quicly_sendstate_is_open(&lite->local_announce_stream->sendstate))
+    return true;
+  quicly_stream_t *s = NULL;
+  if (quicly_open_stream(conn->quic, &s, 1) != 0 || !s)
+    return false;
+  transport_stream_set_role(s, TRANSPORT_STREAM_ROLE_CONTROL);
+  moq_lite_stream_t *st = lite_stream_state(s);
+  if (st) {
+    st->is_local = true;
+    st->type_parsed = true;
+    st->stream_type = MOQ_LITE_STREAM_UNI_ANNOUNCE;
+  }
+  uint8_t tbuf[MOQ_LITE_MAX_VARINT_LEN];
+  size_t tlen = 0;
+  if (moq_lite_encode_varint(tbuf, sizeof(tbuf), MOQ_LITE_STREAM_UNI_ANNOUNCE,
+                             &tlen) != MOQ_LITE_OK ||
+      !transport_stream_write_retained(s, false, tbuf, tlen, NULL, 0, NULL, 0))
+    return false;
+  lite->local_announce_stream = s;
+  return true;
+}
+
+static void handle_announce_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
+                               quicly_stream_t *stream, moq_lite_stream_t *st) {
+  for (;;) {
+    ptls_iovec_t in = transport_stream_ingress_get(stream);
+    if (in.len == 0)
+      return;
+    uint64_t mtype = 0;
+    moq_lite_bytes_t body = {0};
+    size_t consumed = 0;
+    moq_lite_result_t r =
+        moq_lite_peek_typed_message(in.base, in.len, &mtype, &body, &consumed);
+    if (r == MOQ_LITE_NEED_MORE) {
+      if (quicly_recvstate_transfer_complete(&stream->recvstate))
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "truncated ANNOUNCE message");
+      return;
+    }
+    if (r != MOQ_LITE_OK) {
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "invalid ANNOUNCE message");
+      return;
+    }
+    switch (mtype) {
+    case MOQ_LITE_ANNOUNCE_REQUEST: {
+      moq_lite_announce_request_t req = {0};
+      if (moq_lite_decode_announce_request_body(body.data, body.len, &req) !=
+          MOQ_LITE_OK) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid ANNOUNCE_REQUEST");
+        return;
+      }
+      for (size_t i = 0; i < req.remove_count; i++) {
+        bool found = false;
+        for (size_t k = 0; k < MOQ_LITE_MAX_PREFIXES; k++) {
+          if (lite->peer_prefixes[k].active &&
+              lite->peer_prefixes[k].prefix_id == req.remove_ids[i]) {
+            lite->peer_prefixes[k].active = false;
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "unknown prefix ID in ANNOUNCE_REQUEST");
+          return;
+        }
+      }
+      uint64_t added_ids[MOQ_LITE_MAX_DECODE_PREFIXES];
+      size_t added_count = 0;
+      for (size_t i = 0; i < req.add_count; i++) {
+        size_t slot = MOQ_LITE_MAX_PREFIXES;
+        for (size_t k = 0; k < MOQ_LITE_MAX_PREFIXES; k++) {
+          if (lite->peer_prefixes[k].active) {
+            if (moq_lite_path_has_prefix(
+                    req.adds[i].prefix.data, req.adds[i].prefix.len,
+                    (const uint8_t *)lite->peer_prefixes[k].prefix,
+                    lite->peer_prefixes[k].prefix_len) ||
+                moq_lite_path_has_prefix(
+                    (const uint8_t *)lite->peer_prefixes[k].prefix,
+                    lite->peer_prefixes[k].prefix_len, req.adds[i].prefix.data,
+                    req.adds[i].prefix.len)) {
+              lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                                 "overlapping ANNOUNCE_REQUEST prefix");
+              return;
+            }
+          } else if (slot == MOQ_LITE_MAX_PREFIXES) {
+            slot = k;
+          }
+        }
+        if (slot == MOQ_LITE_MAX_PREFIXES) {
+          lite_close_session(conn, MOQ_LITE_SESSION_TOO_MANY_REQUESTS,
+                             "prefix set full");
+          return;
+        }
+        uint64_t pid = lite->peer_next_prefix_id++;
+        moq_lite_peer_prefix_t *p = &lite->peer_prefixes[slot];
+        p->active = true;
+        p->prefix_id = pid;
+        p->prefix_len = req.adds[i].prefix.len;
+        if (p->prefix_len > 0)
+          memcpy(p->prefix, req.adds[i].prefix.data, p->prefix_len);
+        p->prefix[p->prefix_len] = '\0';
+        p->hidden = req.adds[i].hidden;
+        added_ids[added_count++] = pid;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+      st->announce_in_edit = (req.more != 0);
+      if (!req.more && ensure_local_announce_stream(conn, lite)) {
+        uint8_t ok_buf[16];
+        size_t ok_len = 0;
+        if (moq_lite_encode_announce_ok(ok_buf, sizeof(ok_buf), &ok_len) ==
+            MOQ_LITE_OK)
+          (void)transport_stream_write_retained(lite->local_announce_stream,
+                                                false, ok_buf, ok_len, NULL, 0,
+                                                NULL, 0);
+        for (size_t i = 0; i < added_count; i++) {
+          uint8_t sbuf[24];
+          size_t slen = 0;
+          if (moq_lite_encode_synced(sbuf, sizeof(sbuf), true, added_ids[i],
+                                     &slen) == MOQ_LITE_OK)
+            (void)transport_stream_write_retained(lite->local_announce_stream,
+                                                  false, sbuf, slen, NULL, 0,
+                                                  NULL, 0);
+        }
+      }
+      break;
+    }
+    case MOQ_LITE_ANNOUNCE_OK:
+      if (st->announce_in_edit || body.len != 0) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid ANNOUNCE_OK");
+        return;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+      break;
+    case MOQ_LITE_ANNOUNCE_SYNCED: {
+      if (st->announce_in_edit) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "SYNCED during edit");
+        return;
+      }
+      uint64_t pid = 0;
+      size_t n = 0;
+      if (moq_lite_decode_varint(body.data, body.len, &pid, &n) !=
+              MOQ_LITE_OK ||
+          n != body.len) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid SYNCED");
+        return;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+      break;
+    }
+    case MOQ_LITE_ANNOUNCE_START: {
+      moq_lite_announce_start_t start = {0};
+      if (st->announce_in_edit ||
+          moq_lite_decode_announce_start_body(body.data, body.len, &start) !=
+              MOQ_LITE_OK) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid ANNOUNCE_START");
+        return;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+      break;
+    }
+    case MOQ_LITE_ANNOUNCE_END: {
+      moq_lite_announce_end_t end = {0};
+      if (st->announce_in_edit ||
+          moq_lite_decode_announce_end_body(body.data, body.len, &end) !=
+              MOQ_LITE_OK) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid ANNOUNCE_END");
+        return;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+      break;
+    }
+    case MOQ_LITE_ANNOUNCE_UPDATE: {
+      moq_lite_announce_update_t upd = {0};
+      if (st->announce_in_edit ||
+          moq_lite_decode_announce_update_body(body.data, body.len, &upd) !=
+              MOQ_LITE_OK) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid ANNOUNCE_UPDATE");
+        return;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+      break;
+    }
+    case MOQ_LITE_ANNOUNCE_ROUTE:
+    case MOQ_LITE_ANNOUNCE_ROUTE_END:
+    case MOQ_LITE_ANNOUNCE_DEAD:
+    case MOQ_LITE_ANNOUNCE_DRAIN:
+    case MOQ_LITE_ANNOUNCE_FLOOR:
+    default:
+      /* routing messages forbidden on non-routing endpoint sessions */
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "unexpected ANNOUNCE message type");
+      return;
+    }
+  }
+}
+
+static void handle_track_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
+                            quicly_stream_t *stream, moq_lite_stream_t *st) {
+  ptls_iovec_t in = transport_stream_ingress_get(stream);
+  if (!st->is_local) {
+    if (st->first_msg_parsed) {
+      if (in.len > 0)
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "second TRACK message");
+      return;
+    }
+    moq_lite_track_req_t req = {0};
+    size_t consumed = 0;
+    moq_lite_result_t r =
+        moq_lite_decode_track_req(in.base, in.len, &req, &consumed);
+    if (r == MOQ_LITE_NEED_MORE) {
+      if (in.len > 0 && quicly_recvstate_transfer_complete(&stream->recvstate))
+        lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+      return;
+    }
+    if (r != MOQ_LITE_OK) {
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "invalid TRACK");
+      return;
+    }
+    transport_stream_ingress_shift(stream, consumed);
+    st->first_msg_parsed = true;
+    if (!conn->authenticated) {
+      lite_reset_stream(stream, MOQ_LITE_STREAM_UNAUTHORIZED);
+      return;
+    }
+    if (req.target.node.relay != 0 && req.target.identity.len == 0) {
+      lite_reset_stream(stream, MOQ_LITE_STREAM_UNROUTABLE);
+      return;
+    }
+    if (req.target.identity.len != 0 &&
+        (req.target.identity.len != 32U ||
+         memcmp(req.target.identity.data, lite->identity, 32U) != 0)) {
+      lite_reset_stream(stream, MOQ_LITE_STREAM_UNROUTABLE);
+      return;
+    }
+    moq_lite_track_info_t info = {.publisher_priority = 128,
+                                  .timescale = 0,
+                                  .compression = MOQ_LITE_COMPRESSION_NONE};
+    uint8_t buf[32];
+    size_t len = 0;
+    if (moq_lite_encode_track_info(buf, sizeof(buf), &info, &len) ==
+        MOQ_LITE_OK) {
+      (void)transport_stream_write_retained(stream, false, buf, len, NULL, 0,
+                                            NULL, 0);
+      lite_fin_stream(stream);
+    }
+    return;
+  }
+
+  /* subscriber receiving TRACK_INFO */
+  if (st->first_msg_parsed) {
+    if (in.len > 0)
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "trailing bytes after TRACK_INFO");
+    return;
+  }
+  moq_lite_track_info_t info = {0};
+  size_t consumed = 0;
+  moq_lite_result_t r =
+      moq_lite_decode_track_info(in.base, in.len, &info, &consumed);
+  if (r == MOQ_LITE_NEED_MORE) {
+    if (in.len > 0 && quicly_recvstate_transfer_complete(&stream->recvstate))
+      lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+    return;
+  }
+  if (r != MOQ_LITE_OK) {
+    lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                       "invalid TRACK_INFO");
+    return;
+  }
+  transport_stream_ingress_shift(stream, consumed);
+  st->first_msg_parsed = true;
+  moq_lite_rx_sub_t *rs = find_rx_sub_by_id(lite, st->sub_id);
+  if (rs) {
+    rs->info_received = true;
+    rs->timescale = info.timescale;
+    rs->compression = info.compression;
+    if (info.compression != MOQ_LITE_COMPRESSION_NONE && rs->ctrl_stream)
+      lite_reset_stream(rs->ctrl_stream, MOQ_LITE_STREAM_NOT_SUPPORTED);
+  }
+}
+
+static void handle_tracks_rx(transport_conn_t *conn, moq_lite_conn_t *lite,
+                             quicly_stream_t *stream, moq_lite_stream_t *st) {
+  ptls_iovec_t in = transport_stream_ingress_get(stream);
+  if (st->is_local || st->first_msg_parsed) {
+    if (!st->is_local && in.len > 0)
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "second TRACKS message");
+    return;
+  }
+  moq_lite_target_t target = {0};
+  size_t consumed = 0;
+  moq_lite_result_t r =
+      moq_lite_decode_tracks_req(in.base, in.len, &target, &consumed);
+  if (r == MOQ_LITE_NEED_MORE) {
+    if (in.len > 0 && quicly_recvstate_transfer_complete(&stream->recvstate))
+      lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+    return;
+  }
+  if (r != MOQ_LITE_OK) {
+    lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                       "invalid TRACKS");
+    return;
+  }
+  transport_stream_ingress_shift(stream, consumed);
+  st->first_msg_parsed = true;
+  if (!conn->authenticated) {
+    lite_reset_stream(stream, MOQ_LITE_STREAM_UNAUTHORIZED);
+    return;
+  }
+  (void)lite;
+  uint8_t sbuf[16];
+  size_t slen = 0;
+  if (moq_lite_encode_synced(sbuf, sizeof(sbuf), false, 0, &slen) ==
+      MOQ_LITE_OK) {
+    (void)transport_stream_write_retained(stream, false, sbuf, slen, NULL, 0,
+                                          NULL, 0);
+    lite_fin_stream(stream);
+  }
+}
+
+static void handle_subscribe_rx(transport_t *t, transport_conn_t *conn,
+                                moq_lite_conn_t *lite, quicly_stream_t *stream,
+                                moq_lite_stream_t *st) {
+  if (!st->is_local) {
+    /* publisher receiving SUBSCRIBE + optional SUBSCRIBE_UPDATEs */
+    for (;;) {
+      ptls_iovec_t in = transport_stream_ingress_get(stream);
+      if (in.len == 0) {
+        if (quicly_recvstate_transfer_complete(&stream->recvstate)) {
+          moq_lite_pub_sub_t *ps = find_pub_sub_by_id(lite, st->sub_id);
+          if (ps) {
+            ps->peer_fin = true;
+            if (ps->ended)
+              lite_fin_stream(stream);
+          }
+        }
+        return;
+      }
+      if (!st->first_msg_parsed) {
+        moq_lite_subscribe_t sub = {0};
+        size_t consumed = 0;
+        moq_lite_result_t r =
+            moq_lite_decode_subscribe(in.base, in.len, &sub, &consumed);
+        if (r == MOQ_LITE_NEED_MORE) {
+          if (quicly_recvstate_transfer_complete(&stream->recvstate))
+            lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+          return;
+        }
+        if (r != MOQ_LITE_OK) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "invalid SUBSCRIBE");
+          return;
+        }
+        if (peer_sub_id_used(lite, sub.subscribe_id)) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "duplicate Subscribe ID");
+          return;
+        }
+        if (!conn->authenticated) {
+          transport_stream_ingress_shift(stream, consumed);
+          lite_reset_stream(stream, MOQ_LITE_STREAM_UNAUTHORIZED);
+          return;
+        }
+        if (lite->pub_sub_count >= t->limits.max_subscriptions_per_peer) {
+          lite_close_session(conn, MOQ_LITE_SESSION_TOO_MANY_REQUESTS,
+                             "subscription limit exceeded");
+          return;
+        }
+        if (sub.target.node.relay != 0 && sub.target.identity.len == 0) {
+          transport_stream_ingress_shift(stream, consumed);
+          lite_reset_stream(stream, MOQ_LITE_STREAM_UNROUTABLE);
+          return;
+        }
+        char full_name[64];
+        if (!moq_lite_join_stream_name(sub.target.broadcast_path,
+                                       sub.track_name, full_name,
+                                       sizeof(full_name))) {
+          transport_stream_ingress_shift(stream, consumed);
+          lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_FOUND);
+          return;
+        }
+        moq_lite_pub_sub_t *ps = calloc(1, sizeof(*ps));
+        if (!ps) {
+          lite_close_session(conn, MOQ_LITE_SESSION_INTERNAL_ERROR,
+                             "out of memory");
+          return;
+        }
+        ps->sub_id = sub.subscribe_id;
+        ps->track_id.type = MOQ_TRACK_DATA;
+        ps->track_id.flags = MOQ_TRACK_FLAG_RELIABLE;
+        snprintf(ps->track_id.name, sizeof(ps->track_id.name), "%s", full_name);
+        ps->is_datagram = false;
+        ps->subscriber_priority = sub.ranges[0].subscriber_priority;
+        ps->ctrl_stream = stream;
+        ps->live_ranges = sub.range_count;
+        ps->next_range_id = sub.range_count;
+        ps->next = lite->pub_subs;
+        lite->pub_subs = ps;
+        lite->pub_sub_count++;
+        st->first_msg_parsed = true;
+        st->sub_id = sub.subscribe_id;
+        transport_stream_ingress_shift(stream, consumed);
+
+        /* answer each initial range with SUBSCRIBE_START */
+        for (size_t i = 0; i < sub.range_count; i++) {
+          moq_lite_subscribe_start_t start = {
+              .range_id = i,
+              .range_start = {true, 0},
+              .largest_type = MOQ_LITE_LARGEST_EMPTY,
+          };
+          uint8_t sbuf[32];
+          size_t slen = 0;
+          if (moq_lite_encode_subscribe_start(sbuf, sizeof(sbuf), &start,
+                                              &slen) == MOQ_LITE_OK)
+            (void)transport_stream_write_retained(stream, false, sbuf, slen,
+                                                  NULL, 0, NULL, 0);
+        }
+        ps->started = true;
+        transport_event_t ev = {.type = TRANSPORT_EVENT_SUBSCRIBE,
+                                .conn = conn,
+                                .track_id = ps->track_id};
+        transport_emit_event(t, &ev);
+      } else {
+        moq_lite_subscribe_update_t upd = {0};
+        size_t consumed = 0;
+        moq_lite_result_t r =
+            moq_lite_decode_subscribe_update(in.base, in.len, &upd, &consumed);
+        if (r == MOQ_LITE_NEED_MORE) {
+          if (quicly_recvstate_transfer_complete(&stream->recvstate))
+            lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+          return;
+        }
+        if (r != MOQ_LITE_OK) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "invalid SUBSCRIBE_UPDATE");
+          return;
+        }
+        moq_lite_pub_sub_t *ps = find_pub_sub_by_id(lite, st->sub_id);
+        if (!ps || upd.remove_count > ps->live_ranges ||
+            (ps->live_ranges - upd.remove_count + upd.range_count) == 0) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "SUBSCRIBE_UPDATE leaves zero ranges");
+          return;
+        }
+        ps->live_ranges = ps->live_ranges - upd.remove_count + upd.range_count;
+        transport_stream_ingress_shift(stream, consumed);
+        for (size_t i = 0; i < upd.range_count; i++) {
+          uint64_t rid = ps->next_range_id++;
+          moq_lite_subscribe_start_t start = {
+              .range_id = rid,
+              .range_start = {true, ps->next_group_start},
+              .largest_type = MOQ_LITE_LARGEST_EMPTY,
+          };
+          uint8_t sbuf[32];
+          size_t slen = 0;
+          if (moq_lite_encode_subscribe_start(sbuf, sizeof(sbuf), &start,
+                                              &slen) == MOQ_LITE_OK)
+            (void)transport_stream_write_retained(stream, false, sbuf, slen,
+                                                  NULL, 0, NULL, 0);
+        }
+      }
+    }
+  }
+
+  /* subscriber receiving SUBSCRIBE_START / END / DROP / SKIP / OLD */
+  for (;;) {
+    ptls_iovec_t in = transport_stream_ingress_get(stream);
+    if (in.len == 0)
+      return;
+    uint64_t mtype = 0;
+    moq_lite_bytes_t body = {0};
+    size_t consumed = 0;
+    moq_lite_result_t r =
+        moq_lite_peek_typed_message(in.base, in.len, &mtype, &body, &consumed);
+    if (r == MOQ_LITE_NEED_MORE) {
+      if (quicly_recvstate_transfer_complete(&stream->recvstate))
+        lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+      return;
+    }
+    if (r != MOQ_LITE_OK) {
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "invalid SUBSCRIBE response");
+      return;
+    }
+    moq_lite_rx_sub_t *rs = find_rx_sub_by_id(lite, st->sub_id);
+    if (mtype == MOQ_LITE_SUBSCRIBE_START) {
+      moq_lite_subscribe_start_t start = {0};
+      if (moq_lite_decode_subscribe_start_body(body.data, body.len, &start) !=
+          MOQ_LITE_OK) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid SUBSCRIBE_START");
+        return;
+      }
+      if (rs) {
+        rs->has_start = true;
+        if (rs->track_stream) {
+          lite_fin_stream(rs->track_stream);
+          rs->track_stream = NULL;
+        }
+      }
+      transport_stream_ingress_shift(stream, consumed);
+    } else if (mtype == MOQ_LITE_SUBSCRIBE_END) {
+      moq_lite_subscribe_end_t end = {0};
+      if (moq_lite_decode_subscribe_end_body(body.data, body.len, &end) !=
+          MOQ_LITE_OK) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid SUBSCRIBE_END");
+        return;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+      if (rs) {
+        rs->has_end_group = true;
+        rs->end_group = end.group_end;
+        transport_event_t ev = {
+            .type = TRANSPORT_EVENT_TRACK_END,
+            .conn = conn,
+            .track_id = rs->track_id,
+            .object = {.track_id = rs->track_id, .group_id = end.group_end},
+        };
+        transport_emit_event(t, &ev);
+      }
+    } else if (mtype == MOQ_LITE_SUBSCRIBE_DROP ||
+               mtype == MOQ_LITE_SUBSCRIBE_SKIP ||
+               mtype == MOQ_LITE_SUBSCRIBE_OLD) {
+      moq_lite_subscribe_span_t span = {0};
+      if (moq_lite_decode_subscribe_span_body(mtype, body.data, body.len,
+                                              &span) != MOQ_LITE_OK) {
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "invalid SUBSCRIBE span");
+        return;
+      }
+      transport_stream_ingress_shift(stream, consumed);
+    } else {
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "unknown SUBSCRIBE response type");
+      return;
+    }
+  }
+}
+
+static void handle_datagrams_rx(transport_t *t, transport_conn_t *conn,
+                                moq_lite_conn_t *lite, quicly_stream_t *stream,
+                                moq_lite_stream_t *st) {
+  if (!st->is_local) {
+    /* publisher receiving DATAGRAMS + optional DATAGRAMS_UPDATE */
+    for (;;) {
+      ptls_iovec_t in = transport_stream_ingress_get(stream);
+      if (in.len == 0) {
+        if (quicly_recvstate_transfer_complete(&stream->recvstate)) {
+          moq_lite_pub_sub_t *ps = find_pub_sub_by_id(lite, st->sub_id);
+          if (ps) {
+            ps->peer_fin = true;
+            if (ps->ended)
+              lite_fin_stream(stream);
+          }
+        }
+        return;
+      }
+      if (!st->first_msg_parsed) {
+        moq_lite_datagrams_req_t req = {0};
+        size_t consumed = 0;
+        moq_lite_result_t r =
+            moq_lite_decode_datagrams_req(in.base, in.len, &req, &consumed);
+        if (r == MOQ_LITE_NEED_MORE) {
+          if (quicly_recvstate_transfer_complete(&stream->recvstate))
+            lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+          return;
+        }
+        if (r != MOQ_LITE_OK) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "invalid DATAGRAMS");
+          return;
+        }
+        if (peer_sub_id_used(lite, req.subscribe_id)) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "duplicate Subscribe ID");
+          return;
+        }
+        if (!conn->authenticated) {
+          transport_stream_ingress_shift(stream, consumed);
+          lite_reset_stream(stream, MOQ_LITE_STREAM_UNAUTHORIZED);
+          return;
+        }
+        if (lite->pub_sub_count >= t->limits.max_subscriptions_per_peer) {
+          lite_close_session(conn, MOQ_LITE_SESSION_TOO_MANY_REQUESTS,
+                             "subscription limit exceeded");
+          return;
+        }
+        if (req.target.node.relay != 0 && req.target.identity.len == 0) {
+          transport_stream_ingress_shift(stream, consumed);
+          lite_reset_stream(stream, MOQ_LITE_STREAM_UNROUTABLE);
+          return;
+        }
+        char full_name[64];
+        if (!moq_lite_join_stream_name(req.target.broadcast_path,
+                                       req.track_name, full_name,
+                                       sizeof(full_name))) {
+          transport_stream_ingress_shift(stream, consumed);
+          lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_FOUND);
+          return;
+        }
+        moq_lite_pub_sub_t *ps = calloc(1, sizeof(*ps));
+        if (!ps) {
+          lite_close_session(conn, MOQ_LITE_SESSION_INTERNAL_ERROR,
+                             "out of memory");
+          return;
+        }
+        ps->sub_id = req.subscribe_id;
+        ps->track_id.type = MOQ_TRACK_DATA;
+        ps->track_id.flags = 0; /* QLINQ_DELIVERY_DATAGRAM */
+        snprintf(ps->track_id.name, sizeof(ps->track_id.name), "%s", full_name);
+        ps->is_datagram = true;
+        ps->subscriber_priority = req.subscriber_priority;
+        ps->ctrl_stream = stream;
+        ps->next = lite->pub_subs;
+        lite->pub_subs = ps;
+        lite->pub_sub_count++;
+        st->first_msg_parsed = true;
+        st->sub_id = req.subscribe_id;
+        transport_stream_ingress_shift(stream, consumed);
+
+        moq_lite_datagrams_info_t info = {.publisher_priority = 128,
+                                          .timescale = 0};
+        uint8_t ibuf[24];
+        size_t ilen = 0;
+        if (moq_lite_encode_datagrams_info(ibuf, sizeof(ibuf), &info, &ilen) ==
+            MOQ_LITE_OK)
+          (void)transport_stream_write_retained(stream, false, ibuf, ilen, NULL,
+                                                0, NULL, 0);
+        ps->started = true;
+        transport_event_t ev = {.type = TRANSPORT_EVENT_SUBSCRIBE,
+                                .conn = conn,
+                                .track_id = ps->track_id};
+        transport_emit_event(t, &ev);
+      } else {
+        uint8_t prio = 0;
+        size_t consumed = 0;
+        moq_lite_result_t r =
+            moq_lite_decode_datagrams_update(in.base, in.len, &prio, &consumed);
+        if (r == MOQ_LITE_NEED_MORE) {
+          if (quicly_recvstate_transfer_complete(&stream->recvstate))
+            lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+          return;
+        }
+        if (r != MOQ_LITE_OK) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "invalid DATAGRAMS_UPDATE");
+          return;
+        }
+        moq_lite_pub_sub_t *ps = find_pub_sub_by_id(lite, st->sub_id);
+        if (ps)
+          ps->subscriber_priority = prio;
+        transport_stream_ingress_shift(stream, consumed);
+      }
+    }
+  }
+
+  /* subscriber receiving DATAGRAMS_INFO */
+  ptls_iovec_t in = transport_stream_ingress_get(stream);
+  if (st->first_msg_parsed) {
+    if (in.len > 0)
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "trailing bytes after DATAGRAMS_INFO");
+    return;
+  }
+  moq_lite_datagrams_info_t info = {0};
+  size_t consumed = 0;
+  moq_lite_result_t r =
+      moq_lite_decode_datagrams_info(in.base, in.len, &info, &consumed);
+  if (r == MOQ_LITE_NEED_MORE) {
+    if (in.len > 0 && quicly_recvstate_transfer_complete(&stream->recvstate))
+      lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+    return;
+  }
+  if (r != MOQ_LITE_OK) {
+    lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                       "invalid DATAGRAMS_INFO");
+    return;
+  }
+  transport_stream_ingress_shift(stream, consumed);
+  st->first_msg_parsed = true;
+  moq_lite_rx_sub_t *rs = find_rx_sub_by_id(lite, st->sub_id);
+  if (rs) {
+    rs->info_received = true;
+    rs->timescale = info.timescale;
+  }
+}
+
+static void handle_group_rx(transport_t *t, transport_conn_t *conn,
+                            moq_lite_conn_t *lite, quicly_stream_t *stream,
+                            moq_lite_stream_t *st) {
+  if (!st->first_msg_parsed) {
+    ptls_iovec_t in = transport_stream_ingress_get(stream);
+    moq_lite_group_t grp = {0};
+    size_t consumed = 0;
+    moq_lite_result_t r =
+        moq_lite_decode_group(in.base, in.len, &grp, &consumed);
+    if (r == MOQ_LITE_NEED_MORE) {
+      if (in.len > 0 && quicly_recvstate_transfer_complete(&stream->recvstate))
+        lite_reset_stream(stream, MOQ_LITE_STREAM_MALFORMED_TRACK);
+      return;
+    }
+    if (r != MOQ_LITE_OK) {
+      lite_reset_stream(stream, MOQ_LITE_STREAM_MALFORMED_TRACK);
+      return;
+    }
+    moq_lite_rx_sub_t *rs = find_rx_sub_by_id(lite, grp.subscribe_id);
+    if (!rs || rs->is_datagram) {
+      lite_reset_stream(stream, MOQ_LITE_STREAM_CANCELLED);
+      return;
+    }
+    if (rs->has_end_group && grp.group_start >= rs->end_group) {
+      /* section 8.2 / 8.6.8: GROUP at or past SUBSCRIBE_END closes session */
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "GROUP past SUBSCRIBE_END");
+      return;
+    }
+    transport_stream_ingress_shift(stream, consumed);
+    st->first_msg_parsed = true;
+    st->sub_id = grp.subscribe_id;
+    st->group_start = grp.group_start;
+    st->frame_start = grp.frame_start;
+    st->frame_index = grp.frame_start;
+    st->last_timestamp = grp.group_start;
+    st->has_frame0 = false;
+  }
+
+  moq_lite_rx_sub_t *rs = find_rx_sub_by_id(lite, st->sub_id);
+  if (!rs) {
+    lite_reset_stream(stream, MOQ_LITE_STREAM_CANCELLED);
+    return;
+  }
+
+  for (;;) {
+    ptls_iovec_t in = transport_stream_ingress_get(stream);
+    if (st->group_ended) {
+      if (in.len > 0)
+        lite_reset_stream(stream, MOQ_LITE_STREAM_MALFORMED_TRACK);
+      return;
+    }
+    if (in.len == 0)
+      return;
+
+    bool is_frame0 = (st->frame_start == 0 && !st->has_frame0);
+    bool has_ts = (rs->timescale != 0);
+    bool compressed = (rs->compression != MOQ_LITE_COMPRESSION_NONE);
+    moq_lite_frame_header_t fhdr = {0};
+    moq_lite_result_t r = moq_lite_decode_frame_header(
+        in.base, in.len, is_frame0, has_ts, compressed, false, &fhdr);
+    if (r == MOQ_LITE_NEED_MORE) {
+      if (in.len > 0 && quicly_recvstate_transfer_complete(&stream->recvstate))
+        lite_reset_stream(stream, MOQ_LITE_STREAM_MALFORMED_TRACK);
+      return;
+    }
+    if (r != MOQ_LITE_OK) {
+      lite_reset_stream(stream, MOQ_LITE_STREAM_MALFORMED_TRACK);
+      return;
+    }
+    if (fhdr.is_group_end) {
+      if (st->frame_start == 0 && !st->has_frame0) {
+        /* section 5.2.3: group from frame 0 must carry frame 0 before end */
+        lite_reset_stream(stream, MOQ_LITE_STREAM_MALFORMED_TRACK);
+        return;
+      }
+      transport_stream_ingress_shift(stream, fhdr.header_len);
+      st->group_ended = true;
+      continue;
+    }
+    if (compressed) {
+      lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_SUPPORTED);
+      return;
+    }
+    if (fhdr.payload_len > t->limits.max_reliable_record_bytes) {
+      lite_reset_stream(stream, MOQ_LITE_STREAM_FRAME_TOO_LARGE);
+      return;
+    }
+    if (in.len - fhdr.header_len < (size_t)fhdr.payload_len) {
+      if (quicly_recvstate_transfer_complete(&stream->recvstate))
+        lite_reset_stream(stream, MOQ_LITE_STREAM_WRONG_SIZE);
+      return;
+    }
+
+    uint64_t ts = st->last_timestamp;
+    if (fhdr.has_timestamp_delta) {
+      if (fhdr.timestamp_delta > MOQ_LITE_MAX_TIMESTAMP ||
+          ts > MOQ_LITE_MAX_TIMESTAMP - fhdr.timestamp_delta) {
+        lite_reset_stream(stream, MOQ_LITE_STREAM_TIMESTAMP_MISMATCH);
+        return;
+      }
+      ts += fhdr.timestamp_delta;
+    }
+    st->last_timestamp = ts;
+    uint64_t cur_index = st->frame_index++;
+    bool keyframe = (cur_index == 0);
+    st->has_frame0 = true;
+
+    const uint8_t *payload = in.base + fhdr.header_len;
+    size_t payload_len = (size_t)fhdr.payload_len;
+    size_t total = fhdr.header_len + payload_len;
+    uint8_t *copy = NULL;
+    if (payload_len > 0) {
+      copy = malloc(payload_len);
+      if (!copy) {
+        lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+        return;
+      }
+      memcpy(copy, payload, payload_len);
+    }
+    transport_stream_ingress_shift(stream, total);
+    transport_event_t ev = {
+        .type = TRANSPORT_EVENT_OBJECT,
+        .conn = conn,
+        .track_id = rs->track_id,
+        .object =
+            {
+                .track_id = rs->track_id,
+                .group_id = st->group_start,
+                .object_id = cur_index,
+                .data = copy,
+                .size = payload_len,
+                .is_keyframe = keyframe,
+                .priority = 1,
+            },
+    };
+    transport_emit_event(t, &ev);
+    free(copy);
+    if (quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+      return;
+  }
+}
+
+static void lite_on_stream_receive(transport_t *t, transport_conn_t *conn,
+                                   quicly_stream_t *stream) {
+  if (!transport_tls_application_allowed(conn))
+    return;
+  moq_lite_conn_t *lite = conn->proto_state;
+  moq_lite_stream_t *st = lite_stream_state(stream);
+  if (!lite || !st)
+    return;
+
+  if (!st->type_parsed) {
+    ptls_iovec_t in = transport_stream_ingress_get(stream);
+    if (in.len == 0)
+      return;
+    uint64_t stype = 0;
+    size_t consumed = 0;
+    moq_lite_result_t r =
+        moq_lite_decode_varint(in.base, in.len, &stype, &consumed);
+    if (r == MOQ_LITE_NEED_MORE) {
+      if (quicly_recvstate_transfer_complete(&stream->recvstate))
+        lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+      return;
+    }
+    if (r != MOQ_LITE_OK) {
+      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                         "invalid STREAM_TYPE");
+      return;
+    }
+    transport_stream_ingress_shift(stream, consumed);
+    st->type_parsed = true;
+    st->stream_type = stype;
+
+    if (st->is_uni) {
+      if (stype == MOQ_LITE_STREAM_UNI_SETUP) {
+        if (lite->setup_received) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "duplicate SETUP stream");
+          return;
+        }
+        lite->setup_received = true;
+        transport_stream_set_role(stream, TRANSPORT_STREAM_ROLE_CONTROL);
+      } else if (stype == MOQ_LITE_STREAM_UNI_ANNOUNCE) {
+        if (lite->peer_announce_stream) {
+          lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                             "duplicate ANNOUNCE stream");
+          return;
+        }
+        lite->peer_announce_stream = stream;
+        transport_stream_set_role(stream, TRANSPORT_STREAM_ROLE_CONTROL);
+      } else if (stype == MOQ_LITE_STREAM_UNI_GROUP) {
+        transport_stream_set_role(stream, TRANSPORT_STREAM_ROLE_DATA);
+      } else {
+        /* section 8.3: unknown stream type resets only that stream */
+        lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_SUPPORTED);
+        return;
+      }
+    } else {
+      if (stype == MOQ_LITE_STREAM_BIDI_SUBSCRIBE ||
+          stype == MOQ_LITE_STREAM_BIDI_TRACK ||
+          stype == MOQ_LITE_STREAM_BIDI_TRACKS ||
+          stype == MOQ_LITE_STREAM_BIDI_DATAGRAMS ||
+          stype == MOQ_LITE_STREAM_BIDI_AUTH ||
+          stype == MOQ_LITE_STREAM_BIDI_GOAWAY) {
+        transport_stream_set_role(stream, TRANSPORT_STREAM_ROLE_CONTROL);
+      } else if (stype == MOQ_LITE_STREAM_BIDI_PROBE) {
+        /* we advertise Probe = 0 (None) */
+        lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_SUPPORTED);
+        return;
+      } else {
+        lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_SUPPORTED);
+        return;
+      }
+    }
+  }
+
+  if (st->is_uni) {
+    if (st->stream_type == MOQ_LITE_STREAM_UNI_SETUP)
+      handle_setup_rx(conn, lite, stream, st);
+    else if (st->stream_type == MOQ_LITE_STREAM_UNI_ANNOUNCE)
+      handle_announce_rx(conn, lite, stream, st);
+    else if (st->stream_type == MOQ_LITE_STREAM_UNI_GROUP)
+      handle_group_rx(t, conn, lite, stream, st);
+    return;
+  }
+
+  switch (st->stream_type) {
+  case MOQ_LITE_STREAM_BIDI_AUTH:
+    handle_auth_rx(t, conn, lite, stream, st);
+    break;
+  case MOQ_LITE_STREAM_BIDI_GOAWAY:
+    handle_goaway_rx(conn, lite, stream, st);
+    break;
+  case MOQ_LITE_STREAM_BIDI_TRACK:
+    handle_track_rx(conn, lite, stream, st);
+    break;
+  case MOQ_LITE_STREAM_BIDI_TRACKS:
+    handle_tracks_rx(conn, lite, stream, st);
+    break;
+  case MOQ_LITE_STREAM_BIDI_SUBSCRIBE:
+    handle_subscribe_rx(t, conn, lite, stream, st);
+    break;
+  case MOQ_LITE_STREAM_BIDI_DATAGRAMS:
+    handle_datagrams_rx(t, conn, lite, stream, st);
+    break;
+  default:
+    lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_SUPPORTED);
+    break;
+  }
+}
+
+static void lite_on_datagram(transport_t *t, transport_conn_t *conn,
+                             ptls_iovec_t payload) {
+  if (!transport_tls_application_allowed(conn))
+    return;
+  moq_lite_conn_t *lite = conn->proto_state;
+  if (!lite)
+    return;
+  /* section 5.3: >1200 B, unknown type, unknown ID, or pre-INFO drop silently
+   */
+  moq_lite_datagram_t dg = {0};
+  if (moq_lite_decode_datagram(payload.base, payload.len, &dg) != MOQ_LITE_OK ||
+      dg.type != MOQ_LITE_DGRAM_TYPE_TRACK)
+    return;
+  moq_lite_rx_sub_t *rs = find_rx_sub_by_id(lite, dg.subscribe_id);
+  if (!rs || !rs->is_datagram || !rs->info_received)
+    return;
+  transport_event_t ev = {
+      .type = TRANSPORT_EVENT_OBJECT,
+      .conn = conn,
+      .track_id = rs->track_id,
+      .object =
+          {
+              .track_id = rs->track_id,
+              .group_id = 0,
+              .object_id = dg.timestamp,
+              .data = dg.payload.data,
+              .size = dg.payload.len,
+              .is_keyframe = false,
+              .priority = 1,
+          },
+  };
+  transport_emit_event(t, &ev);
+}
+
+/* outbound protocol hooks */
+
+static bool lite_send_auth(transport_t *t, transport_conn_t *conn,
+                           const uint8_t *token, size_t token_len) {
+  (void)t;
+  moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+  if (!lite || !transport_tls_application_allowed(conn))
+    return false;
+  if (token_len > MOQ_LITE_MAX_AUTH_TOKEN_BYTES || (token_len > 0 && !token))
+    return false;
+  if (!lite->setup_sent && !send_setup_stream(conn, lite))
+    return false;
+
+  quicly_stream_t *s = NULL;
+  if (quicly_open_stream(conn->quic, &s, 0) != 0 || !s)
+    return false;
+  transport_stream_set_role(s, TRANSPORT_STREAM_ROLE_CONTROL);
+  moq_lite_stream_t *st = lite_stream_state(s);
+  if (st) {
+    st->is_local = true;
+    st->type_parsed = true;
+    st->stream_type = MOQ_LITE_STREAM_BIDI_AUTH;
+  }
+  size_t cap = token_len + 16U;
+  uint8_t *buf = malloc(cap);
+  if (!buf) {
+    lite_reset_stream(s, MOQ_LITE_STREAM_INTERNAL_ERROR);
+    return false;
+  }
+  moq_lite_auth_t msg = {.token = {token, token_len}};
+  size_t len = 0;
+  bool ok =
+      moq_lite_encode_auth(buf, cap, &msg, &len) == MOQ_LITE_OK &&
+      write_typed_stream_open(s, MOQ_LITE_STREAM_BIDI_AUTH, buf, len, false);
+  free(buf);
+  if (!ok) {
+    lite_reset_stream(s, MOQ_LITE_STREAM_INTERNAL_ERROR);
+    return false;
+  }
+  lite->auth_sent = true;
+  lite->auth_stream = s;
+  return true;
+}
+
+static bool lite_respond_auth(transport_t *t, transport_conn_t *conn,
+                              bool success) {
+  moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+  if (!lite || !lite->auth_stream || !transport_tls_application_allowed(conn))
+    return false;
+  if (!lite->setup_sent && !send_setup_stream(conn, lite))
+    return false;
+
+  uint8_t buf[64];
+  size_t len = 0;
+  if (success) {
+    moq_lite_auth_ok_t ok = {
+        .publish_count = 1,
+        .publish_prefixes = {{(const uint8_t *)"", 0}},
+        .subscribe_count = 1,
+        .subscribe_prefixes = {{(const uint8_t *)"", 0}},
+        .expires_ms = 0,
+    };
+    if (moq_lite_encode_auth_ok(buf, sizeof(buf), &ok, &len) != MOQ_LITE_OK)
+      return false;
+    if (!transport_stream_write_retained(lite->auth_stream, false, buf, len,
+                                         NULL, 0, NULL, 0))
+      return false;
+    conn->authenticated = true;
+    conn->protocol_ready = true;
+    conn->negotiated_limits = t->limits;
+    return true;
+  }
+
+  static const char reason[] = "unauthorized";
+  moq_lite_auth_error_t err = {
+      .error_code = MOQ_LITE_SESSION_UNAUTHORIZED,
+      .reason = {(const uint8_t *)reason, sizeof(reason) - 1U},
+  };
+  if (moq_lite_encode_auth_error(buf, sizeof(buf), &err, &len) != MOQ_LITE_OK)
+    return false;
+  (void)transport_stream_write_retained(lite->auth_stream, false, buf, len,
+                                        NULL, 0, NULL, 0);
+  lite_fin_stream(lite->auth_stream);
+  lite->auth_rejected = true;
+  lite->auth_reject_deadline_ms = transport_now_ms(t) + 1000;
+  return true;
+}
+
+static bool lite_subscribe(transport_t *t, transport_conn_t *conn,
+                           const moq_track_id_t *track_id) {
+  moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+  if (!lite || !conn->authenticated || !conn->protocol_ready ||
+      !transport_tls_application_allowed(conn))
+    return false;
+  qlinq_delivery_t delivery = transport_track_delivery(track_id->flags);
+  if (delivery != QLINQ_DELIVERY_RELIABLE &&
+      delivery != QLINQ_DELIVERY_DATAGRAM)
+    return false;
+  if (find_rx_sub_by_track(lite, track_id) != NULL)
+    return true;
+  if (lite->rx_sub_count >= t->limits.max_subscriptions_per_peer)
+    return false;
+
+  moq_lite_bytes_t bcast = {0}, track = {0};
+  if (!moq_lite_split_stream_name(track_id->name, &bcast, &track))
+    return false;
+
+  uint64_t sub_id = lite->next_local_sub_id++;
+  moq_lite_rx_sub_t *rs = calloc(1, sizeof(*rs));
+  if (!rs)
+    return false;
+  rs->sub_id = sub_id;
+  rs->track_id = *track_id;
+  rs->is_datagram = (delivery == QLINQ_DELIVERY_DATAGRAM);
+
+  quicly_stream_t *ctrl = NULL;
+  if (quicly_open_stream(conn->quic, &ctrl, 0) != 0 || !ctrl) {
+    free(rs);
+    return false;
+  }
+  transport_stream_set_role(ctrl, TRANSPORT_STREAM_ROLE_CONTROL);
+  moq_lite_stream_t *cst = lite_stream_state(ctrl);
+  if (cst) {
+    cst->is_local = true;
+    cst->type_parsed = true;
+    cst->sub_id = sub_id;
+    cst->stream_type = rs->is_datagram ? MOQ_LITE_STREAM_BIDI_DATAGRAMS
+                                       : MOQ_LITE_STREAM_BIDI_SUBSCRIBE;
+  }
+
+  uint8_t buf[512];
+  size_t len = 0;
+  bool sent = false;
+  moq_lite_target_t target = {
+      .broadcast_path = bcast, .identity = {NULL, 0}, .minted = 0};
+  if (rs->is_datagram) {
+    moq_lite_datagrams_req_t req = {
+        .subscribe_id = sub_id,
+        .target = target,
+        .track_name = track,
+        .subscriber_priority = 128,
+    };
+    if (moq_lite_encode_datagrams_req(buf, sizeof(buf), &req, &len) ==
+        MOQ_LITE_OK)
+      sent = write_typed_stream_open(ctrl, MOQ_LITE_STREAM_BIDI_DATAGRAMS, buf,
+                                     len, false);
+  } else {
+    moq_lite_subscribe_t req = {
+        .subscribe_id = sub_id,
+        .target = target,
+        .track_name = track,
+        .range_count = 1,
+        .ranges = {{.subscriber_priority = 128,
+                    .group_order = MOQ_LITE_GROUP_ORDER_ASCENDING,
+                    .start = {.type = MOQ_LITE_ANCHOR_NONE},
+                    .end = {.type = MOQ_LITE_ANCHOR_NONE}}},
+        .meta = 0,
+    };
+    if (moq_lite_encode_subscribe(buf, sizeof(buf), &req, &len) == MOQ_LITE_OK)
+      sent = write_typed_stream_open(ctrl, MOQ_LITE_STREAM_BIDI_SUBSCRIBE, buf,
+                                     len, false);
+  }
+  if (!sent) {
+    lite_reset_stream(ctrl, MOQ_LITE_STREAM_INTERNAL_ERROR);
+    free(rs);
+    return false;
+  }
+
+  /* open concurrent TRACK stream for group tracks per section 5.1.2 */
+  if (!rs->is_datagram) {
+    quicly_stream_t *ts = NULL;
+    if (quicly_open_stream(conn->quic, &ts, 0) == 0 && ts) {
+      transport_stream_set_role(ts, TRANSPORT_STREAM_ROLE_CONTROL);
+      moq_lite_stream_t *tst = lite_stream_state(ts);
+      if (tst) {
+        tst->is_local = true;
+        tst->type_parsed = true;
+        tst->sub_id = sub_id;
+        tst->stream_type = MOQ_LITE_STREAM_BIDI_TRACK;
+      }
+      moq_lite_track_req_t treq = {.target = target, .track_name = track};
+      size_t tlen = 0;
+      if (moq_lite_encode_track_req(buf, sizeof(buf), &treq, &tlen) ==
+              MOQ_LITE_OK &&
+          write_typed_stream_open(ts, MOQ_LITE_STREAM_BIDI_TRACK, buf, tlen,
+                                  false)) {
+        rs->track_stream = ts;
+      } else {
+        lite_reset_stream(ts, MOQ_LITE_STREAM_INTERNAL_ERROR);
+      }
+    }
+  }
+
+  rs->ctrl_stream = ctrl;
+  rs->next = lite->rx_subs;
+  lite->rx_subs = rs;
+  lite->rx_sub_count++;
+  return true;
+}
+
+static bool lite_unsubscribe(transport_t *t, transport_conn_t *conn,
+                             const moq_track_id_t *track_id) {
+  (void)t;
+  moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+  if (!lite)
+    return false;
+  moq_lite_rx_sub_t *rs = find_rx_sub_by_track(lite, track_id);
+  if (!rs)
+    return false;
+  if (rs->ctrl_stream)
+    lite_reset_stream(rs->ctrl_stream, MOQ_LITE_STREAM_CANCELLED);
+  if (rs->track_stream)
+    lite_reset_stream(rs->track_stream, MOQ_LITE_STREAM_CANCELLED);
+  remove_rx_sub(lite, rs);
+  return true;
+}
+
+static bool close_active_group(moq_lite_pub_sub_t *ps, uint64_t end_delta) {
+  if (!ps->has_active_group || !ps->group_stream) {
+    ps->has_active_group = false;
+    ps->group_stream = NULL;
+    return true;
+  }
+  uint8_t ebuf[24];
+  size_t elen = 0;
+  if (moq_lite_encode_group_end(ebuf, sizeof(ebuf), end_delta, &elen) !=
+      MOQ_LITE_OK)
+    return false;
+  if (!transport_stream_write_retained(ps->group_stream, true, ebuf, elen, NULL,
+                                       0, NULL, 0))
+    return false;
+  lite_fin_stream(ps->group_stream);
+  ps->group_stream = NULL;
+  ps->has_active_group = false;
+  return true;
+}
+
+static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
+                                        bool independent) {
+  (void)independent;
+  if (obj->target_peer_id != 0 || obj->deadline_mode == QLINQ_DEADLINE_FINITE)
+    return QLINQ_SEND_INVALID;
+  qlinq_delivery_t delivery = transport_track_delivery(obj->track_id.flags);
+  if (delivery != QLINQ_DELIVERY_RELIABLE &&
+      delivery != QLINQ_DELIVERY_DATAGRAM)
+    return QLINQ_SEND_INVALID;
+  if (delivery == QLINQ_DELIVERY_RELIABLE) {
+    if (obj->size > t->limits.max_reliable_record_bytes ||
+        obj->group_id == MOQ_LITE_RESERVED_GROUP_START)
+      return QLINQ_SEND_INVALID;
+  } else {
+    /* hard 1,200-byte Track Datagram body ceiling (min 3-byte header) */
+    if (obj->size > MOQ_LITE_MAX_DATAGRAM_BYTES - 3U)
+      return QLINQ_SEND_INVALID;
+  }
+
+  bool is_dgram = (delivery == QLINQ_DELIVERY_DATAGRAM);
+  size_t conn_count = transport_connection_count(t);
+  size_t eligible = 0, sent = 0, blocked = 0, invalid = 0;
+
+  for (size_t c = 0; c < conn_count; c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    if (!conn || !conn->quic || !conn->authenticated || !conn->protocol_ready ||
+        quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+      continue;
+    moq_lite_conn_t *lite = conn->proto_state;
+    if (!lite)
+      continue;
+    for (moq_lite_pub_sub_t *ps = lite->pub_subs; ps; ps = ps->next) {
+      if (ps->is_datagram != is_dgram || ps->ended ||
+          strcmp(ps->track_id.name, obj->track_id.name) != 0)
+        continue;
+      eligible++;
+
+      if (is_dgram) {
+        size_t quic_limit = transport_datagram_payload_limit(conn, 0);
+        size_t body_limit = quic_limit < MOQ_LITE_MAX_DATAGRAM_BYTES
+                                ? quic_limit
+                                : MOQ_LITE_MAX_DATAGRAM_BYTES;
+        uint8_t dgram_buf[MOQ_LITE_MAX_DATAGRAM_BYTES];
+        moq_lite_datagram_t dg = {
+            .type = MOQ_LITE_DGRAM_TYPE_TRACK,
+            .subscribe_id = ps->sub_id,
+            .timestamp = obj->object_id,
+            .payload = {obj->data, obj->size},
+        };
+        size_t dgram_len = 0;
+        moq_lite_result_t r = moq_lite_encode_datagram(
+            dgram_buf, sizeof(dgram_buf), body_limit, &dg, &dgram_len);
+        if (r == MOQ_LITE_TOO_LARGE) {
+          invalid++;
+          continue;
+        }
+        if (r != MOQ_LITE_OK) {
+          invalid++;
+          continue;
+        }
+        transport_deadline_meta_t meta = {
+            .importance_class = TRANSPORT_DGRAM_STANDARD,
+            .evictable = true,
+        };
+        if (transport_queue_datagram_on_quic_path_deadline(
+                conn, 0, body_limit, ptls_iovec_init(dgram_buf, dgram_len), 0,
+                QLINQ_SCHEDULER_REASON_INITIAL, NULL, meta)) {
+          sent++;
+        } else {
+          blocked++;
+        }
+      } else {
+        uint8_t fhdr[32];
+        size_t fhdr_len = 0;
+        if (moq_lite_encode_frame_header(fhdr, sizeof(fhdr), obj->size, false,
+                                         0, false, 0,
+                                         &fhdr_len) != MOQ_LITE_OK) {
+          invalid++;
+          continue;
+        }
+        bool open_new = !ps->has_active_group || !ps->group_stream ||
+                        ps->active_group_start != obj->group_id ||
+                        !quicly_sendstate_is_open(&ps->group_stream->sendstate);
+        if (open_new) {
+          /* section 3.3: group spans never overlap or go backwards */
+          if (ps->has_active_group && obj->group_id < ps->active_group_start) {
+            invalid++;
+            continue;
+          }
+          if (!ps->has_active_group && ps->next_group_start != 0 &&
+              obj->group_id < ps->next_group_start) {
+            invalid++;
+            continue;
+          }
+          uint8_t ghdr[48];
+          size_t tlen = 0, glen = 0;
+          moq_lite_group_t grp = {.subscribe_id = ps->sub_id,
+                                  .group_start = obj->group_id,
+                                  .frame_start = 0};
+          if (moq_lite_encode_varint(ghdr, sizeof(ghdr),
+                                     MOQ_LITE_STREAM_UNI_GROUP,
+                                     &tlen) != MOQ_LITE_OK ||
+              moq_lite_encode_group(ghdr + tlen, sizeof(ghdr) - tlen, &grp,
+                                    &glen) != MOQ_LITE_OK) {
+            invalid++;
+            continue;
+          }
+          /* preflight endpoint stream egress headroom before closing previous
+           * group or consuming peer max_streams_uni credit */
+          size_t total_frame = tlen + glen + fhdr_len + obj->size;
+          size_t end_reserve =
+              (ps->has_active_group && ps->group_stream) ? 64U : 0U;
+          size_t needed_bytes = total_frame + end_reserve +
+                                TRANSPORT_STREAM_ENDPOINT_CONTROL_BYTE_RESERVE +
+                                64U;
+          if (needed_bytes > t->limits.max_total_stream_egress_bytes ||
+              t->stats.ep.stream_egress_bytes >
+                  t->limits.max_total_stream_egress_bytes - needed_bytes ||
+              total_frame + 64U > t->limits.max_stream_egress_bytes) {
+            blocked++;
+            continue;
+          }
+          if (ps->has_active_group && ps->group_stream) {
+            uint64_t delta = obj->group_id > ps->active_group_start
+                                 ? obj->group_id - ps->active_group_start
+                                 : 1U;
+            if (!close_active_group(ps, delta)) {
+              blocked++;
+              continue;
+            }
+          }
+          quicly_stream_t *gs = NULL;
+          if (quicly_open_stream(conn->quic, &gs, 1) != 0 || !gs) {
+            blocked++;
+            continue;
+          }
+          transport_stream_set_role(gs, TRANSPORT_STREAM_ROLE_DATA);
+          moq_lite_stream_t *gst = lite_stream_state(gs);
+          if (gst) {
+            gst->is_local = true;
+            gst->type_parsed = true;
+            gst->stream_type = MOQ_LITE_STREAM_UNI_GROUP;
+            gst->sub_id = ps->sub_id;
+          }
+          if (!transport_stream_can_accept(gs, total_frame, true) ||
+              !transport_stream_write_retained(gs, true, ghdr, tlen + glen,
+                                               fhdr, fhdr_len, obj->data,
+                                               obj->size)) {
+            lite_reset_stream(gs, MOQ_LITE_STREAM_CANCELLED);
+            blocked++;
+            continue;
+          }
+          ps->group_stream = gs;
+          ps->has_active_group = true;
+          ps->active_group_start = obj->group_id;
+          if (obj->group_id + 1U > ps->next_group_start)
+            ps->next_group_start = obj->group_id + 1U;
+          ps->frames_in_group = 1U;
+          sent++;
+        } else {
+          size_t total_frame = fhdr_len + obj->size;
+          if (!transport_stream_can_accept(ps->group_stream, total_frame,
+                                           true) ||
+              !transport_stream_write_retained(ps->group_stream, true, fhdr,
+                                               fhdr_len, obj->data, obj->size,
+                                               NULL, 0)) {
+            blocked++;
+            continue;
+          }
+          ps->frames_in_group++;
+          sent++;
+        }
+      }
+    }
+  }
+
+  if (eligible == 0)
+    return QLINQ_SEND_NO_SUBSCRIBERS;
+  if (invalid > 0 && sent == 0)
+    return QLINQ_SEND_INVALID;
+  if (sent == eligible)
+    return QLINQ_SEND_SENT;
+  if (sent > 0)
+    return QLINQ_SEND_PARTIAL;
+  return blocked > 0 ? QLINQ_SEND_WOULD_BLOCK : QLINQ_SEND_FAILED;
+}
+
+static bool lite_finish_track(transport_t *t, const moq_track_id_t *track_id) {
+  bool is_dgram =
+      transport_track_delivery(track_id->flags) == QLINQ_DELIVERY_DATAGRAM;
+  bool all_ok = true;
+  for (size_t c = 0; c < transport_connection_count(t); c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    if (!conn || !conn->quic ||
+        quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+      continue;
+    moq_lite_conn_t *lite = conn->proto_state;
+    if (!lite)
+      continue;
+    for (moq_lite_pub_sub_t *ps = lite->pub_subs; ps; ps = ps->next) {
+      if (ps->is_datagram != is_dgram || ps->ended ||
+          strcmp(ps->track_id.name, track_id->name) != 0)
+        continue;
+      if (is_dgram) {
+        if (ps->ctrl_stream)
+          lite_fin_stream(ps->ctrl_stream);
+        ps->ended = true;
+      } else {
+        if (ps->has_active_group && !close_active_group(ps, 1U)) {
+          all_ok = false;
+          continue;
+        }
+        if (ps->ctrl_stream) {
+          moq_lite_subscribe_end_t end = {.group_end = ps->next_group_start};
+          uint8_t ebuf[24];
+          size_t elen = 0;
+          if (moq_lite_encode_subscribe_end(ebuf, sizeof(ebuf), &end, &elen) !=
+                  MOQ_LITE_OK ||
+              !transport_stream_write_retained(ps->ctrl_stream, false, ebuf,
+                                               elen, NULL, 0, NULL, 0)) {
+            all_ok = false;
+            continue;
+          }
+          if (ps->peer_fin)
+            lite_fin_stream(ps->ctrl_stream);
+        }
+        ps->ended = true;
+      }
+    }
+  }
+  return all_ok;
+}
+
+static bool lite_is_track_ready(transport_t *t,
+                                const moq_track_id_t *track_id) {
+  bool is_dgram =
+      transport_track_delivery(track_id->flags) == QLINQ_DELIVERY_DATAGRAM;
+  size_t count = transport_connection_count(t);
+  if (count == 0)
+    return true;
+  for (size_t c = 0; c < count; c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    if (!conn || !conn->quic ||
+        quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
+      continue;
+    if (!t->is_server && (!conn->authenticated || !conn->protocol_ready))
+      return false;
+    moq_lite_conn_t *lite = conn->proto_state;
+    if (!lite)
+      continue;
+    for (moq_lite_pub_sub_t *ps = lite->pub_subs; ps; ps = ps->next) {
+      if (ps->is_datagram != is_dgram || ps->ended ||
+          strcmp(ps->track_id.name, track_id->name) != 0)
+        continue;
+      if (is_dgram) {
+        if (transport_conn_control_pending(conn))
+          return false;
+      } else if (ps->group_stream &&
+                 !transport_stream_can_accept(ps->group_stream, 64U, true)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static bool lite_on_shutdown(transport_t *t, transport_conn_t *conn,
+                             const char *reason) {
+  moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+  if (!lite || lite->goaway_sent || !transport_tls_application_allowed(conn))
+    return false;
+  quicly_stream_t *s = NULL;
+  if (quicly_open_stream(conn->quic, &s, 0) != 0 || !s)
+    return false;
+  transport_stream_set_role(s, TRANSPORT_STREAM_ROLE_CONTROL);
+  moq_lite_stream_t *st = lite_stream_state(s);
+  if (st) {
+    st->is_local = true;
+    st->type_parsed = true;
+    st->stream_type = MOQ_LITE_STREAM_BIDI_GOAWAY;
+  }
+  moq_lite_goaway_t ga = {.new_session_uri = {NULL, 0}};
+  uint8_t buf[16];
+  size_t len = 0;
+  if (moq_lite_encode_goaway(buf, sizeof(buf), &ga, &len) == MOQ_LITE_OK &&
+      write_typed_stream_open(s, MOQ_LITE_STREAM_BIDI_GOAWAY, buf, len,
+                              false)) {
+    lite_fin_stream(s);
+    lite->goaway_sent = true;
+    lite->goaway_stream = s;
+    lite->shutdown_pending = true;
+    lite->shutdown_deadline_ms = transport_now_ms(t) + 500;
+    snprintf(lite->shutdown_reason, sizeof(lite->shutdown_reason), "%s",
+             reason && reason[0] ? reason : "application shutdown");
+    return true;
+  }
+  lite_reset_stream(s, MOQ_LITE_STREAM_INTERNAL_ERROR);
+  return false;
+}
+
+static uint64_t lite_max_streams_bidi(const transport_t *t) {
+  (void)t;
+  return TRANSPORT_HARD_MAX_SUBSCRIPTIONS + 16U;
+}
+
+static size_t lite_datagram_overhead(const transport_t *t,
+                                     const transport_conn_t *conn) {
+  (void)t;
+  (void)conn;
+  /* conservative default: Type (1) + Subscribe ID (1..2) + Timestamp (1..8) */
+  return moq_lite_datagram_header_size(1U, 1U);
+}
+
+static size_t lite_datagram_body_cap(const transport_t *t,
+                                     const transport_conn_t *conn) {
+  (void)t;
+  (void)conn;
+  return MOQ_LITE_MAX_DATAGRAM_BYTES;
+}
+
+static size_t lite_max_stream_frame_bytes(const transport_t *t) {
+  size_t rec = t ? t->limits.max_reliable_record_bytes
+                 : TRANSPORT_MAX_RELIABLE_OBJECT_SIZE;
+  size_t cap = rec + 64U;
+  return cap > MOQ_LITE_MAX_MESSAGE_BYTES + 16U
+             ? cap
+             : MOQ_LITE_MAX_MESSAGE_BYTES + 16U;
+}
+
+const transport_protocol_ops_t qlinq_protocol_moq_lite_07_ops = {
+    .protocol = QLINQ_PROTOCOL_MOQ_LITE_07,
+    .alpn = MOQ_LITE_ALPN,
+    .alpn_len = MOQ_LITE_ALPN_LEN,
+    .on_connection_open = lite_on_connection_open,
+    .on_connection_service = lite_on_connection_service,
+    .on_connection_close = lite_on_connection_close,
+    .on_stream_open = lite_on_stream_open,
+    .on_stream_receive = lite_on_stream_receive,
+    .on_stream_stop_sending = lite_on_stream_stop_sending,
+    .on_stream_reset = lite_on_stream_reset,
+    .on_stream_destroy = lite_on_stream_destroy,
+    .on_datagram = lite_on_datagram,
+    .max_streams_bidi = lite_max_streams_bidi,
+    .datagram_overhead = lite_datagram_overhead,
+    .datagram_body_cap = lite_datagram_body_cap,
+    .max_stream_frame_bytes = lite_max_stream_frame_bytes,
+    .send_auth = lite_send_auth,
+    .respond_auth = lite_respond_auth,
+    .subscribe = lite_subscribe,
+    .unsubscribe = lite_unsubscribe,
+    .publish = lite_publish,
+    .finish_track = lite_finish_track,
+    .is_track_ready = lite_is_track_ready,
+    .on_shutdown = lite_on_shutdown,
+};

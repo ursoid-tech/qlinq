@@ -1,0 +1,461 @@
+#include "moq_lite_wire.h"
+#include "portable_sockets.h"
+#include "qlinq_fixture.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(condition, message)                                              \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      fprintf(stderr, "moq_lite endpoint test failed (line %d): %s\n",         \
+              __LINE__, message);                                              \
+      return 1;                                                                \
+    }                                                                          \
+  } while (0)
+
+typedef struct {
+  unsigned peer_ready;
+  unsigned peer_rejected;
+  unsigned peer_disconnected;
+  unsigned sub_joined;
+  unsigned sub_left;
+  unsigned stream_ended;
+  uint32_t last_peer_id;
+  size_t record_count;
+  uint64_t groups[32];
+  uint64_t seqs[32];
+  size_t sizes[32];
+  uint8_t first_byte[32];
+  qlinq_delivery_t deliveries[32];
+} endpoint_obs_t;
+
+static void drain_events(qlinq_context_t *ctx, qlinq_endpoint_t *ep_a,
+                         endpoint_obs_t *obs_a, qlinq_endpoint_t *ep_b,
+                         endpoint_obs_t *obs_b) {
+  qlinq_event_t ev;
+  while (qlinq_next_event(ctx, &ev)) {
+    endpoint_obs_t *obs = NULL;
+    if (ev.endpoint == ep_a)
+      obs = obs_a;
+    else if (ev.endpoint == ep_b)
+      obs = obs_b;
+    if (!obs)
+      continue;
+    switch (ev.type) {
+    case QLINQ_EVENT_PEER_READY:
+      obs->peer_ready++;
+      obs->last_peer_id = ev.peer_id;
+      break;
+    case QLINQ_EVENT_PEER_REJECTED:
+      obs->peer_rejected++;
+      break;
+    case QLINQ_EVENT_PEER_DISCONNECTED:
+      obs->peer_disconnected++;
+      break;
+    case QLINQ_EVENT_SUBSCRIBER_JOINED:
+      obs->sub_joined++;
+      break;
+    case QLINQ_EVENT_SUBSCRIBER_LEFT:
+      obs->sub_left++;
+      break;
+    case QLINQ_EVENT_RECORD:
+      if (obs->record_count < 32U) {
+        size_t i = obs->record_count;
+        obs->groups[i] = ev.record.group_id;
+        obs->seqs[i] = ev.record.sequence;
+        obs->sizes[i] = ev.record.size;
+        obs->first_byte[i] = (ev.record.size > 0 && ev.record.data)
+                                 ? ((const uint8_t *)ev.record.data)[0]
+                                 : 0;
+        obs->deliveries[i] = ev.delivery;
+      }
+      obs->record_count++;
+      break;
+    default:
+      break;
+    }
+  }
+}
+
+static qlinq_endpoint_config_t lite_cfg(bool listener, uint16_t port,
+                                        const char *secret) {
+  qlinq_endpoint_config_t cfg =
+      qlinq_test_endpoint_config(listener, port, secret);
+  cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  return cfg;
+}
+
+static int test_fail_fast_contract(void) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  CHECK(ctx != NULL, "create context for fail-fast checks");
+
+  /* Flexicast rejected on Lite */
+  qlinq_endpoint_config_t cfg = lite_cfg(true, 19410, "lite-secret");
+  cfg.group_delivery.enabled = true;
+  CHECK(qlinq_listen(ctx, &cfg) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "Flexicast rejected on Lite listener");
+  cfg.group_delivery.enabled = false;
+
+  /* repair policy and non-auto repair mode rejected on Lite */
+  cfg.repair_policy.present = QLINQ_REPAIR_REACTIVE;
+  cfg.repair_policy.reactive_repair = true;
+  CHECK(qlinq_listen(ctx, &cfg) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "repair_policy override rejected on Lite endpoint");
+  cfg.repair_policy.present = 0;
+
+  cfg.repair_mode = QLINQ_REPAIR_RATELESS;
+  CHECK(qlinq_listen(ctx, &cfg) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "non-auto repair_mode rejected on Lite endpoint");
+  cfg.repair_mode = QLINQ_REPAIR_AUTO;
+
+  /* auth secret length bounds: 65532 accepted, 65533 and 65535 rejected */
+  uint8_t *secret_buf = malloc(65535U);
+  CHECK(secret_buf != NULL, "allocate secret buffer");
+  memset(secret_buf, 'k', 65535U);
+  cfg.security.shared_secret = secret_buf;
+  cfg.security.shared_secret_size = 65533U;
+  CHECK(qlinq_listen(ctx, &cfg) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "65533-byte secret rejected on Lite endpoint");
+  cfg.security.shared_secret_size = 65535U;
+  CHECK(qlinq_listen(ctx, &cfg) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "65535-byte secret rejected on Lite endpoint");
+  cfg.security.shared_secret_size = MOQ_LITE_MAX_AUTH_TOKEN_BYTES;
+  qlinq_endpoint_t *ep = qlinq_listen(ctx, &cfg);
+  CHECK(ep != NULL, "65532-byte secret accepted on Lite endpoint");
+  free(secret_buf);
+
+  /* FIXEDRATE and RATELESS rejected at publish and subscribe */
+  qlinq_stream_config_t sc = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_FIXEDRATE, "demo/fec");
+  CHECK(qlinq_publish(ep, &sc) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "FIXEDRATE publish rejected on Lite");
+  CHECK(qlinq_subscribe(ep, &sc) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "FIXEDRATE subscribe rejected on Lite");
+  sc.delivery = QLINQ_DELIVERY_RATELESS;
+  CHECK(qlinq_publish(ep, &sc) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "RATELESS publish rejected on Lite");
+  CHECK(qlinq_subscribe(ep, &sc) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "RATELESS subscribe rejected on Lite");
+
+  /* invalid broadcast path names rejected */
+  sc = qlinq_test_stream_config(QLINQ_CONTENT_VIDEO, QLINQ_DELIVERY_RELIABLE,
+                                "/leading/slash");
+  CHECK(qlinq_publish(ep, &sc) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "leading slash path rejected on Lite");
+  sc.name = "trailing/";
+  CHECK(qlinq_publish(ep, &sc) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_INVALID,
+        "trailing slash path rejected on Lite");
+
+  /* valid RELIABLE and DATAGRAM tracks can share a name (disjoint kinds) */
+  sc = qlinq_test_stream_config(QLINQ_CONTENT_VIDEO, QLINQ_DELIVERY_RELIABLE,
+                                "demo/stream");
+  qlinq_stream_t *rpub = qlinq_publish(ep, &sc);
+  CHECK(rpub != NULL, "RELIABLE publish accepted on Lite");
+  /* duplicate RELIABLE with different content_type rejected */
+  sc.content_type = QLINQ_CONTENT_DATA;
+  CHECK(qlinq_publish(ep, &sc) == NULL &&
+            qlinq_context_last_status(ctx) == QLINQ_STATUS_STATE,
+        "duplicate Lite Group Track name rejected regardless of content_type");
+  /* DATAGRAM track with same name allowed per section 3.2 */
+  sc.delivery = QLINQ_DELIVERY_DATAGRAM;
+  qlinq_stream_t *dpub = qlinq_publish(ep, &sc);
+  CHECK(dpub != NULL, "DATAGRAM publish with same name accepted on Lite");
+
+  /* send_peer, finite deadline, and >1200 B datagram rejected */
+  uint8_t payload[1200];
+  memset(payload, 0x42, sizeof(payload));
+  qlinq_record_t rec = {
+      .group_id = 0, .sequence = 0, .data = payload, .size = 16};
+  CHECK(qlinq_stream_send_peer(rpub, 1, &rec) == QLINQ_SEND_INVALID,
+        "send_peer rejected on Lite");
+  rec.deadline_mode = QLINQ_DEADLINE_FINITE;
+  rec.deadline_budget_us = 10000;
+  CHECK(qlinq_stream_send(rpub, &rec) == QLINQ_SEND_INVALID,
+        "finite per-record deadline rejected on Lite RELIABLE");
+  CHECK(qlinq_stream_send(dpub, &rec) == QLINQ_SEND_INVALID,
+        "finite per-record deadline rejected on Lite DATAGRAM");
+  rec.deadline_mode = QLINQ_DEADLINE_INHERIT;
+  rec.deadline_budget_us = 0;
+  rec.size = MOQ_LITE_MAX_DATAGRAM_BYTES;
+  CHECK(qlinq_stream_send(dpub, &rec) == QLINQ_SEND_INVALID,
+        "oversized 1200-byte datagram payload rejected fail-fast on Lite");
+
+  /* reserved close codes 0x01..0x3f rejected */
+  CHECK(qlinq_endpoint_disconnect_peer_with_error(ep, 1, 0x01, "bad") ==
+            QLINQ_STATUS_INVALID,
+        "close code 0x01 rejected");
+  CHECK(qlinq_endpoint_disconnect_peer_with_error(ep, 1, 0x3f, "bad") ==
+            QLINQ_STATUS_INVALID,
+        "close code 0x3f rejected");
+
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
+static int test_cross_protocol_rejection(void) {
+  static const char secret[] = "cross-proto-sec";
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  CHECK(ctx != NULL, "create context for ALPN isolation");
+
+  /* case 1: v2 client dialing Lite listener */
+  qlinq_endpoint_config_t lcfg = lite_cfg(true, 19411, secret);
+  qlinq_endpoint_config_t ccfg =
+      qlinq_test_endpoint_config(false, 19411, secret);
+  qlinq_endpoint_t *srv = qlinq_listen(ctx, &lcfg);
+  qlinq_endpoint_t *cli = qlinq_connect(ctx, &ccfg);
+  CHECK(srv && cli, "open Lite listener + v2 client");
+
+  endpoint_obs_t sobs = {0}, cobs = {0};
+  for (unsigned i = 0; i < 300 && cobs.peer_disconnected == 0; i++) {
+    CHECK(qlinq_service(ctx, 5) >= QLINQ_STATUS_OK, "service v2->Lite");
+    drain_events(ctx, srv, &sobs, cli, &cobs);
+  }
+  CHECK(sobs.peer_ready == 0 && cobs.peer_ready == 0 &&
+            cobs.peer_disconnected >= 1,
+        "v2 client dialing Lite listener rejected at TLS/ALPN");
+  qlinq_endpoint_close(cli);
+  qlinq_endpoint_close(srv);
+
+  /* case 2: Lite client dialing v2 listener */
+  lcfg = qlinq_test_endpoint_config(true, 19412, secret);
+  ccfg = lite_cfg(false, 19412, secret);
+  srv = qlinq_listen(ctx, &lcfg);
+  cli = qlinq_connect(ctx, &ccfg);
+  CHECK(srv && cli, "open v2 listener + Lite client");
+
+  sobs = (endpoint_obs_t){0};
+  cobs = (endpoint_obs_t){0};
+  for (unsigned i = 0; i < 300 && cobs.peer_disconnected == 0; i++) {
+    CHECK(qlinq_service(ctx, 5) >= QLINQ_STATUS_OK, "service Lite->v2");
+    drain_events(ctx, srv, &sobs, cli, &cobs);
+  }
+  CHECK(sobs.peer_ready == 0 && cobs.peer_ready == 0 &&
+            cobs.peer_disconnected >= 1,
+        "Lite client dialing v2 listener rejected at TLS/ALPN");
+
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
+static int test_lite_delivery_and_coexistence(void) {
+  static const char lite_secret[] = "lite-room-secret";
+  static const char v2_secret[] = "v2-private-secret";
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  CHECK(ctx != NULL, "create shared context for v2 + Lite coexistence");
+
+  /* wrong secret rejected via AUTH_ERROR */
+  qlinq_endpoint_config_t bad_lcfg = lite_cfg(true, 19413, lite_secret);
+  qlinq_endpoint_config_t bad_ccfg = lite_cfg(false, 19413, "wrong-secret");
+  qlinq_endpoint_t *bad_srv = qlinq_listen(ctx, &bad_lcfg);
+  qlinq_endpoint_t *bad_cli = qlinq_connect(ctx, &bad_ccfg);
+  CHECK(bad_srv && bad_cli, "open auth-reject pair");
+  endpoint_obs_t bsobs = {0}, bcobs = {0};
+  for (unsigned i = 0; i < 300 && !(bsobs.peer_rejected && bcobs.peer_rejected);
+       i++) {
+    CHECK(qlinq_service(ctx, 5) >= QLINQ_STATUS_OK, "service auth reject");
+    drain_events(ctx, bad_srv, &bsobs, bad_cli, &bcobs);
+  }
+  CHECK(bsobs.peer_rejected == 1 && bcobs.peer_rejected == 1 &&
+            bsobs.peer_ready == 0 && bcobs.peer_ready == 0,
+        "wrong secret rejected cleanly via Lite AUTH_ERROR");
+  qlinq_endpoint_close(bad_cli);
+  qlinq_endpoint_close(bad_srv);
+
+  /* coexisting Lite pair + v2 pair inside the same qlinq_context_t */
+  qlinq_endpoint_config_t l_lcfg = lite_cfg(true, 19414, lite_secret);
+  qlinq_endpoint_config_t l_ccfg = lite_cfg(false, 19414, lite_secret);
+  qlinq_endpoint_config_t v_lcfg =
+      qlinq_test_endpoint_config(true, 19415, v2_secret);
+  qlinq_endpoint_config_t v_ccfg =
+      qlinq_test_endpoint_config(false, 19415, v2_secret);
+
+  qlinq_endpoint_t *l_srv = qlinq_listen(ctx, &l_lcfg);
+  qlinq_endpoint_t *l_cli = qlinq_connect(ctx, &l_ccfg);
+  qlinq_endpoint_t *v_srv = qlinq_listen(ctx, &v_lcfg);
+  qlinq_endpoint_t *v_cli = qlinq_connect(ctx, &v_ccfg);
+  CHECK(l_srv && l_cli && v_srv && v_cli,
+        "open coexisting v2 and Lite endpoints in one context");
+
+  qlinq_stream_config_t rel_cfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_VIDEO, QLINQ_DELIVERY_RELIABLE, "live/demo/video");
+  qlinq_stream_config_t dg_cfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_DATAGRAM, "live/demo/video");
+  qlinq_stream_config_t v2_cfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "private/vpn");
+
+  qlinq_stream_t *l_rpub = qlinq_publish(l_srv, &rel_cfg);
+  qlinq_stream_t *l_dpub = qlinq_publish(l_srv, &dg_cfg);
+  qlinq_stream_t *l_rsub = qlinq_subscribe(l_cli, &rel_cfg);
+  qlinq_stream_t *l_dsub = qlinq_subscribe(l_cli, &dg_cfg);
+  qlinq_stream_t *v_pub = qlinq_publish(v_srv, &v2_cfg);
+  qlinq_stream_t *v_sub = qlinq_subscribe(v_cli, &v2_cfg);
+  CHECK(l_rpub && l_dpub && l_rsub && l_dsub && v_pub && v_sub,
+        "create streams on both Lite and v2 endpoints");
+
+  endpoint_obs_t ls = {0}, lc = {0}, vs = {0}, vc = {0};
+  for (unsigned i = 0;
+       i < 400 && !(ls.peer_ready && lc.peer_ready && ls.sub_joined == 2 &&
+                    vs.peer_ready && vc.peer_ready && vs.sub_joined == 1);
+       i++) {
+    CHECK(qlinq_service(ctx, 5) >= QLINQ_STATUS_OK, "service handshake+subs");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      endpoint_obs_t *obs = ev.endpoint == l_srv   ? &ls
+                            : ev.endpoint == l_cli ? &lc
+                            : ev.endpoint == v_srv ? &vs
+                            : ev.endpoint == v_cli ? &vc
+                                                   : NULL;
+      if (!obs)
+        continue;
+      if (ev.type == QLINQ_EVENT_PEER_READY) {
+        obs->peer_ready++;
+        obs->last_peer_id = ev.peer_id;
+      } else if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED) {
+        obs->sub_joined++;
+      }
+    }
+  }
+  CHECK(ls.peer_ready == 1 && lc.peer_ready == 1 && ls.sub_joined == 2,
+        "Lite pair authenticated and subscribed to Group + Datagram tracks");
+  CHECK(vs.peer_ready == 1 && vc.peer_ready == 1 && vs.sub_joined == 1,
+        "v2 pair authenticated and subscribed in same context");
+
+  /* let DATAGRAMS_INFO arrive on Lite client before sending datagrams */
+  for (unsigned i = 0; i < 20; i++) {
+    CHECK(qlinq_service(ctx, 5) >= QLINQ_STATUS_OK, "settle DATAGRAMS_INFO");
+  }
+
+  /* send Lite reliable multi-group frames including an empty 0-byte frame */
+  static const uint8_t g0f0[] = "group0-frame0";
+  static const uint8_t g0f2[] = "group0-frame2";
+  static const uint8_t g1f0[] = "group1-frame0";
+  qlinq_record_t r0 = {
+      .group_id = 0, .sequence = 0, .data = g0f0, .size = sizeof(g0f0) - 1U};
+  qlinq_record_t r1 = {.group_id = 0, .sequence = 1, .data = NULL, .size = 0};
+  qlinq_record_t r2 = {
+      .group_id = 0, .sequence = 2, .data = g0f2, .size = sizeof(g0f2) - 1U};
+  qlinq_record_t r3 = {
+      .group_id = 1, .sequence = 0, .data = g1f0, .size = sizeof(g1f0) - 1U};
+  CHECK(qlinq_stream_send(l_rpub, &r0) == QLINQ_SEND_SENT, "send g0 f0");
+  CHECK(qlinq_stream_send(l_rpub, &r1) == QLINQ_SEND_SENT,
+        "send g0 f1 empty frame");
+  CHECK(qlinq_stream_send(l_rpub, &r2) == QLINQ_SEND_SENT, "send g0 f2");
+  CHECK(qlinq_stream_send(l_rpub, &r3) == QLINQ_SEND_SENT, "send g1 f0");
+  CHECK(qlinq_stream_finish(l_rpub) == QLINQ_STATUS_OK,
+        "finish Lite reliable track (GROUP_END + SUBSCRIBE_END)");
+
+  /* send Lite Track Datagram (near 1,200 B cap) and verify >1,200 B fails */
+  uint8_t dpay[1100];
+  memset(dpay, 0x55, sizeof(dpay));
+  qlinq_record_t drec = {
+      .group_id = 0, .sequence = 77, .data = dpay, .size = sizeof(dpay)};
+  CHECK(qlinq_stream_send(l_dpub, &drec) == QLINQ_SEND_SENT,
+        "send Lite Track Datagram");
+  uint8_t big_dpay[1199];
+  memset(big_dpay, 0xAA, sizeof(big_dpay));
+  qlinq_record_t big_drec = {.group_id = 0,
+                             .sequence = 78,
+                             .data = big_dpay,
+                             .size = sizeof(big_dpay)};
+  CHECK(qlinq_stream_send(l_dpub, &big_drec) == QLINQ_SEND_INVALID,
+        "reject Lite Track Datagram exceeding 1,200-byte body cap");
+
+  /* send v2 record concurrently in same context */
+  static const uint8_t v2_msg[] = "v2-coexist";
+  qlinq_record_t vrec = {.group_id = 0,
+                         .sequence = 1,
+                         .data = v2_msg,
+                         .size = sizeof(v2_msg) - 1U};
+  CHECK(qlinq_stream_send(v_pub, &vrec) == QLINQ_SEND_SENT,
+        "send v2 record in same context");
+
+  for (unsigned i = 0;
+       i < 400 && !(lc.record_count >= 5 && vc.record_count >= 1); i++) {
+    CHECK(qlinq_service(ctx, 5) >= QLINQ_STATUS_OK, "service delivery");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      endpoint_obs_t *obs = ev.endpoint == l_srv   ? &ls
+                            : ev.endpoint == l_cli ? &lc
+                            : ev.endpoint == v_srv ? &vs
+                            : ev.endpoint == v_cli ? &vc
+                                                   : NULL;
+      if (!obs)
+        continue;
+      if (ev.type == QLINQ_EVENT_RECORD && obs->record_count < 32U) {
+        size_t idx = obs->record_count++;
+        obs->groups[idx] = ev.record.group_id;
+        obs->seqs[idx] = ev.record.sequence;
+        obs->sizes[idx] = ev.record.size;
+        obs->first_byte[idx] = (ev.record.size > 0 && ev.record.data)
+                                   ? ((const uint8_t *)ev.record.data)[0]
+                                   : 0;
+        obs->deliveries[idx] = ev.delivery;
+      }
+    }
+  }
+
+  CHECK(vc.record_count == 1 && vc.sizes[0] == sizeof(v2_msg) - 1U,
+        "v2 subscriber received exact record while coexisting with Lite");
+  CHECK(lc.record_count == 5,
+        "Lite subscriber received all 4 Group frames + 1 Track Datagram");
+
+  bool saw_empty = false, saw_g1 = false, saw_dgram = false;
+  for (size_t i = 0; i < lc.record_count; i++) {
+    if (lc.deliveries[i] == QLINQ_DELIVERY_RELIABLE && lc.groups[i] == 0 &&
+        lc.seqs[i] == 1 && lc.sizes[i] == 0)
+      saw_empty = true;
+    if (lc.deliveries[i] == QLINQ_DELIVERY_RELIABLE && lc.groups[i] == 1 &&
+        lc.seqs[i] == 0 && lc.sizes[i] == sizeof(g1f0) - 1U)
+      saw_g1 = true;
+    if (lc.deliveries[i] == QLINQ_DELIVERY_DATAGRAM && lc.seqs[i] == 77 &&
+        lc.sizes[i] == sizeof(dpay) && lc.first_byte[i] == 0x55)
+      saw_dgram = true;
+  }
+  CHECK(saw_empty, "received empty 0-byte Lite FRAME distinct from GROUP_END");
+  CHECK(saw_g1, "received second Group Stream after GROUP_END");
+  CHECK(saw_dgram, "received 1,100-byte Lite Track Datagram");
+
+  /* unsubscribe notifies publisher via CANCELLED reset */
+  qlinq_stream_close(l_dsub);
+  for (unsigned i = 0; i < 200 && ls.sub_left == 0; i++) {
+    CHECK(qlinq_service(ctx, 5) >= QLINQ_STATUS_OK, "service unsubscribe");
+    drain_events(ctx, l_srv, &ls, l_cli, &lc);
+  }
+  CHECK(ls.sub_left >= 1, "Lite unsubscribe delivered SUBSCRIBER_LEFT");
+
+  /* orderly shutdown sends GOAWAY and disconnects cleanly */
+  CHECK(qlinq_endpoint_shutdown(l_srv, "maintenance") == QLINQ_STATUS_OK,
+        "Lite orderly shutdown");
+  for (unsigned i = 0; i < 200 && lc.peer_disconnected == 0; i++) {
+    CHECK(qlinq_service(ctx, 5) >= QLINQ_STATUS_OK, "service shutdown");
+    drain_events(ctx, l_srv, &ls, l_cli, &lc);
+  }
+  CHECK(lc.peer_disconnected >= 1, "Lite peer observed clean shutdown");
+
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
+int main(void) {
+  if (portable_socket_init() != 0)
+    return 1;
+  int rc = test_fail_fast_contract() || test_cross_protocol_rejection() ||
+           test_lite_delivery_and_coexistence();
+  portable_socket_cleanup();
+  if (!rc)
+    puts("===MOQ LITE ENDPOINT OK===");
+  return rc;
+}

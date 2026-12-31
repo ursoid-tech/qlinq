@@ -1918,6 +1918,7 @@ static quicly_error_t on_stream_open(quicly_stream_open_t *self,
   ctx->role = TRANSPORT_STREAM_ROLE_UNCLASSIFIED;
   ctx->control_next = NULL;
   ctx->control_linked = false;
+  ctx->proto_data = NULL;
   ctx->preface_sent = false;
   ctx->preface_received = false;
   ctx->sub_id = 0;
@@ -1986,7 +1987,7 @@ transport_protocol_ops_for(qlinq_protocol_t protocol) {
   case QLINQ_PROTOCOL_V2:
     return &qlinq_protocol_v2_ops;
   case QLINQ_PROTOCOL_MOQ_LITE_07:
-    return NULL;
+    return &qlinq_protocol_moq_lite_07_ops;
   }
   return NULL;
 }

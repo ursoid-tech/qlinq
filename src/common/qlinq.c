@@ -1,4 +1,5 @@
 #include "qlinq.h"
+#include "moq_lite_wire.h"
 #include "qlinq_internal.h"
 #include "qlinq_reorder.h"
 
@@ -190,10 +191,20 @@ uint8_t qlinq_delivery_flags(qlinq_delivery_t delivery) {
   return 0;
 }
 
+static bool endpoint_is_moq_lite(const qlinq_endpoint_t *endpoint) {
+  return endpoint && endpoint->transport && endpoint->transport->protocol_ops &&
+         endpoint->transport->protocol_ops->protocol ==
+             QLINQ_PROTOCOL_MOQ_LITE_07;
+}
+
 static bool stream_matches(const qlinq_stream_t *stream,
                            const moq_track_id_t *track) {
-  return stream && track && stream->track.type == track->type &&
-         transport_track_delivery(stream->track.flags) ==
+  if (!stream || !track)
+    return false;
+  if (!endpoint_is_moq_lite(stream->endpoint) &&
+      stream->track.type != track->type)
+    return false;
+  return transport_track_delivery(stream->track.flags) ==
              transport_track_delivery(track->flags) &&
          strcmp(stream->track.name, track->name) == 0;
 }
@@ -1590,8 +1601,13 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   if (!endpoint_access(endpoint))
     return NULL;
 
+  bool is_lite = endpoint_is_moq_lite(endpoint);
   if (!endpoint->active || !endpoint->transport ||
       !qlinq_validate_stream_config(config, &endpoint->repair_policy) ||
+      (is_lite && ((config->delivery != QLINQ_DELIVERY_RELIABLE &&
+                    config->delivery != QLINQ_DELIVERY_DATAGRAM) ||
+                   config->repair_policy.present != 0 ||
+                   !moq_lite_split_stream_name(config->name, NULL, NULL))) ||
       (config->route_policy.enabled &&
        (endpoint->transport->flexicast_enabled ||
         !endpoint->transport->drive_host.supports_egress_confinement)) ||
@@ -1607,10 +1623,14 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   qlinq_stream_to_track(config, &track);
   for (qlinq_stream_t *existing = endpoint->streams; existing;
        existing = existing->next) {
+    bool same_identity =
+        is_lite ? (transport_track_delivery(existing->track.flags) ==
+                       transport_track_delivery(track.flags) &&
+                   strcmp(existing->track.name, track.name) == 0)
+                : (existing->track.type == track.type &&
+                   strcmp(existing->track.name, track.name) == 0);
     if (existing->state == QLINQ_STREAM_OPEN &&
-        existing->direction == direction &&
-        existing->track.type == track.type &&
-        strcmp(existing->track.name, track.name) == 0) {
+        existing->direction == direction && same_identity) {
       set_status(endpoint->context, QLINQ_STATUS_STATE);
       return NULL;
     }
@@ -1755,6 +1775,8 @@ static qlinq_send_result_t stream_send(qlinq_stream_t *stream,
       stream->direction != QLINQ_STREAM_PUBLISH ||
       !stream->endpoint->transport || (record->size != 0 && !record->data) ||
       record->deadline_mode > QLINQ_DEADLINE_NONE ||
+      (endpoint_is_moq_lite(stream->endpoint) &&
+       (peer_id != 0 || record->deadline_mode == QLINQ_DEADLINE_FINITE)) ||
       !qlinq_route_policy_valid(&record->route_policy) ||
       (stream->endpoint->transport->flexicast_enabled &&
        record->route_policy.enabled))
@@ -1855,7 +1877,10 @@ qlinq_status_t qlinq_stream_finish(qlinq_stream_t *stream) {
   transport_track_profile_t profile =
       transport_get_track_profile(stream->endpoint->transport, &stream->track);
   bool ok = true;
-  if (profile.checkpoint_recovery) {
+  if (stream->endpoint->transport->protocol_ops &&
+      stream->endpoint->transport->protocol_ops->finish_track) {
+    ok = transport_finish_track(stream->endpoint->transport, stream->track);
+  } else if (profile.checkpoint_recovery) {
     ok = transport_finish_track(stream->endpoint->transport, stream->track);
   } else if (profile.grouped_records) {
     uint64_t final_object_id = 0;

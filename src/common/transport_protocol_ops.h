@@ -44,9 +44,25 @@ typedef struct transport_protocol_ops {
   size_t (*datagram_body_cap)(const transport_t *t,
                               const transport_conn_t *conn);
   size_t (*max_stream_frame_bytes)(const transport_t *t);
+  /* optional outbound protocol hooks (NULL selects default v2 path) */
+  bool (*send_auth)(transport_t *t, transport_conn_t *conn,
+                    const uint8_t *token, size_t token_len);
+  bool (*respond_auth)(transport_t *t, transport_conn_t *conn, bool success);
+  bool (*subscribe)(transport_t *t, transport_conn_t *conn,
+                    const moq_track_id_t *track_id);
+  bool (*unsubscribe)(transport_t *t, transport_conn_t *conn,
+                      const moq_track_id_t *track_id);
+  qlinq_send_result_t (*publish)(transport_t *t, const moq_object_t *obj,
+                                 bool independent);
+  bool (*finish_track)(transport_t *t, const moq_track_id_t *track_id);
+  bool (*is_track_ready)(transport_t *t, const moq_track_id_t *track_id);
+  /* returns true if the protocol scheduled a deferred graceful close */
+  bool (*on_shutdown)(transport_t *t, transport_conn_t *conn,
+                      const char *reason);
 } transport_protocol_ops_t;
 
 extern const transport_protocol_ops_t qlinq_protocol_v2_ops;
+extern const transport_protocol_ops_t qlinq_protocol_moq_lite_07_ops;
 
 const transport_protocol_ops_t *
 transport_protocol_ops_for(qlinq_protocol_t protocol);
