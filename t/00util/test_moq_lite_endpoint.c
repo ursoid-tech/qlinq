@@ -569,6 +569,20 @@ static int run_mixed_bridge_case(uint16_t up_port, uint16_t dn_port,
 }
 
 static int test_mixed_protocol_bridge(void) {
+  /* fail-fast: invalid moq_session_path rejected (missing '/', or on v2) */
+  qlinq_endpoint_config_t bad_path =
+      qlinq_test_endpoint_config(false, 22692, "sec");
+  bad_path.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  bad_path.moq_session_path = "no-leading-slash";
+  qlinq_context_t *pctx = qlinq_context_create(NULL);
+  CHECK(pctx != NULL, "create path validation context");
+  CHECK(qlinq_connect(pctx, &bad_path) == NULL,
+        "Lite rejects moq_session_path without leading slash");
+  bad_path.protocol = QLINQ_PROTOCOL_V2;
+  bad_path.moq_session_path = "/demo";
+  CHECK(qlinq_connect(pctx, &bad_path) == NULL, "v2 rejects moq_session_path");
+  qlinq_context_destroy(pctx);
+
   /* fail-fast: moq-lite-07 leg rejects RATELESS FEC delivery */
   qlinq_bridge_config_t bad = {
       .upstream = {.listen = false,

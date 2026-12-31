@@ -1864,6 +1864,39 @@ static int moq_lite_session_edge_cases(void) {
   g5.group_id = 4;
   CHECK(transport_publish_ex(server, &g5) == QLINQ_SEND_INVALID);
 
+  /* publish track advertisement: ANNOUNCE_REQUEST -> ANNOUNCE_START +
+   * TRACKS -> TRACKS_ADD + unpublish -> ANNOUNCE_END */
+  moq_track_id_t pub_tid = {.type = MOQ_TRACK_DATA,
+                            .flags = MOQ_TRACK_FLAG_RELIABLE,
+                            .name = "live/v"};
+  server->protocol_ops->on_publish_track(server, &pub_tid, true);
+  quicly_stream_t *peer_ann = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 34, &peer_ann) == 0 && peer_ann);
+  moq_lite_announce_add_t ann_add = {.prefix = {(const uint8_t *)"live", 4},
+                                     .hidden = 0};
+  moq_lite_announce_request_t ann_req = {
+      .more = 0, .add_count = 1, .adds = {ann_add}};
+  CHECK(moq_lite_encode_varint(buf, sizeof(buf), MOQ_LITE_STREAM_UNI_ANNOUNCE,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_announce_request(buf + tlen, sizeof(buf) - tlen,
+                                         &ann_req, &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(peer_ann, buf, tlen + mlen));
+  CHECK(quicly_get_state(sconn->quic) < QUICLY_STATE_CLOSING);
+  /* TRACKS request on "live" queues TRACKS_ADD("v") + SYNCED */
+  quicly_stream_t *tracks_s = NULL;
+  CHECK(quicly_get_or_open_stream(sconn->quic, 28, &tracks_s) == 0 && tracks_s);
+  moq_lite_target_t tr_tgt = {.broadcast_path = {(const uint8_t *)"live", 4}};
+  CHECK(moq_lite_encode_varint(buf, sizeof(buf), MOQ_LITE_STREAM_BIDI_TRACKS,
+                               &tlen) == MOQ_LITE_OK &&
+        moq_lite_encode_tracks_req(buf + tlen, sizeof(buf) - tlen, &tr_tgt,
+                                   &mlen) == MOQ_LITE_OK);
+  CHECK(receive_bytes(tracks_s, buf, tlen + mlen));
+  CHECK(quicly_get_state(sconn->quic) < QUICLY_STATE_CLOSING);
+  transport_stream_ctx_t *tr_ctx = tracks_s->data;
+  CHECK(tr_ctx && tr_ctx->retained_frame_bytes > 4U);
+  server->protocol_ops->on_publish_track(server, &pub_tid, false);
+  CHECK(quicly_get_state(sconn->quic) < QUICLY_STATE_CLOSING);
+
   /* truncated TRACK stream at FIN resets only that stream, not the session */
   quicly_stream_t *trunc_s = NULL;
   CHECK(quicly_get_or_open_stream(sconn->quic, 24, &trunc_s) == 0 && trunc_s);
