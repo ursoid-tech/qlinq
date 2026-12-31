@@ -37,12 +37,11 @@ static void drain_events(qlinq_context_t *ctx, qlinq_endpoint_t *publisher,
   }
 }
 
-static int run_mixed_bridge_case(uint16_t up_port, uint16_t dn_port,
-                                 qlinq_protocol_t up_proto,
-                                 qlinq_delivery_t up_delivery,
-                                 qlinq_protocol_t dn_proto,
-                                 qlinq_delivery_t dn_delivery,
-                                 bool propagate_end) {
+static int
+run_mixed_bridge_case(uint16_t up_port, uint16_t dn_port,
+                      qlinq_protocol_t up_proto, qlinq_delivery_t up_delivery,
+                      qlinq_protocol_t dn_proto, qlinq_delivery_t dn_delivery,
+                      qlinq_content_type_t content, bool propagate_end) {
   const char *secret = "bridge-secret";
   const char *track = "demo/bridge";
 
@@ -55,7 +54,7 @@ static int run_mixed_bridge_case(uint16_t up_port, uint16_t dn_port,
   qlinq_endpoint_t *pub_ep = qlinq_listen(ctx, &pub_cfg);
   CHECK(pub_ep != NULL, "listen upstream publisher");
   qlinq_stream_config_t pub_sc =
-      qlinq_test_stream_config(QLINQ_CONTENT_DATA, up_delivery, track);
+      qlinq_test_stream_config(content, up_delivery, track);
   qlinq_stream_t *pub_s = qlinq_publish(pub_ep, &pub_sc);
   CHECK(pub_s != NULL, "publish upstream stream");
 
@@ -63,13 +62,13 @@ static int run_mixed_bridge_case(uint16_t up_port, uint16_t dn_port,
       .upstream = {.listen = false,
                    .endpoint =
                        qlinq_test_endpoint_config(false, up_port, secret),
-                   .stream = qlinq_test_stream_config(QLINQ_CONTENT_DATA,
-                                                      up_delivery, track)},
+                   .stream =
+                       qlinq_test_stream_config(content, up_delivery, track)},
       .downstream = {.listen = true,
                      .endpoint =
                          qlinq_test_endpoint_config(true, dn_port, secret),
-                     .stream = qlinq_test_stream_config(QLINQ_CONTENT_DATA,
-                                                        dn_delivery, track)},
+                     .stream =
+                         qlinq_test_stream_config(content, dn_delivery, track)},
       .propagate_track_end = propagate_end,
   };
   bcfg.upstream.endpoint.protocol = up_proto;
@@ -83,7 +82,7 @@ static int run_mixed_bridge_case(uint16_t up_port, uint16_t dn_port,
   qlinq_endpoint_t *sub_ep = qlinq_connect(ctx, &sub_cfg);
   CHECK(sub_ep != NULL, "connect downstream subscriber");
   qlinq_stream_config_t sub_sc =
-      qlinq_test_stream_config(QLINQ_CONTENT_DATA, dn_delivery, track);
+      qlinq_test_stream_config(content, dn_delivery, track);
   qlinq_stream_t *sub_s = qlinq_subscribe(sub_ep, &sub_sc);
   CHECK(sub_s != NULL, "subscribe downstream stream");
 
@@ -151,13 +150,18 @@ static int run_mixed_bridge_case(uint16_t up_port, uint16_t dn_port,
 int main(void) {
   qlinq_delivery_t deliveries[] = {QLINQ_DELIVERY_RATELESS,
                                    QLINQ_DELIVERY_FIXEDRATE};
-  for (unsigned d = 0; d < 2; d++) {
-    for (unsigned end = 0; end < 2; end++) {
-      unsigned i = d * 2 + end;
-      if (run_mixed_bridge_case(
-              29500 + 2 * i, 29501 + 2 * i, QLINQ_PROTOCOL_MOQ_LITE_07,
-              QLINQ_DELIVERY_RELIABLE, QLINQ_PROTOCOL_V2, deliveries[d], end))
-        return 1;
+  qlinq_content_type_t contents[] = {QLINQ_CONTENT_DATA, QLINQ_CONTENT_VIDEO};
+  unsigned idx = 0;
+  for (unsigned c = 0; c < 2; c++) {
+    for (unsigned d = 0; d < 2; d++) {
+      for (unsigned end = 0; end < 2; end++) {
+        if (run_mixed_bridge_case(29500 + 2 * idx, 29501 + 2 * idx,
+                                  QLINQ_PROTOCOL_MOQ_LITE_07,
+                                  QLINQ_DELIVERY_RELIABLE, QLINQ_PROTOCOL_V2,
+                                  deliveries[d], contents[c], end))
+          return 1;
+        idx++;
+      }
     }
   }
   puts("===MOQ LITE BRIDGE OK===");

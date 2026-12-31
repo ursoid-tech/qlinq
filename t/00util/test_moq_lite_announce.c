@@ -215,6 +215,18 @@ int main(void) {
   CHECK(!quicly_sendstate_is_open(&late_listing->sendstate));
   transport_stream_ctx_t *late_ctx = late_listing->data;
   CHECK(late_ctx->retained_frame_bytes == 0);
+
+  /* publishing 33 distinct broadcasts announces all 33 without truncation */
+  r = (moq_lite_announce_request_t){
+      .add_count = 1, .adds = {{.prefix = {(const uint8_t *)"bcast", 5}}}};
+  CHECK(request(s, &r, false));
+  for (unsigned b = 0; b < 33; b++) {
+    moq_track_id_t bt = {.type = MOQ_TRACK_DATA,
+                         .flags = MOQ_TRACK_FLAG_RELIABLE};
+    snprintf(bt.name, sizeof(bt.name), "bcast/%02u/t", b);
+    server->protocol_ops->on_publish_track(server, &bt, true);
+  }
+  CHECK(inspect(c, 37, 2, 5, 5));
 cleanup:
   transport_destroy(client);
   transport_destroy(server);

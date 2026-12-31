@@ -104,6 +104,40 @@ static void reset_request(void) {
   fixture_destroy(&f);
 }
 
+static void alternating_drops_270(void) {
+  transport_fixture_t f = {0};
+  lite_fixture_create(&f, 29496);
+  fixture_subscribe(&f, &f.client, lite_fixture_track);
+  for (int i = 0; i < 10; ++i)
+    fixture_tick(&f);
+  quicly_stream_t *sub = quicly_get_stream(f.server.conn->quic, 4);
+  assert(sub);
+  for (uint64_t cycle = 0; cycle < 270; ++cycle) {
+    uint8_t buf[64];
+    size_t n = 0;
+    moq_lite_subscribe_span_t span = {.group_start = cycle * 2U,
+                                      .group_end = cycle * 2U + 1U};
+    assert(moq_lite_encode_subscribe_span(buf, sizeof(buf),
+                                          MOQ_LITE_SUBSCRIBE_DROP, &span,
+                                          &n) == MOQ_LITE_OK);
+    assert(
+        transport_stream_write_retained(sub, false, buf, n, NULL, 0, NULL, 0));
+    lite_fixture_send_group(f.server.conn, cycle * 2U + 1U, 1);
+    for (int t = 0; t < 4; ++t)
+      fixture_tick(&f);
+  }
+  for (int i = 0; i < 40; ++i)
+    fixture_tick(&f);
+  assert(f.client.transport->stats.ep.protocol_errors == 0);
+  assert(f.client.objects == 270);
+  /* a late dropped group below the settled watermark is still rejected */
+  lite_fixture_send_group(f.server.conn, 0, 1);
+  for (int i = 0; i < 20; ++i)
+    fixture_tick(&f);
+  assert(f.client.objects == 270);
+  fixture_destroy(&f);
+}
+
 int main(void) {
   before_metadata(0);
   before_metadata(1);
@@ -112,5 +146,6 @@ int main(void) {
   skipped_prefix(MOQ_LITE_SUBSCRIBE_DROP);
   skipped_prefix(MOQ_LITE_SUBSCRIBE_OLD);
   reset_request();
+  alternating_drops_270();
   return 0;
 }

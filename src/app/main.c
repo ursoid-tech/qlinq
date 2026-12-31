@@ -501,8 +501,23 @@ static void service_publish(app_t *app, int64_t now) {
                              .size = app->pending_size,
                              .priority = 1};
     qlinq_send_result_t result = qlinq_stream_send(app->pub_stream, &record);
-    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_NO_SUBSCRIBERS)
+    if (result == QLINQ_SEND_WOULD_BLOCK)
       break;
+    if (result == QLINQ_SEND_NO_SUBSCRIBERS) {
+      qlinq_stream_stats_t st = {0};
+      if (app->options->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
+          app->options->default_delivery == QLINQ_DELIVERY_RELIABLE &&
+          qlinq_stream_get_stats(app->pub_stream, &st) && st.subscribers > 0) {
+        /* active subscribers filtered this position; advance instead of
+         * retrying the same payload at the next frame index */
+        app->pub_group_used = true;
+        app->pending_size = 0;
+        app->sent_records++;
+        app->next_send_at = now + app->options->interval_ms;
+        continue;
+      }
+      break;
+    }
     if (result == QLINQ_SEND_INVALID || result == QLINQ_SEND_FAILED ||
         result == QLINQ_SEND_PARTIAL) {
       fprintf(stderr, "qlinq-app: publication failed (%d)\n", result);

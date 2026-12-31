@@ -2,6 +2,8 @@
 #include "portable_sockets.h"
 #include "qlinq_bridge.h"
 #include "qlinq_fixture.h"
+#include "qlinq_internal.h"
+#include "transport_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1088,6 +1090,54 @@ static int test_hybrid_admission_and_reopen(void) {
     }
   }
   CHECK(dg_rx == 16, "all 16 queued datagrams delivered before FIN");
+
+  /* 5. Finishing datagram track A completes even while track B stays busy */
+  qlinq_stream_config_t dsc_a = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_DATAGRAM, "demo/dg_a");
+  qlinq_stream_config_t dsc_b = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_DATAGRAM, "demo/dg_b");
+  transport_t *cli_tp = qlinq_endpoint_transport(cli);
+  CHECK(cli_tp && cli_tp->client_conn, "get client transport for busy test");
+  uint64_t max_cli_bidi = 0;
+  for (uint64_t sid = 0; sid < 200; sid += 4) {
+    if (quicly_get_stream(cli_tp->client_conn->quic, sid))
+      max_cli_bidi = sid;
+  }
+  qlinq_stream_t *pub_a = qlinq_publish(srv, &dsc_a);
+  qlinq_stream_t *pub_b = qlinq_publish(srv, &dsc_b);
+  qlinq_stream_t *sub_a = qlinq_subscribe(cli, &dsc_a);
+  qlinq_stream_t *sub_b = qlinq_subscribe(cli, &dsc_b);
+  CHECK(pub_a && pub_b && sub_a && sub_b &&
+            qlinq_test_wait_joined(ctx, pub_a, 300, 2) &&
+            qlinq_test_wait_joined(ctx, pub_b, 300, 2),
+        "datagram tracks A and B subscribed");
+  quicly_stream_t *sub_a_ctrl =
+      quicly_get_stream(cli_tp->client_conn->quic, max_cli_bidi + 4U);
+  CHECK(sub_a_ctrl && quicly_sendstate_is_open(&sub_a_ctrl->sendstate),
+        "track A subscriber control stream open before finish");
+  uint8_t da[4] = {'a', 'a', 'a', 'a'};
+  qlinq_record_t ra = {.group_id = 0, .sequence = 0, .data = da, .size = 4};
+  CHECK(qlinq_stream_send(pub_a, &ra) == QLINQ_SEND_SENT, "send track A");
+  CHECK(qlinq_stream_finish(pub_a) == QLINQ_STATUS_OK, "finish track A");
+  unsigned b_sent = 0;
+  bool a_done = false;
+  for (unsigned i = 0; i < 300 && !a_done; i++) {
+    uint8_t db[4] = {'b', (uint8_t)i, 0, 0};
+    qlinq_record_t rb = {
+        .group_id = 0, .sequence = i, .data = db, .size = sizeof(db)};
+    for (unsigned burst = 0; burst < 4; burst++) {
+      if (qlinq_stream_send(pub_b, &rb) == QLINQ_SEND_SENT)
+        b_sent++;
+    }
+    CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service busy track B");
+    qlinq_test_drain_events(ctx);
+    quicly_stream_t *cur =
+        quicly_get_stream(cli_tp->client_conn->quic, max_cli_bidi + 4U);
+    if (!cur || !quicly_sendstate_is_open(&cur->sendstate))
+      a_done = true;
+  }
+  CHECK(a_done && b_sent > 0,
+        "track A FIN reached subscriber without waiting for busy track B");
 
   qlinq_context_destroy(ctx);
   return 0;
