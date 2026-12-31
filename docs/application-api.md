@@ -313,6 +313,9 @@ to 2000 ms; zero for the other fields keeps the underlying default.
 `qlinq_endpoint_shutdown` begins an orderly connection shutdown and stops
 reconnect. Continue servicing until `qlinq_endpoint_is_drained`, subject to an
 application deadline. `qlinq_endpoint_close` releases the transport immediately.
+`qlinq_endpoint_close_peer` closes a single peer connection with an application
+error code: `0` (`NO_ERROR`) or `QLINQ_APP_ERROR_MIN` (`0x40`) through
+`2^62 - 1` (codes `0x01 .. 0x3f` are reserved for protocol errors).
 `qlinq_endpoint_reload_credentials` atomically replaces the identity for future
 handshakes. Closing an endpoint closes its stream handles. Closed handles remain
 allocated until `qlinq_context_destroy`, which releases endpoints, streams and

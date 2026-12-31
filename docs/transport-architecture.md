@@ -27,7 +27,7 @@ scheduling, and bounded storage.
 | `transport_tracks.c` | Small delivery-class validation and profile derivation |
 | `transport_wire.c` | Versioned, bounded byte-level encoding and decoding |
 | `transport_stream.c` | Bounded retained stream frames and QUIC acknowledgement accounting |
-| `transport_subscriptions.c` | Track/alias lookup, allocation, and stream binding |
+| `transport_subscriptions.c` | Track/subscription-ID lookup, monotonic allocation, and stream binding |
 | `transport_memory.c` | Packet arena and pooled FEC assembler allocation ownership |
 | `transport_fec_state.c` | Reusable FEC contexts and sent-object repair cache |
 | `fec.c` | Codec selection and Reed-Solomon/RaptorQ encode/decode operations |
@@ -132,13 +132,15 @@ the scope ID.
 ## Ownership rules
 
 - `transport_memory` initializes and destroys arenas and frame assemblers.
-- `transport_subscriptions` is the only code that allocates aliases or changes
-  subscription entries. Send and receive directions have independent alias
-  namespaces and subscription limits, so unsubscribing from incoming data does
-  not stop publication to a peer. Gap and checkpoint state is allocated only
-  for active subscriptions and released on removal or disconnect. Rateless
-  DATA recovery starts at subscription time so it covers unicast records
-  admitted while a Flexicast offer is pending.
+- `transport_subscriptions` is the only code that allocates monotonic
+  subscription IDs or changes subscription entries. Send and receive directions
+  have independent ID namespaces and subscription limits, so unsubscribing from
+  incoming data does not stop publication to a peer. Removed IDs are never
+  reused and are recorded in a bounded retired ring so delayed control frames
+  or late reliable streams are discarded cleanly. Gap and checkpoint state is
+  allocated only for active subscriptions and released on removal or disconnect.
+  Rateless DATA recovery starts at subscription time so it covers unicast
+  records admitted while a Flexicast offer is pending.
 - `transport_fec_state` owns cached FEC instances and copies of rateless DATA
   objects. Cache slots derive from the configured byte and object limits, up
   to 4,096 objects, matching the receiver's 128 recovery windows of 32 objects.
@@ -166,7 +168,7 @@ the scope ID.
   earlier deadlines take precedence. Waiting lower classes get a turn after four
   urgent repairs or eight other high-priority sends. Higher classes may reclaim
   queue slots occupied by evictable media. ACKed repairs and repairs whose
-  subscription alias has been reused are discarded before emission.
+  subscription has been removed or replaced are discarded before emission.
 - A unicast publisher can attach an allowed-uplink mask and a scheduler tag to
   a stream or record. FEC groups and cached repairs keep the policy chosen at
   admission. Reliable byte ranges keep their stream's policy through ACK or
@@ -349,9 +351,9 @@ actual source row lengths and charges the parity width used on that path.
 Both include the corresponding [FEC header](wire-protocol.md) and the
 transport's 36-byte estimate for QUIC overhead. An open source and its
 trimmed repair can have different header sizes. MTU admission still reserves
-58 bytes so a full header fits on any eligible path. A configured total-extra
-limit still caps parity per block, so a small block can earn credit even when
-its limit allows zero parity rows.
+53 bytes so the worst-case FEC header fits on any eligible path. A configured
+total-extra limit still caps parity per block, so a small block can earn credit
+even when its limit allows zero parity rows.
 
 For example, ten one-row blocks at 10% can fund one parity row when the
 source and parity datagrams have equal sizes. A peer requiring full-width
