@@ -439,7 +439,16 @@ static int test_symbol_size_info_and_disconnect_error(void) {
             mp_p0.local_port != mp_p1.local_port,
         "multipath client paths report distinct local ports");
 
-  /* out-of-range QUIC varint error code rejected */
+  /* reserved protocol (< 0x40) and out-of-range (>= 2^62) error codes rejected
+   */
+  CHECK(qlinq_endpoint_disconnect_peer_with_error(listener, server_peer_id, 1,
+                                                  "reserved low") ==
+            QLINQ_STATUS_INVALID,
+        "reject reserved protocol error code 1");
+  CHECK(qlinq_endpoint_disconnect_peer_with_error(
+            listener, server_peer_id, QLINQ_APP_ERROR_MIN - 1U,
+            "reserved max") == QLINQ_STATUS_INVALID,
+        "reject reserved protocol error code 0x3f");
   CHECK(qlinq_endpoint_disconnect_peer_with_error(
             listener, server_peer_id, UINT64_C(1) << 62, "overflow") ==
             QLINQ_STATUS_INVALID,

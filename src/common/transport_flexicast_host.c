@@ -164,13 +164,14 @@ static int open_receive_socket(uint8_t ip_version, uint16_t port) {
 
 static ssize_t receive_native(transport_t *t, size_t slot, uint8_t *packet,
                               size_t capacity, transport_conn_t **source,
-                              ptls_iovec_t *payload) {
-  if (!t || slot >= 2 || !source || !payload) {
+                              ptls_iovec_t *payload, uint64_t *sub_id) {
+  if (!t || slot >= 2 || !source || !payload || !sub_id) {
     errno = EINVAL;
     return -1;
   }
   *source = NULL;
   *payload = ptls_iovec_init(NULL, 0);
+  *sub_id = 0;
 #ifdef __linux__
   struct sockaddr_storage peer = {0};
   struct iovec vector = {.iov_base = packet, .iov_len = capacity};
@@ -227,7 +228,7 @@ static ssize_t receive_native(transport_t *t, size_t slot, uint8_t *packet,
       transport_flexicast_native_packet_valid(t, packet, (size_t)received,
                                               &ingress)) {
     (void)transport_flexicast_receive_packet_ecn(
-        t, packet, (size_t)received, source, payload,
+        t, packet, (size_t)received, source, payload, sub_id,
         transport_udp_message_ecn(&message));
   }
   return received;

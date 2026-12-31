@@ -30,7 +30,7 @@ typedef struct transport_flexicast_io {
                     const uint8_t *, uint32_t, bool);
   void (*close)(int);
   ssize_t (*receive)(transport_t *, size_t, uint8_t *, size_t,
-                     transport_conn_t **, ptls_iovec_t *);
+                     transport_conn_t **, ptls_iovec_t *, uint64_t *);
 } transport_flexicast_io_t;
 
 #if QUICLY_HAVE_FLEXICAST
@@ -42,7 +42,7 @@ typedef struct transport_flexicast_member_t {
   bool key_sent;
   bool rejoining;
   bool offer_bind_pending;
-  uint8_t alias; /* subscriber-local alias used in binding */
+  uint64_t sub_id; /* subscriber-local subscription id used in binding */
   uint32_t ack_path_id;
   uint32_t offer_epoch;
   bool recovery_baseline_pending;
@@ -102,7 +102,7 @@ typedef struct transport_flexicast_flow_t {
   bool multicast_unavailable;
   bool membership_acquired;
   uint8_t ip_version;
-  uint8_t alias;
+  uint64_t sub_id;
   uint32_t ack_path_id;
   uint32_t key_epoch;
   uint32_t bind_generation;
@@ -180,7 +180,7 @@ bool transport_flexicast_configure(transport_t *t, const char *group,
                                    uint16_t port, const char *interface);
 
 bool transport_flexicast_offer(transport_t *t, transport_conn_t *conn,
-                               const moq_track_id_t *track, uint8_t alias);
+                               const moq_track_id_t *track, uint64_t sub_id);
 void transport_flexicast_remove_member(transport_t *t, transport_conn_t *conn,
                                        const moq_track_id_t *track);
 void transport_flexicast_unsubscribe(transport_t *t, transport_conn_t *conn,
@@ -217,14 +217,15 @@ bool transport_flexicast_native_packet_valid(
     const transport_flexicast_ingress_t *);
 ssize_t transport_flexicast_receive_native(transport_t *, size_t, uint8_t *,
                                            size_t, transport_conn_t **,
-                                           ptls_iovec_t *);
+                                           ptls_iovec_t *, uint64_t *);
 bool transport_flexicast_receive_unicast_ecn(transport_t *, uint8_t *, size_t,
                                              const struct sockaddr *,
                                              transport_conn_t **,
-                                             ptls_iovec_t *, uint8_t);
+                                             ptls_iovec_t *, uint64_t *,
+                                             uint8_t);
 bool transport_flexicast_receive_packet_ecn(transport_t *, uint8_t *, size_t,
                                             transport_conn_t **, ptls_iovec_t *,
-                                            uint8_t);
+                                            uint64_t *, uint8_t);
 
 size_t
 transport_flexicast_listening_members(const transport_flexicast_flow_t *flow);
@@ -273,7 +274,7 @@ typedef struct {
   bool (*configure)(transport_t *t, const char *group, uint16_t port,
                     const char *interface);
   bool (*offer)(transport_t *t, transport_conn_t *conn,
-                const moq_track_id_t *track, uint8_t alias);
+                const moq_track_id_t *track, uint64_t sub_id);
   void (*remove_member)(transport_t *t, transport_conn_t *conn,
                         const moq_track_id_t *track);
   void (*unsubscribe)(transport_t *t, transport_conn_t *conn,
@@ -293,10 +294,10 @@ typedef struct {
                            const quicly_ack_frame_t *ack);
 #endif
   ssize_t (*receive_native)(transport_t *, size_t, uint8_t *, size_t,
-                            transport_conn_t **, ptls_iovec_t *);
+                            transport_conn_t **, ptls_iovec_t *, uint64_t *);
   bool (*receive_unicast_ecn)(transport_t *, uint8_t *, size_t,
                               const struct sockaddr *, transport_conn_t **,
-                              ptls_iovec_t *, uint8_t);
+                              ptls_iovec_t *, uint64_t *, uint8_t);
   size_t (*listening_members)(const transport_flexicast_flow_t *flow);
   bool (*member_is_listening)(const transport_flexicast_flow_t *flow,
                               const transport_conn_t *conn);

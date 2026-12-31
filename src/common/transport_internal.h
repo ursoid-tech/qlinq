@@ -337,7 +337,7 @@ typedef struct {
 typedef struct {
   bool active;
   bool is_parity;
-  uint8_t alias;
+  uint64_t sub_id;
   uint16_t symbol_index;
   uint64_t token;
   uint64_t sub_generation;
@@ -359,7 +359,7 @@ typedef struct {
   uint16_t assembler_buckets[QLINQ_ASSEMBLER_BUCKETS];
   struct {
     bool active;
-    uint8_t alias;
+    uint64_t sub_id;
     uint64_t generation;
     uint64_t group_id;
     uint64_t frame_id;
@@ -376,7 +376,7 @@ typedef struct {
   } subblock_frames[QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES];
   struct {
     bool active;
-    uint8_t alias;
+    uint64_t sub_id;
     uint64_t generation;
     uint64_t group_id;
     uint64_t frame_id;
@@ -582,7 +582,7 @@ typedef struct {
   bool whole_object;
   bool from_rack;
   bool exhausted_counted;
-  uint8_t alias;
+  uint64_t sub_id;
   uint64_t sub_generation;
   uint64_t group_id;
   uint64_t object_id;
@@ -690,12 +690,6 @@ struct transport_conn_t {
   uint32_t id;
   transport_subscription_table_t send_subscriptions;
   transport_subscription_table_t receive_subscriptions;
-  /* reliable alias fences are enabled only by the negotiated ALPN */
-  uint64_t reliable_stream_high_water; /* largest locally opened ID + 1 */
-  uint64_t reliable_alias_cutoff[256]; /* obsolete remote stream ID + 1 */
-  uint64_t reliable_fence_cutoff[256];
-  bool reliable_fence_pending[256];
-  uint16_t reliable_fence_pending_count;
   bool quic_ready;
   bool handshake_confirmed;
   bool hello_sent;
@@ -1016,20 +1010,18 @@ static inline void transport_connection_cache_forget(transport_t *t,
     t->connection_cache[slot] = NULL;
 }
 
-/* State exists only while its alias has a negotiated subscription. Callers
- * must resolve the alias before accessing it; unknown wire aliases are rejected
- * by the protocol parser and never cause an allocation. */
+/* state exists only while its subscription id is active */
 static inline transport_object_gap_state_t *
-transport_object_gap(const transport_conn_t *conn, uint8_t alias) {
+transport_object_gap(const transport_conn_t *conn, uint64_t sub_id) {
   transport_subscription_state_t *state =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   return state ? &state->object_gap : NULL;
 }
 
 static inline transport_checkpoint_ack_state_t *
-transport_checkpoint_ack(const transport_conn_t *conn, uint8_t alias) {
+transport_checkpoint_ack(const transport_conn_t *conn, uint64_t sub_id) {
   transport_subscription_state_t *state =
-      transport_subscriptions_get_state(&conn->send_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->send_subscriptions, sub_id);
   return state ? &state->checkpoint_ack : NULL;
 }
 
@@ -1189,9 +1181,10 @@ void transport_log(transport_t *t, qlinq_log_level_t level,
                    const char *component, uint32_t connection_id,
                    size_t path_index, const char *format, ...);
 size_t transport_next_assembler(const transport_conn_t *conn, size_t first);
-size_t transport_receive_bucket(uint8_t alias, uint64_t group, uint64_t object);
+size_t transport_receive_bucket(uint64_t sub_id, uint64_t group,
+                                uint64_t object);
 frame_assembler_t *transport_find_assembler(transport_conn_t *conn,
-                                            uint8_t alias, uint64_t group_id,
+                                            uint64_t sub_id, uint64_t group_id,
                                             uint64_t object_id);
 void transport_index_assembler(transport_conn_t *conn, frame_assembler_t *a);
 void transport_unindex_assembler(frame_assembler_t *a);
@@ -1311,8 +1304,9 @@ void transport_protocol_resume_deferred(transport_conn_t *conn);
 void transport_protocol_drain_deferred_repairs(transport_conn_t *conn);
 void transport_protocol_receive_datagram(transport_conn_t *conn,
                                          ptls_iovec_t datagram,
-                                         bool received_via_flexicast);
-void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
+                                         bool received_via_flexicast,
+                                         uint64_t flexicast_sub_id);
+void transport_protocol_on_rack_loss(transport_conn_t *conn, uint64_t sub_id,
                                      uint64_t sub_generation, uint64_t group_id,
                                      uint64_t object_id, uint16_t symbol_index,
                                      bool is_parity);
@@ -1339,13 +1333,7 @@ static inline size_t transport_fec_track_scan_limit(const transport_t *t) {
   return t->fec_tracks[0].active ? TRANSPORT_HARD_MAX_SUBSCRIPTIONS : 0;
 }
 
-#define TRANSPORT_FENCE_ALPN "qlinq-v2-reliable-fence"
-static inline bool transport_reliable_fences(const transport_conn_t *conn) {
-  const char *protocol =
-      ptls_get_negotiated_protocol(quicly_get_tls(conn->quic));
-  return protocol && strcmp(protocol, TRANSPORT_FENCE_ALPN) == 0;
-}
-void transport_retry_reliable_fences(transport_t *t);
+#define TRANSPORT_ALPN "qlinq-2"
 void transport_retry_pending_delivery(transport_t *, transport_conn_t *,
                                       int64_t);
 void transport_unsubscribe_deferred(transport_t *, moq_track_id_t);

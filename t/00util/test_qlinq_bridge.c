@@ -103,13 +103,13 @@ static moq_track_id_t make_data_track(uint8_t flags, const char *name) {
   return t;
 }
 
-static uint8_t find_send_alias(transport_t *tp, const moq_track_id_t *track,
-                               transport_conn_t **conn_out) {
+static uint64_t find_send_alias(transport_t *tp, const moq_track_id_t *track,
+                                transport_conn_t **conn_out) {
   transport_conn_t *sconn = transport_connection_at(tp, 0);
   assert(sconn != NULL);
-  uint8_t alias = 0;
-  assert(transport_subscriptions_find_alias(&sconn->send_subscriptions, track,
-                                            &alias) == 0);
+  uint64_t alias = 0;
+  assert(transport_subscriptions_find_id(&sconn->send_subscriptions, track,
+                                         &alias) == 0);
   if (conn_out)
     *conn_out = sconn;
   return alias;
@@ -158,18 +158,6 @@ static _Thread_local bool fail_stream_allocation;
 static _Thread_local bool opening_stream;
 static _Thread_local bool pause_before_admission;
 static _Thread_local bool pause_after_stream_preflight;
-static _Thread_local bool legacy_checkpoint_peer;
-
-qlinq_wire_result_t __real_qlinq_wire_encode_hello(uint8_t *, size_t,
-                                                   const qlinq_wire_hello_t *);
-qlinq_wire_result_t
-__wrap_qlinq_wire_encode_hello(uint8_t *dst, size_t size,
-                               const qlinq_wire_hello_t *hello) {
-  qlinq_wire_hello_t copy = *hello;
-  if (legacy_checkpoint_peer && copy.role == QLINQ_WIRE_ROLE_CLIENT)
-    copy.capabilities &= ~QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS;
-  return __real_qlinq_wire_encode_hello(dst, size, &copy);
-}
 
 bool __real_transport_stream_can_accept_batch(quicly_stream_t *, size_t,
                                               size_t *, size_t *);
@@ -241,9 +229,10 @@ static _Thread_local uint8_t blocked_command;
 static _Thread_local size_t admission_retries, blocking_polls;
 
 bool __real_transport_stream_write_track_frame(quicly_stream_t *, uint8_t,
-                                               uint8_t, const moq_track_id_t *);
+                                               uint64_t,
+                                               const moq_track_id_t *);
 bool __wrap_transport_stream_write_track_frame(quicly_stream_t *stream,
-                                               uint8_t type, uint8_t alias,
+                                               uint8_t type, uint64_t alias,
                                                const moq_track_id_t *track) {
   if (type == blocked_command && (strcmp(track->name, "pressure/up") == 0 ||
                                   strcmp(track->name, "loss/feed") == 0)) {
@@ -528,13 +517,13 @@ static void publish_raw_obj(transport_t *src, transport_t *other,
   }
 }
 
-static bool send_raw_fec_sym(transport_conn_t *sconn, uint8_t alias,
+static bool send_raw_fec_sym(transport_conn_t *sconn, uint64_t alias,
                              uint64_t oid, uint16_t sym, uint16_t total,
                              uint16_t sym_sz, size_t orig_sz,
                              const void *payload, size_t pay_sz) {
   uint8_t pkt[QLINQ_WIRE_FEC_HEADER_SIZE + 1500];
   assert(pay_sz <= 1500);
-  qlinq_wire_fec_header_t hdr = {.alias = alias,
+  qlinq_wire_fec_header_t hdr = {.sub_id = alias,
                                  .group_id = 0,
                                  .object_id = oid,
                                  .symbol_index = sym,
@@ -542,14 +531,15 @@ static bool send_raw_fec_sym(transport_conn_t *sconn, uint8_t alias,
                                  .data_symbols = total,
                                  .symbol_size = sym_sz,
                                  .original_size = (uint32_t)orig_sz};
-  assert(qlinq_wire_encode_fec_header(pkt, QLINQ_WIRE_FEC_HEADER_SIZE + pay_sz,
-                                      &hdr) == QLINQ_WIRE_OK);
-  memcpy(pkt + QLINQ_WIRE_FEC_HEADER_SIZE, payload, pay_sz);
-  return transport_queue_datagram(
-      sconn, 0, ptls_iovec_init(pkt, QLINQ_WIRE_FEC_HEADER_SIZE + pay_sz));
+  size_t hlen = qlinq_wire_fec_header_size(&hdr);
+  assert(hlen > 0 && qlinq_wire_encode_fec_header(pkt, hlen + pay_sz, &hdr) ==
+                         QLINQ_WIRE_OK);
+  memcpy(pkt + hlen, payload, pay_sz);
+  return transport_queue_datagram(sconn, 0,
+                                  ptls_iovec_init(pkt, hlen + pay_sz));
 }
 
-static void send_single_fec_obj(transport_conn_t *sconn, uint8_t alias,
+static void send_single_fec_obj(transport_conn_t *sconn, uint64_t alias,
                                 uint64_t oid, const void *grp, size_t grp_sz) {
   assert(send_raw_fec_sym(sconn, alias, oid, 0, 1, (uint16_t)grp_sz, grp_sz,
                           grp, grp_sz));
@@ -1720,24 +1710,12 @@ static void test_expired_one_shot_at_limit(void) {
   assert(st.records_expired == 1 && st.track_ends_received == 1);
   assert(!st.completed && st.track_ends_forwarded == 0);
 
-#ifdef __linux__
-  raw_rx_t legacy;
-  legacy_checkpoint_peer = true;
-  open_raw_rx(&legacy, 22155, false);
-  wait_raw_rx_done(NULL, &legacy, bridge, 0, 1, 90, 0, &st);
-  legacy_checkpoint_peer = false;
-  assert(st.downstream_subscribers == 1 && !st.completed);
-  assert(legacy.track_ends == 0 && st.track_ends_forwarded == 0);
-#endif
   raw_rx_t rx;
   open_raw_rx(&rx, 22155, false);
   wait_raw_rx_done(src.tp, &rx, bridge, 0, 1, 300, 0, &st);
   assert(st.completed && st.track_ends_forwarded == 1);
   assert(rx.records == 0 && rx.track_ends == 1);
-#ifdef __linux__
   assert(st.downstream.track_ends_sent == 1);
-  transport_destroy(legacy.tp);
-#endif
   transport_destroy(rx.tp);
   qlinq_bridge_close(bridge);
   transport_destroy(src.tp);
@@ -1870,7 +1848,7 @@ static void test_fixedrate_startup_eviction_and_outage(void) {
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "loss/feed");
   transport_conn_t *sconn = NULL;
-  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+  uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
 
   uint64_t startup_ids[2] = {101, 100};
   for (size_t k = 0; k < 2; k++) {
@@ -1959,8 +1937,8 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "retire/first");
   transport_conn_t *sconn = NULL;
-  uint8_t first_alias = find_send_alias(src_state.tp, &track, &sconn);
-  assert(first_alias == 8);
+  uint64_t first_alias = find_send_alias(src_state.tp, &track, &sconn);
+  assert(first_alias == 1);
 
   /* send checkpoint [0..0] + OBJECT_RETIRE(0, 0) before any decoded object! */
   assert(transport_stream_write_track_checkpoint_frame(
@@ -2019,10 +1997,10 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
     assert(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK);
     (void)qlinq_service(ctx, 2);
   }
-  uint8_t second_alias = 0;
-  assert(transport_subscriptions_find_alias(&sconn->send_subscriptions, &track,
-                                            &second_alias) == 0);
-  assert(second_alias == 9);
+  uint64_t second_alias = 0;
+  assert(transport_subscriptions_find_id(&sconn->send_subscriptions, &track,
+                                         &second_alias) == 0);
+  assert(second_alias == 2);
   assert(qlinq_bridge_get_stats(bridge, &bstats));
   assert(bstats.upstream.protocol_errors == 0);
   /* stale checkpoint [2..5] must not trigger NACKs on the new subscription */
@@ -2031,7 +2009,7 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
   qlinq_context_destroy(ctx);
   qlinq_bridge_close(bridge);
 
-  /* also verify unnamed transport_subscribe does not reuse static alias 4 */
+  /* also verify unnamed transport_subscribe gets monotonic sub_ids */
   raw_rx_t u_rx;
   open_raw_rx(&u_rx, 19896, false);
   for (int i = 0; i < 200 && !u_rx.authed; i++) {
@@ -2052,10 +2030,10 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
     }
   }
   assert(u_sconn != NULL);
-  uint8_t u_alias1 = 0;
-  assert(transport_subscriptions_find_alias(&u_sconn->send_subscriptions,
-                                            &utrack, &u_alias1) == 0);
-  assert(u_alias1 == (uint8_t)MOQ_TRACK_DATA);
+  uint64_t u_alias1 = 0;
+  assert(transport_subscriptions_find_id(&u_sconn->send_subscriptions, &utrack,
+                                         &u_alias1) == 0);
+  assert(u_alias1 >= 1);
 
   assert(transport_unsubscribe(u_rx.tp, utrack));
   assert(transport_stream_write_track_checkpoint_frame(
@@ -2063,18 +2041,18 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
   assert(transport_subscribe(u_rx.tp, utrack));
   pump_pair(src_state.tp, u_rx.tp, 100);
 
-  uint8_t u_alias2 = 0;
-  assert(transport_subscriptions_find_alias(&u_sconn->send_subscriptions,
-                                            &utrack, &u_alias2) == 0);
-  assert(u_alias2 >= 8);
+  uint64_t u_alias2 = 0;
+  assert(transport_subscriptions_find_id(&u_sconn->send_subscriptions, &utrack,
+                                         &u_alias2) == 0);
+  assert(u_alias2 > u_alias1);
   transport_stats_t u_stats = {0};
   assert(transport_get_stats(u_rx.tp, &u_stats));
   assert(u_stats.ep.protocol_errors == 0 &&
          u_stats.ep.repair_requests_sent == 0);
   assert(transport_unsubscribe(u_rx.tp, utrack));
 
-  /* 300 ordinary fixed-rate media subscribe/unsubscribe cycles must never
-   * exhaust dynamic aliases 8..255 even without peer control-stream frames */
+  /* 300 ordinary fixed-rate media subscribe/unsubscribe cycles never exhaust
+   * monotonic subscription ids */
   moq_track_id_t ord_track = {.type = MOQ_TRACK_VIDEO,
                               .flags = MOQ_TRACK_FLAG_FEC_ENABLED,
                               .name = "ordinary/cycle"};
@@ -2085,18 +2063,17 @@ static void test_pre_first_object_retire_and_unnamed_alias(void) {
       pump_pair(u_rx.tp, src_state.tp, 10);
   }
 
-  /* idle rateless cycles keep aliases retired until peer confirmation;
-   * QUIC ACK alone must not reclaim them before the peer confirms sync
-   * (on_raw_rx holds alias 8 and u_alias2 retired alias 9, leaving 246) */
+  /* 300 idle rateless cycles also never exhaust monotonic subscription ids */
   moq_track_id_t idle_rl =
       make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "idle/rateless");
-  for (int c = 0; c < 246; c++) {
+  for (int c = 0; c < 300; c++) {
     assert(transport_subscribe(u_rx.tp, idle_rl));
     assert(transport_unsubscribe(u_rx.tp, idle_rl));
-    pump_pair(u_rx.tp, src_state.tp, 6);
+    pump_pair(u_rx.tp, src_state.tp, 4);
   }
   pump_pair(u_rx.tp, src_state.tp, 10);
-  assert(!transport_subscribe(u_rx.tp, idle_rl));
+  assert(transport_subscribe(u_rx.tp, idle_rl));
+  assert(transport_unsubscribe(u_rx.tp, idle_rl));
   assert(transport_get_stats(u_rx.tp, &u_stats));
   assert(u_stats.ep.protocol_errors == 0);
 
@@ -2132,7 +2109,7 @@ static void test_fixedrate_byte_pressure_incoming_bound(void) {
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "loss/feed");
   transport_conn_t *sconn = NULL;
-  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+  uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
   sconn->negotiated_limits.max_fec_record_bytes = TRANSPORT_MAX_FEC_OBJECT_SIZE;
 
   /* send object 0 so startup clears and reorder_next_object_id == 1 */
@@ -2229,7 +2206,7 @@ static void test_disconnect_flush_and_backpressure_wait(void) {
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "loss/feed");
   transport_conn_t *sconn = NULL;
-  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+  uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
 
   /* part 1: send mid-stream objects 100 and 102 (101 missing, held in 5000 ms
    * startup window), then disconnect upstream and verify both flush in order */
@@ -2277,7 +2254,7 @@ static void test_disconnect_flush_and_backpressure_wait(void) {
 
   for (uint64_t oid = 0; oid < 5; oid++) {
     for (uint16_t sym = 0; sym < SYM_K; sym++) {
-      qlinq_wire_fec_header_t hdr = {.alias = alias,
+      qlinq_wire_fec_header_t hdr = {.sub_id = alias,
                                      .group_id = 0,
                                      .object_id = oid,
                                      .symbol_index = sym,
@@ -2336,12 +2313,12 @@ static bool bridge_iface_probe(void *user_data, qlinq_endpoint_t *endpoint,
   return false;
 }
 
-static void send_single_fec_group_obj(transport_conn_t *sconn, uint8_t alias,
+static void send_single_fec_group_obj(transport_conn_t *sconn, uint64_t alias,
                                       uint64_t group_id, uint64_t oid,
                                       const void *grp, size_t grp_sz) {
   uint8_t pkt[256];
   assert(QLINQ_WIRE_FEC_HEADER_SIZE + grp_sz <= sizeof(pkt));
-  qlinq_wire_fec_header_t hdr = {.alias = alias,
+  qlinq_wire_fec_header_t hdr = {.sub_id = alias,
                                  .group_id = group_id,
                                  .object_id = oid,
                                  .symbol_index = 0,
@@ -2349,11 +2326,12 @@ static void send_single_fec_group_obj(transport_conn_t *sconn, uint8_t alias,
                                  .data_symbols = 1,
                                  .symbol_size = (uint16_t)grp_sz,
                                  .original_size = (uint32_t)grp_sz};
-  assert(qlinq_wire_encode_fec_header(pkt, QLINQ_WIRE_FEC_HEADER_SIZE + grp_sz,
-                                      &hdr) == QLINQ_WIRE_OK);
-  memcpy(pkt + QLINQ_WIRE_FEC_HEADER_SIZE, grp, grp_sz);
-  assert(transport_queue_datagram(
-      sconn, 0, ptls_iovec_init(pkt, QLINQ_WIRE_FEC_HEADER_SIZE + grp_sz)));
+  size_t hlen = qlinq_wire_fec_header_size(&hdr);
+  assert(hlen > 0 && qlinq_wire_encode_fec_header(pkt, hlen + grp_sz, &hdr) ==
+                         QLINQ_WIRE_OK);
+  memcpy(pkt + hlen, grp, grp_sz);
+  assert(
+      transport_queue_datagram(sconn, 0, ptls_iovec_init(pkt, hlen + grp_sz)));
 }
 
 static void test_review_regressions(void) {
@@ -2381,7 +2359,7 @@ static void test_review_regressions(void) {
     moq_track_id_t track =
         make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
     transport_conn_t *sconn = NULL;
-    uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+    uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
 
     /* high-numbered objects hold in reorder awaiting baseline; a non-baseline
      * checkpoint covering 5000..5001 settles transport rx history while both
@@ -2458,7 +2436,7 @@ static void test_review_regressions(void) {
     moq_track_id_t track =
         make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
     transport_conn_t *sconn = NULL;
-    uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+    uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
 
     /* buffer post-end objects 2 and 5 out of order, then send baseline 1 +
      * TRACK_END at 1; truncating post-end slots prevents both delivery and
@@ -2526,7 +2504,7 @@ static void test_review_regressions(void) {
     moq_track_id_t track =
         make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
     transport_conn_t *sconn = NULL;
-    uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+    uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
 
     /* buffer objects 1, 2, 3 awaiting object 0 */
     for (uint64_t oid = 1; oid <= 3; oid++) {
@@ -2604,7 +2582,7 @@ static void test_review_regressions(void) {
     moq_track_id_t track =
         make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "loss/feed");
     transport_conn_t *sconn = NULL;
-    uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+    uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
 
     /* (0,0) fills the 1-record FIFO; (0,2) buffers in head; (1,0) stages */
     uint8_t g00[6] = {0, 4, 0x10, 1, 2, 3};
@@ -2844,7 +2822,7 @@ static void test_limit_end_disconnect(void) {
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
   transport_conn_t *sconn;
-  uint8_t alias = find_send_alias(src.tp, &track, &sconn);
+  uint64_t alias = find_send_alias(src.tp, &track, &sconn);
   assert(transport_stream_write_track_end_frame(sconn->stream, alias, 0, 1));
   qlinq_bridge_stats_t st = {0};
   for (int i = 0; i < 300 && !st.track_ends_received; i++) {
@@ -2902,7 +2880,7 @@ static void run_retirement_case(int start_id, int incomplete, int next_id,
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_ENABLED, "loss/feed");
   transport_conn_t *sconn = NULL;
-  uint8_t alias = find_send_alias(src.tp, &track, &sconn);
+  uint64_t alias = find_send_alias(src.tp, &track, &sconn);
   uint8_t grp[8] = {0, 4, 1, 2, 3, 4, 5, 6};
   for (unsigned phase = 0; phase < 3; phase++) {
     if (phase == 1)
@@ -2976,8 +2954,9 @@ static void test_same_tick_subscription_accounting(void) {
     pump_ctx_bridge(ctx, bridge, 2, true);
   }
   qlinq_stream_close(sub);
-  assert(transport_send_unicast(src.tp, transport_connection_at(src.tp, 0), "p",
-                                1));
+  assert(transport_subscribe_conn(
+      src.tp, transport_connection_at(src.tp, 0),
+      (moq_track_id_t){.type = MOQ_TRACK_DATA, .name = "wake"}));
   for (int i = 0; i < 4; i++) {
     transport_tick(src.tp);
     qlinq_service(ctx, 1);
@@ -3018,7 +2997,7 @@ static void test_loss_burst_end(uint64_t count) {
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
   transport_conn_t *conn;
-  uint8_t alias = find_send_alias(src.tp, &track, &conn);
+  uint64_t alias = find_send_alias(src.tp, &track, &conn);
   transport_checkpoint_ack_state_t *ack = transport_checkpoint_ack(conn, alias);
   ack->participating = true;
   ack->sent_initialized = true;
@@ -3074,7 +3053,7 @@ static void test_unsettled_reorder_gap_disconnect(void) {
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
   transport_conn_t *sconn = NULL;
-  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+  uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
 
   /* send objects 0 and 2 (1 missing) plus TRACK_END at 2 with no checkpoint
    * window so only the reorder buffer knows object 1 is missing */
@@ -3291,7 +3270,7 @@ static void test_bridge_ignores_upstream_control_events(void) {
 
   moq_track_id_t track = make_data_track(MOQ_TRACK_FLAG_RELIABLE, "ctrl/feed");
   transport_conn_t *sconn = NULL;
-  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+  uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
 
   /* flood more upstream keyframe requests than the default 1024 event limit */
   for (size_t i = 0; i < 1200; i++) {
@@ -3347,7 +3326,7 @@ static void test_open_block_same_tick_close_disconnect_no_loss(void) {
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
   transport_conn_t *sconn = NULL;
-  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+  uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
 
   /* publish and close record 0 first so the rateless baseline is established */
   uint8_t payload0[64];
@@ -3428,7 +3407,7 @@ static void test_post_end_frontier_does_not_inflate_loss(void) {
   moq_track_id_t track =
       make_data_track(MOQ_TRACK_FLAG_FEC_RATELESS, "loss/feed");
   transport_conn_t *sconn = NULL;
-  uint8_t alias = find_send_alias(src_state.tp, &track, &sconn);
+  uint64_t alias = find_send_alias(src_state.tp, &track, &sconn);
 
   /* publish and close records 0 and 1 */
   qlinq_bridge_stats_t bstats = {0};

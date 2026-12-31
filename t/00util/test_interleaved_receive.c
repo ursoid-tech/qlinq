@@ -26,26 +26,27 @@ static void count_record(void *data, const transport_event_t *event) {
     ++*(unsigned *)data;
 }
 
-static void receive_symbol(transport_conn_t *conn, uint8_t alias, uint64_t id,
+static void receive_symbol(transport_conn_t *conn, uint64_t sub_id, uint64_t id,
                            uint16_t index, uint16_t symbols) {
   uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
-  qlinq_wire_fec_header_t header = {.alias = alias,
+  qlinq_wire_fec_header_t header = {.sub_id = sub_id,
                                     .object_id = id,
                                     .symbol_index = index,
                                     .total_symbols = symbols,
                                     .data_symbols = symbols,
                                     .symbol_size = 3,
                                     .original_size = 3U * symbols};
+  size_t hlen = qlinq_wire_fec_header_size(&header);
   (void)qlinq_wire_encode_fec_header(packet, sizeof(packet), &header);
   if (index == 0) {
     uint8_t prefix[3] = {0, (uint8_t)(3U * symbols - 2U), 'a'};
-    memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, prefix, 3);
+    memcpy(packet + hlen, prefix, 3);
   } else {
-    memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, "abc", 3);
+    memcpy(packet + hlen, "abc", 3);
   }
   conn->transport->receive_datagram.cb(&conn->transport->receive_datagram,
                                        conn->quic,
-                                       ptls_iovec_init(packet, sizeof(packet)));
+                                       ptls_iovec_init(packet, hlen + 3));
 }
 
 static int check_lazy_receive_state(void) {
@@ -83,20 +84,22 @@ static int check_lazy_receive_state(void) {
   REQUIRE(!conn->receive);
 
   uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
-  qlinq_wire_fec_header_t header = {.alias = 8,
+  qlinq_wire_fec_header_t header = {.sub_id = 8,
                                     .total_symbols = 2,
                                     .data_symbols = 2,
                                     .symbol_size = 3,
                                     .original_size = 6};
-  REQUIRE(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
-          QLINQ_WIRE_OK);
+  size_t hlen = qlinq_wire_fec_header_size(&header);
+  REQUIRE(hlen > 0 && qlinq_wire_encode_fec_header(packet, sizeof(packet),
+                                                   &header) == QLINQ_WIRE_OK);
   uint64_t malformed_before = t->stats.ep.malformed_datagrams;
-  transport_protocol_receive_datagram(conn, ptls_iovec_init(packet, 1), false);
-  transport_protocol_receive_datagram(
-      conn, ptls_iovec_init(packet, sizeof(packet) - 1U), false);
+  transport_protocol_receive_datagram(conn, ptls_iovec_init(packet, 1), false,
+                                      0);
+  transport_protocol_receive_datagram(conn, ptls_iovec_init(packet, hlen + 2U),
+                                      false, 0);
   conn->negotiated_limits.max_fec_record_bytes = 5;
-  transport_protocol_receive_datagram(
-      conn, ptls_iovec_init(packet, sizeof(packet)), false);
+  transport_protocol_receive_datagram(conn, ptls_iovec_init(packet, hlen + 3U),
+                                      false, 0);
   REQUIRE(!conn->receive &&
           t->stats.ep.malformed_datagrams == malformed_before + 3U);
   conn->negotiated_limits.max_fec_record_bytes = 1024;
@@ -351,7 +354,7 @@ static int check_fec_loss_recovery(void) {
        * repair equations for RaptorQ even if its first solve is singular. */
       for (uint16_t index = 1; index < 8 && record.records == 0; index++) {
         uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 64];
-        qlinq_wire_fec_header_t header = {.alias = 8,
+        qlinq_wire_fec_header_t header = {.sub_id = 8,
                                           .object_id = mode * 16U + type,
                                           .symbol_index = index,
                                           .total_symbols = 8,
@@ -359,20 +362,22 @@ static int check_fec_loss_recovery(void) {
                                           .symbol_size = 64,
                                           .original_size =
                                               sizeof(record.expected)};
-        if (qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) !=
-            QLINQ_WIRE_OK) {
+        size_t hlen = qlinq_wire_fec_header_size(&header);
+        if (hlen == 0 ||
+            qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) !=
+                QLINQ_WIRE_OK) {
           failed = 1;
           break;
         }
-        memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE,
+        memcpy(packet + hlen,
                index < 4 ? data_blocks[index] : parity_blocks[index - 4], 64);
         t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                               ptls_iovec_init(packet, sizeof(packet)));
+                               ptls_iovec_init(packet, hlen + 64));
         if (record.records != 0) {
           /* Replay the completing symbol to check duplicate suppression does
            * not inflate either successful-completion counter. */
           t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                                 ptls_iovec_init(packet, sizeof(packet)));
+                                 ptls_iovec_init(packet, hlen + 64));
         }
       }
       if (record.records != 1 || record.corrupted ||
@@ -443,8 +448,12 @@ static int check_callback_and_completion_lifetimes(void) {
         .name = "lifetime"};
     if (!transport_subscribe(t, track))
       abort();
+    uint64_t initial_id = 0;
+    if (transport_subscriptions_find_id(&conn->receive_subscriptions, &track,
+                                        &initial_id) != 0)
+      abort();
     if (mode >= 4) {
-      receive_symbol(conn, 8, 0, 0, 2);
+      receive_symbol(conn, initial_id, 0, 0, 2);
       conn->receive->assemblers[0].last_activity_time_ms =
           transport_get_time_ms() - 10000;
       transport_tick(t);
@@ -452,30 +461,30 @@ static int check_callback_and_completion_lifetimes(void) {
           t->assembler_memory_bytes != 0)
         abort();
       if (mode == 5) {
-        uint8_t active_alias = 0;
-        if (transport_subscriptions_find_alias(&conn->receive_subscriptions,
-                                               &track, &active_alias) != 0 ||
-            active_alias == 8)
+        uint64_t active_id = 0;
+        if (transport_subscriptions_find_id(&conn->receive_subscriptions,
+                                            &track, &active_id) != 0 ||
+            active_id == initial_id)
           abort();
-        receive_symbol(conn, 8, 1, 0, 1);
-        receive_symbol(conn, active_alias, 1, 0, 1);
+        receive_symbol(conn, initial_id, 1, 0, 1);
+        receive_symbol(conn, active_id, 1, 0, 1);
         if (state.records != 1)
           abort();
       }
     } else if (mode < 2) {
-      receive_symbol(conn, 8, 0, 0, 2);
-      receive_symbol(conn, 8, 1, 0,
+      receive_symbol(conn, initial_id, 0, 0, 2);
+      receive_symbol(conn, initial_id, 1, 0,
                      1); /* evicts while holding incoming state */
       if (state.records != 0 || state.losses != 1)
         abort();
       if (mode == 1) {
-        uint8_t active_alias = 0;
-        if (transport_subscriptions_find_alias(&conn->receive_subscriptions,
-                                               &track, &active_alias) != 0 ||
-            active_alias == 8)
+        uint64_t active_id = 0;
+        if (transport_subscriptions_find_id(&conn->receive_subscriptions,
+                                            &track, &active_id) != 0 ||
+            active_id == initial_id)
           abort();
-        receive_symbol(conn, 8, 1, 0, 1);
-        receive_symbol(conn, active_alias, 1, 0, 1);
+        receive_symbol(conn, initial_id, 1, 0, 1);
+        receive_symbol(conn, active_id, 1, 0, 1);
         if (state.records != 1)
           abort();
       }
@@ -493,7 +502,7 @@ static int check_callback_and_completion_lifetimes(void) {
       fec_destroy(fec);
       for (uint16_t index = 0; index <= sources; index++) {
         uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 3];
-        qlinq_wire_fec_header_t header = {.alias = 8,
+        qlinq_wire_fec_header_t header = {.sub_id = initial_id,
                                           .group_id = 1,
                                           .object_id = 0,
                                           .symbol_index = index,
@@ -501,35 +510,35 @@ static int check_callback_and_completion_lifetimes(void) {
                                           .data_symbols = sources,
                                           .symbol_size = 3,
                                           .original_size = 3 * sources};
-        if (qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) !=
-            QLINQ_WIRE_OK)
+        size_t hlen = qlinq_wire_fec_header_size(&header);
+        if (hlen == 0 || qlinq_wire_encode_fec_header(packet, sizeof(packet),
+                                                      &header) != QLINQ_WIRE_OK)
           abort();
-        memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE,
-               index < sources ? data_blocks[index] : parity, 3);
+        memcpy(packet + hlen, index < sources ? data_blocks[index] : parity, 3);
         t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                               ptls_iovec_init(packet, sizeof(packet)));
+                               ptls_iovec_init(packet, hlen + 3));
       }
       if (state.records != 1 || conn->receive->assemblers[0].total_symbols != 0)
         abort();
       /* Equal object IDs in different groups and new subscriptions are new
        * objects. Completion history must not leak across either boundary. */
-      receive_symbol(conn, 8, 0, 0, 1);
-      uint8_t active_alias = 0;
+      receive_symbol(conn, initial_id, 0, 0, 1);
+      uint64_t active_id = 0;
       if (state.records != 2 || !transport_unsubscribe(t, track) ||
           !transport_subscribe(t, track) ||
-          transport_subscriptions_find_alias(&conn->receive_subscriptions,
-                                             &track, &active_alias) != 0)
+          transport_subscriptions_find_id(&conn->receive_subscriptions, &track,
+                                          &active_id) != 0)
         abort();
-      receive_symbol(conn, active_alias, 0, 0, 1);
+      receive_symbol(conn, active_id, 0, 0, 1);
       if (state.records != 3)
         abort();
-      /* Also verify same-alias generation isolation when aliases wrap around */
+      /* Also verify same-id generation isolation on explicit re-registration */
       transport_subscriptions_remove(&conn->receive_subscriptions, track.type,
                                      track.name);
       if (!transport_subscriptions_add(&conn->receive_subscriptions, track.type,
-                                       track.flags, track.name, 8))
+                                       track.flags, track.name, initial_id))
         abort();
-      receive_symbol(conn, 8, 0, 0, 1);
+      receive_symbol(conn, initial_id, 0, 0, 1);
       if (state.records != 4)
         abort();
       transport_tick(t);

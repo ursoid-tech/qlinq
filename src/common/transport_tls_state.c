@@ -42,6 +42,19 @@ void transport_tls_observe(transport_conn_t *conn) {
   ptls_t *tls = quicly_get_tls(conn->quic);
   if (!ptls_handshake_is_complete(tls))
     return;
+  if (!conn->transport->is_server) {
+    const char *alpn = ptls_get_negotiated_protocol(tls);
+    if (!alpn || strcmp(alpn, TRANSPORT_ALPN) != 0) {
+      s->complete = true;
+      s->exchange = QLINQ_TLS_EXCHANGE_REJECTED;
+      snprintf(s->rejection_reason, sizeof(s->rejection_reason),
+               "alpn-mismatch");
+      (void)transport_protocol_close_error(conn,
+                                           "protocol error: missing ALPN");
+      log_result(conn);
+      return;
+    }
+  }
   s->complete = true;
   s->selected_group = ptls_get_negotiated_group(tls);
   s->handshake = ptls_is_psk_handshake(tls) ? QLINQ_TLS_HANDSHAKE_PSK
@@ -85,8 +98,12 @@ bool transport_tls_application_allowed(transport_conn_t *conn) {
       quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
     return false;
   /* preserve classical application timing while gating closed connections */
-  if (conn->transport->tls_group_policy == QLINQ_TLS_GROUP_CLASSICAL)
-    return conn->tls.exchange != QLINQ_TLS_EXCHANGE_REJECTED;
+  if (conn->transport->tls_group_policy == QLINQ_TLS_GROUP_CLASSICAL) {
+    if (!conn->transport->is_server)
+      transport_tls_observe(conn);
+    return conn->tls.exchange != QLINQ_TLS_EXCHANGE_REJECTED &&
+           quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING;
+  }
   transport_tls_observe(conn);
   return conn->tls.policy_accepted &&
          quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING;

@@ -443,64 +443,74 @@ static int test_subscription_state_lifetime(void) {
   transport_subscription_state_t *state =
       transport_subscriptions_get_state(&table, 8);
   CHECK(state != NULL, "active state exists");
-  CHECK(transport_subscriptions_next_alias(&table, 8) == 9,
-        "active alias is unavailable");
   transport_gap_active_slot(&state->object_gap)->pending.mask = 3;
   CHECK(!transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "other", 8) &&
             transport_subscriptions_get_state(&table, 8) == state &&
             transport_gap_active_slot(&state->object_gap)->pending.mask == 3,
-        "alias collision preserves incumbent recovery state");
+        "sub_id collision preserves incumbent recovery state");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
                                     MOQ_TRACK_FLAG_FEC_RATELESS, "one", 9) &&
             !transport_subscriptions_get_state(&table, 8) &&
             !transport_gap_has_pending(
                 &transport_subscriptions_get_state(&table, 9)->object_gap),
-        "alias remap retires obsolete recovery state");
-  CHECK(transport_subscriptions_next_alias(&table, 8) == 8 &&
-            transport_subscriptions_next_alias(&table, 9) == 10,
-        "alias remap releases the old alias and reserves the new one");
-  moq_track_id_t by_alias;
-  CHECK(transport_subscriptions_find_by_alias(&table, 8, &by_alias) != 0 &&
-            transport_subscriptions_find_by_alias(&table, 9, &by_alias) == 0 &&
-            strcmp(by_alias.name, "one") == 0,
-        "alias index migrates with subscription");
+        "sub_id remap retires obsolete recovery state");
+  moq_track_id_t by_id;
+  CHECK(transport_subscriptions_find_by_id(&table, 8, &by_id) != 0 &&
+            transport_subscriptions_find_by_id(&table, 9, &by_id) == 0 &&
+            strcmp(by_id.name, "one") == 0,
+        "sub_id index migrates with subscription");
   transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "one");
-  CHECK(transport_subscriptions_find_by_alias(&table, 9, &by_alias) != 0,
-        "removed alias cannot resolve stale track");
-  CHECK(!transport_subscriptions_get_state(&table, 9) &&
-            transport_subscriptions_next_alias(&table, 9) == 9 &&
-            transport_subscriptions_allocate_alias(&table, 8) == 10,
+  CHECK(transport_subscriptions_find_by_id(&table, 9, &by_id) != 0,
+        "removed sub_id cannot resolve stale track");
+  CHECK(!transport_subscriptions_get_state(&table, 9),
         "unsubscribe releases recovery state");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "two", 9) &&
             !transport_gap_has_pending(
                 &transport_subscriptions_get_state(&table, 9)->object_gap),
-        "reused alias starts without obsolete gaps");
+        "re-registered sub_id starts without obsolete gaps");
   CHECK(transport_subscriptions_init(&table, 1) &&
             !transport_subscriptions_get_state(&table, 9),
         "reinitialization releases prior active state");
-  CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "last",
-                                    UINT8_MAX) &&
-            transport_subscriptions_next_alias(&table, UINT8_MAX) == -1,
-        "last occupied alias has no successor");
-  transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "last");
-  CHECK(transport_subscriptions_next_alias(&table, UINT8_MAX) == UINT8_MAX,
-        "last alias can be reused");
-  CHECK(transport_subscriptions_init(&table, 2), "reset table for retirement");
+  CHECK(transport_subscriptions_init(&table, 2),
+        "reset table for monotonic ids");
+  uint64_t id1 = transport_subscriptions_allocate_id(&table);
+  uint64_t id2 = transport_subscriptions_allocate_id(&table);
+  CHECK(id1 == 1 && id2 == 2, "monotonic sub_ids start at 1 and increment");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
-                                    MOQ_TRACK_FLAG_FEC_RATELESS, "a", 8),
-        "occupy dynamic alias 8");
-  transport_subscriptions_retire(&table, 8);
+                                    MOQ_TRACK_FLAG_FEC_RATELESS, "a", id1),
+        "occupy sub_id 1");
+  transport_subscriptions_retire(&table, id1);
   transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "a");
-  table.next_dynamic_alias = 8;
-  CHECK(transport_subscriptions_allocate_alias(&table, 8) == 9,
-        "retired alias is skipped on wraparound while unconfirmed");
-  CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
-                                    MOQ_TRACK_FLAG_FEC_RATELESS, "b", 9),
-        "occupy successor alias 9");
-  transport_subscriptions_confirm_peer_sync(&table, 9);
-  table.next_dynamic_alias = 8;
-  CHECK(transport_subscriptions_allocate_alias(&table, 8) == 8,
-        "retired alias is reclaimed after ordered peer control sync");
+  CHECK(transport_subscriptions_find_by_id(&table, id1, &by_id) != 0 &&
+            transport_subscriptions_find_retired_by_id(&table, id1, &by_id) ==
+                0 &&
+            by_id.type == MOQ_TRACK_DATA &&
+            by_id.flags == MOQ_TRACK_FLAG_FEC_RATELESS &&
+            transport_subscriptions_is_retired(
+                &table, id1, TRANSPORT_SUB_RETIRED_CHECKPOINT) &&
+            !transport_subscriptions_is_retired(&table, id1,
+                                                TRANSPORT_SUB_RETIRED_RELIABLE),
+        "retired ring resolves recently unsubscribed sub_id");
+  /* churn past the 64-entry ring with unrelated reliable tracks; id1 must
+   * remain recognized as a retired checkpoint subscription */
+  for (unsigned n = 0; n < TRANSPORT_SUBSCRIPTION_RETIRED_RING + 10U; n++) {
+    uint64_t next = transport_subscriptions_allocate_id(&table);
+    CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
+                                      MOQ_TRACK_FLAG_RELIABLE, "churn", next),
+          "add churn reliable track");
+    transport_subscriptions_retire(&table, next);
+    transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "churn");
+  }
+  CHECK(transport_subscriptions_is_retired(&table, id1,
+                                           TRANSPORT_SUB_RETIRED_CHECKPOINT) &&
+            !transport_subscriptions_is_retired(
+                &table, id1 + 200U, TRANSPORT_SUB_RETIRED_CHECKPOINT),
+        "evicted retired checkpoint sub_id stays ignored while unsolicited "
+        "ids remain rejected");
+  CHECK(QLINQ_CONTENT_TELEMETRY == 6 && MOQ_TRACK_TELEMETRY == 6,
+        "telemetry content enum value preserved for ABI compatibility");
+  uint64_t id3 = transport_subscriptions_allocate_id(&table);
+  CHECK(id3 > id2, "retired sub_id is never reused");
   transport_subscriptions_destroy(&table);
   return 0;
 }
@@ -1470,14 +1480,12 @@ int main(void) {
   CHECK(transport_subscriptions_add(&subscriptions, track.type, track.flags,
                                     track.name, 8),
         "subscription add");
-  uint8_t alias = 0;
-  CHECK(transport_subscriptions_find_alias(&subscriptions, &track, &alias) ==
-                0 &&
-            alias == 8,
-        "subscription alias lookup");
+  uint64_t sub_id = 0;
+  CHECK(transport_subscriptions_find_id(&subscriptions, &track, &sub_id) == 0 &&
+            sub_id == 8,
+        "subscription id lookup");
   moq_track_id_t resolved;
-  CHECK(transport_subscriptions_find_by_alias(&subscriptions, 8, &resolved) ==
-                0 &&
+  CHECK(transport_subscriptions_find_by_id(&subscriptions, 8, &resolved) == 0 &&
             strcmp(resolved.name, track.name) == 0,
         "subscription track lookup");
   quicly_stream_t *fake_stream = (quicly_stream_t *)(uintptr_t)1;
@@ -1485,8 +1493,8 @@ int main(void) {
   transport_subscriptions_clear_stream(&subscriptions, fake_stream);
   CHECK(transport_subscriptions_find(&subscriptions, &track)->stream == NULL,
         "subscription stream clearing");
-  CHECK(transport_subscriptions_next_alias(&subscriptions, 8) == 9,
-        "subscription next alias");
+  CHECK(transport_subscriptions_allocate_id(&subscriptions) == 1,
+        "subscription monotonic id");
   transport_subscriptions_remove(&subscriptions, track.type, track.name);
   CHECK(!transport_subscriptions_contains(&subscriptions, &track),
         "subscription removal");
@@ -1668,21 +1676,15 @@ int main(void) {
   negotiation_transport.owner_thread = pthread_self();
   negotiation_transport.client_conn = &negotiation_conn;
   negotiation_transport.repair_mode = QLINQ_REPAIR_AUTO;
-  negotiation_conn.peer_capabilities = QLINQ_WIRE_CAP_FEC_RATELESS;
-  CHECK(transport_get_effective_repair_mode(
-            &negotiation_transport, &negotiation_conn, &rateless_track) ==
-            QLINQ_REPAIR_INDEXED,
-        "legacy rateless peer falls back to indexed repair");
-  negotiation_conn.peer_capabilities |= QLINQ_WIRE_CAP_RATELESS_REPAIR;
   CHECK(transport_get_effective_repair_mode(
             &negotiation_transport, &negotiation_conn, &rateless_track) ==
             QLINQ_REPAIR_RATELESS,
-        "rateless capability enables degree-of-freedom repair");
+        "rateless track enables degree-of-freedom repair by default");
   negotiation_transport.repair_mode = QLINQ_REPAIR_INDEXED;
   CHECK(transport_get_effective_repair_mode(
             &negotiation_transport, &negotiation_conn, &rateless_track) ==
             QLINQ_REPAIR_INDEXED,
-        "indexed preference overrides rateless capability");
+        "indexed preference overrides rateless default");
 
   transport_repair_limiter_t limiter = {0};
   CHECK(transport_repair_limiter_take(&limiter, 4, 100) &&

@@ -317,10 +317,10 @@ fast_gap_nack_delay_ms(const transport_conn_t *conn,
 }
 
 int64_t transport_recovery_fast_gap_delay_ms(const transport_conn_t *conn,
-                                             uint8_t alias) {
+                                             uint64_t sub_id) {
   const transport_subscription_state_t *sub_state =
       conn ? transport_subscriptions_get_state(&conn->receive_subscriptions,
-                                               alias)
+                                               sub_id)
            : NULL;
   return fast_gap_nack_delay_ms(conn, sub_state);
 }
@@ -769,30 +769,29 @@ static void history_bitmap_mark(transport_history_bitmap_t *h,
   }
 }
 
-static bool send_retirement(transport_conn_t *conn, uint8_t type, uint8_t alias,
-                            uint64_t group_id, uint64_t object_id) {
+static bool send_retirement(transport_conn_t *conn, uint8_t type,
+                            uint64_t sub_id, uint64_t group_id,
+                            uint64_t object_id) {
   if (!conn || !conn->stream ||
-      !(conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) ||
       !quicly_sendstate_is_open(&conn->stream->sendstate))
     return false;
-  qlinq_wire_object_retire_t retire = {alias, group_id, object_id};
-  uint8_t payload[QLINQ_WIRE_OBJECT_RETIRE_SIZE];
-  if (qlinq_wire_encode_object_retire(payload, sizeof(payload), &retire) !=
-      QLINQ_WIRE_OK)
+  qlinq_wire_object_retire_t retire = {sub_id, group_id, object_id};
+  uint8_t payload[QLINQ_WIRE_OBJECT_RETIRE_MAX_SIZE];
+  size_t written = 0;
+  if (qlinq_wire_encode_object_retire(payload, sizeof(payload), &retire,
+                                      &written) != QLINQ_WIRE_OK)
     return false;
-  if (transport_stream_has_retained_frame(conn->stream, type, payload,
-                                          sizeof(payload)))
+  if (transport_stream_has_retained_frame(conn->stream, type, payload, written))
     return true;
   return transport_stream_can_accept(
-             conn->stream, QLINQ_WIRE_FRAME_HEADER_SIZE + sizeof(payload),
+             conn->stream, qlinq_wire_frame_header_size(written) + written,
              false) &&
-         transport_stream_write_frame(conn->stream, type, payload,
-                                      sizeof(payload));
+         transport_stream_write_frame(conn->stream, type, payload, written);
 }
 
-bool transport_recovery_send_retire(transport_conn_t *conn, uint8_t alias,
+bool transport_recovery_send_retire(transport_conn_t *conn, uint64_t sub_id,
                                     uint64_t group_id, uint64_t object_id) {
-  return send_retirement(conn, QLINQ_WIRE_OBJECT_RETIRE, alias, group_id,
+  return send_retirement(conn, QLINQ_WIRE_OBJECT_RETIRE, sub_id, group_id,
                          object_id);
 }
 
@@ -825,34 +824,32 @@ static void record_acked_watermark(transport_object_gap_state_t *state,
   }
 }
 
-static bool send_checkpoint_ack(transport_conn_t *conn, uint8_t alias,
+static bool send_checkpoint_ack(transport_conn_t *conn, uint64_t sub_id,
                                 uint64_t group_id, uint64_t final_object_id) {
-  if (!conn ||
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0 ||
-      !conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate))
+  if (!conn || !conn->stream ||
+      !quicly_sendstate_is_open(&conn->stream->sendstate))
     return false;
   if (!transport_stream_write_track_checkpoint_ack_frame(
-          conn->stream, alias, group_id, final_object_id))
+          conn->stream, sub_id, group_id, final_object_id))
     return false;
   conn->transport->stats.ep.recovery_checkpoint_acks_sent++;
-  record_acked_watermark(transport_object_gap(conn, alias), group_id,
+  record_acked_watermark(transport_object_gap(conn, sub_id), group_id,
                          final_object_id);
   return true;
 }
 
-static bool send_or_defer_checkpoint_ack(transport_conn_t *conn, uint8_t alias,
-                                         uint64_t group_id,
+static bool send_or_defer_checkpoint_ack(transport_conn_t *conn,
+                                         uint64_t sub_id, uint64_t group_id,
                                          uint64_t final_object_id) {
-  if (!conn ||
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0 ||
-      !conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate))
+  if (!conn || !conn->stream ||
+      !quicly_sendstate_is_open(&conn->stream->sendstate))
     return false;
-  transport_object_gap_state_t *state = transport_object_gap(conn, alias);
+  transport_object_gap_state_t *state = transport_object_gap(conn, sub_id);
   if (!state)
     return false;
   if (!transport_stream_can_accept(conn->stream,
-                                   QLINQ_WIRE_FRAME_HEADER_SIZE +
-                                       QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE,
+                                   QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                                       QLINQ_WIRE_TRACK_CHECKPOINT_ACK_MAX_SIZE,
                                    false)) {
     if (!state->ack_pending || group_id > state->pending_ack_group_id ||
         (group_id == state->pending_ack_group_id &&
@@ -864,7 +861,7 @@ static bool send_or_defer_checkpoint_ack(transport_conn_t *conn, uint8_t alias,
     record_acked_watermark(state, group_id, final_object_id);
     return true;
   }
-  if (!send_checkpoint_ack(conn, alias, group_id, final_object_id))
+  if (!send_checkpoint_ack(conn, sub_id, group_id, final_object_id))
     return false;
   if (state->ack_pending && state->pending_ack_group_id == group_id &&
       state->pending_ack_object_id <= final_object_id)
@@ -898,13 +895,13 @@ gap_needs_frontier_refill(const transport_object_gap_state_t *state) {
   return transport_gap_slot_in_use(other) && other->pending.mask == 0;
 }
 
-static void retire_recovery_through(transport_conn_t *conn, uint8_t alias,
+static void retire_recovery_through(transport_conn_t *conn, uint64_t sub_id,
                                     uint64_t group_id,
                                     uint64_t final_object_id) {
   if (!conn || !conn->transport)
     return;
   transport_t *t = conn->transport;
-  transport_object_gap_state_t *gap = transport_object_gap(conn, alias);
+  transport_object_gap_state_t *gap = transport_object_gap(conn, sub_id);
   transport_group_gap_slot_t *gslot = transport_gap_find_slot(gap, group_id);
   if (!gslot && gap &&
       !transport_gap_slot_in_use(transport_gap_active_slot(gap)) &&
@@ -926,7 +923,7 @@ static void retire_recovery_through(transport_conn_t *conn, uint8_t alias,
        i < t->limits.max_active_receive_objects_per_peer;
        i = transport_next_assembler(conn, i + 1)) {
     frame_assembler_t *assembler = &conn->receive->assemblers[i];
-    if (assembler->total_symbols > 0 && assembler->track_id == alias &&
+    if (assembler->total_symbols > 0 && assembler->track_id == sub_id &&
         assembler->group_id == group_id &&
         assembler->object_id <= final_object_id) {
       transport_release_assembler(t, assembler);
@@ -967,8 +964,8 @@ find_covering_recovery_window(const transport_object_gap_state_t *gap,
 }
 
 static bool acknowledge_completed_recovery_windows(transport_conn_t *conn,
-                                                   uint8_t alias) {
-  transport_object_gap_state_t *state = transport_object_gap(conn, alias);
+                                                   uint64_t sub_id) {
+  transport_object_gap_state_t *state = transport_object_gap(conn, sub_id);
   while (true) {
     const transport_recovery_window_t *first =
         find_earliest_recovery_window(state);
@@ -976,8 +973,6 @@ static bool acknowledge_completed_recovery_windows(transport_conn_t *conn,
       return true;
     uint64_t group_id = first->group_id;
     uint64_t final_object_id = first->final_object_id;
-    /* One cumulative ACK covers the completed prefix. Stop at the first
-     * incomplete window or different group; never acknowledge across a gap. */
     while (true) {
       transport_recovery_window_t *next = NULL;
       for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
@@ -994,17 +989,15 @@ static bool acknowledge_completed_recovery_windows(transport_conn_t *conn,
     }
     if (!conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate))
       return false;
-    /* Keep completed windows until their ACK can be retained. Temporary
-     * control pressure must not close the connection or release source data.
-     * transport_tick retries independently of the NACK token budget. */
-    if (!transport_stream_can_accept(conn->stream,
-                                     QLINQ_WIRE_FRAME_HEADER_SIZE +
-                                         QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE,
-                                     false))
+    if (!transport_stream_can_accept(
+            conn->stream,
+            QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                QLINQ_WIRE_TRACK_CHECKPOINT_ACK_MAX_SIZE,
+            false))
       return true;
-    if (!send_checkpoint_ack(conn, alias, group_id, final_object_id))
+    if (!send_checkpoint_ack(conn, sub_id, group_id, final_object_id))
       return false;
-    retire_recovery_through(conn, alias, group_id, final_object_id);
+    retire_recovery_through(conn, sub_id, group_id, final_object_id);
     for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
       transport_recovery_window_t *window = &state->recovery_windows[i];
       if (window->active && window->group_id == group_id &&
@@ -1014,19 +1007,18 @@ static bool acknowledge_completed_recovery_windows(transport_conn_t *conn,
   }
 }
 
-bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
+bool transport_recovery_retire(transport_conn_t *conn, uint64_t sub_id,
                                uint64_t group_id, uint64_t object_id) {
   moq_track_id_t track;
-  if (!conn || transport_subscriptions_find_by_alias(
-                   &conn->receive_subscriptions, alias, &track) != 0)
+  if (!conn || transport_subscriptions_find_by_id(&conn->receive_subscriptions,
+                                                  sub_id, &track) != 0)
     return false;
   transport_subscription_state_t *sub_state =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   transport_object_gap_state_t *state = &sub_state->object_gap;
   bool terminal = transport_recovery_is_terminal(state, group_id, object_id);
   if (!terminal) {
-    /* admit the explicit failed outcome before the cumulative checkpoint ACK */
-    if (!send_retirement(conn, QLINQ_WIRE_OBJECT_RETIRE_ACK, alias, group_id,
+    if (!send_retirement(conn, QLINQ_WIRE_OBJECT_RETIRE_ACK, sub_id, group_id,
                          object_id))
       return false;
     sync_gap_group(state, group_id);
@@ -1036,7 +1028,6 @@ bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
       history_bitmap_mark(&rslot->retired, object_id);
   }
   transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
-  /* reconcile stale missing state even for an already terminal object */
   transport_group_gap_slot_t *pslot = transport_gap_find_slot(state, group_id);
   if (pslot)
     missing_set32_clear_bit(&pslot->pending, pslot->pending_base, UINT64_MAX,
@@ -1048,13 +1039,13 @@ bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
                               window->final_object_id, object_id);
   }
   frame_assembler_t *assembler =
-      transport_find_assembler(conn, alias, group_id, object_id);
+      transport_find_assembler(conn, sub_id, group_id, object_id);
   if (assembler)
     transport_release_assembler(conn->transport, assembler);
   if (gap_needs_frontier_refill(state))
-    transport_recovery_refill_frontier_gaps(conn, alias,
+    transport_recovery_refill_frontier_gaps(conn, sub_id,
                                             transport_now_ms(conn->transport));
-  (void)acknowledge_completed_recovery_windows(conn, alias);
+  (void)acknowledge_completed_recovery_windows(conn, sub_id);
   if (terminal)
     return true;
   transport_event_t event = {.type = TRANSPORT_EVENT_OBJECT_LOST,
@@ -1121,11 +1112,11 @@ void transport_recovery_sync_gap_deadlines(
   }
 }
 
-static bool receive_alias_pending_unsubscribe(const transport_conn_t *conn,
-                                              uint8_t alias) {
-  uint16_t entry = conn->receive_subscriptions.alias_entry[alias];
-  return entry != 0 &&
-         conn->receive_subscriptions.entries[entry - 1U].pending_unsubscribe;
+static bool receive_sub_pending_unsubscribe(const transport_conn_t *conn,
+                                            uint64_t sub_id) {
+  const track_subscription_t *entry = transport_subscriptions_find_entry_by_id(
+      &conn->receive_subscriptions, sub_id);
+  return entry != NULL && entry->pending_unsubscribe;
 }
 
 void transport_recovery_flush_acks(transport_conn_t *conn) {
@@ -1139,17 +1130,18 @@ void transport_recovery_flush_acks(transport_conn_t *conn) {
         !transport_get_receive_track_profile(conn->transport, &sub->track_id)
              .checkpoint_recovery)
       continue;
-    transport_object_gap_state_t *gap = transport_object_gap(conn, sub->alias);
+    transport_object_gap_state_t *gap = transport_object_gap(conn, sub->sub_id);
     if (gap && gap->ack_pending &&
-        transport_stream_can_accept(conn->stream,
-                                    QLINQ_WIRE_FRAME_HEADER_SIZE +
-                                        QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE,
-                                    false)) {
-      if (send_checkpoint_ack(conn, sub->alias, gap->pending_ack_group_id,
+        transport_stream_can_accept(
+            conn->stream,
+            QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                QLINQ_WIRE_TRACK_CHECKPOINT_ACK_MAX_SIZE,
+            false)) {
+      if (send_checkpoint_ack(conn, sub->sub_id, gap->pending_ack_group_id,
                               gap->pending_ack_object_id))
         gap->ack_pending = false;
     }
-    (void)acknowledge_completed_recovery_windows(conn, sub->alias);
+    (void)acknowledge_completed_recovery_windows(conn, sub->sub_id);
   }
 }
 
@@ -1205,22 +1197,21 @@ static bool missing_object_retirement_due(
     const transport_dedup_horizon_t *dedup,
     const transport_track_profile_t *profile, uint64_t group_id,
     uint64_t object_id, int64_t first_ms, int64_t now_ms, uint64_t now_ns);
-static bool recovery_subscription_current(transport_conn_t *conn, uint8_t alias,
-                                          uint64_t generation);
+static bool recovery_subscription_current(transport_conn_t *conn,
+                                          uint64_t sub_id, uint64_t generation);
 
 static bool reclaim_expired_recovery_windows(transport_conn_t *conn,
-                                             uint8_t alias, bool *out_alive) {
+                                             uint64_t sub_id, bool *out_alive) {
   if (out_alive)
     *out_alive = true;
-  if (!conn || !conn->transport ||
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0)
+  if (!conn || !conn->transport)
     return false;
   moq_track_id_t track_id;
-  if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions, alias,
-                                            &track_id) != 0)
+  if (transport_subscriptions_find_by_id(&conn->receive_subscriptions, sub_id,
+                                         &track_id) != 0)
     return false;
   transport_subscription_state_t *sub_state =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   if (!sub_state)
     return false;
   transport_track_profile_t profile =
@@ -1242,7 +1233,7 @@ static bool reclaim_expired_recovery_windows(transport_conn_t *conn,
       uint64_t oid = w->first_object_id + bit;
       bool due = false;
       frame_assembler_t *a =
-          transport_find_assembler(conn, alias, w->group_id, oid);
+          transport_find_assembler(conn, sub_id, w->group_id, oid);
       if (a) {
         bool p_exp = a->has_playout_deadline && !a->playout_unlimited &&
                      now_ns >= a->playout_expires_ns;
@@ -1256,10 +1247,10 @@ static bool reclaim_expired_recovery_windows(transport_conn_t *conn,
       }
       if (!due)
         continue;
-      if (!transport_recovery_retire(conn, alias, w->group_id, oid))
+      if (!transport_recovery_retire(conn, sub_id, w->group_id, oid))
         return retired_any;
       retired_any = true;
-      if (!recovery_subscription_current(conn, alias, generation)) {
+      if (!recovery_subscription_current(conn, sub_id, generation)) {
         if (out_alive)
           *out_alive = false;
         return true;
@@ -1269,7 +1260,7 @@ static bool reclaim_expired_recovery_windows(transport_conn_t *conn,
   return retired_any;
 }
 
-static bool receive_recovery_checkpoint(transport_conn_t *conn, uint8_t alias,
+static bool receive_recovery_checkpoint(transport_conn_t *conn, uint64_t sub_id,
                                         uint64_t group_id,
                                         uint64_t first_object_id,
                                         uint64_t final_object_id,
@@ -1277,25 +1268,25 @@ static bool receive_recovery_checkpoint(transport_conn_t *conn, uint8_t alias,
   if (!conn || first_object_id > final_object_id ||
       final_object_id - first_object_id >= QLINQ_RECOVERY_WINDOW_OBJECTS)
     return false;
-  transport_object_gap_state_t *state = transport_object_gap(conn, alias);
+  transport_object_gap_state_t *state = transport_object_gap(conn, sub_id);
   if (find_recovery_window(state, group_id, first_object_id, final_object_id))
     return true;
 
   transport_subscription_state_t *sub_state =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   transport_group_checkpoint_t *gc = find_group_checkpoint(state, group_id);
   if (state->checkpoint_initialized) {
     if (gc) {
       if (final_object_id <= gc->last_object_id)
         return !acknowledge || send_or_defer_checkpoint_ack(
-                                   conn, alias, group_id, final_object_id);
+                                   conn, sub_id, group_id, final_object_id);
       if (gc->last_object_id == UINT64_MAX ||
           first_object_id != gc->last_object_id + 1U)
         return false;
     } else if (group_id == state->checkpoint_group_id) {
       if (final_object_id <= state->last_checkpoint_object_id)
         return !acknowledge || send_or_defer_checkpoint_ack(
-                                   conn, alias, group_id, final_object_id);
+                                   conn, sub_id, group_id, final_object_id);
       if (state->last_checkpoint_object_id == UINT64_MAX ||
           first_object_id != state->last_checkpoint_object_id + 1U)
         return false;
@@ -1308,13 +1299,13 @@ static bool receive_recovery_checkpoint(transport_conn_t *conn, uint8_t alias,
     if (sub_state && sub_state->dedup.initialized &&
         group_id < sub_state->dedup.min_active_group_id) {
       record_group_checkpoint(state, group_id, final_object_id);
-      return !acknowledge || send_or_defer_checkpoint_ack(conn, alias, group_id,
-                                                          final_object_id);
+      return !acknowledge || send_or_defer_checkpoint_ack(
+                                 conn, sub_id, group_id, final_object_id);
     }
   }
 
   if (acknowledge)
-    (void)acknowledge_completed_recovery_windows(conn, alias);
+    (void)acknowledge_completed_recovery_windows(conn, sub_id);
   transport_recovery_window_t *window = NULL;
   bool extending = false;
   for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
@@ -1340,11 +1331,11 @@ static bool receive_recovery_checkpoint(transport_conn_t *conn, uint8_t alias,
   }
   if (!window) {
     bool alive = true;
-    (void)reclaim_expired_recovery_windows(conn, alias, &alive);
+    (void)reclaim_expired_recovery_windows(conn, sub_id, &alive);
     if (!alive)
       return true;
     if (acknowledge)
-      (void)acknowledge_completed_recovery_windows(conn, alias);
+      (void)acknowledge_completed_recovery_windows(conn, sub_id);
     for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++) {
       if (!state->recovery_windows[i].active) {
         window = &state->recovery_windows[i];
@@ -1403,16 +1394,16 @@ static bool receive_recovery_checkpoint(transport_conn_t *conn, uint8_t alias,
       transport_gap_window_clear(state, window_slot);
     return true;
   }
-  return acknowledge_completed_recovery_windows(conn, alias);
+  return acknowledge_completed_recovery_windows(conn, sub_id);
 }
 
-void transport_recovery_delivered(transport_conn_t *conn, uint8_t alias,
+void transport_recovery_delivered(transport_conn_t *conn, uint64_t sub_id,
                                   uint64_t group_id, uint64_t object_id) {
   transport_subscription_state_t *sub_state =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   if (sub_state)
     transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
-  transport_object_gap_state_t *state = transport_object_gap(conn, alias);
+  transport_object_gap_state_t *state = transport_object_gap(conn, sub_id);
   transport_group_gap_slot_t *gslot = sync_gap_group(state, group_id);
   if (gslot) {
     history_bitmap_mark(&gslot->delivered, object_id);
@@ -1426,9 +1417,9 @@ void transport_recovery_delivered(transport_conn_t *conn, uint8_t alias,
                               window->final_object_id, object_id);
   }
   if (gap_needs_frontier_refill(state) && conn && conn->transport)
-    transport_recovery_refill_frontier_gaps(conn, alias,
+    transport_recovery_refill_frontier_gaps(conn, sub_id,
                                             transport_now_ms(conn->transport));
-  (void)acknowledge_completed_recovery_windows(conn, alias);
+  (void)acknowledge_completed_recovery_windows(conn, sub_id);
 }
 
 static bool queue_missing_objects(transport_group_gap_slot_t *slot,
@@ -1623,7 +1614,7 @@ pending_frontier_nack_viable(const transport_conn_t *conn,
 }
 
 static void
-refill_single_frontier_gap_slot(transport_conn_t *conn, uint8_t alias,
+refill_single_frontier_gap_slot(transport_conn_t *conn, uint64_t sub_id,
                                 transport_subscription_state_t *sub_state,
                                 transport_group_gap_slot_t *gslot,
                                 int64_t now_ms) {
@@ -1670,7 +1661,7 @@ refill_single_frontier_gap_slot(transport_conn_t *conn, uint8_t alias,
     }
     if (gap_slot_is_terminal(gslot, cur) ||
         transport_dedup_should_drop(&sub_state->dedup, gslot->group_id, cur) ||
-        transport_find_assembler(conn, alias, gslot->group_id, cur) != NULL) {
+        transport_find_assembler(conn, sub_id, gslot->group_id, cur) != NULL) {
       if (cur == UINT64_MAX)
         return;
       cur++;
@@ -1693,7 +1684,8 @@ refill_single_frontier_gap_slot(transport_conn_t *conn, uint8_t alias,
           !gap_slot_is_terminal(gslot, oid) &&
           !transport_dedup_should_drop(&sub_state->dedup, gslot->group_id,
                                        oid) &&
-          transport_find_assembler(conn, alias, gslot->group_id, oid) == NULL) {
+          transport_find_assembler(conn, sub_id, gslot->group_id, oid) ==
+              NULL) {
         gslot->pending.mask |= UINT32_C(1) << (uint32_t)(oid - cur);
       }
       if (oid == UINT64_MAX)
@@ -1709,11 +1701,11 @@ refill_single_frontier_gap_slot(transport_conn_t *conn, uint8_t alias,
 }
 
 void transport_recovery_refill_frontier_gaps(transport_conn_t *conn,
-                                             uint8_t alias, int64_t now_ms) {
+                                             uint64_t sub_id, int64_t now_ms) {
   if (!conn)
     return;
   transport_subscription_state_t *sub_state =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   if (!sub_state)
     return;
   transport_object_gap_state_t *gap = &sub_state->object_gap;
@@ -1722,7 +1714,7 @@ void transport_recovery_refill_frontier_gaps(transport_conn_t *conn,
         pass == 0 ? ((gap->active_slot ^ 1U) & 1U) : (gap->active_slot & 1U);
     if (pass == 0 && !transport_gap_slot_in_use(&gap->groups[idx]))
       continue;
-    refill_single_frontier_gap_slot(conn, alias, sub_state, &gap->groups[idx],
+    refill_single_frontier_gap_slot(conn, sub_id, sub_state, &gap->groups[idx],
                                     now_ms);
   }
 }
@@ -1732,13 +1724,13 @@ transport_recovery_checkpoint(transport_conn_t *conn,
                               const qlinq_wire_track_checkpoint_t *checkpoint) {
   if ((checkpoint->flags & QLINQ_WIRE_CHECKPOINT_BASELINE) != 0) {
     transport_object_gap_state_t *gap =
-        transport_object_gap(conn, checkpoint->alias);
+        transport_object_gap(conn, checkpoint->sub_id);
     if (checkpoint->first_object_id != checkpoint->final_object_id ||
         (gap->checkpoint_initialized &&
          (checkpoint->group_id < gap->checkpoint_group_id ||
           (checkpoint->group_id == gap->checkpoint_group_id &&
            checkpoint->final_object_id < gap->last_checkpoint_object_id))) ||
-        !send_or_defer_checkpoint_ack(conn, checkpoint->alias,
+        !send_or_defer_checkpoint_ack(conn, checkpoint->sub_id,
                                       checkpoint->group_id,
                                       checkpoint->final_object_id))
       return "protocol error: invalid recovery baseline";
@@ -1767,11 +1759,11 @@ transport_recovery_checkpoint(transport_conn_t *conn,
       }
     }
     transport_subscription_state_t *sub_st = transport_subscriptions_get_state(
-        &conn->receive_subscriptions, checkpoint->alias);
+        &conn->receive_subscriptions, checkpoint->sub_id);
     if (sub_st)
       transport_dedup_note_control_group(&sub_st->dedup, checkpoint->group_id,
                                          checkpoint->final_object_id, false);
-  } else if (!receive_recovery_checkpoint(conn, checkpoint->alias,
+  } else if (!receive_recovery_checkpoint(conn, checkpoint->sub_id,
                                           checkpoint->group_id,
                                           checkpoint->first_object_id,
                                           checkpoint->final_object_id, true)) {
@@ -1783,25 +1775,23 @@ transport_recovery_checkpoint(transport_conn_t *conn,
 const char *transport_recovery_finish(transport_conn_t *conn,
                                       const qlinq_wire_track_end_t *end) {
   transport_subscription_state_t *sub_st = transport_subscriptions_get_state(
-      &conn->receive_subscriptions, end->alias);
+      &conn->receive_subscriptions, end->sub_id);
   if (sub_st)
     transport_dedup_note_control_group(&sub_st->dedup, end->group_id,
                                        end->final_object_id, true);
-  transport_object_gap_state_t *gap = transport_object_gap(conn, end->alias);
-  bool acknowledge =
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) != 0;
+  transport_object_gap_state_t *gap = transport_object_gap(conn, end->sub_id);
   uint64_t first_object_id;
-  if (acknowledge && gap->checkpoint_initialized) {
+  if (gap->checkpoint_initialized) {
     if (end->group_id == gap->checkpoint_group_id &&
         end->final_object_id <= gap->last_checkpoint_object_id) {
       bool outstanding = false;
       for (size_t i = 0; i < QLINQ_RECOVERY_MAX_WINDOWS; i++)
         outstanding |= gap->recovery_windows[i].active;
       if (!outstanding) {
-        if (!send_or_defer_checkpoint_ack(conn, end->alias, end->group_id,
+        if (!send_or_defer_checkpoint_ack(conn, end->sub_id, end->group_id,
                                           end->final_object_id))
           return "protocol error: completion ACK failed";
-        retire_recovery_through(conn, end->alias, end->group_id,
+        retire_recovery_through(conn, end->sub_id, end->group_id,
                                 end->final_object_id);
       }
       return NULL;
@@ -1813,14 +1803,13 @@ const char *transport_recovery_finish(transport_conn_t *conn,
     first_object_id =
         end->final_object_id >= 31 ? end->final_object_id - 31 : 0;
   }
-  if (!receive_recovery_checkpoint(conn, end->alias, end->group_id,
-                                   first_object_id, end->final_object_id,
-                                   acknowledge))
+  if (!receive_recovery_checkpoint(conn, end->sub_id, end->group_id,
+                                   first_object_id, end->final_object_id, true))
     return "protocol error: invalid track completion window";
   return NULL;
 }
 
-bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
+bool transport_recovery_send_nack(transport_conn_t *conn, uint64_t sub_id,
                                   uint64_t group_id, uint64_t object_id,
                                   const uint16_t *missing, uint16_t count,
                                   bool whole_object) {
@@ -1831,8 +1820,8 @@ bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
   if (count > QLINQ_WIRE_MAX_NACK_SYMBOLS)
     return false;
   moq_track_id_t track_id;
-  if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions, alias,
-                                            &track_id) != 0)
+  if (transport_subscriptions_find_by_id(&conn->receive_subscriptions, sub_id,
+                                         &track_id) != 0)
     return false;
   if (!transport_get_receive_track_profile(conn->transport, &track_id)
            .reactive_repair)
@@ -1844,27 +1833,24 @@ bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
   if (rateless ? (!whole_object && (count == 0 || missing != NULL))
                : (!whole_object && (count == 0 || missing == NULL)))
     return false;
-  uint8_t buf[20U + 2U * QLINQ_WIRE_MAX_NACK_SYMBOLS];
+  uint8_t
+      buf[QLINQ_WIRE_NACK_HEADER_MAX_SIZE + 2U * QLINQ_WIRE_MAX_NACK_SYMBOLS];
 
   size_t written = 0;
   bool sent = false;
   uint8_t flags = whole_object ? QLINQ_WIRE_NACK_WHOLE_OBJECT : 0;
   if (rateless)
     flags |= QLINQ_WIRE_NACK_RATELESS;
-  if (qlinq_wire_encode_nack(buf, sizeof(buf), alias, flags, group_id,
+  if (qlinq_wire_encode_nack(buf, sizeof(buf), sub_id, flags, group_id,
                              object_id, missing, count,
                              &written) == QLINQ_WIRE_OK) {
     if (transport_stream_has_retained_frame(conn->stream, QLINQ_WIRE_NACK, buf,
                                             written)) {
-      /* QUIC owns retransmission until this exact request is released. A
-       * later application retry can recover a lost repair response. */
       conn->transport->stats.ep.repair_requests_coalesced++;
       sent = true;
     } else if (!transport_stream_can_accept(
-                   conn->stream, QLINQ_WIRE_FRAME_HEADER_SIZE + written,
-                   true)) {
-      /* Recovery timers retain the missing objects and retry after pressure
-       * clears. Preserve essential control capacity without spending tokens. */
+                   conn->stream,
+                   qlinq_wire_frame_header_size(written) + written, true)) {
       conn->transport->stats.ep.repair_requests_deferred++;
     } else {
       size_t peer_limit = transport_effective_repair_limit(
@@ -1908,7 +1894,7 @@ static int64_t assembler_deadline_ms(const transport_t *t,
   int64_t max_age = assembler_default_max_age_ms(t);
   if (assembler->owner) {
     moq_track_id_t resolved_track;
-    if (transport_subscriptions_find_by_alias(
+    if (transport_subscriptions_find_by_id(
             &assembler->owner->receive_subscriptions, assembler->track_id,
             &resolved_track) == 0) {
       transport_track_profile_t profile =
@@ -1992,13 +1978,14 @@ missing_object_retirement_ms(const transport_object_gap_state_t *gap,
   return nonreactive_due < policy_due ? nonreactive_due : policy_due;
 }
 
-static bool recovery_subscription_current(transport_conn_t *conn, uint8_t alias,
+static bool recovery_subscription_current(transport_conn_t *conn,
+                                          uint64_t sub_id,
                                           uint64_t generation) {
   if (!conn || !conn->quic ||
       quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
     return false;
   transport_subscription_state_t *state =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   return state && state->generation == generation;
 }
 
@@ -2018,7 +2005,7 @@ typedef enum {
 } missing_retire_result_t;
 
 static missing_retire_result_t
-missing_set32_retire_due(transport_conn_t *conn, uint8_t alias,
+missing_set32_retire_due(transport_conn_t *conn, uint64_t sub_id,
                          uint64_t generation,
                          const transport_object_gap_state_t *gap,
                          const transport_dedup_horizon_t *dedup,
@@ -2040,10 +2027,10 @@ missing_set32_retire_due(transport_conn_t *conn, uint8_t alias,
       bit++;
       continue;
     }
-    if (!transport_recovery_retire(conn, alias, group_id, base + bit))
+    if (!transport_recovery_retire(conn, sub_id, group_id, base + bit))
       return MISSING_RETIRE_BACKPRESSURE;
     --*budget;
-    if (!recovery_subscription_current(conn, alias, generation))
+    if (!recovery_subscription_current(conn, sub_id, generation))
       return MISSING_RETIRE_SUB_GONE;
     /* restart scan when retirement refills or rolls the gap window */
     if (*target->group_id != group_id || *target->base != base) {
@@ -2057,7 +2044,7 @@ missing_set32_retire_due(transport_conn_t *conn, uint8_t alias,
 
 static bool missing_set32_any_viable(
     const transport_missing_set32_t *set, uint64_t base, uint64_t limit,
-    bool skip_active_assembler, const transport_conn_t *conn, uint8_t alias,
+    bool skip_active_assembler, const transport_conn_t *conn, uint64_t sub_id,
     const transport_object_gap_state_t *gap,
     const transport_dedup_horizon_t *dedup,
     const transport_track_profile_t *profile, uint64_t group_id,
@@ -2069,7 +2056,7 @@ static bool missing_set32_any_viable(
     if (oid > limit)
       continue;
     if (skip_active_assembler &&
-        transport_find_assembler((transport_conn_t *)conn, alias, group_id,
+        transport_find_assembler((transport_conn_t *)conn, sub_id, group_id,
                                  oid))
       continue;
     if (missing_object_nack_viable(conn, gap, dedup, profile, group_id, oid,
@@ -2086,8 +2073,8 @@ typedef enum {
 } missing_nack_result_t;
 
 static missing_nack_result_t missing_set32_send_nacks(
-    transport_conn_t *conn, size_t conn_idx, size_t active_conns, uint8_t alias,
-    uint64_t generation, transport_object_gap_state_t *gap,
+    transport_conn_t *conn, size_t conn_idx, size_t active_conns,
+    uint64_t sub_id, uint64_t generation, transport_object_gap_state_t *gap,
     const transport_track_profile_t *profile,
     const missing_set32_target_t *target, bool skip_active_assembler,
     int64_t now_ms, uint64_t now_ns, size_t agg_nack_limit, size_t *budget,
@@ -2119,16 +2106,16 @@ static missing_nack_result_t missing_set32_send_nacks(
       break;
     }
     const transport_subscription_state_t *cur_sub =
-        transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+        transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
     bool dedup_done =
         cur_sub && transport_dedup_should_drop(&cur_sub->dedup, group_id, oid);
     if (dedup_done || !profile->reactive_repair ||
         missing_object_retirement_due(gap, cur_sub ? &cur_sub->dedup : NULL,
                                       profile, group_id, oid, origin_ms, now_ms,
                                       now_ns)) {
-      if (transport_recovery_retire(conn, alias, group_id, oid))
+      if (transport_recovery_retire(conn, sub_id, group_id, oid))
         (*budget)--;
-      if (!recovery_subscription_current(conn, alias, generation))
+      if (!recovery_subscription_current(conn, sub_id, generation))
         return MISSING_NACK_SUB_GONE;
       if ((target->active && !*target->active) || target->set->mask == 0)
         break;
@@ -2144,7 +2131,7 @@ static missing_nack_result_t missing_set32_send_nacks(
                                     now_ns))
       continue;
     if (skip_active_assembler &&
-        transport_find_assembler(conn, alias, group_id, oid))
+        transport_find_assembler(conn, sub_id, group_id, oid))
       continue;
     uint64_t wait = transport_repair_limiter_wait_ms(&t->aggregate_nack_limiter,
                                                      agg_nack_limit, now_ms);
@@ -2152,7 +2139,7 @@ static missing_nack_result_t missing_set32_send_nacks(
       *out_agg_wait = wait;
       return MISSING_NACK_AGG_EXHAUSTED;
     }
-    if (transport_recovery_send_nack(conn, alias, group_id, oid, NULL, 0,
+    if (transport_recovery_send_nack(conn, sub_id, group_id, oid, NULL, 0,
                                      true)) {
       target->set->cursor =
           (uint8_t)((bit + 1U) % QLINQ_RECOVERY_WINDOW_OBJECTS);
@@ -2194,8 +2181,6 @@ static void missing_set32_next_deadline(
 
 static void retire_due_objects(transport_conn_t *conn, int64_t now_ms,
                                uint64_t now_ns, size_t *budget) {
-  if (!(conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT))
-    return;
   for (size_t i = 0; i < conn->receive_subscriptions.capacity && *budget; i++) {
     const track_subscription_t *sub = &conn->receive_subscriptions.entries[i];
     if (!sub->active || sub->pending_unsubscribe)
@@ -2204,9 +2189,9 @@ static void retire_due_objects(transport_conn_t *conn, int64_t now_ms,
         transport_get_receive_track_profile(conn->transport, &sub->track_id);
     if (!profile.checkpoint_recovery)
       continue;
-    uint8_t alias = sub->alias;
+    uint64_t sub_id = sub->sub_id;
     transport_subscription_state_t *state =
-        transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+        transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
     uint64_t generation = state->generation;
     transport_object_gap_state_t *gap = &state->object_gap;
     uint8_t first_idx = (gap->active_slot ^ 1U) & 1U;
@@ -2220,7 +2205,7 @@ static void retire_due_objects(transport_conn_t *conn, int64_t now_ms,
                                        .origin_ms =
                                            &gslot->first_missing_at_ms};
       missing_retire_result_t rc =
-          missing_set32_retire_due(conn, alias, generation, gap, &state->dedup,
+          missing_set32_retire_due(conn, sub_id, generation, gap, &state->dedup,
                                    &profile, &target, now_ms, now_ns, budget);
       if (rc == MISSING_RETIRE_BACKPRESSURE)
         return;
@@ -2242,7 +2227,7 @@ static void retire_due_objects(transport_conn_t *conn, int64_t now_ms,
                                        .limit = &w->final_object_id,
                                        .origin_ms = &w->created_at_ms};
       missing_retire_result_t rc =
-          missing_set32_retire_due(conn, alias, generation, gap, &state->dedup,
+          missing_set32_retire_due(conn, sub_id, generation, gap, &state->dedup,
                                    &profile, &target, now_ms, now_ns, budget);
       if (rc == MISSING_RETIRE_BACKPRESSURE)
         return;
@@ -2260,15 +2245,15 @@ void transport_retire_incomplete_assembler(transport_conn_t *conn,
   if (!conn || !conn->transport || !asm_slot)
     return;
   transport_t *t = conn->transport;
-  uint8_t alias = asm_slot->track_id;
+  uint64_t sub_id = asm_slot->track_id;
   uint64_t group_id = asm_slot->group_id;
   uint64_t object_id = asm_slot->object_id;
   uint16_t mask_len = asm_slot->capacity_symbols > asm_slot->total_symbols
                           ? asm_slot->capacity_symbols
                           : asm_slot->total_symbols;
   moq_track_id_t resolved_track;
-  if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions, alias,
-                                            &resolved_track) != 0) {
+  if (transport_subscriptions_find_by_id(&conn->receive_subscriptions, sub_id,
+                                         &resolved_track) != 0) {
     if (release_buffers) {
       transport_release_assembler(t, asm_slot);
     } else {
@@ -2280,20 +2265,13 @@ void transport_retire_incomplete_assembler(transport_conn_t *conn,
   transport_track_profile_t profile =
       transport_get_receive_track_profile(t, &resolved_track);
   if (allow_wire_retire && profile.checkpoint_recovery &&
-      assembler_retirement_due(&profile, asm_slot, playout_expired, now_ms) &&
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) != 0) {
-    (void)transport_recovery_retire(conn, alias, group_id, object_id);
+      assembler_retirement_due(&profile, asm_slot, playout_expired, now_ms)) {
+    (void)transport_recovery_retire(conn, sub_id, group_id, object_id);
     return;
   }
-  /* assembler timeout or slot eviction is terminal for fixed-rate and
-   * non-reactive tracks; reactive checkpoint tracks save partial delivery
-   * bitmasks so whole-object repair cannot re-emit early records */
-  bool terminal =
-      !profile.checkpoint_recovery ||
-      (!profile.reactive_repair &&
-       (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0);
+  bool terminal = !profile.checkpoint_recovery;
   transport_subscription_state_t *sub_st =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   uint64_t gen = sub_st ? sub_st->generation : 0;
   uint64_t disp_group = 0, disp_object = 0;
   bool displaced = false;
@@ -2314,12 +2292,12 @@ void transport_retire_incomplete_assembler(transport_conn_t *conn,
   }
   if (displaced) {
     if (profile.checkpoint_recovery) {
-      (void)transport_recovery_retire(conn, alias, disp_group, disp_object);
-      if (!recovery_subscription_current(conn, alias, gen))
+      (void)transport_recovery_retire(conn, sub_id, disp_group, disp_object);
+      if (!recovery_subscription_current(conn, sub_id, gen))
         return;
     } else {
       frame_assembler_t *disp_asm =
-          transport_find_assembler(conn, alias, disp_group, disp_object);
+          transport_find_assembler(conn, sub_id, disp_group, disp_object);
       if (disp_asm)
         transport_reset_assembler(t, disp_asm);
     }
@@ -2497,17 +2475,16 @@ static int64_t window_nack_due_ms(const transport_conn_t *conn,
   return add_clamped_ms(ref, delay);
 }
 
-static bool
-tick_pending_frontier_nacks(transport_t *t, transport_conn_t *conn,
-                            size_t conn_idx, size_t active_conns, uint8_t alias,
-                            const transport_track_profile_t *profile,
-                            int64_t now_nack_ms, uint64_t now_ns,
-                            size_t agg_nack_limit, size_t *object_nack_budget,
-                            uint64_t *aggregate_wait) {
+static bool tick_pending_frontier_nacks(
+    transport_t *t, transport_conn_t *conn, size_t conn_idx,
+    size_t active_conns, uint64_t sub_id,
+    const transport_track_profile_t *profile, int64_t now_nack_ms,
+    uint64_t now_ns, size_t agg_nack_limit, size_t *object_nack_budget,
+    uint64_t *aggregate_wait) {
   if (!profile->reactive_repair)
     return true;
   transport_subscription_state_t *f_sub =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   if (!f_sub || f_sub->pending_frontier_nack_mask == 0)
     return true;
   int64_t f_delay = fast_gap_nack_delay_ms(conn, f_sub);
@@ -2518,7 +2495,7 @@ tick_pending_frontier_nacks(transport_t *t, transport_conn_t *conn,
       continue;
     if (transport_dedup_should_drop(&f_sub->dedup, fs->group_id,
                                     fs->object_id) ||
-        transport_find_assembler(conn, alias, fs->group_id, fs->object_id) !=
+        transport_find_assembler(conn, sub_id, fs->group_id, fs->object_id) !=
             NULL) {
       fs->active = false;
       f_sub->pending_frontier_nack_mask &= ~(UINT32_C(1) << fi);
@@ -2536,7 +2513,7 @@ tick_pending_frontier_nacks(transport_t *t, transport_conn_t *conn,
         &t->aggregate_nack_limiter, agg_nack_limit, now_nack_ms);
     if (*aggregate_wait != 0)
       return false;
-    if (transport_recovery_send_nack(conn, alias, fs->group_id, fs->object_id,
+    if (transport_recovery_send_nack(conn, sub_id, fs->group_id, fs->object_id,
                                      NULL, 0, true)) {
       fs->active = false;
       f_sub->pending_frontier_nack_mask &= ~(UINT32_C(1) << fi);
@@ -2549,7 +2526,7 @@ tick_pending_frontier_nacks(transport_t *t, transport_conn_t *conn,
 
 static missing_nack_result_t
 tick_gap_slots(transport_t *t, transport_conn_t *conn, size_t conn_idx,
-               size_t active_conns, uint8_t alias, uint64_t generation,
+               size_t active_conns, uint64_t sub_id, uint64_t generation,
                transport_object_gap_state_t *gap,
                const transport_track_profile_t *profile, int64_t now_nack_ms,
                uint64_t now_ns, size_t agg_nack_limit,
@@ -2562,41 +2539,17 @@ tick_gap_slots(transport_t *t, transport_conn_t *conn, size_t conn_idx,
     if (*object_nack_budget == 0 || gslot->pending.mask == 0)
       continue;
     const transport_subscription_state_t *g_sub =
-        transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+        transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
     if (now_nack_ms < gap_slot_nack_due_ms(conn, g_sub, gslot))
       continue;
     int64_t default_max_age = assembler_default_max_age_ms(t);
-    int64_t gap_max_age =
-        profile->policy.enabled && profile->policy.max_object_age_ms != 0
-            ? (int64_t)profile->policy.max_object_age_ms
-            : default_max_age;
     const transport_dedup_horizon_t *g_dedup = g_sub ? &g_sub->dedup : NULL;
-    if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0) {
-      for (uint32_t b = 0; b < 32; b++) {
-        if ((gslot->pending.mask & (1U << b)) == 0)
-          continue;
-        bool f_unlim = false;
-        uint64_t f_exp_ns = 0;
-        bool expire_bit =
-            lookup_missing_object_deadline(gap, g_dedup, gslot->group_id,
-                                           gslot->pending_base + b, &f_unlim,
-                                           &f_exp_ns)
-                ? (f_unlim ? (now_nack_ms - gslot->first_missing_at_ms >=
-                              default_max_age)
-                           : (now_ns >= f_exp_ns))
-                : (now_nack_ms - gslot->first_missing_at_ms >= gap_max_age);
-        if (expire_bit)
-          gslot->pending.mask &= ~(1U << b);
-      }
-      if (gslot->pending.mask == 0)
-        gslot->pending.cursor = 0;
-    }
     bool any_gap_viable =
         !profile->reactive_repair ||
         (gslot->pending.mask != 0 &&
          missing_set32_any_viable(
              &gslot->pending, gslot->pending_base, UINT64_MAX, false, conn,
-             alias, gap, g_dedup, profile, gslot->group_id,
+             sub_id, gap, g_dedup, profile, gslot->group_id,
              gslot->first_missing_at_ms, now_nack_ms, now_ns));
     if (gslot->pending.mask != 0 && profile->reactive_repair &&
         !any_gap_viable) {
@@ -2613,7 +2566,7 @@ tick_gap_slots(transport_t *t, transport_conn_t *conn, size_t conn_idx,
                                        .origin_ms =
                                            &gslot->first_missing_at_ms};
       missing_nack_result_t res = missing_set32_send_nacks(
-          conn, conn_idx, active_conns, alias, generation, gap, profile,
+          conn, conn_idx, active_conns, sub_id, generation, gap, profile,
           &target, false, now_nack_ms, now_ns, agg_nack_limit,
           object_nack_budget, aggregate_wait, &completed_pass, NULL, &sent_any,
           &window_changed);
@@ -2632,7 +2585,7 @@ tick_gap_slots(transport_t *t, transport_conn_t *conn, size_t conn_idx,
 
 static missing_nack_result_t tick_recovery_windows(
     transport_t *t, transport_conn_t *conn, size_t conn_idx,
-    size_t active_conns, uint8_t alias, uint64_t generation,
+    size_t active_conns, uint64_t sub_id, uint64_t generation,
     transport_object_gap_state_t *gap, const transport_track_profile_t *profile,
     int64_t now_nack_ms, uint64_t now_ns, size_t agg_nack_limit,
     size_t *object_nack_budget, uint64_t *aggregate_wait) {
@@ -2650,12 +2603,12 @@ static missing_nack_result_t tick_recovery_windows(
     if (now_nack_ms < window_nack_due_ms(conn, window))
       continue;
     const transport_subscription_state_t *w_sub =
-        transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+        transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
     bool any_win_viable =
         !profile->reactive_repair ||
         missing_set32_any_viable(
             &window->missing, window->first_object_id, window->final_object_id,
-            true, conn, alias, gap, w_sub ? &w_sub->dedup : NULL, profile,
+            true, conn, sub_id, gap, w_sub ? &w_sub->dedup : NULL, profile,
             window->group_id, window->created_at_ms, now_nack_ms, now_ns);
     if (profile->reactive_repair && !any_win_viable) {
       if (window->last_request_ms == 0) {
@@ -2672,7 +2625,7 @@ static missing_nack_result_t tick_recovery_windows(
                                      .limit = &window->final_object_id,
                                      .origin_ms = &window->created_at_ms};
     missing_nack_result_t res = missing_set32_send_nacks(
-        conn, conn_idx, active_conns, alias, generation, gap, profile, &target,
+        conn, conn_idx, active_conns, sub_id, generation, gap, profile, &target,
         true, now_nack_ms, now_ns, agg_nack_limit, object_nack_budget,
         aggregate_wait, NULL, &window->last_request_ms, NULL, &win_changed);
     if (res != MISSING_NACK_OK)
@@ -2697,10 +2650,10 @@ static bool tick_assembler_nacks(transport_t *t, transport_conn_t *conn,
             assembler_nack_due_ms(conn, asm_slot, now_nack_ms, now_ns))
       continue;
     moq_track_id_t resolved_track;
-    if (receive_alias_pending_unsubscribe(conn, asm_slot->track_id) ||
-        transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
-                                              asm_slot->track_id,
-                                              &resolved_track) != 0)
+    if (receive_sub_pending_unsubscribe(conn, asm_slot->track_id) ||
+        transport_subscriptions_find_by_id(&conn->receive_subscriptions,
+                                           asm_slot->track_id,
+                                           &resolved_track) != 0)
       continue;
     transport_track_profile_t profile =
         transport_get_receive_track_profile(t, &resolved_track);
@@ -2791,7 +2744,7 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
           continue;
         if (transport_get_receive_track_profile(t, &sub->track_id)
                 .checkpoint_recovery)
-          transport_recovery_refill_frontier_gaps(conn, sub->alias,
+          transport_recovery_refill_frontier_gaps(conn, sub->sub_id,
                                                   now_nack_ms);
       }
       retire_due_objects(conn, now_nack_ms, now_ns, &retirement_budget);
@@ -2843,27 +2796,27 @@ void transport_recovery_tick(transport_t *t, int64_t now_nack_ms) {
           transport_get_receive_track_profile(t, &sub->track_id);
       if (!profile.checkpoint_recovery) {
         if (!tick_pending_frontier_nacks(
-                t, conn, c, active_conns, sub->alias, &profile, now_nack_ms,
+                t, conn, c, active_conns, sub->sub_id, &profile, now_nack_ms,
                 now_ns, agg_nack_limit, &object_nack_budget, &aggregate_wait))
           goto aggregate_nack_exhausted;
         continue;
       }
-      uint8_t alias = sub->alias;
-      uint64_t generation =
-          transport_subscriptions_get_state(&conn->receive_subscriptions, alias)
-              ->generation;
-      transport_object_gap_state_t *gap = transport_object_gap(conn, alias);
+      uint64_t sub_id = sub->sub_id;
+      uint64_t generation = transport_subscriptions_get_state(
+                                &conn->receive_subscriptions, sub_id)
+                                ->generation;
+      transport_object_gap_state_t *gap = transport_object_gap(conn, sub_id);
       if (!gap)
         continue;
       missing_nack_result_t res =
-          tick_gap_slots(t, conn, c, active_conns, alias, generation, gap,
+          tick_gap_slots(t, conn, c, active_conns, sub_id, generation, gap,
                          &profile, now_nack_ms, now_ns, agg_nack_limit,
                          &object_nack_budget, &aggregate_wait);
       if (res == MISSING_NACK_AGG_EXHAUSTED)
         goto aggregate_nack_exhausted;
       if (res == MISSING_NACK_SUB_GONE)
         continue;
-      res = tick_recovery_windows(t, conn, c, active_conns, alias, generation,
+      res = tick_recovery_windows(t, conn, c, active_conns, sub_id, generation,
                                   gap, &profile, now_nack_ms, now_ns,
                                   agg_nack_limit, &object_nack_budget,
                                   &aggregate_wait);
@@ -2924,9 +2877,9 @@ static void deadline_for_assemblers(const transport_conn_t *conn, int64_t now,
       expires = now;
     moq_track_id_t track;
     bool has_track =
-        !receive_alias_pending_unsubscribe(conn, assembler->track_id) &&
-        transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
-                                              assembler->track_id, &track) == 0;
+        !receive_sub_pending_unsubscribe(conn, assembler->track_id) &&
+        transport_subscriptions_find_by_id(&conn->receive_subscriptions,
+                                           assembler->track_id, &track) == 0;
     transport_track_profile_t profile = {0};
     if (has_track)
       profile = transport_get_receive_track_profile(t, &track);
@@ -2952,7 +2905,7 @@ static void deadline_for_assemblers(const transport_conn_t *conn, int64_t now,
 }
 
 static void update_missing_set_deadline(
-    const transport_conn_t *conn, uint8_t alias,
+    const transport_conn_t *conn, uint64_t sub_id,
     const transport_object_gap_state_t *gap,
     const transport_dedup_horizon_t *dedup,
     const transport_track_profile_t *profile,
@@ -2963,7 +2916,7 @@ static void update_missing_set_deadline(
     int64_t *first_timeout, int64_t *expires) {
   if (profile->reactive_repair && set->mask != 0 &&
       missing_set32_any_viable(set, base_object_id, final_object_id, is_window,
-                               conn, alias, gap, dedup, profile, group_id,
+                               conn, sub_id, gap, dedup, profile, group_id,
                                created_at_ms, now, now_ns)) {
     int64_t nack_due =
         clamp_nack_due(conn, now, raw_nack_due_ms, nack_stream_ready);
@@ -2977,7 +2930,7 @@ static void update_missing_set_deadline(
 }
 
 static void
-deadline_for_gap_and_windows(const transport_conn_t *conn, uint8_t alias,
+deadline_for_gap_and_windows(const transport_conn_t *conn, uint64_t sub_id,
                              const transport_object_gap_state_t *gap,
                              const transport_subscription_state_t *sub_state,
                              const transport_track_profile_t *profile,
@@ -2992,7 +2945,7 @@ deadline_for_gap_and_windows(const transport_conn_t *conn, uint8_t alias,
     if (!gslot->pending.mask)
       continue;
     update_missing_set_deadline(
-        conn, alias, gap, dedup, profile, &gslot->pending, gslot->group_id,
+        conn, sub_id, gap, dedup, profile, &gslot->pending, gslot->group_id,
         gslot->pending_base, UINT64_MAX, false, gslot->first_missing_at_ms,
         gap_slot_nack_due_ms(conn, sub_state, gslot), now, now_ns,
         has_retirement_cap, nack_stream_ready, first_timeout, &expires);
@@ -3003,7 +2956,7 @@ deadline_for_gap_and_windows(const transport_conn_t *conn, uint8_t alias,
       if (!window->active)
         continue;
       update_missing_set_deadline(
-          conn, alias, gap, dedup, profile, &window->missing, window->group_id,
+          conn, sub_id, gap, dedup, profile, &window->missing, window->group_id,
           window->first_object_id, window->final_object_id, true,
           window->created_at_ms, window_nack_due_ms(conn, window), now, now_ns,
           has_retirement_cap, nack_stream_ready, first_timeout, &expires);
@@ -3027,20 +2980,22 @@ int64_t transport_recovery_deadline_at(const transport_conn_t *conn,
   int64_t first_timeout = transport_subblock_deadline(conn);
   bool retirement_ready = transport_stream_can_accept(
       conn->stream,
-      QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_OBJECT_RETIRE_SIZE, false);
-  bool ack_ready = transport_stream_can_accept(
-      conn->stream,
-      QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE,
+      QLINQ_WIRE_FRAME_HEADER_MAX_SIZE + QLINQ_WIRE_OBJECT_RETIRE_MAX_SIZE,
       false);
+  bool ack_ready =
+      transport_stream_can_accept(conn->stream,
+                                  QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                                      QLINQ_WIRE_TRACK_CHECKPOINT_ACK_MAX_SIZE,
+                                  false);
   bool nack_stream_ready = transport_stream_can_accept(
-      conn->stream, QLINQ_WIRE_FRAME_HEADER_SIZE + 20U, true);
+      conn->stream,
+      QLINQ_WIRE_FRAME_HEADER_MAX_SIZE + QLINQ_WIRE_NACK_HEADER_MAX_SIZE, true);
   if (has_assemblers)
     deadline_for_assemblers(conn, now, now_ns, retirement_ready,
                             nack_stream_ready, &first_timeout);
   if (!has_subs)
     return first_timeout;
-  bool has_retirement_cap =
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) != 0;
+  bool has_retirement_cap = true;
   for (size_t i = 0; i < conn->receive_subscriptions.capacity; i++) {
     const track_subscription_t *sub = &conn->receive_subscriptions.entries[i];
     if (!sub->active || sub->pending_unsubscribe)
@@ -3053,7 +3008,7 @@ int64_t transport_recovery_deadline_at(const transport_conn_t *conn,
       const transport_subscription_state_t *f_sub =
           transport_subscriptions_get_state(
               (transport_subscription_table_t *)&conn->receive_subscriptions,
-              sub->alias);
+              sub->sub_id);
       if (!f_sub || f_sub->pending_frontier_nack_mask == 0)
         continue;
       int64_t f_delay = fast_gap_nack_delay_ms(conn, f_sub);
@@ -3071,7 +3026,7 @@ int64_t transport_recovery_deadline_at(const transport_conn_t *conn,
       continue;
     }
     const transport_object_gap_state_t *gap =
-        transport_object_gap((transport_conn_t *)conn, sub->alias);
+        transport_object_gap((transport_conn_t *)conn, sub->sub_id);
     if (!gap)
       continue;
 
@@ -3087,8 +3042,8 @@ int64_t transport_recovery_deadline_at(const transport_conn_t *conn,
     const transport_subscription_state_t *sub_state =
         transport_subscriptions_get_state(
             (transport_subscription_table_t *)&conn->receive_subscriptions,
-            sub->alias);
-    deadline_for_gap_and_windows(conn, sub->alias, gap, sub_state, &profile,
+            sub->sub_id);
+    deadline_for_gap_and_windows(conn, sub->sub_id, gap, sub_state, &profile,
                                  now, now_ns, has_retirement_cap,
                                  retirement_ready, nack_stream_ready,
                                  &first_timeout);

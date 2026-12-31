@@ -675,10 +675,11 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
       uint8_t packet[2048];
       transport_conn_t *source = NULL;
       ptls_iovec_t payload = ptls_iovec_init(NULL, 0);
+      uint64_t flexicast_sub_id = 0;
       const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
       ssize_t received =
           fc ? fc->receive_native(t, slot, packet, sizeof(packet), &source,
-                                  &payload)
+                                  &payload, &flexicast_sub_id)
              : -1;
       if (received < 0) {
         if (errno == EINTR)
@@ -693,7 +694,8 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
         if (source->authenticated &&
             transport_simulated_loss(t, t->simulated_loss_rate))
           continue;
-        transport_protocol_receive_datagram(source, payload, false);
+        transport_protocol_receive_datagram(source, payload, false,
+                                            flexicast_sub_id);
       }
     }
   }

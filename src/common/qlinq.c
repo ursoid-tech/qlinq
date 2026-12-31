@@ -1421,7 +1421,8 @@ qlinq_endpoint_disconnect_peer_with_error(qlinq_endpoint_t *endpoint,
     set_status(endpoint->context, QLINQ_STATUS_STATE);
     return QLINQ_STATUS_STATE;
   }
-  if (id == 0 || app_error_code > ((UINT64_C(1) << 62) - 1U)) {
+  if (id == 0 || app_error_code > ((UINT64_C(1) << 62) - 1U) ||
+      (app_error_code != 0 && app_error_code < QLINQ_APP_ERROR_MIN)) {
     set_status(endpoint->context, QLINQ_STATUS_INVALID);
     return QLINQ_STATUS_INVALID;
   }

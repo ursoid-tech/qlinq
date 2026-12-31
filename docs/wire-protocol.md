@@ -1,99 +1,115 @@
 # qlinq wire protocol
 
-This document describes qlinq's private peer protocol. All multibyte integers
-are unsigned and encoded in network byte order. The current protocol version is
-2. A peer must reject an unsupported stream-frame version. Invalid datagrams
-are discarded.
+This document describes qlinq's native peer protocol (`qlinq-2`). All fixed
+multibyte integers are unsigned and encoded in network byte order. Invalid
+datagrams are discarded; malformed or unexpected control and reliable stream
+data closes the connection with a protocol error.
 
-The systematic-delivery revision of version 2 supports a 58-byte FEC header
-and an optional compact unicast header. The required block-frontier
-capability in HELLO distinguishes this revision from the earlier 44-byte
-version 2 layout.
+## ALPN and handshake
 
-## Stream frame envelope
+Both clients and servers negotiate the strict TLS ALPN token `qlinq-2`.
+Servers reject handshakes that omit or mismatch `qlinq-2` with TLS alert
+`no_application_protocol`. Clients verify that the server negotiated `qlinq-2`
+before sending or accepting any application data and close with a protocol
+error otherwise.
 
-Control messages and reliable track objects use one common envelope:
+## Variable-length integers
+
+Variable-length integers (`varint`) use standard RFC 9000 canonical minimal
+encoding (`0 .. 2^62 - 1`):
+
+| Value range | Prefix | Size | Encoding |
+| --- | --- | ---: | --- |
+| `0 .. 63` | `00` | 1 byte | 6-bit value |
+| `64 .. 16,383` | `01` | 2 bytes | 14-bit value |
+| `16,384 .. 2^30 - 1` | `10` | 4 bytes | 30-bit value |
+| `2^30 .. 2^62 - 1` | `11` | 8 bytes | 62-bit value |
+
+Decoders reject non-minimal encodings. Object IDs and group IDs on the wire
+are capped at `2^62 - 1` (`QLINQ_WIRE_MAX_VARINT`).
+
+## Control stream framing
+
+The bidirectional control stream carries length-prefixed frames without a
+per-frame magic or version prefix:
 
 | Offset | Size | Field |
 | ---: | ---: | --- |
-| 0 | 2 | Magic bytes `QL` (`0x51 0x4c`) |
-| 2 | 1 | Protocol version (`2`) |
-| 3 | 1 | Frame type |
-| 4 | 4 | Payload length |
-| 8 | variable | Frame payload |
+| 0 | 1 | Frame type |
+| 1 | 1–4 | Canonical varint payload length (`< 2^30`) |
+| next | variable | Frame payload |
 
 The receiver buffers incomplete frames and rejects unknown frame types or
-payloads above the configured limit. The reliable-object implementation ceiling
-is approximately 1 MiB and may be configured lower; a track-object payload has
-a 20-byte metadata header followed by application data.
+payloads above the configured limit.
 
 | Type | Name | Payload |
 | ---: | --- | --- |
 | 1 | Subscribe | Track descriptor |
 | 2 | Unsubscribe | Track descriptor |
-| 3 | Unicast | Application bytes |
 | 4 | Authentication request | Token bytes, at most 65,535 |
 | 5 | Authentication response | One status byte: `0` or `1` |
 | 6 | Keyframe request | Track descriptor |
-| 7 | Reliable track object | Object metadata followed by object bytes |
 | 8 | NACK | NACK descriptor |
-| 9 | HELLO | Capability and resource-limit advertisement |
-| 10 | Flexicast bind | Alias, 64-bit flow ID, and 32-bit key epoch (16 bytes) |
-| 11 | Track completion | Alias, group ID, and final FEC object ID |
-| 12 | Recovery checkpoint | Alias, flags, group ID, first and final FEC object IDs |
-| 13 | Recovery checkpoint ACK | Alias, group ID, and final FEC object ID |
-| 14 | Object retire | Alias, group ID, and retired FEC object ID (17 bytes) |
-| 15 | Object retire ACK | Alias, group ID, and retired FEC object ID (17 bytes) |
-| 16 | Block frontier | Alias, group ID, object ID, final source-symbol count and group-end flag, followed by an eight-byte send timestamp and six-byte remaining budget (33 bytes) |
-| 17 | Reliable alias fence ACK | Alias and publisher stream-ID cutoff (9 bytes, negotiated via ALPN) |
-| 18–255 | Reserved | Rejected by this version |
+| 9 | HELLO | Extensible role and varint TLV parameter list |
+| 10 | Flexicast bind | `varint sub_id`, `u64 flow_id`, `varint key_epoch`, `varint ack_path_id` |
+| 11 | Track completion | `varint sub_id`, `varint group_id`, `varint final_object_id` |
+| 12 | Recovery checkpoint | `varint sub_id`, `u8 flags`, `varint group_id`, `varint first_object_id`, `varint final_object_id` |
+| 13 | Recovery checkpoint ACK | `varint sub_id`, `varint group_id`, `varint final_object_id` |
+| 14 | Object retire | `varint sub_id`, `varint group_id`, `varint object_id` |
+| 15 | Object retire ACK | `varint sub_id`, `varint group_id`, `varint object_id` |
+| 16 | Block frontier | `varint sub_id`, `varint group_id`, `varint object_id`, `u16 final_k_and_flags`, `u64 send_time_ns`, `u48 remaining_budget_us` |
+| 3, 7, 17–255 | Reserved | Rejected by `qlinq-2` |
+
+### HELLO
 
 `HELLO` is the first frame on the bidirectional control stream in each
 direction. Application control frames and the public connected event are gated
-until both peers have exchanged valid HELLO frames. Both peers must use
-protocol version 2.
+until both peers have exchanged valid `HELLO` frames.
 
-The HELLO payload is 20 bytes:
+The `HELLO` payload contains a 1-byte role (`0` client, `1` server), a
+`varint param_count` (at most 64), and `param_count` `(varint key, varint
+value)` pairs sorted in strictly ascending key order. Even keys are required
+(unknown even keys are a protocol error); odd keys are optional (unknown odd
+keys are ignored).
 
-| Offset | Size | Field |
-| ---: | ---: | --- |
-| 0 | 1 | Role: client `0`, server `1` |
-| 1 | 1 | Reserved zero byte |
-| 2 | 2 | Maximum paths |
-| 4 | 4 | Capability flags |
-| 8 | 4 | Maximum reliable-object bytes |
-| 12 | 4 | Maximum FEC-object bytes |
-| 16 | 2 | Maximum subscriptions |
-| 18 | 2 | Maximum UDP payload bytes |
+| Key | Requirement | Field |
+| ---: | --- | --- |
+| `0x01` | Optional | Optional feature bitmask (`0x01` Flexicast, `0x02` multipath, `0x04` authentication) |
+| `0x02` | Required | Maximum paths (`1 .. 65,535`) |
+| `0x04` | Required | Maximum reliable-object bytes (`1 .. 2^32 - 1`) |
+| `0x06` | Required | Maximum FEC-object bytes (`1 .. 2^32 - 1`) |
+| `0x08` | Required | Maximum subscriptions per direction (`1 .. 65,535`) |
+| `0x0a` | Required | Maximum UDP datagram payload bytes (`1 .. 65,535`) |
 
-Defined capabilities are reliable objects (`0x01`), datagrams (`0x02`),
-Reed-Solomon FEC (`0x04`), rateless FEC (`0x08`), multipath (`0x10`),
-application authentication (`0x20`), Flexicast datagrams (`0x40`), rolling
-recovery checkpoints (`0x80`), degree-of-freedom rateless repair (`0x100`),
-individual object retirement (`0x200`), block frontiers (`0x400`),
-trimmed Reed–Solomon parity (`0x800`), and compact FEC headers (`0x1000`).
-Every peer must advertise reliable objects, datagrams, and block frontiers.
-Unknown capability bits, duplicate HELLO frames, a peer with the wrong role,
-or an application frame before HELLO are protocol errors. Each
-connection uses the lower local/peer object, subscription, and UDP-payload
-limits.
+Reliable objects, datagrams, Reed–Solomon FEC, rateless FEC, rolling recovery
+checkpoints, degree-of-freedom rateless repair, object retirement, block
+frontiers, trimmed Reed–Solomon parity, unified compact FEC headers, and
+Flexicast ACK path IDs are all baseline in `qlinq-2` and do not need feature
+bits. Duplicate `HELLO` frames, out-of-order or duplicate keys, a peer with
+the wrong role, missing required keys, or any application frame before `HELLO`
+are protocol errors. Each connection uses the lower local/peer object,
+subscription, and UDP-payload limits.
 
-Both clients and servers advertise compact FEC (`0x1000`) directly in
-HELLO. Older builds that reject this bit cannot complete the handshake.
+### Subscription IDs and control payloads
 
-A track descriptor contains alias, track type, flags, one-byte name length,
-and up to 63 name bytes. A NACK descriptor contains alias, a flags byte,
-64-bit group ID, 64-bit object ID, and a 16-bit count. The count is limited to
-1,024. Flag `0x01` requests a whole object. Flag `0x02` selects rateless repair
-and is valid only when the peer advertised `0x100` and the track uses rateless
-FEC.
+Each direction assigns monotonic, never-reused subscription IDs (`sub_id`) in
+`1 .. 2^30 - 1`. When a subscription is removed, the endpoint records its
+`sub_id` in a 64-entry retired ring backed by per-category retired high-water
+marks so in-flight control messages or late reliable streams referencing any
+closed subscription are ignored cleanly even across heavy subscription churn,
+while unsolicited IDs remain protocol errors. Because IDs are never reused, no
+alias-fence handshake is needed.
 
-In indexed mode, the count is followed by that many 16-bit missing ESIs. A
-whole-object request has a zero count. In rateless mode, the 20-byte descriptor
-has no ESI list: the count is the number of additional degrees of freedom. A
-rateless whole-object request has a zero count because the source derives the
-initial deficit from the cached object's source-symbol count. Peers without
-the rateless-repair capability continue using indexed NACKs.
+A **track descriptor** encodes `varint sub_id`, `u8 track_type`, `u8 flags`,
+`u8 name_len` (`0 .. 63`), and `name_len` name bytes.
+
+A **NACK descriptor** encodes `varint sub_id`, `u8 flags`, `varint group_id`,
+`varint object_id`, and `varint count` (at most 1,024). Flag `0x01` requests
+a whole object; flag `0x02` selects rateless degree-of-freedom repair (valid
+only on rateless tracks). In indexed mode, `count` is followed by `count`
+16-bit big-endian missing ESIs (a whole-object request has `count = 0`). In
+rateless mode there is no ESI list; `count` gives additional degrees of
+freedom (or `0` for a whole-object request).
 
 The source emits fresh monotonic RaptorQ ESIs and commits only those admitted
 to its bounded datagram queue. Once the 1,024-symbol ESI namespace is
@@ -101,228 +117,223 @@ exhausted, it cycles retained systematic symbols so recovery remains possible
 without unbounded sender state. Per-peer and source-wide token buckets bound
 repair request load.
 
-Rateless publishers use 28-byte recovery checkpoints to describe windows of
-up to 32 internal FEC objects. Receivers track missing objects by group and
-return a 17-byte cumulative checkpoint ACK when a window is resolved.
+Rateless publishers emit **recovery checkpoints** (`flags` bit `0x01` marks a
+baseline window) describing windows of up to 32 internal FEC objects.
+Receivers track missing objects by group and return a cumulative **recovery
+checkpoint ACK** when a window is resolved.
 
-The block frontier identifies a block by alias (one byte), group ID (eight
-bytes), and object ID (eight bytes). The low 15 bits of the following
-two-byte field carry the final source-symbol count, from 1 through 1,024.
-The high bit marks the end of the group. The final 14 bytes convey the send
-time in nanoseconds and the remaining lifetime in microseconds. A frontier can close a block even
-when the last source symbol is lost or arrived before the sender knew the
-final count.
+The **block frontier** carries `varint sub_id`, `varint group_id`,
+`varint object_id`, a 16-bit word whose low 15 bits carry `final_k`
+(`1 .. 1,024`) and whose high bit (`0x8000`) marks `group_end`, followed by an
+8-byte `send_time_ns` and 6-byte `remaining_budget_us`. A frontier can close
+an open block even when the last source symbol is lost or arrived before the
+sender knew the final count.
 
-`transport_finish_track` flushes grouped data and sends a 17-byte track
-completion marker. For checkpoint-capable peers it is the final checkpoint and
-uses the same ACK. The source protects cached objects from eviction until every
-subscribed capable peer has acknowledged them; a full 256-object protected
-cache applies publication backpressure instead of discarding repair state.
+`transport_finish_track` flushes grouped data and sends a **track completion**
+marker. For rateless tracks it acts as the final checkpoint and uses the same
+ACK. The source protects cached objects from eviction until every subscribed
+peer has acknowledged them; a full protected cache applies publication
+backpressure. Its [slot count](../src/common/transport_fec_state.c) depends on
+the configured byte budget and maximum object size, bounded by the recovery
+history.
 
-Peers negotiate `qlinq-v2-reliable-fence` through TLS ALPN to enable reliable
-alias reuse. On reliable UNSUBSCRIBE, the publisher removes the subscription
-and queues frame 17 on its ordered control stream. The first payload byte is
-the alias. The next eight bytes encode one plus the highest reliable stream
-ID opened by the publisher, in network byte order. Zero means the publisher
-has never opened a reliable stream.
+## Unidirectional reliable track streams
 
-The receiver reserves the alias until the ACK arrives. It can then reuse the
-alias and keeps the stream-ID cutoff until disconnect. It discards reliable
-records below the cutoff before looking up the alias, even if their stream
-first arrives after the ACK. An unsolicited or unnegotiated fence is a
-protocol error.
+Reliable objects travel on unidirectional QUIC streams rather than the control
+frame envelope. Each reliable stream begins with a one-time stream preface:
 
-With a legacy publisher, an updated receiver reserves closed reliable aliases
-until disconnect. Named subscriptions share 248 dynamic aliases. Reconnecting
-restores the pool if repeated closes exhaust it.
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 1 | Stream type (`0x01` = reliable track stream) |
+| 1 | 1–4 | Canonical `varint sub_id` (`1 .. 2^30 - 1`) |
 
-Reliable-object metadata contains an alias, keyframe flag, priority, one
-reserved zero byte, 64-bit group ID, and 64-bit object ID. Each unidirectional
-reliable track stream is bound to the alias in its first
-object frame. A later frame with a different alias is a protocol error.
+Unknown stream types or `sub_id = 0` are protocol errors. If `sub_id` matches
+an entry in the retired ring, the receiver discards the stream cleanly; an
+unsolicited unknown `sub_id` is a protocol error.
+
+Following the preface, the stream carries back-to-back reliable object
+records:
+
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 1 | Flags (`0x01` = keyframe; upper bits must be zero) |
+| 1 | 1 | Priority (`0 .. 255`) |
+| 2 | 1–8 | `varint group_id` |
+| next | 1–8 | `varint object_id` |
+| next | 1–4 | `varint payload_len` (`<= negotiated max_reliable_object_size`) |
+| next | variable | Object payload bytes |
+
+The reliable-object implementation ceiling is approximately 1 MiB and may be
+configured lower.
 
 ## Datagram envelope
 
-Datagrams start with the same magic and version followed by a datagram type.
-Types 1 and 3 carry FEC symbols with full and compact headers respectively.
-Type 2 carries telemetry. Type 3 is available only on unicast connections
-after HELLO exchange with a peer advertising `0x1000`. Receivers discard
-unnegotiated type 3 datagrams. Type 1 remains valid on every connection
-and is always used for FEC on shared Flexicast flows.
+Datagrams start with a 1-byte datagram type (no magic or version prefix).
+Type `1` carries FEC symbols using one unified compact header on both unicast
+and shared Flexicast flows. Type `2` carries telemetry. Unknown types are
+discarded.
 
-### Full FEC header (type 1)
+### Unified FEC header (type 1)
 
-The full FEC header occupies 58 bytes.
-
-| Offset | Size | Field |
-| ---: | ---: | --- |
-| 0 | 2 | Magic bytes `QL` |
-| 2 | 1 | Protocol version |
-| 3 | 1 | Datagram type (`1`) |
-| 4 | 1 | Track alias |
-| 5 | 1 | Flags: keyframe `0x01`, end of block `0x02`, open block `0x04`, symbol-framed `0x08`, parity `0x10` |
-| 6 | 1 | Priority |
-| 7 | 1 | Path ID |
-| 8 | 8 | Group ID |
-| 16 | 8 | Object ID |
-| 24 | 2 | Symbol index |
-| 26 | 2 | Total symbols |
-| 28 | 2 | Data symbols |
-| 30 | 2 | Symbol size |
-| 32 | 4 | Original object size |
-| 36 | 8 | Send timestamp in nanoseconds |
-| 44 | 2 | Wire payload size |
-| 46 | 2 | Source-symbol count of the previous block (zero if absent) |
-| 48 | 6 | Remaining lifetime in microseconds |
-| 54 | 4 | Elapsed time since admission on the sender clock |
-| 58 | variable | One symbol payload |
-
-The 48-bit budget is a relative duration. Zero selects the track default,
-`0xFFFFFFFFFFFE` explicitly disables expiry, and `0xFFFFFFFFFFFF` means
-expired. The elapsed field uses its low 30 bits for the magnitude. High bits
-`00` select microseconds, `01` milliseconds, and `10` units of 100 ms.
-Receivers reject the reserved scale `11`.
-
-### Compact FEC header (type 3)
-
-The header occupies **23 to 44 bytes**. Each datagram carries absolute IDs
-and enough information to locate its symbol even if earlier packets were
-lost. The design draws on the compact source identifiers in the
+The FEC header occupies **21 to 53 bytes**. Each datagram carries absolute
+IDs, full 8-bit priority and path ID, and fixed-offset timing fields so the
+sender can restamp timestamps and remaining lifetime in place without shifting
+subsequent bytes. The design draws on the compact source identifiers in the
 [MoQ FEC Core draft, section 5.6](https://datatracker.ietf.org/doc/html/draft-ramadan-moq-fec-core-01#section-5.6)
 and the [MMT for MoQ draft, section 7.2](https://datatracker.ietf.org/doc/html/draft-ramadan-moq-mmt-02#section-7.2).
-The encoding below is private to qlinq.
 
 | Offset | Size | Field |
 | ---: | ---: | --- |
-| 0 | 4 | Magic `QL`, version `2`, type `3` |
-| 4 | 1 | Track alias |
-| 5 | 1 | Low five bits as in type 1, group ID present (`0x20`), time mode (`0xc0` mask) |
-| 6 | 1 | Priority in the high four bits, path ID in the low four |
-| 7 | 8 | Send timestamp in nanoseconds |
-| 15 | 4 | Elapsed time and optional short budget |
-| 19 | 0 or 6 | Long budget, only in time mode `0xc0` |
-| next | 1, 2 or 4 | Object ID |
-| next | 0, 1, 2 or 4 | Group ID, omitted exactly when zero |
-| next | 3 | Symbol geometry |
+| 0 | 1 | Datagram type (`1`) |
+| 1 | 1 | Flags: keyframe `0x01`, end of block `0x02`, open block `0x04`, symbol-framed `0x08`, parity `0x10`, group ID present `0x20`, time mode `0xc0` |
+| 2 | 1 | Priority (`0 .. 255`) |
+| 3 | 1 | Path ID (`0 .. 255`) |
+| 4 | 8 | Send timestamp in nanoseconds |
+| 12 | 4 | Elapsed time since admission and optional short budget |
+| 16 | 0 or 6 | Long budget, only in time mode `0xc0` |
+| next | 1–4 | `varint sub_id` (`0` for shared Flexicast flow, `1 .. 2^30 - 1` for unicast) |
+| next | 1–8 | `varint object_id` |
+| next | 0 or 1–8 | `varint group_id`, omitted exactly when zero |
+| next | 3 | 24-bit symbol geometry word |
 | next | 0, 6 or 8 | Extended geometry |
 | next | variable | One symbol payload |
 
-| Time mode | Bytes 15–18 | Remaining lifetime |
+On shared Flexicast flows, the source sets `sub_id = 0`; each receiver
+resolves its local `sub_id` from the outer QUIC Flexicast `flow_id` binding
+established by `QLINQ_WIRE_FLEXICAST_BIND` without rewriting decrypted bytes.
+Unicast datagrams with `sub_id = 0` are discarded.
+
+| Time mode | Bytes 12–15 | Remaining lifetime |
 | --- | --- | --- |
-| `0x00` | Type 1 elapsed field | Track default |
-| `0x40` | Two bytes each for elapsed and remaining microseconds, in that order | 1–65,534 µs, or `0xffff` for expired |
-| `0x80` | Type 1 elapsed field | Explicitly unlimited |
-| `0xc0` | Type 1 elapsed field | Six bytes at offset 19, finite or expired as in type 1 |
+| `0x00` | Scaled 32-bit elapsed field | Track default |
+| `0x40` | 2-byte elapsed µs followed by 2-byte remaining µs | `1 .. 65,534` µs, or `0xffff` for expired |
+| `0x80` | Scaled 32-bit elapsed field | Explicitly unlimited (`0xFFFFFFFFFFFE`) |
+| `0xc0` | Scaled 32-bit elapsed field | 6-byte big-endian µs at offset 16 (`1 .. 0xFFFFFFFFFFFD`, or `0xFFFFFFFFFFFF` for expired) |
 
-A short finite budget requires elapsed plus remaining time below 65,535 µs.
-The sender preserves the selected width when updating timestamps in place.
-IDs use the shortest QUIC variable-length integer encoding, with prefixes
-`00`, `01`, and `10` for 1, 2, and 4 bytes. Either ID at or above `2^30`,
-a priority or path ID above 15, or a symbol size above 2,047 requires type 1.
+The scaled 32-bit elapsed field uses its low 30 bits for magnitude and high 2
+bits for scale: `00` microseconds, `01` milliseconds, `10` units of 100 ms;
+receivers reject the reserved scale `11`. A short finite budget (`0x40`)
+requires `elapsed_us + remaining_us < 65,535`. The sender preserves the
+selected time mode when restamping deadlines in place.
 
-In the 24-bit geometry word, bits 23–13 hold the symbol size, bits 12–2
-hold an 11-bit value, and bit 0 selects extended geometry. Bit 1 carries
-the previous block's source count (0 or 1) in the basic form and must be
-zero in the extended form. All counts are limited to 1,024. Unframed
-symbols always have a previous count of zero.
+In the 24-bit geometry word, bits 23–13 hold `symbol_size` (`1 .. 2,047`),
+bits 12–2 hold an 11-bit value, and bit 0 selects extended geometry. Bit 1
+carries `prev_block_k` (`0` or `1`) in the basic form and must be zero in the
+extended form. All counts are limited to 1,024. Unframed symbols always have
+`prev_block_k = 0`.
 
-- **Basic open row.** The first row of an open block has index and counts
-  zero. The 11-bit value holds its transmitted row length.
-- **Basic closed block.** The block has one source symbol and at most
-  32 total symbols. The original size and transmitted length both equal
-  the symbol size. The 11-bit value holds
-  `((total_symbols - 1) << 5) | symbol_index`. Its top bit must be zero.
-- **Extended geometry.** Use this form only when neither basic form fits,
-  including when the previous count exceeds one. The 11-bit value holds
-  the wire payload size (zero for unframed symbols). A four-byte word
-  follows with two reserved zero bits, then ten bits each for the data
-  count minus one, total count minus one, and symbol index. Open rows
-  encode both counts as zero. Framed rows append the two-byte previous
-  count and derive original size as data count times symbol size. Unframed
-  symbols append the four-byte original size.
+- **Basic open row.** The first row of an open block has `symbol_index = 0`
+  and `data_symbols = total_symbols = 0`. The 11-bit value holds its
+  transmitted row length (`wire_payload_size`).
+- **Basic closed block.** The block has `data_symbols = 1`, `total_symbols <=
+  32`, and `original_size = wire_payload_size = symbol_size`. The 11-bit value
+  holds `((total_symbols - 1) << 5) | symbol_index` (top bit zero).
+- **Extended geometry.** Used only when neither basic form fits (including
+  `prev_block_k > 1`). The 11-bit value holds `wire_payload_size` (`0` for
+  unframed symbols). A 4-byte word follows with two reserved zero bits, then
+  10 bits each for `data_symbols - 1`, `total_symbols - 1`, and
+  `symbol_index` (open rows encode both counts as zero). Symbol-framed rows
+  append 2-byte `prev_block_k` (and derive `original_size = data_symbols *
+  symbol_size`); unframed symbols append 4-byte `original_size`.
 
-For closed framed blocks, set the parity flag exactly when the symbol index
-is at least the data count. Set the end-of-block flag only on the last
-source, including when retransmitting it. Receivers reject nonminimal IDs,
-redundant geometry extensions, and inconsistent lengths or flags.
+For closed symbol-framed blocks, the parity flag (`0x10`) is set iff
+`symbol_index >= data_symbols`, and the end-of-block flag (`0x02`) is set iff
+`symbol_index + 1 == data_symbols` (including retransmissions). Receivers
+reject non-minimal varints, redundant extended geometry, and inconsistent
+lengths or flags.
 
 #### Audio examples
 
-With group ID zero, object ID below 64, and a previous count of zero or one,
-the following source datagrams use a 23-byte header. Sizes exclude separate
-control frames, parity, telemetry, and QUIC, UDP and IP overhead.
+With `sub_id < 64`, `group_id = 0`, `object_id < 64`, and `prev_block_k <= 1`,
+the following source datagrams use a **21-byte** header (excluding separate
+control frames, parity, telemetry, and QUIC/UDP/IP overhead):
 
-| Source | Type 1 | Type 3 |
-| --- | ---: | ---: |
-| 80-byte unframed AUDIO object with a 40 ms budget | 138 bytes | 103 bytes |
-| 120-byte qvpn voice packet plus a 9-byte first open DATA row header, with a 40 ms budget | 187 bytes | 152 bytes |
+| Source | Total datagram |
+| --- | ---: |
+| 80-byte unframed AUDIO object with a 40 ms budget | 101 bytes |
+| 120-byte qvpn voice packet plus 9-byte first open DATA row header, 40 ms budget | 150 bytes |
 
-For group zero the same headers grow to 24 bytes at object ID 64 and
-26 bytes at object ID 16,384. A long budget adds six bytes. A nonzero
-group adds its own encoded length. At 50 packets per second, saving
-34 bytes per packet reduces the source bitrate by 13.6 kbit/s.
+For `group_id = 0`, the header grows to 22 bytes at `object_id = 64` and 24
+bytes at `object_id = 16,384`. A long budget adds 6 bytes; a non-zero
+`group_id` adds its encoded varint length.
 
-### FEC payload rules for both headers
+### FEC payload rules
 
 Let `K` be data symbols, `S` symbol size, `N` original object size, and `i`
-symbol index. Unframed symbols use a zero wire payload size field and require
-`(K - 1) * S < N <= K * S`. A source
-symbol (`i < K`) carries exactly `min(S, N - i * S)` bytes; a repair symbol
-carries exactly `S` bytes. Receivers restore omitted source tails as zeros
-before FEC decoding, including when reusing assembly buffers. Padded source
-tails, truncated payloads, extra bytes and empty source symbols are invalid.
-The same rule applies to retained systematic retransmissions. Encoder geometry,
-repair equations and source-cache strides use the full symbol size.
+symbol index. Unframed symbols use `wire_payload_size = 0` and require
+`(K - 1) * S < N <= K * S`. A source symbol (`i < K`) carries exactly
+`min(S, N - i * S)` bytes; a repair symbol carries exactly `S` bytes.
+Receivers restore omitted source tails as zeros before FEC decoding, including
+when reusing assembly buffers. Padded source tails, truncated payloads, extra
+bytes, and empty source symbols are invalid. The same rule applies to retained
+systematic retransmissions. Encoder geometry, repair equations, and
+source-cache strides use the full symbol size.
 
-A symbol-framed source row carries exactly the number of bytes in its wire
-payload size field, from 9 through `S`. While the block is open, both symbol
-counts are zero and the sender sets the open-block flag. A closing source row
-may set end-of-block at index `K - 1`. Each source row protects its own
+A symbol-framed source row carries exactly `wire_payload_size` bytes, from 9
+through `S`. While the block is open, both symbol counts are zero and the
+sender sets the open-block flag (`0x04`). A closing source row sets
+end-of-block (`0x02`) at index `K - 1`. Each source row protects its own
 content length so recovered rows can be unpacked after a loss.
 
 For symbol-framed Reed–Solomon blocks, a sender can trim each parity row to
 the longest framed source row in the block, including that row's protected
-header. Every source row is zero beyond that width, so every RS parity row
-has the same zero tail. A shortened row sets the parity flag (`0x10`) and
-puts the transmitted width in the existing wire payload size field. The
-receiver zero-fills the tail to `S` before decoding. Trimming requires the
-receiver's `0x800` capability. On a shared Flexicast flow every participating
-receiver must support it. Full-width rows remain valid. Rateless parity
-always uses the full symbol width.
+header. Every source row is zero beyond that width, so every RS parity row has
+the same zero tail. A shortened row sets the parity flag (`0x10`) and puts the
+transmitted width in `wire_payload_size`; the receiver zero-fills the tail to
+`S` before decoding. Full-width rows remain valid. Rateless parity always uses
+the full symbol width.
 
 | Row offset | Size | Field |
 | ---: | ---: | --- |
-| 0 | 1 | Kind (1 whole record, 2 fragment start, 3 continuation, 4 end, 5 packed records) and optional sub-block bit `0x10` |
+| 0 | 1 | Kind (`1` whole record, `2` fragment start, `3` continuation, `4` end, `5` packed records) and optional sub-block bit `0x10` |
 | 1 | 2 | Content length |
 | 3 | 6 | Record lifetime from the block origin in microseconds |
 | 9 | 8 | Frame ID, only for sub-blocks |
 | 17 | 1 | Sub-block index, only for sub-blocks |
 | 18 | 1 | Sub-block count, only for sub-blocks |
 
-Content starts at byte 9, or byte 19 for sub-blocks. Each record in a
-packed row has a two-byte length and its own six-byte lifetime from the block
-origin before its data. This lets the receiver skip a stale record and play
-the next record in the same row.
+Content starts at byte 9, or byte 19 for sub-blocks. Each record in a packed
+row has a 2-byte length and its own 6-byte lifetime from the block origin
+before its data, allowing the receiver to skip stale records within the same
+row.
 
 Ordinary QUIC packets retain their actual lengths in mixed-size UDP batches;
-required Initial, validation and PMTU probe padding is preserved. Hosts group
+required Initial, validation, and PMTU probe padding is preserved. Hosts group
 compatible lengths for GSO and handle other lengths as separate datagrams.
 
-The telemetry datagram is exactly 24 bytes: the four-byte envelope, path ID,
-three reserved zero bytes, an eight-byte send timestamp, and an eight-byte
-receive timestamp.
+### Telemetry datagram (type 2)
 
-Connection closes use stable application error codes: `0x100` for malformed or
-unsupported protocol input, `0x101` for authentication failures, and `0x102`
-for peer-triggered resource-limit violations.
+The telemetry datagram is exactly **18 bytes**:
+
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 1 | Datagram type (`2`) |
+| 1 | 1 | Path ID (`0 .. 255`) |
+| 2 | 8 | Send timestamp in nanoseconds |
+| 10 | 8 | Receive timestamp in nanoseconds (`0` on echoed pong) |
+
+## Connection close error codes
+
+QUIC `CONNECTION_CLOSE` application error codes are partitioned to align with
+MoQ Lite:
+
+- **`0x00`**: Normal close (`NO_ERROR`), available to applications.
+- **`0x01 .. 0x3f`**: Reserved for `qlinq-2` protocol errors:
+  - `0x02`: Authentication failure (`TRANSPORT_APP_ERROR_AUTHENTICATION`)
+  - `0x03`: Malformed or unsupported protocol input (`TRANSPORT_APP_ERROR_PROTOCOL`)
+  - `0x04`: Peer-triggered resource-limit violation (`TRANSPORT_APP_ERROR_RESOURCE_LIMIT`)
+  - `0x31`: TLS policy violation (`TRANSPORT_APP_ERROR_TLS_POLICY`)
+- **`0x40 .. 2^62 - 1`**: Opaque application error codes (`QLINQ_APP_ERROR_MIN` = `0x40`).
 
 ## Evolution rules
 
-- A coordinated layout change under the same version requires an unambiguous
-  HELLO capability check before application data flows.
-- Add a new type for compatible new messages; older peers will reject
-  unknown stream types and discard unknown datagram types.
-- Reserved fields must be sent as zero and validated on receipt.
+- Optional new `HELLO` parameters use odd keys so older `qlinq-2` peers skip
+  them safely; mandatory parameters use even keys so older peers reject them.
+- Breaking wire changes bump the ALPN token (e.g. `qlinq-3`) rather than
+  adding per-frame magic or version bytes.
+- Add a new frame type for new control messages; older peers reject unknown
+  control frame types and discard unknown datagram types.
+- Reserved bits must be sent as zero and validated on receipt.
 - Never serialize C structs directly. Use the bounded codec in
   `src/common/transport_wire.c` so padding, alignment, and host byte order do
   not affect the wire representation.

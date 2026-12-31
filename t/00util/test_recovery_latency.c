@@ -440,7 +440,6 @@ static void policy_retirement(qlinq_repair_policy_t policy, unsigned sides,
       assert(transport_set_repair_policy(f->host[side].transport, &policy));
   transport_t *receiver = f->host[1].transport;
   transport_conn_t *conn = f->endpoint[1].base.conn;
-  assert(conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT);
   track_subscription_t *sub =
       transport_subscriptions_find(&conn->receive_subscriptions, &f->track);
   assert(sub);
@@ -455,7 +454,7 @@ static void policy_retirement(qlinq_repair_policy_t policy, unsigned sides,
   if (control_pressure) {
     assert(!f->endpoint[1].lost);
     assert(!transport_recovery_was_retired(
-        transport_object_gap(conn, sub->alias), 0));
+        transport_object_gap(conn, sub->sub_id), 0));
     control->retained_frame_bytes -= pressure;
     /* Exhausted feedback tokens must not prevent terminal control progress. */
     receiver->aggregate_nack_limiter.last_refill_ms =
@@ -465,10 +464,10 @@ static void policy_retirement(qlinq_repair_policy_t policy, unsigned sides,
   }
   assert(f->endpoint[1].lost == 1 && !f->endpoint[1].received);
   assert(f->host[0].transport->sent_cache.count == 0);
-  assert(transport_recovery_was_retired(transport_object_gap(conn, sub->alias),
+  assert(transport_recovery_was_retired(transport_object_gap(conn, sub->sub_id),
                                         0));
   assert(!transport_recovery_was_delivered(
-      transport_object_gap(conn, sub->alias), 0));
+      transport_object_gap(conn, sub->sub_id), 0));
   if ((sides & 2U) && (policy.present & QLINQ_REPAIR_REACTIVE) &&
       !policy.reactive_repair)
     assert(receiver->stats.ep.repair_requests_sent == 0);
@@ -489,19 +488,20 @@ static void policy_retirement(qlinq_repair_policy_t policy, unsigned sides,
   /* Late packets and duplicate retirement cannot resurrect a failed object or
    * emit another loss event. */
   uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
-  qlinq_wire_fec_header_t header = {.alias = sub->alias,
+  qlinq_wire_fec_header_t header = {.sub_id = sub->sub_id,
                                     .group_id = 1,
                                     .object_id = 0,
                                     .total_symbols = 1,
                                     .data_symbols = 1,
                                     .symbol_size = 3,
                                     .original_size = 3};
-  assert(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
-         QLINQ_WIRE_OK);
-  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, "abc", 3);
+  size_t hlen = qlinq_wire_fec_header_size(&header);
+  assert(hlen > 0 && qlinq_wire_encode_fec_header(datagram, sizeof(datagram),
+                                                  &header) == QLINQ_WIRE_OK);
+  memcpy(datagram + hlen, "abc", 3);
   receiver->receive_datagram.cb(&receiver->receive_datagram, conn->quic,
-                                ptls_iovec_init(datagram, sizeof(datagram)));
-  assert(transport_recovery_retire(conn, sub->alias, 1, 0));
+                                ptls_iovec_init(datagram, hlen + 3));
+  assert(transport_recovery_retire(conn, sub->sub_id, 1, 0));
   assert(f->endpoint[1].lost == 1 &&
          f->endpoint[1].received == TRANSPORT_RECOVERY_MAX_WINDOWS + 2U);
   destroy(f);
@@ -531,7 +531,7 @@ static void retired_gap_reobservation(bool receiver_disabled) {
   track_subscription_t *sub =
       transport_subscriptions_find(&conn->receive_subscriptions, &f->track);
   assert(sub);
-  transport_object_gap_state_t *gap = transport_object_gap(conn, sub->alias);
+  transport_object_gap_state_t *gap = transport_object_gap(conn, sub->sub_id);
   transport_group_gap_slot_t *gslot = transport_gap_active_slot(gap);
   assert(f->endpoint[1].received == 1 && f->endpoint[1].lost == 1);
   assert(gslot->last_seen == 0 && gslot->pending.mask == 0);
@@ -569,7 +569,7 @@ static void retired_gap_reobservation(bool receiver_disabled) {
                                       .final_object_id = 3,
                                       .missing.mask = gslot->pending.mask};
     transport_gap_window_set_active(gap, 0);
-    assert(transport_recovery_retire(conn, sub->alias, gslot->group_id,
+    assert(transport_recovery_retire(conn, sub->sub_id, gslot->group_id,
                                      object_id));
     assert(gslot->pending.mask == (1U << (3U - object_id)));
     assert(window->active && window->missing.mask == gslot->pending.mask);
@@ -600,7 +600,7 @@ static void uncached_retirement_bounds(void) {
   /* Model an expired, never transmitted object after a join baseline. Only
    * the outstanding checkpoint interval authorizes a cache-miss retirement. */
   transport_checkpoint_ack_state_t *ack =
-      transport_checkpoint_ack(sender, send_sub->alias);
+      transport_checkpoint_ack(sender, send_sub->sub_id);
   transport_checkpoint_ack_state_t saved = *ack;
   *ack = (transport_checkpoint_ack_state_t){.participating = true,
                                             .sent_initialized = true,
@@ -612,13 +612,13 @@ static void uncached_retirement_bounds(void) {
   const uint64_t groups[] = {0, 0, 1, 0};
   const uint64_t objects[] = {1, 3, 2, 2};
   for (size_t i = 0; i < 4; i++) {
-    assert(transport_recovery_send_nack(receiver, receive_sub->alias, groups[i],
-                                        objects[i], NULL, 0, true));
+    assert(transport_recovery_send_nack(receiver, receive_sub->sub_id,
+                                        groups[i], objects[i], NULL, 0, true));
     advance(f, 100);
     assert(f->endpoint[1].lost == (i == 3 ? 1U : 0U));
   }
   transport_object_gap_state_t *gap =
-      transport_object_gap(receiver, receive_sub->alias);
+      transport_object_gap(receiver, receive_sub->sub_id);
   assert(!transport_recovery_was_retired(gap, 1) &&
          transport_recovery_was_retired(gap, 2) &&
          !transport_recovery_was_retired(gap, 3));
@@ -634,20 +634,21 @@ static void legacy_assembler_retry(void) {
       transport_subscriptions_find(&conn->receive_subscriptions, &f->track);
   receiver->fec_assembler_timeout_ms = 5;
   uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 8] = {0};
-  qlinq_wire_fec_header_t header = {.alias = sub->alias,
+  qlinq_wire_fec_header_t header = {.sub_id = sub->sub_id,
                                     .total_symbols = 2,
                                     .data_symbols = 2,
                                     .symbol_size = 8,
                                     .original_size = 16};
-  assert(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
-         QLINQ_WIRE_OK);
+  size_t hlen = qlinq_wire_fec_header_size(&header);
+  assert(hlen > 0 && qlinq_wire_encode_fec_header(datagram, sizeof(datagram),
+                                                  &header) == QLINQ_WIRE_OK);
   receiver->receive_datagram.cb(&receiver->receive_datagram, conn->quic,
-                                ptls_iovec_init(datagram, sizeof(datagram)));
-  assert(transport_find_assembler(conn, sub->alias, 0, 0));
+                                ptls_iovec_init(datagram, hlen + 8));
+  assert(transport_find_assembler(conn, sub->sub_id, 0, 0));
   advance(f, 6);
-  assert(!transport_find_assembler(conn, sub->alias, 0, 0));
-  assert(!transport_recovery_was_retired(transport_object_gap(conn, sub->alias),
-                                         0));
+  assert(!transport_find_assembler(conn, sub->sub_id, 0, 0));
+  assert(!transport_recovery_was_retired(
+      transport_object_gap(conn, sub->sub_id), 0));
   assert(send_record(f, 0, 512));
   flush(f);
   await_records(f, 1, f->net.now_ns + 100 * MS);
@@ -673,7 +674,7 @@ static void checkpoint_window_pressure(void) {
   transport_conn_t *sender = f->endpoint[0].base.conn;
   track_subscription_t *sub =
       transport_subscriptions_find(&sender->send_subscriptions, &f->track);
-  assert(transport_checkpoint_ack(sender, sub->alias)->pending_window_count ==
+  assert(transport_checkpoint_ack(sender, sub->sub_id)->pending_window_count ==
          TRANSPORT_RECOVERY_MAX_WINDOWS);
   f->host[1].blocked = false;
   advance(f, 1000);
@@ -690,7 +691,7 @@ static void beyond_history_and_group_advance(void) {
   track_subscription_t *sub =
       transport_subscriptions_find(&conn->receive_subscriptions, &f->track);
   assert(sub);
-  transport_object_gap_state_t *gap = transport_object_gap(conn, sub->alias);
+  transport_object_gap_state_t *gap = transport_object_gap(conn, sub->sub_id);
   transport_group_gap_slot_t *gslot = transport_gap_active_slot(gap);
   /* model an unacknowledged recovery window whose missing object falls beyond
    * the 4096-object sliding bitmap while later objects advance
@@ -723,18 +724,20 @@ static void beyond_history_and_group_advance(void) {
   for (size_t i = 4; i < 8; i++)
     record_buf[2 + i] = (uint8_t)i;
   uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(record_buf)] = {0};
-  qlinq_wire_fec_header_t header = {.alias = sub->alias,
+  qlinq_wire_fec_header_t header = {.sub_id = sub->sub_id,
                                     .group_id = 0,
                                     .object_id = 0,
                                     .total_symbols = 1,
                                     .data_symbols = 1,
                                     .symbol_size = sizeof(record_buf),
                                     .original_size = sizeof(record_buf)};
-  assert(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
-         QLINQ_WIRE_OK);
-  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, record_buf, sizeof(record_buf));
-  receiver->receive_datagram.cb(&receiver->receive_datagram, conn->quic,
-                                ptls_iovec_init(datagram, sizeof(datagram)));
+  size_t hlen = qlinq_wire_fec_header_size(&header);
+  assert(hlen > 0 && qlinq_wire_encode_fec_header(datagram, sizeof(datagram),
+                                                  &header) == QLINQ_WIRE_OK);
+  memcpy(datagram + hlen, record_buf, sizeof(record_buf));
+  receiver->receive_datagram.cb(
+      &receiver->receive_datagram, conn->quic,
+      ptls_iovec_init(datagram, hlen + sizeof(record_buf)));
   assert(f->seen[0] && !transport_gap_has_active_windows(gap));
   assert(receiver->stats.ep.recovery_checkpoint_acks_sent == 1);
   /* once cumulatively ACKed, ancient duplicates before watermark are dropped */
@@ -745,10 +748,13 @@ static void beyond_history_and_group_advance(void) {
   header.group_id = 1;
   header.object_id = 0;
   assert(!transport_recovery_is_terminal(gap, 1, 0));
-  assert(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
-         QLINQ_WIRE_OK);
-  receiver->receive_datagram.cb(&receiver->receive_datagram, conn->quic,
-                                ptls_iovec_init(datagram, sizeof(datagram)));
+  hlen = qlinq_wire_fec_header_size(&header);
+  assert(hlen > 0 && qlinq_wire_encode_fec_header(datagram, sizeof(datagram),
+                                                  &header) == QLINQ_WIRE_OK);
+  memcpy(datagram + hlen, record_buf, sizeof(record_buf));
+  receiver->receive_datagram.cb(
+      &receiver->receive_datagram, conn->quic,
+      ptls_iovec_init(datagram, hlen + sizeof(record_buf)));
   assert(f->seen[0] && transport_gap_active_slot(gap)->group_id == 1 &&
          transport_gap_active_slot(gap)->delivered.largest == 0);
   destroy(f);

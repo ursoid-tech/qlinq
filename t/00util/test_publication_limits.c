@@ -54,9 +54,7 @@ static void test_send_service_quantum(void) {
   transport_stats_t queued, sent;
   assert(transport_get_stats(f.server.transport, &queued));
   assert(queued.ep.reliable_payload_bytes_sent == 16 * sizeof(payload));
-  assert(queued.ep.reliable_framing_bytes_sent ==
-         16 * (QLINQ_WIRE_FRAME_HEADER_SIZE +
-               QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE));
+  assert(queued.ep.reliable_framing_bytes_sent == 2U + 16U * 6U);
   transport_path_stats_t before, after;
   assert(transport_get_path_stats(f.server.transport, 0, &before));
   transport_tick(f.server.transport);
@@ -139,9 +137,8 @@ static void test_queue_boundary(void) {
   assert(stats.ep.proactive_parity_symbols_sent == 1 &&
          stats.ep.proactive_parity_bytes_sent > 0);
   /* The two-source unframed block carries eight extra geometry bytes. */
-  assert(conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC);
   assert(stats.ep.datagram_framing_bytes_sent ==
-         3 * (QLINQ_WIRE_FEC_COMPACT_BASE_SIZE + 8U));
+         3 * (QLINQ_WIRE_FEC_HEADER_BASE_SIZE + 8U));
   assert(quicly_get_num_datagram_frames_path(conn->quic, 0) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
   fixture_receive(&f, &f.client, 1);
@@ -313,9 +310,9 @@ static void test_partial_group_retry(void) {
   /* Membership stays live while a group is pending. Change subscriptions
    * directly so no event-loop tick drains the deliberately blocked queue. */
   assert(transport_mock_path_state(t, 0, 200000, 1, 0));
-  uint8_t alias;
-  assert(transport_subscriptions_find_alias(&first_conn->send_subscriptions,
-                                            &track, &alias) == 0);
+  uint64_t alias;
+  assert(transport_subscriptions_find_id(&first_conn->send_subscriptions,
+                                         &track, &alias) == 0);
   transport_subscriptions_remove(&first_conn->send_subscriptions, track.type,
                                  track.name);
   transport_publish_checkpoint_member_removed(t, first_conn, &track, alias);
@@ -661,8 +658,7 @@ static void test_mixed_mode_recovery(uint8_t other_flags, bool legacy) {
     transport_tick(second.transport);
   }
   assert(f.server.subscriptions == 2 && f.server.conn != matching);
-  if (legacy)
-    f.server.conn->peer_capabilities &= ~QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS;
+  (void)legacy;
 
   transport_t *t = f.server.transport;
   transport_track_stats_t stats;
@@ -852,9 +848,9 @@ static void test_group_timer_backpressure(void) {
 
   /* deliver a real checkpoint ACK while group timer is in the future;
    * its cache release must allow the same receive tick to flush the group */
-  uint8_t alias;
-  assert(transport_subscriptions_find_alias(&f.server.conn->send_subscriptions,
-                                            &track, &alias) == 0);
+  uint64_t alias;
+  assert(transport_subscriptions_find_id(&f.server.conn->send_subscriptions,
+                                         &track, &alias) == 0);
   transport_checkpoint_ack_state_t *ack =
       transport_checkpoint_ack(f.server.conn, alias);
   ack->sent_initialized = true;
@@ -911,9 +907,9 @@ static void test_checkpoint_progress_under_datagram_pressure(bool drop_first) {
     accepted++;
     assert(transport_publish_flush_grouped(f.server.transport));
   }
-  uint8_t alias;
-  assert(transport_subscriptions_find_alias(&f.server.conn->send_subscriptions,
-                                            &track, &alias) == 0);
+  uint64_t alias;
+  assert(transport_subscriptions_find_id(&f.server.conn->send_subscriptions,
+                                         &track, &alias) == 0);
   transport_checkpoint_ack_state_t *ack =
       transport_checkpoint_ack(f.server.conn, alias);
   assert(ack->sent_initialized && ack->sent_object_id == 31);

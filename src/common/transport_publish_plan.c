@@ -92,6 +92,8 @@ void tp_publish_log_no_recipients(transport_t *t, const moq_track_id_t *track) {
 bool tp_publication_valid(transport_t *t, const moq_object_t *obj) {
   if (!transport_owner_ok(t) || !obj ||
       !transport_track_id_valid(&obj->track_id) ||
+      obj->group_id > QLINQ_WIRE_MAX_VARINT ||
+      obj->object_id > QLINQ_WIRE_MAX_VARINT ||
       obj->deadline_mode > QLINQ_DEADLINE_NONE ||
       !qlinq_route_policy_valid(&obj->route_policy) ||
       (obj->route_policy.enabled &&
@@ -815,7 +817,7 @@ connection_parity_credit(const transport_conn_t *conn,
   const track_subscription_t *sub = tp_matching_send_subscription(conn, track);
   transport_subscription_state_t *state =
       sub ? transport_subscriptions_get_state(&conn->send_subscriptions,
-                                              sub->alias)
+                                              sub->sub_id)
           : NULL;
   return state ? &state->parity_credit : NULL;
 }
@@ -848,11 +850,9 @@ static size_t publication_credit_header(const moq_object_t *obj,
                                         const publication_frame_meta_t *meta,
                                         size_t k, size_t symbol_size,
                                         uint16_t trimmed_size, size_t row,
-                                        size_t open_prefix, bool compact) {
-  if (!compact)
-    return QLINQ_WIRE_FEC_HEADER_SIZE;
+                                        size_t open_prefix, uint64_t sub_id) {
   qlinq_wire_fec_header_t h = publication_header(
-      (qlinq_wire_fec_header_t){.compact = true,
+      (qlinq_wire_fec_header_t){.sub_id = sub_id,
                                 .symbol_index = (uint16_t)row,
                                 .data_symbols = (uint16_t)k,
                                 .total_symbols = (uint16_t)(k + 1),
@@ -871,7 +871,7 @@ static publication_credit_t prepare_parity_credit(
     transport_parity_credit_t *account, const moq_object_t *obj,
     const transport_track_profile_t *profile, size_t k, size_t symbol_size,
     uint16_t trimmed_size, const publication_frame_meta_t *meta,
-    uint16_t retained_total, size_t open_prefix, bool compact) {
+    uint16_t retained_total, size_t open_prefix, uint64_t sub_id) {
   const qlinq_effective_repair_policy_t *policy = &profile->policy;
   bool same = account && account->valid && account->last_gid == obj->group_id &&
               account->last_oid == obj->object_id;
@@ -890,7 +890,7 @@ static publication_credit_t prepare_parity_credit(
   size_t parity_overhead =
       QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES +
       publication_credit_header(obj, meta, k, symbol_size, trimmed_size, k,
-                                open_prefix, compact);
+                                open_prefix, sub_id);
   uint64_t source_bytes = obj->size + k * parity_overhead;
   if (meta->symbol_framed) {
     source_bytes = 0;
@@ -898,7 +898,7 @@ static publication_credit_t prepare_parity_credit(
       source_bytes +=
           meta->row_lens[i] + QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES +
           publication_credit_header(obj, meta, k, symbol_size, trimmed_size, i,
-                                    open_prefix, compact);
+                                    open_prefix, sub_id);
   }
   publication_credit_t credit = {
       .account = account,
@@ -1687,11 +1687,13 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     plan->trimmed_parity_size = max_row;
   if ((profile->fec_enabled || profile->fec_rateless) &&
       profile->proactive_fec && profile->policy.enabled) {
+    uint64_t credit_sub_id = 1U;
+    (void)transport_subscriptions_find_id(&conn->send_subscriptions,
+                                          &obj->track_id, &credit_sub_id);
     plan->credit = prepare_parity_credit(
         connection_parity_credit(conn, &obj->track_id), obj, profile,
         data_symbols, plan->symbol_size, plan->trimmed_parity_size, meta,
-        retained_total, skip_prefix,
-        (conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC) != 0);
+        retained_total, skip_prefix, credit_sub_id);
   }
 
   /* if all source symbols were already sent and no proactive parity applies,
@@ -2297,9 +2299,9 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   const transport_publication_path_t *paths = plan->paths;
   if (skip_prefix >= total_symbols)
     return QLINQ_SEND_SENT;
-  uint8_t alias;
-  if (transport_subscriptions_find_alias(&conn->send_subscriptions,
-                                         &obj->track_id, &alias) != 0)
+  uint64_t sub_id = 0;
+  if (transport_subscriptions_find_id(&conn->send_subscriptions, &obj->track_id,
+                                      &sub_id) != 0)
     return QLINQ_SEND_NO_SUBSCRIBERS;
 
   size_t packet_capacity = QLINQ_WIRE_FEC_HEADER_SIZE + symbol_size;
@@ -2307,12 +2309,10 @@ enqueue_symbols(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   if (!pkt_buf)
     return QLINQ_SEND_FAILED;
 
-  qlinq_wire_fec_header_t header = {
-      .alias = alias,
-      .compact = (conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC) != 0,
-      .total_symbols = (uint16_t)total_symbols,
-      .data_symbols = (uint16_t)data_symbols,
-      .symbol_size = (uint16_t)symbol_size};
+  qlinq_wire_fec_header_t header = {.sub_id = sub_id,
+                                    .total_symbols = (uint16_t)total_symbols,
+                                    .data_symbols = (uint16_t)data_symbols,
+                                    .symbol_size = (uint16_t)symbol_size};
   header.wire_payload_size = plan->trimmed_parity_size;
   *emitted_parity = skip_prefix > data_symbols ? skip_prefix - data_symbols : 0;
   size_t queued = 0, queued_bytes = 0;
@@ -2564,7 +2564,7 @@ qlinq_send_result_t tp_publish_datagram_to_flexicast(
           : 0;
   publication_credit_t credit = prepare_parity_credit(
       &flow->parity_credit, obj, profile, data_symbols, symbol_size,
-      credit_trim, meta, retained_total, 0, false);
+      credit_trim, meta, retained_total, 0, 0);
   fp_t horizon = transport_policy_remaining_horizon_ns(
       meta->deadline.expires_at_ns, transport_now_ns(t),
       QLINQ_DEADLINE_DECODE_MARGIN_US);

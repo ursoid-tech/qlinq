@@ -34,27 +34,24 @@ publish_reliable(transport_t *t, const moq_object_t *obj, bool independent) {
     eligible++;
     track_subscription_t *sub =
         transport_subscriptions_find(&conn->send_subscriptions, &obj->track_id);
-    quicly_stream_t *stream = conn->stream;
-    size_t frame_len = QLINQ_WIRE_FRAME_HEADER_SIZE + obj->size;
-    transport_stream_ctx_t *ctx = NULL;
-    if (sub) {
-      if (!sub->stream || !quicly_sendstate_is_open(&sub->stream->sendstate)) {
-        sub->stream = NULL;
-        int err = quicly_open_stream(conn->quic, &sub->stream, 1);
-        if (err != 0 || !sub->stream) {
-          transport_log(t, QLINQ_LOG_ERROR, "stream", conn->id, SIZE_MAX,
-                        "failed to open reliable track stream: %d", err);
-          if (!independent)
-            return QLINQ_SEND_FAILED;
-          open_failed++;
-          continue;
-        }
-        conn->reliable_stream_high_water = (uint64_t)sub->stream->stream_id + 1;
+    if (!sub)
+      continue;
+    if (!sub->stream || !quicly_sendstate_is_open(&sub->stream->sendstate)) {
+      sub->stream = NULL;
+      int err = quicly_open_stream(conn->quic, &sub->stream, 1);
+      if (err != 0 || !sub->stream) {
+        transport_log(t, QLINQ_LOG_ERROR, "stream", conn->id, SIZE_MAX,
+                      "failed to open reliable track stream: %d", err);
+        if (!independent)
+          return QLINQ_SEND_FAILED;
+        open_failed++;
+        continue;
       }
-      stream = sub->stream;
-      ctx = stream->data;
-      frame_len += QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE;
     }
+    quicly_stream_t *stream = sub->stream;
+    transport_stream_ctx_t *ctx = stream->data;
+    size_t frame_len =
+        transport_stream_object_frame_size(stream, sub->sub_id, obj);
     if (ctx && ctx->route_policy_set &&
         !qlinq_route_policy_equal(&ctx->route_policy, &obj->route_policy) &&
         (ctx->retained_frame_bytes || ctx->streambuf.egress.vecs.size)) {
@@ -97,15 +94,13 @@ publish_reliable(transport_t *t, const moq_object_t *obj, bool independent) {
       ctx->route_policy = obj->route_policy;
       ctx->route_policy_set = true;
     }
-    bool written =
-        sub ? transport_stream_write_object_frame(sub->stream, sub->alias, obj)
-            : transport_send_unicast(t, conn, obj->data, obj->size);
+    size_t framing_bytes = 0;
+    bool written = sub && transport_stream_write_object_frame(
+                              sub->stream, sub->sub_id, obj, &framing_bytes);
     if (!written) /* Allocation failure after preflight remains explicit. */
       return delivered ? QLINQ_SEND_PARTIAL : QLINQ_SEND_FAILED;
     t->stats.ep.reliable_payload_bytes_sent += obj->size;
-    t->stats.ep.reliable_framing_bytes_sent +=
-        QLINQ_WIRE_FRAME_HEADER_SIZE +
-        (sub ? QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE : 0U);
+    t->stats.ep.reliable_framing_bytes_sent += framing_bytes;
     delivered++;
   }
   if (!eligible)
@@ -509,10 +504,21 @@ static qlinq_send_result_t publish_subblocked_object(
         tp_select_fec_track_group_slot(track_state, obj->group_id);
     if (!gslot)
       return QLINQ_SEND_INVALID;
+    uint64_t start_oid = obj->object_id > gslot->next_object_id
+                             ? obj->object_id
+                             : gslot->next_object_id;
+    if (start_oid > QLINQ_WIRE_MAX_VARINT ||
+        subblock_count - 1U > QLINQ_WIRE_MAX_VARINT - start_oid) {
+      memcpy(track_state->groups, saved_groups, sizeof(saved_groups));
+      track_state->active_group_slot = saved_active_slot;
+      track_state->max_group_initialized = saved_max_init;
+      track_state->max_seen_group_id = saved_max_gid;
+      track_state->idle_frontier_pending = saved_idle_pending;
+      return QLINQ_SEND_INVALID;
+    }
     if (subblock_count >= 2U)
       gslot->subblocked_group = true;
-    if (obj->object_id > gslot->next_object_id)
-      gslot->next_object_id = obj->object_id;
+    gslot->next_object_id = start_oid;
   }
 
   size_t plan_chunk = plan_symbol_size - QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE;
@@ -1288,47 +1294,44 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
         tp_conn_is_checkpoint_subscriber(conn, &track_id, !has_objects);
     if (!sub)
       continue;
-    bool checkpoints_capable =
-        (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) != 0;
-    uint8_t alias = sub->alias;
-    size_t needed = QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_END_SIZE;
-    if (checkpoints_capable) {
-      transport_checkpoint_ack_state_t *ack =
-          transport_checkpoint_ack(conn, alias);
-      if (!ack->participating)
-        transport_publish_checkpoint_member_added(t, conn, &track_id, alias);
-      tp_service_expired_pending_windows(t, conn, &track_id, alias, ack,
-                                         transport_now_ns(t));
-      const transport_fec_track_state_t *fstate =
-          tp_find_fec_track_state(t, &track_id, false);
-      const transport_track_group_slot_t *fgs =
-          fstate ? transport_fec_track_active_group_const(fstate) : NULL;
-      uint64_t final_gid = (fgs && fgs->active) ? fgs->group_id : 0;
-      uint64_t pre_tail_first = 0;
-      bool opens_tail_window =
-          has_objects &&
-          (!fgs || !fgs->active || !fgs->checkpoint_initialized ||
-           final_object_id > fgs->last_checkpoint_object_id) &&
-          tp_checkpoint_clip_window_for_member(
-              ack, final_gid, 0, final_object_id, &pre_tail_first);
-      if (opens_tail_window &&
-          ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS &&
-          !tp_retire_head_finite_pending_window(t, conn, &track_id, alias, ack,
-                                                transport_now_ns(t)))
-        return false;
-      if (!has_objects && !ack->sent_initialized && !ack->baseline_pending) {
-        ack->baseline_pending = true;
-        ack->join_initialized = true;
-        ack->join_group_id = 0;
-        ack->join_object_id = 0;
-        ack->acked_initialized = true;
-        ack->acked_group_id = 0;
-        ack->acked_object_id = 0;
-      }
-      if (ack->baseline_pending)
-        needed +=
-            QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_CHECKPOINT_SIZE;
+    uint64_t sub_id = sub->sub_id;
+    size_t needed =
+        QLINQ_WIRE_FRAME_HEADER_MAX_SIZE + QLINQ_WIRE_TRACK_END_MAX_SIZE;
+    transport_checkpoint_ack_state_t *ack =
+        transport_checkpoint_ack(conn, sub_id);
+    if (!ack->participating)
+      transport_publish_checkpoint_member_added(t, conn, &track_id, sub_id);
+    tp_service_expired_pending_windows(t, conn, &track_id, sub_id, ack,
+                                       transport_now_ns(t));
+    const transport_fec_track_state_t *fstate =
+        tp_find_fec_track_state(t, &track_id, false);
+    const transport_track_group_slot_t *fgs =
+        fstate ? transport_fec_track_active_group_const(fstate) : NULL;
+    uint64_t final_gid = (fgs && fgs->active) ? fgs->group_id : 0;
+    uint64_t pre_tail_first = 0;
+    bool opens_tail_window =
+        has_objects &&
+        (!fgs || !fgs->active || !fgs->checkpoint_initialized ||
+         final_object_id > fgs->last_checkpoint_object_id) &&
+        tp_checkpoint_clip_window_for_member(ack, final_gid, 0, final_object_id,
+                                             &pre_tail_first);
+    if (opens_tail_window &&
+        ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS &&
+        !tp_retire_head_finite_pending_window(t, conn, &track_id, sub_id, ack,
+                                              transport_now_ns(t)))
+      return false;
+    if (!has_objects && !ack->sent_initialized && !ack->baseline_pending) {
+      ack->baseline_pending = true;
+      ack->join_initialized = true;
+      ack->join_group_id = 0;
+      ack->join_object_id = 0;
+      ack->acked_initialized = true;
+      ack->acked_group_id = 0;
+      ack->acked_object_id = 0;
     }
+    if (ack->baseline_pending)
+      needed += QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                QLINQ_WIRE_TRACK_CHECKPOINT_MAX_SIZE;
     if (!transport_stream_can_accept(conn->stream, needed, false))
       return false;
   }
@@ -1341,28 +1344,25 @@ bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
         tp_conn_is_checkpoint_subscriber(conn, &track_id, !has_objects);
     if (!sub)
       continue;
-    bool checkpoints_capable =
-        (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) != 0;
-    uint8_t alias = sub->alias;
+    uint64_t sub_id = sub->sub_id;
     found = true;
-    transport_checkpoint_ack_state_t *ack = NULL;
-    if (checkpoints_capable) {
-      ack = transport_checkpoint_ack(conn, alias);
-      if (!tp_flush_checkpoint_baseline(t, conn, alias, ack)) {
-        succeeded = false;
-        continue;
-      }
+    transport_checkpoint_ack_state_t *ack =
+        transport_checkpoint_ack(conn, sub_id);
+    if (!tp_flush_checkpoint_baseline(t, conn, sub_id, ack)) {
+      succeeded = false;
+      continue;
     }
     transport_fec_track_state_t *fstate =
         tp_find_fec_track_state(t, &track_id, false);
     const transport_track_group_slot_t *fgs =
         fstate ? transport_fec_track_active_group_const(fstate) : NULL;
     uint64_t final_group_id = (fgs && fgs->active) ? fgs->group_id : 0;
-    if (!transport_stream_can_accept(
-            conn->stream,
-            QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_END_SIZE, false) ||
+    if (!transport_stream_can_accept(conn->stream,
+                                     QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                                         QLINQ_WIRE_TRACK_END_MAX_SIZE,
+                                     false) ||
         !transport_stream_write_track_end_frame(
-            conn->stream, alias, final_group_id, final_object_id)) {
+            conn->stream, sub_id, final_group_id, final_object_id)) {
       succeeded = false;
       continue;
     }

@@ -148,7 +148,6 @@ void tp_checkpoint_mark_sent(transport_t *t,
 static void release_acked_checkpoints(transport_t *t,
                                       const moq_track_id_t *track_id) {
   bool found_capable_member = false;
-  bool found_legacy_member = false;
   bool minimum_initialized = false;
   uint64_t minimum_group_id = 0;
   uint64_t minimum_object_id = 0;
@@ -159,12 +158,8 @@ static void release_acked_checkpoints(transport_t *t,
         tp_matching_send_subscription(conn, track_id);
     if (!sub)
       continue;
-    if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0) {
-      found_legacy_member = true;
-      continue;
-    }
     transport_checkpoint_ack_state_t *state =
-        transport_checkpoint_ack(conn, sub->alias);
+        transport_checkpoint_ack(conn, sub->sub_id);
     if (!state->participating)
       continue;
     found_capable_member = true;
@@ -178,8 +173,6 @@ static void release_acked_checkpoints(transport_t *t,
       minimum_object_id = state->acked_object_id;
     }
   }
-  if (found_legacy_member)
-    return;
   size_t released = 0;
   if (found_capable_member && minimum_initialized) {
     released = transport_sent_cache_release_through(
@@ -206,17 +199,17 @@ static void release_acked_checkpoints(transport_t *t,
 }
 
 bool tp_flush_checkpoint_baseline(transport_t *t, transport_conn_t *conn,
-                                  uint8_t alias,
+                                  uint64_t sub_id,
                                   transport_checkpoint_ack_state_t *ack) {
   if (!ack->baseline_pending)
     return true;
   if (!conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate) ||
       !transport_stream_can_accept(conn->stream,
-                                   QLINQ_WIRE_FRAME_HEADER_SIZE +
-                                       QLINQ_WIRE_TRACK_CHECKPOINT_SIZE,
+                                   QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                                       QLINQ_WIRE_TRACK_CHECKPOINT_MAX_SIZE,
                                    false) ||
       !transport_stream_write_track_checkpoint_frame(
-          conn->stream, alias, ack->acked_group_id, ack->acked_object_id,
+          conn->stream, sub_id, ack->acked_group_id, ack->acked_object_id,
           ack->acked_object_id, true))
     return false;
   ack->baseline_pending = false;
@@ -231,9 +224,9 @@ bool tp_flush_checkpoint_baseline(transport_t *t, transport_conn_t *conn,
 void transport_publish_checkpoint_member_added(transport_t *t,
                                                transport_conn_t *conn,
                                                const moq_track_id_t *track_id,
-                                               uint8_t alias) {
-  /* A newly created subscription is a new recipient, even on an existing
-   * connection that accepted this pending group under an earlier alias. */
+                                               uint64_t sub_id) {
+  /* a newly created subscription is a new recipient, even on an existing
+   * connection that accepted this pending group under an earlier sub_id */
   if (t && conn && track_id) {
     for (size_t b = 0; b < TRANSPORT_MAX_GROUP_BUCKETS; b++) {
       if (t->pending_groups[b].size &&
@@ -246,10 +239,10 @@ void transport_publish_checkpoint_member_added(transport_t *t,
     }
   }
   if (!t || !conn || !track_id ||
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0 ||
       !transport_get_track_profile(t, track_id).checkpoint_recovery)
     return;
-  transport_checkpoint_ack_state_t *ack = transport_checkpoint_ack(conn, alias);
+  transport_checkpoint_ack_state_t *ack =
+      transport_checkpoint_ack(conn, sub_id);
   if (!ack)
     return;
   memset(ack, 0, sizeof(*ack));
@@ -275,7 +268,7 @@ void transport_publish_checkpoint_member_added(transport_t *t,
       ack->acked_initialized = true;
       ack->acked_group_id = ack->join_group_id;
       ack->acked_object_id = ack->join_object_id;
-      (void)tp_flush_checkpoint_baseline(t, conn, alias, ack);
+      (void)tp_flush_checkpoint_baseline(t, conn, sub_id, ack);
     }
   }
 }
@@ -283,10 +276,11 @@ void transport_publish_checkpoint_member_added(transport_t *t,
 void transport_publish_checkpoint_member_removed(transport_t *t,
                                                  transport_conn_t *conn,
                                                  const moq_track_id_t *track_id,
-                                                 uint8_t alias) {
+                                                 uint64_t sub_id) {
   if (!t || !conn || !track_id)
     return;
-  transport_checkpoint_ack_state_t *ack = transport_checkpoint_ack(conn, alias);
+  transport_checkpoint_ack_state_t *ack =
+      transport_checkpoint_ack(conn, sub_id);
   if (ack)
     memset(ack, 0, sizeof(*ack));
   release_acked_checkpoints(t, track_id);
@@ -301,7 +295,7 @@ void transport_publish_checkpoint_connection_removed(transport_t *t,
     if (!subscription->active)
       continue;
     transport_checkpoint_ack_state_t *ack =
-        transport_checkpoint_ack(conn, subscription->alias);
+        transport_checkpoint_ack(conn, subscription->sub_id);
     if (!ack->participating)
       continue;
     moq_track_id_t track_id = subscription->track_id;
@@ -314,11 +308,10 @@ bool transport_publish_checkpoint_acked(
     transport_t *t, transport_conn_t *conn,
     const qlinq_wire_track_checkpoint_ack_t *ack,
     const moq_track_id_t *track_id) {
-  if (!t || !conn || !ack || !track_id ||
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0)
+  if (!t || !conn || !ack || !track_id)
     return false;
   transport_checkpoint_ack_state_t *state =
-      transport_checkpoint_ack(conn, ack->alias);
+      transport_checkpoint_ack(conn, ack->sub_id);
   if (!state->participating || !state->sent_initialized ||
       ack->group_id > state->sent_group_id ||
       (ack->group_id == state->sent_group_id &&
@@ -428,10 +421,8 @@ bool tp_checkpoint_cache_is_protected(transport_t *t,
         tp_matching_send_subscription(conn, track_id);
     if (!sub)
       continue;
-    if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0)
-      return false;
     const transport_checkpoint_ack_state_t *ack =
-        transport_checkpoint_ack(conn, sub->alias);
+        transport_checkpoint_ack(conn, sub->sub_id);
     if (ack->participating)
       found = true;
   }
@@ -534,8 +525,7 @@ static bool can_retire_head_finite_pending_window(
     const moq_track_id_t *track_id, const transport_checkpoint_ack_state_t *ack,
     uint64_t now_ns) {
   if (!t || !conn || !conn->stream || !track_id || !ack ||
-      ack->pending_window_count == 0 ||
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0)
+      ack->pending_window_count == 0)
     return false;
   const transport_pending_window_t *hw =
       &ack->pending_windows[ack->pending_window_head];
@@ -564,16 +554,16 @@ static bool can_retire_head_finite_pending_window(
   }
   uint64_t count =
       hw->end_object_id >= cur ? (hw->end_object_id - cur + 1U) : 0U;
-  size_t retire_bytes = (size_t)count * (QLINQ_WIRE_FRAME_HEADER_SIZE +
-                                         QLINQ_WIRE_OBJECT_RETIRE_SIZE);
+  size_t retire_bytes = (size_t)count * (QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                                         QLINQ_WIRE_OBJECT_RETIRE_MAX_SIZE);
   size_t ckpt_bytes =
-      QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_CHECKPOINT_SIZE;
+      QLINQ_WIRE_FRAME_HEADER_MAX_SIZE + QLINQ_WIRE_TRACK_CHECKPOINT_MAX_SIZE;
   return transport_stream_can_accept(conn->stream, retire_bytes + ckpt_bytes,
                                      false);
 }
 
 static bool
-retire_pending_window_step(transport_conn_t *conn, uint8_t alias,
+retire_pending_window_step(transport_conn_t *conn, uint64_t sub_id,
                            const transport_checkpoint_ack_state_t *ack,
                            transport_pending_window_t *pw, size_t *budget) {
   if (pw->retired)
@@ -590,7 +580,7 @@ retire_pending_window_step(transport_conn_t *conn, uint8_t alias,
       cur = ack->acked_object_id + 1U;
   }
   while (cur <= pw->end_object_id && (!budget || *budget > 0)) {
-    if (!transport_recovery_send_retire(conn, alias, pw->group_id, cur)) {
+    if (!transport_recovery_send_retire(conn, sub_id, pw->group_id, cur)) {
       pw->retire_next_object_id = cur;
       return false;
     }
@@ -609,12 +599,12 @@ retire_pending_window_step(transport_conn_t *conn, uint8_t alias,
 
 bool tp_retire_head_finite_pending_window(
     transport_t *t, transport_conn_t *conn, const moq_track_id_t *track_id,
-    uint8_t alias, transport_checkpoint_ack_state_t *ack, uint64_t now_ns) {
+    uint64_t sub_id, transport_checkpoint_ack_state_t *ack, uint64_t now_ns) {
   if (!can_retire_head_finite_pending_window(t, conn, track_id, ack, now_ns))
     return false;
   transport_pending_window_t *hw =
       &ack->pending_windows[ack->pending_window_head];
-  if (!retire_pending_window_step(conn, alias, ack, hw, NULL))
+  if (!retire_pending_window_step(conn, sub_id, ack, hw, NULL))
     return false;
   pop_retired_head_pending_windows(t, track_id, ack);
   return ack->pending_window_count < QLINQ_RECOVERY_MAX_WINDOWS;
@@ -622,11 +612,10 @@ bool tp_retire_head_finite_pending_window(
 
 void tp_service_expired_pending_windows(transport_t *t, transport_conn_t *conn,
                                         const moq_track_id_t *track_id,
-                                        uint8_t alias,
+                                        uint64_t sub_id,
                                         transport_checkpoint_ack_state_t *ack,
                                         uint64_t now_ns) {
-  if (!conn || !ack ||
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) == 0)
+  if (!conn || !ack)
     return;
   pop_retired_head_pending_windows(t, track_id, ack);
   size_t budget = 32U;
@@ -636,7 +625,7 @@ void tp_service_expired_pending_windows(transport_t *t, transport_conn_t *conn,
                               QLINQ_RECOVERY_MAX_WINDOWS];
     if (pw->expires_at_ns == 0 || now_ns < pw->expires_at_ns)
       break;
-    if (!retire_pending_window_step(conn, alias, ack, pw, &budget)) {
+    if (!retire_pending_window_step(conn, sub_id, ack, pw, &budget)) {
       pop_retired_head_pending_windows(t, track_id, ack);
       return;
     }
@@ -654,10 +643,8 @@ const track_subscription_t *
 tp_conn_is_checkpoint_subscriber(const transport_conn_t *conn,
                                  const moq_track_id_t *track_id,
                                  bool require_capability) {
+  (void)require_capability;
   if (!tp_conn_control_stream_ready(conn))
-    return NULL;
-  if (require_capability &&
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0)
     return NULL;
   return tp_matching_send_subscription(conn, track_id);
 }
@@ -691,10 +678,10 @@ static bool checkpoint_windows_saturated(transport_t *t,
     if (!sub)
       continue;
     transport_checkpoint_ack_state_t *ack =
-        transport_checkpoint_ack(conn, sub->alias);
+        transport_checkpoint_ack(conn, sub->sub_id);
     if (!ack)
       continue;
-    tp_service_expired_pending_windows(t, conn, track_id, sub->alias, ack,
+    tp_service_expired_pending_windows(t, conn, track_id, sub->sub_id, ack,
                                        now_ns);
     uint64_t rec_first = first_oid;
     if (!tp_checkpoint_clip_window_for_member(ack, gs->group_id, first_oid,
@@ -831,39 +818,39 @@ static bool emit_rolling_checkpoint_chunk(transport_t *t,
         tp_conn_is_checkpoint_subscriber(conn, &track->track_id, true);
     if (!sub)
       continue;
-    uint8_t alias = sub->alias;
+    uint64_t sub_id = sub->sub_id;
     transport_checkpoint_ack_state_t *ack =
-        transport_checkpoint_ack(conn, alias);
+        transport_checkpoint_ack(conn, sub_id);
     if (!ack->participating)
       transport_publish_checkpoint_member_added(t, conn, &track->track_id,
-                                                alias);
+                                                sub_id);
     uint64_t recipient_first_object_id = first_object_id;
     if (!tp_checkpoint_clip_window_for_member(ack, group_id, first_object_id,
                                               final_object_id,
                                               &recipient_first_object_id))
       continue;
-    if (!tp_flush_checkpoint_baseline(t, conn, alias, ack)) {
+    if (!tp_flush_checkpoint_baseline(t, conn, sub_id, ack)) {
       succeeded = false;
       continue;
     }
-    tp_service_expired_pending_windows(t, conn, &track->track_id, alias, ack,
+    tp_service_expired_pending_windows(t, conn, &track->track_id, sub_id, ack,
                                        now_ns);
     bool merge_tail =
         can_merge_pending_window_tail(ack, group_id, recipient_first_object_id,
                                       final_object_id, window_exp_ns);
     if (!merge_tail &&
         ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS &&
-        !tp_retire_head_finite_pending_window(t, conn, &track->track_id, alias,
+        !tp_retire_head_finite_pending_window(t, conn, &track->track_id, sub_id,
                                               ack, now_ns)) {
       succeeded = false;
       continue;
     }
     if (!transport_stream_can_accept(conn->stream,
-                                     QLINQ_WIRE_FRAME_HEADER_SIZE +
-                                         QLINQ_WIRE_TRACK_CHECKPOINT_SIZE,
+                                     QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                                         QLINQ_WIRE_TRACK_CHECKPOINT_MAX_SIZE,
                                      false) ||
         !transport_stream_write_track_checkpoint_frame(
-            conn->stream, alias, group_id, recipient_first_object_id,
+            conn->stream, sub_id, group_id, recipient_first_object_id,
             final_object_id, false)) {
       succeeded = false;
       continue;
@@ -938,7 +925,7 @@ static bool service_frontier_head(transport_t *t,
         !transport_publish_recipient_eligible(t, conn, &track->track_id))
       continue;
     transport_checkpoint_ack_state_t *ack =
-        transport_checkpoint_ack(conn, sub->alias);
+        transport_checkpoint_ack(conn, sub->sub_id);
     if (ack && ack->frontier_sent_initialized &&
         ack->frontier_group_id == f->group_id &&
         ack->frontier_object_id == f->object_id &&
@@ -946,8 +933,8 @@ static bool service_frontier_head(transport_t *t,
       continue;
     if (!conn->stream || !quicly_sendstate_is_open(&conn->stream->sendstate) ||
         !transport_stream_can_accept(conn->stream,
-                                     QLINQ_WIRE_FRAME_HEADER_SIZE +
-                                         QLINQ_WIRE_BLOCK_FRONTIER_SIZE,
+                                     QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                                         QLINQ_WIRE_BLOCK_FRONTIER_MAX_SIZE,
                                      false))
       return false;
     if (!write)
@@ -956,7 +943,7 @@ static bool service_frontier_head(transport_t *t,
     uint64_t f_rem_us = qlinq_wire_budget_from_deadline(
         f_now_ns, f->expires_at_ns, f->explicit_unlimited);
     if (!transport_stream_write_block_frontier_frame(
-            conn->stream, sub->alias, f->group_id, f->object_id, f->final_k,
+            conn->stream, sub->sub_id, f->group_id, f->object_id, f->final_k,
             f->group_end, f_now_ns, f_rem_us)) {
       return false;
     }
@@ -1144,19 +1131,19 @@ flush_group_recovery_checkpoint(transport_t *t,
       if (!sub)
         continue;
       transport_checkpoint_ack_state_t *ack =
-          transport_checkpoint_ack(conn, sub->alias);
+          transport_checkpoint_ack(conn, sub->sub_id);
       if (!ack->participating)
         transport_publish_checkpoint_member_added(t, conn, &track->track_id,
-                                                  sub->alias);
+                                                  sub->sub_id);
       if (checkpoint_member_precedes_join(ack, slot->group_id, skip_oid))
         continue;
-      tp_service_expired_pending_windows(t, conn, &track->track_id, sub->alias,
+      tp_service_expired_pending_windows(t, conn, &track->track_id, sub->sub_id,
                                          ack, now_ns);
-      if (!tp_flush_checkpoint_baseline(t, conn, sub->alias, ack) ||
+      if (!tp_flush_checkpoint_baseline(t, conn, sub->sub_id, ack) ||
           ack->pending_window_count != 0 ||
           !transport_stream_can_accept(conn->stream,
-                                       QLINQ_WIRE_FRAME_HEADER_SIZE +
-                                           QLINQ_WIRE_TRACK_CHECKPOINT_SIZE,
+                                       QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                                           QLINQ_WIRE_TRACK_CHECKPOINT_MAX_SIZE,
                                        false)) {
         can_skip = false;
         break;
@@ -1171,14 +1158,14 @@ flush_group_recovery_checkpoint(transport_t *t,
         if (!sub)
           continue;
         transport_checkpoint_ack_state_t *ack =
-            transport_checkpoint_ack(conn, sub->alias);
+            transport_checkpoint_ack(conn, sub->sub_id);
         if (checkpoint_member_precedes_join(ack, slot->group_id, skip_oid) ||
             (ack->sent_initialized && (slot->group_id < ack->sent_group_id ||
                                        (slot->group_id == ack->sent_group_id &&
                                         skip_oid <= ack->sent_object_id))))
           continue;
         if (!transport_stream_write_track_checkpoint_frame(
-                conn->stream, sub->alias, slot->group_id, skip_oid, skip_oid,
+                conn->stream, sub->sub_id, slot->group_id, skip_oid, skip_oid,
                 true)) {
           skipped_all = false;
           continue;
@@ -1482,42 +1469,39 @@ bool tp_drain_deferred_retires(transport_t *t,
           tp_matching_send_subscription(conn, &track->track_id);
       if (!sub)
         continue;
-      if ((conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) !=
-          0) {
-        const transport_checkpoint_ack_state_t *ack =
-            transport_checkpoint_ack(conn, sub->alias);
-        if (checkpoint_member_precedes_join(ack, gid, oid))
-          continue;
-        if (ack && ack->acked_initialized &&
-            (ack->acked_group_id > gid ||
-             (ack->acked_group_id == gid && ack->acked_object_id >= oid)))
-          continue;
-        if (ack && ack->retired_initialized &&
-            (ack->retired_group_id > gid ||
-             (ack->retired_group_id == gid && ack->retired_object_id >= oid)))
-          continue;
-        const transport_group_sent_watermark_t *gs =
-            ack ? &ack->sent_groups[gid & 1U] : NULL;
-        bool covered =
-            ack &&
-            ((gs->initialized && gs->group_id == gid && gs->object_id >= oid) ||
-             (!gs->initialized && ack->sent_initialized &&
-              ack->sent_group_id == gid && ack->sent_object_id >= oid));
-        for (size_t w = 0; !covered && ack && w < ack->pending_window_count;
-             w++) {
-          const transport_pending_window_t *pw =
-              &ack->pending_windows[(ack->pending_window_head + w) %
-                                    QLINQ_RECOVERY_MAX_WINDOWS];
-          if (pw->group_id == gid && oid <= pw->end_object_id)
-            covered = true;
-        }
-        if (!covered) {
-          if (!transport_fec_track_find_group_const(track, gid))
-            continue;
-          return false;
-        }
+      const transport_checkpoint_ack_state_t *ack =
+          transport_checkpoint_ack(conn, sub->sub_id);
+      if (checkpoint_member_precedes_join(ack, gid, oid))
+        continue;
+      if (ack && ack->acked_initialized &&
+          (ack->acked_group_id > gid ||
+           (ack->acked_group_id == gid && ack->acked_object_id >= oid)))
+        continue;
+      if (ack && ack->retired_initialized &&
+          (ack->retired_group_id > gid ||
+           (ack->retired_group_id == gid && ack->retired_object_id >= oid)))
+        continue;
+      const transport_group_sent_watermark_t *gs =
+          ack ? &ack->sent_groups[gid & 1U] : NULL;
+      bool covered =
+          ack &&
+          ((gs->initialized && gs->group_id == gid && gs->object_id >= oid) ||
+           (!gs->initialized && ack->sent_initialized &&
+            ack->sent_group_id == gid && ack->sent_object_id >= oid));
+      for (size_t w = 0; !covered && ack && w < ack->pending_window_count;
+           w++) {
+        const transport_pending_window_t *pw =
+            &ack->pending_windows[(ack->pending_window_head + w) %
+                                  QLINQ_RECOVERY_MAX_WINDOWS];
+        if (pw->group_id == gid && oid <= pw->end_object_id)
+          covered = true;
       }
-      if (!transport_recovery_send_retire(conn, sub->alias, gid, oid))
+      if (!covered) {
+        if (!transport_fec_track_find_group_const(track, gid))
+          continue;
+        return false;
+      }
+      if (!transport_recovery_send_retire(conn, sub->sub_id, gid, oid))
         return false;
     }
     budget--;
@@ -1550,10 +1534,10 @@ bool tp_checkpoint_blocks_retirement(transport_t *t,
     if (!sub)
       continue;
     transport_checkpoint_ack_state_t *ack =
-        transport_checkpoint_ack(conn, sub->alias);
+        transport_checkpoint_ack(conn, sub->sub_id);
     if (!ack)
       continue;
-    tp_service_expired_pending_windows(t, conn, &track->track_id, sub->alias,
+    tp_service_expired_pending_windows(t, conn, &track->track_id, sub->sub_id,
                                        ack, now_ns);
     if (ack->pending_window_count >= QLINQ_RECOVERY_MAX_WINDOWS &&
         !can_retire_head_finite_pending_window(t, conn, &track->track_id, ack,
@@ -1607,9 +1591,9 @@ bool tp_retire_pending_group(transport_t *t, transport_fec_track_state_t *track,
     const track_subscription_t *sub =
         tp_matching_send_subscription(conn, &track->track_id);
     if (checkpoint_member_precedes_join(
-            transport_checkpoint_ack(conn, sub->alias), group_id, object_id))
+            transport_checkpoint_ack(conn, sub->sub_id), group_id, object_id))
       continue;
-    if (!transport_recovery_send_retire(conn, sub->alias, group_id, object_id))
+    if (!transport_recovery_send_retire(conn, sub->sub_id, group_id, object_id))
       succeeded = false;
   }
   if (!succeeded)

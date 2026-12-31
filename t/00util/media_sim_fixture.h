@@ -843,20 +843,21 @@ static inline uint32_t media_read_be32(const uint8_t *p) {
 }
 
 static inline void media_inject_framed_symbol(
-    transport_conn_t *conn, uint8_t alias, uint64_t group_id,
+    transport_conn_t *conn, uint64_t sub_id, uint64_t group_id,
     uint64_t object_id, uint16_t sym_idx, uint16_t data_syms,
     uint16_t total_syms, uint16_t sym_size, bool open_block, bool eob,
     uint8_t kind, const uint8_t *rec, uint16_t rec_len) {
+  uint8_t sym_buf[512] = {0};
   uint8_t pkt[QLINQ_WIRE_FEC_HEADER_SIZE + 512] = {0};
   assert(sym_size <= 512U);
   size_t hlen = 0;
   qlinq_wire_symbol_frame_t sf = {.kind = kind, .content_len = rec_len};
-  assert(qlinq_wire_encode_symbol_frame(pkt + QLINQ_WIRE_FEC_HEADER_SIZE,
-                                        sym_size, &sf, &hlen) == QLINQ_WIRE_OK);
-  memcpy(pkt + QLINQ_WIRE_FEC_HEADER_SIZE + hlen, rec, rec_len);
+  assert(qlinq_wire_encode_symbol_frame(sym_buf, sym_size, &sf, &hlen) ==
+         QLINQ_WIRE_OK);
+  memcpy(sym_buf + hlen, rec, rec_len);
   uint16_t wire_len = (uint16_t)(hlen + rec_len);
   qlinq_wire_fec_header_t hdr = {
-      .alias = alias,
+      .sub_id = sub_id,
       .flags = (uint8_t)(QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |
                          (open_block ? QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK : 0U) |
                          (eob ? QLINQ_WIRE_FEC_FLAG_EOB : 0U)),
@@ -868,9 +869,10 @@ static inline void media_inject_framed_symbol(
       .symbol_size = sym_size,
       .original_size = open_block ? 0 : (uint32_t)(data_syms * sym_size),
       .wire_payload_size = wire_len};
-  size_t tot = QLINQ_WIRE_FEC_HEADER_SIZE + wire_len;
-  assert(qlinq_wire_encode_fec_header(pkt, tot, &hdr) == QLINQ_WIRE_OK);
-  transport_protocol_receive_datagram(conn, ptls_iovec_init(pkt, tot), false);
+  size_t tot = qlinq_wire_write_fec_symbol(pkt, sizeof(pkt), hdr, sym_buf);
+  assert(tot != 0);
+  transport_protocol_receive_datagram(conn, ptls_iovec_init(pkt, tot), false,
+                                      0);
 }
 
 static inline void media_fill_quic_queues(quicly_conn_t *quic,
@@ -943,7 +945,7 @@ static inline void media_replay_held_dgrams(transport_conn_t *conn,
                                             media_hold_dgrams_filter_t *ctx) {
   for (size_t i = 0; ctx && i < ctx->held_count; i++)
     transport_protocol_receive_datagram(
-        conn, ptls_iovec_init(ctx->held[i].bytes, ctx->held[i].len), false);
+        conn, ptls_iovec_init(ctx->held[i].bytes, ctx->held[i].len), false, 0);
   if (ctx)
     ctx->held_count = 0U;
 }
@@ -967,29 +969,37 @@ media_rig_add_client(media_sim_rig_t *rig, const char *bind_ip,
 }
 
 static inline void media_encode_fec_dgram(uint8_t *buf, size_t total_len,
-                                          uint8_t alias, uint64_t gid,
+                                          uint64_t sub_id, uint64_t gid,
                                           uint64_t oid, uint16_t sym_idx,
                                           uint16_t k, bool is_kf, uint8_t prio,
                                           uint64_t origin_ns,
                                           uint64_t budget_us) {
-  assert(total_len >= QLINQ_WIRE_FEC_HEADER_SIZE);
-  uint16_t pay_len = (uint16_t)(total_len - QLINQ_WIRE_FEC_HEADER_SIZE);
+  assert(total_len >= QLINQ_WIRE_FEC_HEADER_BASE_SIZE + 1U);
   memset(buf, 0x5a, total_len);
-  qlinq_wire_fec_header_t h = {.alias = alias,
-                               .flags = QLINQ_WIRE_FEC_FLAG_EOB,
+  qlinq_wire_fec_header_t h = {.sub_id = sub_id,
+                               .flags = 0,
                                .group_id = gid,
                                .object_id = oid,
                                .symbol_index = sym_idx,
                                .total_symbols = k,
                                .data_symbols = k,
-                               .symbol_size = pay_len,
-                               .original_size = pay_len,
-                               .wire_payload_size = pay_len,
+                               .symbol_size = 1,
+                               .original_size = 1,
+                               .wire_payload_size = 0,
                                .is_keyframe = is_kf,
                                .priority = prio,
                                .send_time_ns = origin_ns,
                                .origin_time_ns = origin_ns,
                                .remaining_budget_us = budget_us};
+  size_t hlen = qlinq_wire_fec_header_size(&h);
+  assert(hlen > 0 && total_len > hlen);
+  for (int pass = 0; pass < 2; pass++) {
+    uint16_t pay_len = (uint16_t)(total_len - hlen);
+    h.symbol_size = pay_len;
+    h.original_size = (uint32_t)pay_len * k;
+    hlen = qlinq_wire_fec_header_size(&h);
+    assert(hlen > 0 && total_len > hlen);
+  }
   assert(qlinq_wire_encode_fec_header(buf, total_len, &h) == QLINQ_WIRE_OK);
 }
 

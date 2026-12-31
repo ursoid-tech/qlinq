@@ -89,11 +89,11 @@ bool transport_publish_finish_grouped(transport_t *t,
 void transport_publish_checkpoint_member_added(transport_t *t,
                                                transport_conn_t *conn,
                                                const moq_track_id_t *track_id,
-                                               uint8_t alias);
+                                               uint64_t sub_id);
 void transport_publish_checkpoint_member_removed(transport_t *t,
                                                  transport_conn_t *conn,
                                                  const moq_track_id_t *track_id,
-                                                 uint8_t alias);
+                                                 uint64_t sub_id);
 void transport_publish_checkpoint_connection_removed(transport_t *t,
                                                      transport_conn_t *conn);
 bool transport_publish_checkpoint_acked(

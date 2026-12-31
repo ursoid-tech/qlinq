@@ -4,10 +4,10 @@
 
 /* Exact identities share hash buckets; collisions never replace live objects.
  * Slot references are offset by one so calloc initializes empty indexes. */
-size_t transport_receive_bucket(uint8_t alias, uint64_t group,
+size_t transport_receive_bucket(uint64_t sub_id, uint64_t group,
                                 uint64_t object) {
-  uint64_t key =
-      object ^ (group * UINT64_C(0x9e3779b97f4a7c15)) ^ ((uint64_t)alias << 56);
+  uint64_t key = object ^ (group * UINT64_C(0x9e3779b97f4a7c15)) ^
+                 (sub_id * UINT64_C(0x517cc1b727220a95));
   key ^= key >> 30;
   key *= UINT64_C(0xbf58476d1ce4e5b9);
   key ^= key >> 27;
@@ -32,14 +32,14 @@ size_t transport_next_assembler(const transport_conn_t *conn, size_t first) {
 }
 
 frame_assembler_t *transport_find_assembler(transport_conn_t *conn,
-                                            uint8_t alias, uint64_t group_id,
+                                            uint64_t sub_id, uint64_t group_id,
                                             uint64_t object_id) {
   if (!conn->receive)
     return NULL;
-  size_t bucket = transport_receive_bucket(alias, group_id, object_id);
+  size_t bucket = transport_receive_bucket(sub_id, group_id, object_id);
   for (uint16_t ref = conn->receive->assembler_buckets[bucket]; ref != 0;) {
     frame_assembler_t *a = &conn->receive->assemblers[ref - 1U];
-    if (a->track_id == alias && a->group_id == group_id &&
+    if (a->track_id == sub_id && a->group_id == group_id &&
         a->object_id == object_id)
       return a;
     ref = a->hash_next;
@@ -520,7 +520,7 @@ bool tq_obsolete_repair(const transport_conn_t *conn,
   if (!deadline->is_repair)
     return false;
   const transport_subscription_state_t *sub = transport_subscriptions_get_state(
-      &conn->send_subscriptions, deadline->repair_alias);
+      &conn->send_subscriptions, deadline->repair_sub_id);
   if (!sub || (deadline->repair_sub_generation &&
                deadline->repair_sub_generation != sub->generation))
     return true;
@@ -584,6 +584,7 @@ static size_t pick_staged(const transport_conn_t *conn, size_t path,
                           uint8_t *next_edf) {
   size_t earliest = SIZE_MAX, fifo = SIZE_MAX, first = SIZE_MAX;
   size_t first_lower = SIZE_MAX;
+  bool lower_finite = false;
   uint8_t highest = 0;
   uint16_t path_total = conn->dgram_stage_path_counts[path];
   for (size_t i = 0; i < conn->dgram_stage_count; ++i) {
@@ -603,12 +604,16 @@ static size_t pick_staged(const transport_conn_t *conn, size_t path,
     if (cls > highest) {
       if (i != first)
         first_lower = first;
+      if (earliest != SIZE_MAX)
+        lower_finite = true;
       highest = cls;
       fifo = earliest = SIZE_MAX;
     }
     if (cls < highest) {
       if (first_lower == SIZE_MAX)
         first_lower = i;
+      if (d->deadline.expires_at_ns)
+        lower_finite = true;
     } else if (!d->deadline.expires_at_ns) {
       if (fifo == SIZE_MAX)
         fifo = i;
@@ -623,17 +628,22 @@ static size_t pick_staged(const transport_conn_t *conn, size_t path,
   *next_imp = *next_edf = 0;
   if (first_lower != SIZE_MAX) {
     if (imp >= importance_guard(highest)) {
-      *next_edf = edf; /* No turn consumed within the highest class. */
+      *next_edf = edf; /* no turn consumed within the highest class */
       return first_lower;
     }
     *next_imp = imp + 1;
   }
-  if (earliest == SIZE_MAX)
+  if (earliest == SIZE_MAX) {
+    if (lower_finite)
+      *next_edf = edf; /* preserve lower-class EDF streak across preemption */
     return fifo;
+  }
   if (fifo != SIZE_MAX) {
     if (edf >= QLINQ_MAX_EDF_STREAK)
       return fifo;
     *next_edf = edf + 1;
+  } else if (lower_finite) {
+    *next_edf = edf;
   }
   return earliest;
 }
@@ -827,7 +837,7 @@ static void qlinq_dgram_commit(quicly_datagram_scheduler_t *sched,
           QLINQ_WIRE_OK) {
         transport_rack_inflight_t entry = {.active = true,
                                            .is_parity = wire_is_parity(&hdr),
-                                           .alias = hdr.alias,
+                                           .sub_id = hdr.sub_id,
                                            .symbol_index = hdr.symbol_index,
                                            .token = d->token,
                                            .sub_generation = d->sub_generation,
@@ -942,7 +952,7 @@ static void qlinq_dgram_on_acked(quicly_datagram_scheduler_t *sched,
     return; /* probe timeout: packet is not declared lost yet */
   transport_rack_inflight_t entry;
   if (rack_ring_take(conn, token, &entry) && event == QUICLY_SENTMAP_EVENT_LOST)
-    transport_protocol_on_rack_loss(conn, entry.alias, entry.sub_generation,
+    transport_protocol_on_rack_loss(conn, entry.sub_id, entry.sub_generation,
                                     entry.group_id, entry.object_id,
                                     entry.symbol_index, entry.is_parity);
 }
@@ -963,7 +973,7 @@ static transport_deadline_meta_t wire_importance(ptls_iovec_t datagram) {
   transport_deadline_meta_t deadline = {.importance_class =
                                             TRANSPORT_DGRAM_CRITICAL_CONTROL};
   qlinq_wire_fec_header_t hdr;
-  if (datagram.base && datagram.len >= QLINQ_WIRE_FEC_COMPACT_BASE_SIZE &&
+  if (datagram.base && datagram.len >= QLINQ_WIRE_FEC_HEADER_BASE_SIZE &&
       qlinq_wire_decode_fec_header(datagram.base, datagram.len, &hdr) ==
           QLINQ_WIRE_OK) {
     deadline.is_parity = wire_is_parity(&hdr);
@@ -1137,7 +1147,7 @@ bool tq_stage_datagram(transport_conn_t *conn, size_t path_index,
   if (live_limit == 0 || datagram.len > live_limit)
     return false;
   qlinq_wire_fec_header_t header;
-  bool is_fec = datagram.len >= QLINQ_WIRE_FEC_COMPACT_BASE_SIZE &&
+  bool is_fec = datagram.len >= QLINQ_WIRE_FEC_HEADER_BASE_SIZE &&
                 qlinq_wire_decode_fec_header(datagram.base, datagram.len,
                                              &header) == QLINQ_WIRE_OK;
   if (is_fec) {
@@ -1157,11 +1167,11 @@ bool tq_stage_datagram(transport_conn_t *conn, size_t path_index,
                                      : UINT64_MAX;
       }
     }
-    /* A compact deadline can be restamped in place only if the optional
-     * budget field keeps its original width. */
+    /* deadline can be restamped in place only if the budget width stays fixed
+     */
     bool has_budget =
         deadline.expires_at_ns != 0 || deadline.explicit_unlimited;
-    if (header.compact && (header.remaining_budget_us != 0) != has_budget)
+    if ((header.remaining_budget_us != 0) != has_budget)
       return false;
   }
   if (!is_fec) {
@@ -1219,13 +1229,13 @@ bool tq_stage_datagram(transport_conn_t *conn, size_t path_index,
   if (is_fec) {
     no_gso = deadline.is_parity || deadline.is_repair;
     moq_track_id_t track;
-    if (transport_subscriptions_find_by_alias(&conn->send_subscriptions,
-                                              header.alias, &track) == 0) {
+    if (transport_subscriptions_find_by_id(&conn->send_subscriptions,
+                                           header.sub_id, &track) == 0) {
       transport_track_profile_t profile =
           transport_get_track_profile(conn->transport, &track);
       const transport_subscription_state_t *sub =
           transport_subscriptions_get_state(&conn->send_subscriptions,
-                                            header.alias);
+                                            header.sub_id);
       if (sub && profile.reactive_repair && profile.policy.rack_repair &&
           (profile.fec_enabled || profile.fec_rateless)) {
         sub_generation = sub->generation;

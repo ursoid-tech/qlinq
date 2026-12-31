@@ -1,29 +1,95 @@
 #include "transport_subscriptions.h"
 
+#include "transport_tracks.h"
+#include "transport_wire.h"
+
 #include "quicly/streambuf.h"
 
 #include <stdlib.h>
 #include <string.h>
 
+static size_t sub_id_hash(uint64_t sub_id) {
+  uint64_t h = sub_id * UINT64_C(0x9e3779b97f4a7c15);
+  return (size_t)(h ^ (h >> 32U));
+}
+
+static size_t bucket_count_for(size_t capacity) {
+  size_t count = 16U;
+  while (count < capacity * 2U)
+    count <<= 1U;
+  return count;
+}
+
+static void bucket_insert(transport_subscription_table_t *table,
+                          uint64_t sub_id, size_t entry_index) {
+  size_t mask = table->bucket_mask;
+  size_t slot = sub_id_hash(sub_id) & mask;
+  while (table->id_buckets[slot] != 0)
+    slot = (slot + 1U) & mask;
+  table->id_buckets[slot] = (uint16_t)(entry_index + 1U);
+}
+
+static void bucket_remove(transport_subscription_table_t *table,
+                          uint64_t sub_id) {
+  if (!table->id_buckets)
+    return;
+  size_t mask = table->bucket_mask;
+  size_t slot = sub_id_hash(sub_id) & mask;
+  while (table->id_buckets[slot] != 0) {
+    size_t idx = table->id_buckets[slot] - 1U;
+    if (table->entries[idx].sub_id == sub_id)
+      break;
+    slot = (slot + 1U) & mask;
+  }
+  if (table->id_buckets[slot] == 0)
+    return;
+  /* backward-shift deletion keeps probe chains valid without tombstones */
+  size_t hole = slot;
+  size_t cur = (hole + 1U) & mask;
+  while (table->id_buckets[cur] != 0) {
+    size_t idx = table->id_buckets[cur] - 1U;
+    size_t home = sub_id_hash(table->entries[idx].sub_id) & mask;
+    size_t dist_cur = (cur - home) & mask;
+    size_t dist_hole = (hole - home) & mask;
+    if (dist_hole < dist_cur) {
+      table->id_buckets[hole] = table->id_buckets[cur];
+      hole = cur;
+    }
+    cur = (cur + 1U) & mask;
+  }
+  table->id_buckets[hole] = 0;
+}
+
 bool transport_subscriptions_init(transport_subscription_table_t *table,
                                   size_t capacity) {
   if (!table || capacity == 0 || capacity > TRANSPORT_HARD_MAX_SUBSCRIPTIONS)
     return false;
+  size_t bcount = bucket_count_for(capacity);
   track_subscription_t *entries = calloc(capacity, sizeof(*entries));
-  if (!entries)
+  uint16_t *buckets = calloc(bcount, sizeof(*buckets));
+  if (!entries || !buckets) {
+    free(entries);
+    free(buckets);
     return false;
+  }
   transport_subscriptions_destroy(table);
   table->entries = entries;
   table->capacity = capacity;
+  table->id_buckets = buckets;
+  table->bucket_mask = bcount - 1U;
+  table->next_sub_id = 1U;
   return true;
 }
 
 void transport_subscriptions_destroy(transport_subscription_table_t *table) {
   if (!table)
     return;
-  for (size_t alias = 0; alias <= UINT8_MAX; alias++)
-    free(table->states[alias]);
+  if (table->entries) {
+    for (size_t i = 0; i < table->capacity; i++)
+      free(table->entries[i].state);
+  }
   free(table->entries);
+  free(table->id_buckets);
   memset(table, 0, sizeof(*table));
 }
 
@@ -50,41 +116,89 @@ static size_t find_track_index(const transport_subscription_table_t *table,
   return SIZE_MAX;
 }
 
-int transport_subscriptions_find_by_alias(
-    const transport_subscription_table_t *table, uint8_t alias,
+track_subscription_t *transport_subscriptions_find_entry_by_id(
+    const transport_subscription_table_t *table, uint64_t sub_id) {
+  if (!table || !table->id_buckets || sub_id == 0 || table->active_count == 0)
+    return NULL;
+  size_t mask = table->bucket_mask;
+  size_t slot = sub_id_hash(sub_id) & mask;
+  while (table->id_buckets[slot] != 0) {
+    track_subscription_t *entry = &table->entries[table->id_buckets[slot] - 1U];
+    if (entry->active && entry->sub_id == sub_id)
+      return entry;
+    slot = (slot + 1U) & mask;
+  }
+  return NULL;
+}
+
+int transport_subscriptions_find_by_id(
+    const transport_subscription_table_t *table, uint64_t sub_id,
     moq_track_id_t *out_track) {
   if (!table || !out_track)
     return -1;
-  uint16_t slot = table->alias_entry[alias];
-  if (slot == 0) {
+  const track_subscription_t *entry =
+      transport_subscriptions_find_entry_by_id(table, sub_id);
+  if (!entry) {
     memset(out_track, 0, sizeof(*out_track));
     return -1;
   }
-  *out_track = table->entries[slot - 1U].track_id;
+  *out_track = entry->track_id;
   return 0;
 }
 
-int transport_subscriptions_find_retired_by_alias(
-    const transport_subscription_table_t *table, uint8_t alias,
+int transport_subscriptions_find_retired_by_id(
+    const transport_subscription_table_t *table, uint64_t sub_id,
     moq_track_id_t *out_track) {
-  if (!table || !out_track)
+  if (!table || !out_track || sub_id == 0)
     return -1;
   memset(out_track, 0, sizeof(*out_track));
-  if (table->alias_entry[alias] != 0 || !table->retired_alias[alias])
+  if (transport_subscriptions_find_entry_by_id(table, sub_id) != NULL)
     return -1;
-  out_track->type = (moq_track_type_t)table->retired_type[alias];
-  out_track->flags = table->retired_flags[alias];
-  return 0;
+  for (size_t i = 0; i < TRANSPORT_SUBSCRIPTION_RETIRED_RING; i++) {
+    if (table->retired[i].sub_id == sub_id) {
+      out_track->type = (moq_track_type_t)table->retired[i].type;
+      out_track->flags = table->retired[i].flags;
+      return 0;
+    }
+  }
+  return -1;
 }
 
-int transport_subscriptions_find_alias(
-    const transport_subscription_table_t *table, const moq_track_id_t *track,
-    uint8_t *out_alias) {
+bool transport_subscriptions_is_retired(
+    const transport_subscription_table_t *table, uint64_t sub_id,
+    transport_retired_kind_t kind) {
+  if (!table || sub_id == 0 || sub_id > QLINQ_WIRE_MAX_SUB_ID)
+    return false;
+  if (transport_subscriptions_find_entry_by_id(table, sub_id) != NULL)
+    return false;
+  for (size_t i = 0; i < TRANSPORT_SUBSCRIPTION_RETIRED_RING; i++) {
+    if (table->retired[i].sub_id == sub_id) {
+      moq_track_id_t track = {.type = (moq_track_type_t)table->retired[i].type,
+                              .flags = table->retired[i].flags};
+      if (kind == TRANSPORT_SUB_RETIRED_RELIABLE)
+        return (track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0;
+      if (kind == TRANSPORT_SUB_RETIRED_DATAGRAM)
+        return (track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0;
+      return transport_track_profile(&track).checkpoint_recovery;
+    }
+  }
+  if (sub_id > table->evicted_retired_max_id)
+    return false;
+  if (kind == TRANSPORT_SUB_RETIRED_RELIABLE)
+    return sub_id <= table->max_retired_reliable_sub_id;
+  if (kind == TRANSPORT_SUB_RETIRED_DATAGRAM)
+    return sub_id <= table->max_retired_datagram_sub_id;
+  return sub_id <= table->max_retired_checkpoint_sub_id;
+}
+
+int transport_subscriptions_find_id(const transport_subscription_table_t *table,
+                                    const moq_track_id_t *track,
+                                    uint64_t *out_sub_id) {
   const track_subscription_t *entry =
       transport_subscriptions_find_const(table, track);
-  if (!entry || !out_alias)
+  if (!entry || !out_sub_id)
     return -1;
-  *out_alias = entry->alias;
+  *out_sub_id = entry->sub_id;
   return 0;
 }
 
@@ -107,47 +221,41 @@ bool transport_subscriptions_contains(
   return transport_subscriptions_find_const(table, track) != NULL;
 }
 
-static void bind_subscription_alias(transport_subscription_table_t *table,
-                                    size_t entry_index, uint8_t alias) {
-  table->alias_entry[alias] = (uint16_t)(entry_index + 1U);
-  table->retired_alias[alias] = false;
-  table->entries[entry_index].alias = alias;
-  if (alias >= 8U)
-    table->next_dynamic_alias = alias == UINT8_MAX ? 8U : (uint8_t)(alias + 1U);
-}
-
 bool transport_subscriptions_add(transport_subscription_table_t *table,
                                  moq_track_type_t type, uint8_t flags,
-                                 const char *name, uint8_t alias) {
-  if (!table || !table->entries || !name)
+                                 const char *name, uint64_t sub_id) {
+  if (!table || !table->entries || !table->id_buckets || !name || sub_id == 0 ||
+      sub_id > QLINQ_WIRE_MAX_SUB_ID)
     return false;
   size_t name_len = strnlen(name, sizeof(table->entries[0].track_id.name));
   if (name_len >= sizeof(table->entries[0].track_id.name))
     return false;
-  for (size_t i = 0; i < table->capacity; i++) {
-    const track_subscription_t *entry = &table->entries[i];
-    if (entry->active && entry->alias == alias &&
-        !track_matches(&entry->track_id, type, name))
-      return false;
-  }
+
+  const track_subscription_t *by_id =
+      transport_subscriptions_find_entry_by_id(table, sub_id);
+  if (by_id && !track_matches(&by_id->track_id, type, name))
+    return false;
+
   for (size_t i = 0; i < table->capacity; i++) {
     track_subscription_t *entry = &table->entries[i];
     if (entry->active && track_matches(&entry->track_id, type, name)) {
       if (entry->track_id.flags != flags)
         return false; /* an active subscription has one immutable mode */
-      if (entry->alias != alias) {
-        transport_subscriptions_retire(table, entry->alias);
-        table->states[alias] = table->states[entry->alias];
-        table->states[entry->alias] = NULL;
-        memset(table->states[alias], 0, sizeof(*table->states[alias]));
-        table->states[alias]->generation = ++table->next_generation;
+      if (entry->sub_id != sub_id) {
+        transport_subscriptions_retire(table, entry->sub_id);
+        bucket_remove(table, entry->sub_id);
+        if (entry->stream)
+          quicly_streambuf_egress_shutdown(entry->stream);
+        entry->stream = NULL;
+        memset(entry->state, 0, sizeof(*entry->state));
+        entry->state->generation = ++table->next_generation;
         entry->sub_seq = ++table->next_cmd_seq;
         entry->subblock_cohort_id = 0;
         entry->scheduler_deferred = false;
         entry->scheduler_defer_until_ns = 0;
+        entry->sub_id = sub_id;
+        bucket_insert(table, sub_id, i);
       }
-      table->alias_entry[entry->alias] = 0;
-      bind_subscription_alias(table, i, alias);
       return true;
     }
   }
@@ -158,15 +266,16 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
       if (!state)
         return false;
       state->generation = ++table->next_generation;
-      table->states[alias] = state;
       memset(entry, 0, sizeof(*entry));
       entry->track_id.type = type;
       entry->track_id.flags = flags;
       memcpy(entry->track_id.name, name, name_len + 1U);
+      entry->sub_id = sub_id;
       entry->active = true;
-      table->active_count++;
+      entry->state = state;
       entry->sub_seq = ++table->next_cmd_seq;
-      bind_subscription_alias(table, i, alias);
+      table->active_count++;
+      bucket_insert(table, sub_id, i);
       return true;
     }
   }
@@ -174,27 +283,31 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
 }
 
 void transport_subscriptions_retire(transport_subscription_table_t *table,
-                                    uint8_t alias) {
-  if (!table || table->alias_entry[alias] == 0)
+                                    uint64_t sub_id) {
+  if (!table || sub_id == 0)
     return;
   const track_subscription_t *entry =
-      &table->entries[table->alias_entry[alias] - 1U];
-  table->retired_alias[alias] = true;
-  table->retired_type[alias] = (uint8_t)entry->track_id.type;
-  table->retired_flags[alias] = entry->track_id.flags;
-  table->retired_seq[alias] = ++table->next_cmd_seq;
-}
-
-/* reclaim retired aliases whose unsubscribe preceded an active peer frame */
-void transport_subscriptions_confirm_peer_sync(
-    transport_subscription_table_t *table, uint8_t alias) {
-  if (!table || table->alias_entry[alias] == 0)
+      transport_subscriptions_find_entry_by_id(table, sub_id);
+  if (!entry)
     return;
-  uint64_t active_seq = table->entries[table->alias_entry[alias] - 1U].sub_seq;
-  for (size_t i = 0; i <= UINT8_MAX; i++) {
-    if (table->alias_entry[i] == 0 && table->retired_alias[i] &&
-        !table->reliable_retired_alias[i] && table->retired_seq[i] < active_seq)
-      table->retired_alias[i] = false;
+  transport_retired_sub_t evicted = table->retired[table->retired_cursor];
+  if (evicted.sub_id > table->evicted_retired_max_id)
+    table->evicted_retired_max_id = evicted.sub_id;
+  table->retired[table->retired_cursor] =
+      (transport_retired_sub_t){.sub_id = sub_id,
+                                .type = (uint8_t)entry->track_id.type,
+                                .flags = entry->track_id.flags};
+  table->retired_cursor =
+      (table->retired_cursor + 1U) % TRANSPORT_SUBSCRIPTION_RETIRED_RING;
+  if ((entry->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) != 0) {
+    if (sub_id > table->max_retired_reliable_sub_id)
+      table->max_retired_reliable_sub_id = sub_id;
+  } else {
+    if (sub_id > table->max_retired_datagram_sub_id)
+      table->max_retired_datagram_sub_id = sub_id;
+    if (transport_track_profile(&entry->track_id).checkpoint_recovery &&
+        sub_id > table->max_retired_checkpoint_sub_id)
+      table->max_retired_checkpoint_sub_id = sub_id;
   }
 }
 
@@ -213,9 +326,10 @@ void transport_subscriptions_remove(transport_subscription_table_t *table,
         table->active_count--;
       entry->scheduler_deferred = false;
       entry->scheduler_defer_until_ns = 0;
-      table->alias_entry[entry->alias] = 0;
-      free(table->states[entry->alias]);
-      table->states[entry->alias] = NULL;
+      bucket_remove(table, entry->sub_id);
+      entry->sub_id = 0;
+      free(entry->state);
+      entry->state = NULL;
       if (entry->stream)
         quicly_streambuf_egress_shutdown(entry->stream);
       entry->stream = NULL;
@@ -235,30 +349,10 @@ void transport_subscriptions_clear_stream(transport_subscription_table_t *table,
   }
 }
 
-int transport_subscriptions_next_alias(
-    const transport_subscription_table_t *table, int first_dynamic_alias) {
-  if (!table || first_dynamic_alias < 0 || first_dynamic_alias > UINT8_MAX)
-    return -1;
-  for (int alias = first_dynamic_alias; alias <= UINT8_MAX; alias++) {
-    if (!table->states[alias])
-      return alias;
-  }
-  return -1;
-}
-
-int transport_subscriptions_allocate_alias(
-    const transport_subscription_table_t *table, int first_dynamic_alias) {
-  if (!table || first_dynamic_alias < 0 || first_dynamic_alias > UINT8_MAX)
-    return -1;
-  int span = (UINT8_MAX + 1) - first_dynamic_alias;
-  int start = (int)table->next_dynamic_alias >= first_dynamic_alias
-                  ? (int)table->next_dynamic_alias
-                  : first_dynamic_alias;
-  for (int offset = 0; offset < span; offset++) {
-    int alias =
-        first_dynamic_alias + ((start - first_dynamic_alias + offset) % span);
-    if (!table->states[alias] && !table->retired_alias[alias])
-      return alias;
-  }
-  return -1;
+uint64_t
+transport_subscriptions_allocate_id(transport_subscription_table_t *table) {
+  if (!table || table->next_sub_id == 0 ||
+      table->next_sub_id > QLINQ_WIRE_MAX_SUB_ID)
+    return 0;
+  return table->next_sub_id++;
 }

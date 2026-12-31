@@ -76,7 +76,7 @@ static void on_server_event(void *user_data, const transport_event_t *event) {
       const char *manifest = "video:fec:video_track\ndata:fec:data_track\n";
       moq_object_t cat_obj = {.track_id = event->track_id,
                               .group_id = UINT64_C(0x12345678abcdef01),
-                              .object_id = UINT64_C(0xfedcba9876543210),
+                              .object_id = UINT64_C(0x3edcba9876543210),
                               .data = (const uint8_t *)manifest,
                               .size = strlen(manifest),
                               .is_keyframe = true,
@@ -318,7 +318,7 @@ int main(void) {
   FAIL_IF(!server_state.subscribed,
           "server did not receive dynamic video_track subscribe event");
   FAIL_IF(client_state.catalog_group_id != UINT64_C(0x12345678abcdef01) ||
-              client_state.catalog_object_id != UINT64_C(0xfedcba9876543210) ||
+              client_state.catalog_object_id != UINT64_C(0x3edcba9876543210) ||
               client_state.catalog_priority != 2,
           "reliable object metadata was not preserved");
 

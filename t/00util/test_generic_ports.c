@@ -241,9 +241,23 @@ static void transport_regressions(void) {
   assert(transport_connection_cache_find(t, &cid) == a);
   t->connection_cache[cid.master_id % QLINQ_CONNECTION_CACHE_SLOTS] = b;
   assert(transport_connection_cache_find(t, &cid) == NULL);
-  for (size_t i = 1; i < 3; i++)
-    assert(transport_send_unicast(ep[i].transport, ep[i].transport->client_conn,
-                                  "x", 1));
+  moq_track_id_t ping_track = {.type = MOQ_TRACK_DATA,
+                               .flags = MOQ_TRACK_FLAG_RELIABLE,
+                               .name = "cid-ping"};
+  assert(transport_subscribe_conn(t, a, ping_track));
+  assert(transport_subscribe_conn(t, b, ping_track));
+  for (size_t n = 0;
+       n < 1000 && (ep[1].subscriptions == 0 || ep[2].subscriptions == 0); n++)
+    tick_all(ep);
+  assert(ep[1].subscriptions >= 1 && ep[2].subscriptions >= 1);
+  for (size_t i = 1; i < 3; i++) {
+    moq_object_t obj = {.track_id = ping_track,
+                        .group_id = 0,
+                        .object_id = i,
+                        .data = (const uint8_t *)"x",
+                        .size = 1};
+    assert(transport_publish_ex(ep[i].transport, &obj) == QLINQ_SEND_SENT);
+  }
   for (size_t n = 0; n < 1000 && ep[0].objects < 2; n++)
     tick_all(ep);
   assert(ep[0].objects == 2);
@@ -309,16 +323,17 @@ static void transport_regressions(void) {
 
   /* Receive an incomplete object and expire it despite an empty NACK bucket. */
   uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
-  qlinq_wire_fec_header_t header = {.alias = 8,
+  qlinq_wire_fec_header_t header = {.sub_id = 8,
                                     .object_id = 300,
                                     .total_symbols = 2,
                                     .data_symbols = 2,
                                     .symbol_size = 3,
                                     .original_size = 6};
-  assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
-         QLINQ_WIRE_OK);
+  size_t hdr_len = qlinq_wire_fec_header_size(&header);
+  assert(hdr_len > 0 && qlinq_wire_encode_fec_header(packet, sizeof(packet),
+                                                     &header) == QLINQ_WIRE_OK);
   t->receive_datagram.cb(&t->receive_datagram, a->quic,
-                         ptls_iovec_init(packet, sizeof(packet)));
+                         ptls_iovec_init(packet, hdr_len + 3));
   frame_assembler_t *assembler = NULL;
   for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
     if (a->receive->assemblers[i].total_symbols)
@@ -350,8 +365,8 @@ static void transport_regressions(void) {
   moq_object_t object = {.track_id = admission,
                          .data = large,
                          .size = TRANSPORT_MAX_RELIABLE_OBJECT_SIZE};
-  assert(transport_stream_write_object_frame(blocked->stream, blocked->alias,
-                                             &object));
+  assert(transport_stream_write_object_frame(blocked->stream, blocked->sub_id,
+                                             &object, NULL));
   uint64_t before = t->stats.ep.stream_egress_frames;
   assert(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
   assert(t->stats.ep.stream_egress_frames == before);
