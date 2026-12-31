@@ -21,6 +21,10 @@
 
 /* opaque handles for transport state and connections */
 typedef struct transport_t transport_t;
+typedef struct {
+  uint64_t cutoff_ns;
+  bool terminal, retryable, recipient_terminal;
+} transport_publication_attempt_t;
 typedef struct transport_conn_t transport_conn_t;
 
 typedef enum {

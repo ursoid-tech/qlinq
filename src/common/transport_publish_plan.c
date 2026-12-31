@@ -1538,6 +1538,9 @@ static qlinq_send_result_t plan_datagrams_external(
         plan->deadline->expires_at_ns, transport_sample_now_ns(t),
         QLINQ_DEADLINE_DECODE_MARGIN_US);
     if (horizon <= 0) {
+      if (t->publication_attempt) {
+        t->publication_attempt->recipient_terminal = true;
+      }
       t->stats.ep.publish_expired_before_wire++;
       return QLINQ_SEND_WOULD_BLOCK;
     }
@@ -1598,6 +1601,9 @@ static fp_t scope_publication_deadline(transport_conn_t *conn,
                                            plan->paths, *count);
     if (*count && (!had_eligible || *eligible))
       return horizon;
+  }
+  if (conn->transport->publication_attempt) {
+    conn->transport->publication_attempt->recipient_terminal = true;
   }
   conn->transport->stats.ep.publish_expired_before_wire++;
   return 0;
@@ -2063,8 +2069,12 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
     }
     if (--active_paths == 0) {
       if (horizon != FP_MAX &&
-          capacities[blocked] >= plan->schedule.paths[blocked].x)
+          capacities[blocked] >= plan->schedule.paths[blocked].x) {
+        if (t->publication_attempt) {
+          t->publication_attempt->recipient_terminal = true;
+        }
         t->stats.ep.publish_expired_before_wire++;
+      }
       return QLINQ_SEND_WOULD_BLOCK;
     }
     for (size_t i = blocked; i < active_paths; i++)
@@ -2531,6 +2541,9 @@ qlinq_send_result_t tp_publish_datagram_to_flexicast(
       meta->deadline.expires_at_ns, transport_now_ns(t),
       QLINQ_DEADLINE_DECODE_MARGIN_US);
   if (horizon <= 0) {
+    if (t->publication_attempt) {
+      t->publication_attempt->recipient_terminal = true;
+    }
     t->stats.ep.publish_expired_before_wire++;
     return QLINQ_SEND_WOULD_BLOCK;
   }
@@ -2563,6 +2576,9 @@ qlinq_send_result_t tp_publish_datagram_to_flexicast(
   }
   if (!scheduled) {
     if (horizon != FP_MAX) {
+      if (t->publication_attempt) {
+        t->publication_attempt->recipient_terminal = true;
+      }
       t->stats.ep.publish_expired_before_wire++;
       return QLINQ_SEND_WOULD_BLOCK;
     }

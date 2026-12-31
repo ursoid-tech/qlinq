@@ -56,6 +56,9 @@ struct qlinq_bridge {
 
   bridge_record_t *queue_head;
   bridge_record_t *queue_tail;
+  /* conservative minimum: removals may leave an earlier cutoff until the
+   * next sweep, but never postpone expiry or scan unlimited full queues */
+  uint64_t earliest_expiry_ns;
   size_t queued_records;
   size_t queued_bytes;
   size_t peak_queued_records;
@@ -147,25 +150,54 @@ static void clear_queue(qlinq_bridge_t *bridge) {
   bridge->queue_tail = NULL;
   bridge->queued_records = 0;
   bridge->queued_bytes = 0;
+  bridge->earliest_expiry_ns = 0;
+}
+
+static uint64_t bridge_now_ns(const qlinq_bridge_t *bridge) {
+  transport_t *down_tp = qlinq_endpoint_transport(bridge->downstream_ep);
+  return down_tp ? transport_now_ns(down_tp) : transport_get_monotonic_ns();
 }
 
 static void pop_queue_head(qlinq_bridge_t *bridge) {
   bridge_record_t *node = bridge->queue_head;
   bridge->queue_head = node->next;
-  if (!bridge->queue_head)
+  if (!bridge->queue_head) {
     bridge->queue_tail = NULL;
+    bridge->earliest_expiry_ns = 0;
+  }
   bridge->queued_records--;
   bridge->queued_bytes -= node->size;
   free(node);
 }
 
+static void expire_queue_head(qlinq_bridge_t *bridge) {
+  transport_t *tp = qlinq_endpoint_transport(bridge->downstream_ep);
+  if (tp && transport_publish_retire_frame(tp, &bridge->downstream_track,
+                                           bridge->queue_head->group_id,
+                                           bridge->next_downstream_object_id))
+    bridge->next_downstream_object_id++;
+  pop_queue_head(bridge);
+  bridge->records_expired++;
+  bridge->service_pending = true;
+}
+
 static size_t sweep_expired_queue(qlinq_bridge_t *bridge, uint64_t now_ns) {
+  if (!bridge->earliest_expiry_ns || now_ns < bridge->earliest_expiry_ns)
+    return 0;
+  bridge->earliest_expiry_ns = 0;
   size_t swept = 0;
   bridge_record_t **cursor = &bridge->queue_head;
   bridge_record_t *prev = NULL;
   while (*cursor) {
     bridge_record_t *node = *cursor;
     if (node->has_playout_deadline && now_ns >= node->playout_expires_ns) {
+      if (node == bridge->queue_head) {
+        transport_t *tp = qlinq_endpoint_transport(bridge->downstream_ep);
+        if (tp && transport_publish_retire_frame(
+                      tp, &bridge->downstream_track, node->group_id,
+                      bridge->next_downstream_object_id))
+          bridge->next_downstream_object_id++;
+      }
       *cursor = node->next;
       bridge->queued_records--;
       bridge->queued_bytes -= node->size;
@@ -174,24 +206,15 @@ static size_t sweep_expired_queue(qlinq_bridge_t *bridge, uint64_t now_ns) {
       swept++;
       continue;
     }
+    if (node->has_playout_deadline &&
+        (!bridge->earliest_expiry_ns ||
+         node->playout_expires_ns < bridge->earliest_expiry_ns))
+      bridge->earliest_expiry_ns = node->playout_expires_ns;
     prev = node;
     cursor = &node->next;
   }
   bridge->queue_tail = prev;
   return swept;
-}
-
-static uint64_t bridge_transient_block_sum(const transport_t *tp) {
-  if (!tp)
-    return 0;
-  return tp->stats.ep.publish_blocked_path_budget +
-         tp->stats.ep.publish_blocked_quic_datagram_queue +
-         tp->stats.ep.publish_blocked_cwnd +
-         tp->stats.ep.publish_blocked_sent_cache +
-         tp->stats.ep.publish_blocked_stream_sendbuf +
-         tp->stats.ep.publish_blocked_control_pending +
-         tp->stats.flexicast_pacing_backpressure +
-         tp->stats.ep.scheduler_defers;
 }
 
 static size_t downstream_subscriber_count(const qlinq_bridge_t *bridge) {
@@ -294,6 +317,9 @@ static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
   else
     bridge->queue_head = node;
   bridge->queue_tail = node;
+  if (has_playout_deadline && (!bridge->earliest_expiry_ns ||
+                               playout_expires_ns < bridge->earliest_expiry_ns))
+    bridge->earliest_expiry_ns = playout_expires_ns;
 
   bridge->queued_records++;
   bridge->queued_bytes += size;
@@ -543,9 +569,7 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
       down_tp ? transport_now_ns(down_tp) : transport_get_monotonic_ns();
   while (bridge->queue_head && bridge->queue_head->has_playout_deadline &&
          now_ns >= bridge->queue_head->playout_expires_ns) {
-    pop_queue_head(bridge);
-    bridge->records_expired++;
-    bridge->service_pending = true;
+    expire_queue_head(bridge);
   }
 
   if (bridge->queued_records == 0)
@@ -573,9 +597,7 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
       now_ns =
           down_tp ? transport_now_ns(down_tp) : transport_get_monotonic_ns();
       if (now_ns >= node->playout_expires_ns) {
-        pop_queue_head(bridge);
-        bridge->records_expired++;
-        bridge->service_pending = true;
+        expire_queue_head(bridge);
         continue;
       }
     }
@@ -586,31 +608,29 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
                           .size = node->size,
                           .keyframe = node->keyframe,
                           .priority = node->priority};
+    uint64_t cutoff_ns =
+        node->has_playout_deadline ? node->playout_expires_ns : 0;
     if (node->has_playout_deadline &&
         bridge->downstream_delivery != QLINQ_DELIVERY_RELIABLE) {
-      uint64_t rem_ns = node->playout_expires_ns - now_ns;
-      uint64_t rem_us = rem_ns > UINT64_MAX - UINT64_C(999)
-                            ? UINT64_MAX / UINT64_C(1000)
-                            : (rem_ns + UINT64_C(999)) / UINT64_C(1000);
-      if (down_max_age_us != 0 && rem_us > down_max_age_us)
-        rem_us = down_max_age_us;
+      if (down_max_age_us) {
+        uint64_t local_cutoff =
+            add_saturated_u64(now_ns, down_max_age_us * UINT64_C(1000));
+        if (local_cutoff < cutoff_ns)
+          cutoff_ns = local_cutoff;
+      }
       rec.deadline_mode = QLINQ_DEADLINE_FINITE;
-      rec.deadline_budget_us = rem_us;
+      /* FINITE marks the override; internal admission uses cutoff_ns directly
+       */
+      rec.deadline_budget_us = 1;
     }
 
-    uint64_t exp_before =
-        down_tp ? down_tp->stats.ep.publish_expired_before_wire : 0;
-    uint64_t blk_before = bridge_transient_block_sum(down_tp);
-    qlinq_send_result_t res =
-        qlinq_stream_send(bridge->downstream_stream, &rec);
-    bool expired_on_send =
-        down_tp && down_tp->stats.ep.publish_expired_before_wire > exp_before;
-    bool transient_block = bridge_transient_block_sum(down_tp) > blk_before;
+    transport_publication_attempt_t attempt = {0};
+    qlinq_send_result_t res = qlinq_stream_send_cutoff(
+        bridge->downstream_stream, &rec, cutoff_ns, &attempt);
 
-    if (res == QLINQ_SEND_WOULD_BLOCK && expired_on_send && !transient_block) {
-      pop_queue_head(bridge);
-      bridge->records_expired++;
-      bridge->service_pending = true;
+    if (res == QLINQ_SEND_WOULD_BLOCK && attempt.terminal &&
+        !attempt.retryable) {
+      expire_queue_head(bridge);
       continue;
     }
     if (res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS) {
@@ -620,12 +640,11 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
       bridge->service_pending = true;
       break;
     }
-    /* grouped rateless blocks retire with PARTIAL when they expire */
-    if (res == QLINQ_SEND_PARTIAL && bridge->downstream_grouped_data &&
-        expired_on_send) {
-      pop_queue_head(bridge);
-      bridge->records_expired++;
-      bridge->service_pending = true;
+    /* expired grouped blocks and aborted subblock frames retire with PARTIAL */
+    if (res == QLINQ_SEND_PARTIAL && attempt.terminal) {
+      if (!bridge->downstream_grouped_data)
+        bridge->next_downstream_object_id++;
+      expire_queue_head(bridge);
       continue;
     }
     bool lossless_downstream =
@@ -668,7 +687,7 @@ static void maybe_complete_downstream(qlinq_bridge_t *bridge) {
       transport_get_track_profile(down_tp, &bridge->downstream_track);
   bool ok = true;
   if (profile.checkpoint_recovery) {
-    if (end_settled && !limit_reached && bridge->records_forwarded == 0 &&
+    if (bridge->propagate_track_end && bridge->records_forwarded == 0 &&
         downstream_subscriber_count(bridge) == 0)
       return;
     ok = transport_finish_track(down_tp, bridge->downstream_track);
@@ -794,6 +813,10 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
   if (!bridge->shutting_down) {
     maybe_latch_upstream_end(bridge);
     reconcile_subscriptions(bridge);
+    uint64_t now_ns = bridge_now_ns(bridge);
+    while (bridge->queue_head && bridge->queue_head->has_playout_deadline &&
+           now_ns >= bridge->queue_head->playout_expires_ns)
+      expire_queue_head(bridge);
     if (!bridge->downstream_blocked)
       drain_forwarding_queue(bridge);
     maybe_complete_downstream(bridge);
@@ -808,6 +831,16 @@ qlinq_status_t qlinq_bridge_service(qlinq_bridge_t *bridge, int timeout_ms) {
        downstream_subscriber_count(bridge) != 0 &&
        qlinq_stream_is_writable(bridge->downstream_stream))) {
     wait_ms = 0;
+  }
+  if (!bridge->shutting_down && bridge->queue_head &&
+      bridge->queue_head->has_playout_deadline) {
+    uint64_t now = bridge_now_ns(bridge);
+    uint64_t remaining = bridge->queue_head->playout_expires_ns > now
+                             ? bridge->queue_head->playout_expires_ns - now
+                             : 0;
+    uint64_t ms = remaining / 1000000 + (remaining % 1000000 != 0);
+    if (ms < INT32_MAX && (wait_ms < 0 || ms < (uint64_t)wait_ms))
+      wait_ms = (int)ms;
   }
   bridge->service_pending = false;
 

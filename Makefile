@@ -424,7 +424,7 @@ API_TESTS = t/00util/test_qlinq_policy \
 	t/00util/test_qlinq_vpn_api
 
 ifeq ($(UNAME_S),Linux)
-t/00util/test_qlinq_bridge: private override LDFLAGS += -Wl,--wrap=transport_stream_write_track_frame,--wrap=poll,--wrap=calloc,--wrap=qlinq_subscribe
+t/00util/test_qlinq_bridge: private override LDFLAGS += -Wl,--wrap=transport_stream_write_track_frame,--wrap=poll,--wrap=calloc,--wrap=qlinq_subscribe,--wrap=qlinq_service,--wrap=qlinq_stream_send_cutoff
 endif
 
 $(API_TESTS): %: %.o libqlinq.a

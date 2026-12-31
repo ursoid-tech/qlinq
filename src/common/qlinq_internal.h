@@ -63,4 +63,9 @@ qlinq_endpoint_t *qlinq_open_bridge_endpoint(
     qlinq_context_t *context, const qlinq_endpoint_config_t *config,
     bool listener, qlinq_bridge_control_cb_t control_callback, void *user_data);
 
+qlinq_send_result_t
+qlinq_stream_send_cutoff(qlinq_stream_t *stream, const qlinq_record_t *record,
+                         uint64_t cutoff_ns,
+                         transport_publication_attempt_t *attempt);
+
 #endif

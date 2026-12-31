@@ -68,6 +68,9 @@ bool transport_publish_recipient_eligible(const transport_t *t,
 bool transport_publish_recovery_ready(transport_t *t,
                                       const moq_track_id_t *track_id);
 
+bool transport_publish_retire_frame(transport_t *t, const moq_track_id_t *track,
+                                    uint64_t group_id, uint64_t frame_id);
+
 bool transport_publish_flush_grouped(transport_t *t);
 int64_t transport_publish_idle_frontier_deadline(const transport_t *t);
 void transport_publish_flush_idle_frontiers(transport_t *t, int64_t now_ms);
