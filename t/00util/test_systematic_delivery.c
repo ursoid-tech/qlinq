@@ -2311,6 +2311,27 @@ static void test_group_lifetime_uint64_max_no_overflow(void) {
   media_rig_step_ms_track(rig, 20, &dtrack);
   assert(rig->delivered_count == 5U);
 
+  /* subblocked video frame whose subblock IDs exceed QLINQ_WIRE_MAX_VARINT
+   * must fail atomically before queueing any datagrams */
+  moq_track_id_t sb_track = transport_test_track(
+      MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED, "sd-u64max-subblock");
+  sd_subscribe(rig, sb_track);
+  media_set_max_fec_bytes(rig, 200000U);
+  uint8_t *big_vid = malloc(150000U);
+  assert(big_vid != NULL);
+  media_fill_pattern(big_vid, 150000U, 2205U);
+  transport_t *tx = rig->ep[0].transport;
+  transport_stats_t st_before, st_after;
+  assert(transport_get_stats(tx, &st_before));
+  assert(media_pub_ex(tx, sb_track, 1, max_id - 1U, big_vid, 150000U) ==
+         QLINQ_SEND_INVALID);
+  assert(transport_get_stats(tx, &st_after));
+  assert(st_after.ep.proactive_source_symbols_sent ==
+         st_before.ep.proactive_source_symbols_sent);
+  assert(st_after.ep.datagram_framing_bytes_sent ==
+         st_before.ep.datagram_framing_bytes_sent);
+  free(big_vid);
+
   media_rig_destroy(rig);
 }
 

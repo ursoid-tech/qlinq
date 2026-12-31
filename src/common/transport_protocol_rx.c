@@ -999,10 +999,9 @@ bool transport_protocol_receive_block_frontier(transport_t *t,
   if (transport_subscriptions_find_by_id(&conn->receive_subscriptions,
                                          frontier.sub_id,
                                          &resolved_track) != 0) {
-    if (transport_subscriptions_find_retired_by_id(&conn->receive_subscriptions,
-                                                   frontier.sub_id,
-                                                   &resolved_track) == 0 &&
-        (resolved_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0)
+    if (transport_subscriptions_is_retired(&conn->receive_subscriptions,
+                                           frontier.sub_id,
+                                           TRANSPORT_SUB_RETIRED_DATAGRAM))
       return true;
     return transport_protocol_close_error(
         conn, "protocol error: unknown frontier subscription");

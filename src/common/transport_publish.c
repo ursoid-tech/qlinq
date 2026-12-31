@@ -504,10 +504,21 @@ static qlinq_send_result_t publish_subblocked_object(
         tp_select_fec_track_group_slot(track_state, obj->group_id);
     if (!gslot)
       return QLINQ_SEND_INVALID;
+    uint64_t start_oid = obj->object_id > gslot->next_object_id
+                             ? obj->object_id
+                             : gslot->next_object_id;
+    if (start_oid > QLINQ_WIRE_MAX_VARINT ||
+        subblock_count - 1U > QLINQ_WIRE_MAX_VARINT - start_oid) {
+      memcpy(track_state->groups, saved_groups, sizeof(saved_groups));
+      track_state->active_group_slot = saved_active_slot;
+      track_state->max_group_initialized = saved_max_init;
+      track_state->max_seen_group_id = saved_max_gid;
+      track_state->idle_frontier_pending = saved_idle_pending;
+      return QLINQ_SEND_INVALID;
+    }
     if (subblock_count >= 2U)
       gslot->subblocked_group = true;
-    if (obj->object_id > gslot->next_object_id)
-      gslot->next_object_id = obj->object_id;
+    gslot->next_object_id = start_oid;
   }
 
   size_t plan_chunk = plan_symbol_size - QLINQ_WIRE_SYMBOL_SUBBLOCK_FRAME_SIZE;

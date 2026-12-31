@@ -1389,11 +1389,9 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
                ? checkpoint.first_object_id == checkpoint.final_object_id
                : checkpoint.final_object_id - checkpoint.first_object_id <
                      QLINQ_RECOVERY_WINDOW_OBJECTS);
-      if (valid_shape &&
-          transport_subscriptions_find_retired_by_id(
-              &conn->receive_subscriptions, checkpoint.sub_id,
-              &resolved_track) == 0 &&
-          transport_track_profile(&resolved_track).checkpoint_recovery) {
+      if (valid_shape && transport_subscriptions_is_retired(
+                             &conn->receive_subscriptions, checkpoint.sub_id,
+                             TRANSPORT_SUB_RETIRED_CHECKPOINT)) {
         t->stats.ep.recovery_checkpoints_received++;
         return true;
       }
@@ -1442,10 +1440,9 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
                                                ? &conn->receive_subscriptions
                                                : &conn->send_subscriptions,
                                            retire.sub_id, &track) != 0) {
-      if (from_sender &&
-          transport_subscriptions_find_retired_by_id(
-              &conn->receive_subscriptions, retire.sub_id, &track) == 0 &&
-          transport_track_profile(&track).checkpoint_recovery)
+      if (from_sender && transport_subscriptions_is_retired(
+                             &conn->receive_subscriptions, retire.sub_id,
+                             TRANSPORT_SUB_RETIRED_CHECKPOINT))
         return true;
       return transport_protocol_close_error(
           conn, "protocol error: invalid retirement");
@@ -1476,9 +1473,9 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     }
     if (transport_subscriptions_find_by_id(&conn->receive_subscriptions,
                                            end.sub_id, &resolved_track) != 0) {
-      if (transport_subscriptions_find_retired_by_id(
-              &conn->receive_subscriptions, end.sub_id, &resolved_track) == 0 &&
-          transport_track_profile(&resolved_track).checkpoint_recovery) {
+      if (transport_subscriptions_is_retired(
+              &conn->receive_subscriptions, end.sub_id,
+              TRANSPORT_SUB_RETIRED_CHECKPOINT)) {
         t->stats.ep.track_ends_received++;
         return true;
       }
@@ -1618,6 +1615,22 @@ static void parse_track_stream_messages(transport_t *t, transport_conn_t *conn,
     if (!conn->authenticated) {
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_AUTHENTICATION,
                    "unauthorized");
+      return;
+    }
+    const track_subscription_t *preface_entry =
+        transport_subscriptions_find_entry_by_id(&conn->receive_subscriptions,
+                                                 sub_id);
+    if (preface_entry) {
+      if ((preface_entry->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) == 0) {
+        (void)transport_protocol_close_error(
+            conn, "protocol error: stream on datagram track");
+        return;
+      }
+    } else if (!transport_subscriptions_is_retired(
+                   &conn->receive_subscriptions, sub_id,
+                   TRANSPORT_SUB_RETIRED_RELIABLE)) {
+      (void)transport_protocol_close_error(
+          conn, "protocol error: unknown reliable subscription");
       return;
     }
     ctx->sub_id = sub_id;

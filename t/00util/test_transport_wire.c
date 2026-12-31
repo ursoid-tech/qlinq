@@ -227,6 +227,25 @@ static int test_unified_framed(void) {
             out.wire_payload_size == sizeof(row) && !out.data_symbols &&
             !out.total_symbols,
         "first unified open source");
+  /* closed single-symbol full-width framed block with implicit original_size=0
+   * must select basic geometry and round-trip through decode */
+  qlinq_wire_fec_header_t full_single = {
+      .sub_id = 9,
+      .flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED | QLINQ_WIRE_FEC_FLAG_EOB,
+      .symbol_index = 0,
+      .data_symbols = 1,
+      .total_symbols = 1,
+      .symbol_size = 100,
+      .wire_payload_size = 100,
+      .original_size = 0};
+  size_t full_hdr = qlinq_wire_fec_header_size(&full_single);
+  CHECK(full_hdr == 21 &&
+            qlinq_wire_encode_fec_header(buf, full_hdr, &full_single) ==
+                QLINQ_WIRE_OK &&
+            qlinq_wire_decode_fec_header(buf, full_hdr, &out) ==
+                QLINQ_WIRE_OK &&
+            out.original_size == 100 && out.wire_payload_size == 100,
+        "closed full-width framed single symbol normalizes original_size=0");
   h.symbol_index = 1;
   size_t open2_hdr = qlinq_wire_fec_header_size(&h);
   CHECK(open2_hdr == 27 &&

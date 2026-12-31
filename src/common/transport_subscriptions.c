@@ -1,5 +1,6 @@
 #include "transport_subscriptions.h"
 
+#include "transport_tracks.h"
 #include "transport_wire.h"
 
 #include "quicly/streambuf.h"
@@ -163,6 +164,33 @@ int transport_subscriptions_find_retired_by_id(
   return -1;
 }
 
+bool transport_subscriptions_is_retired(
+    const transport_subscription_table_t *table, uint64_t sub_id,
+    transport_retired_kind_t kind) {
+  if (!table || sub_id == 0 || sub_id > QLINQ_WIRE_MAX_SUB_ID)
+    return false;
+  if (transport_subscriptions_find_entry_by_id(table, sub_id) != NULL)
+    return false;
+  for (size_t i = 0; i < TRANSPORT_SUBSCRIPTION_RETIRED_RING; i++) {
+    if (table->retired[i].sub_id == sub_id) {
+      moq_track_id_t track = {.type = (moq_track_type_t)table->retired[i].type,
+                              .flags = table->retired[i].flags};
+      if (kind == TRANSPORT_SUB_RETIRED_RELIABLE)
+        return (track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0;
+      if (kind == TRANSPORT_SUB_RETIRED_DATAGRAM)
+        return (track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0;
+      return transport_track_profile(&track).checkpoint_recovery;
+    }
+  }
+  if (sub_id > table->evicted_retired_max_id)
+    return false;
+  if (kind == TRANSPORT_SUB_RETIRED_RELIABLE)
+    return sub_id <= table->max_retired_reliable_sub_id;
+  if (kind == TRANSPORT_SUB_RETIRED_DATAGRAM)
+    return sub_id <= table->max_retired_datagram_sub_id;
+  return sub_id <= table->max_retired_checkpoint_sub_id;
+}
+
 int transport_subscriptions_find_id(const transport_subscription_table_t *table,
                                     const moq_track_id_t *track,
                                     uint64_t *out_sub_id) {
@@ -216,6 +244,9 @@ bool transport_subscriptions_add(transport_subscription_table_t *table,
       if (entry->sub_id != sub_id) {
         transport_subscriptions_retire(table, entry->sub_id);
         bucket_remove(table, entry->sub_id);
+        if (entry->stream)
+          quicly_streambuf_egress_shutdown(entry->stream);
+        entry->stream = NULL;
         memset(entry->state, 0, sizeof(*entry->state));
         entry->state->generation = ++table->next_generation;
         entry->sub_seq = ++table->next_cmd_seq;
@@ -259,12 +290,25 @@ void transport_subscriptions_retire(transport_subscription_table_t *table,
       transport_subscriptions_find_entry_by_id(table, sub_id);
   if (!entry)
     return;
+  transport_retired_sub_t evicted = table->retired[table->retired_cursor];
+  if (evicted.sub_id > table->evicted_retired_max_id)
+    table->evicted_retired_max_id = evicted.sub_id;
   table->retired[table->retired_cursor] =
       (transport_retired_sub_t){.sub_id = sub_id,
                                 .type = (uint8_t)entry->track_id.type,
                                 .flags = entry->track_id.flags};
   table->retired_cursor =
       (table->retired_cursor + 1U) % TRANSPORT_SUBSCRIPTION_RETIRED_RING;
+  if ((entry->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) != 0) {
+    if (sub_id > table->max_retired_reliable_sub_id)
+      table->max_retired_reliable_sub_id = sub_id;
+  } else {
+    if (sub_id > table->max_retired_datagram_sub_id)
+      table->max_retired_datagram_sub_id = sub_id;
+    if (transport_track_profile(&entry->track_id).checkpoint_recovery &&
+        sub_id > table->max_retired_checkpoint_sub_id)
+      table->max_retired_checkpoint_sub_id = sub_id;
+  }
 }
 
 void transport_subscriptions_remove(transport_subscription_table_t *table,

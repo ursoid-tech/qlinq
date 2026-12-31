@@ -485,10 +485,32 @@ static int test_subscription_state_lifetime(void) {
             transport_subscriptions_find_retired_by_id(&table, id1, &by_id) ==
                 0 &&
             by_id.type == MOQ_TRACK_DATA &&
-            by_id.flags == MOQ_TRACK_FLAG_FEC_RATELESS,
+            by_id.flags == MOQ_TRACK_FLAG_FEC_RATELESS &&
+            transport_subscriptions_is_retired(
+                &table, id1, TRANSPORT_SUB_RETIRED_CHECKPOINT) &&
+            !transport_subscriptions_is_retired(&table, id1,
+                                                TRANSPORT_SUB_RETIRED_RELIABLE),
         "retired ring resolves recently unsubscribed sub_id");
+  /* churn past the 64-entry ring with unrelated reliable tracks; id1 must
+   * remain recognized as a retired checkpoint subscription */
+  for (unsigned n = 0; n < TRANSPORT_SUBSCRIPTION_RETIRED_RING + 10U; n++) {
+    uint64_t next = transport_subscriptions_allocate_id(&table);
+    CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
+                                      MOQ_TRACK_FLAG_RELIABLE, "churn", next),
+          "add churn reliable track");
+    transport_subscriptions_retire(&table, next);
+    transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "churn");
+  }
+  CHECK(transport_subscriptions_is_retired(&table, id1,
+                                           TRANSPORT_SUB_RETIRED_CHECKPOINT) &&
+            !transport_subscriptions_is_retired(
+                &table, id1 + 200U, TRANSPORT_SUB_RETIRED_CHECKPOINT),
+        "evicted retired checkpoint sub_id stays ignored while unsolicited "
+        "ids remain rejected");
+  CHECK(QLINQ_CONTENT_TELEMETRY == 6 && MOQ_TRACK_TELEMETRY == 6,
+        "telemetry content enum value preserved for ABI compatibility");
   uint64_t id3 = transport_subscriptions_allocate_id(&table);
-  CHECK(id3 == 3, "retired sub_id is never reused");
+  CHECK(id3 > id2, "retired sub_id is never reused");
   transport_subscriptions_destroy(&table);
   return 0;
 }

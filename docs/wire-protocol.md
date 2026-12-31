@@ -94,10 +94,11 @@ subscription, and UDP-payload limits.
 
 Each direction assigns monotonic, never-reused subscription IDs (`sub_id`) in
 `1 .. 2^30 - 1`. When a subscription is removed, the endpoint records its
-`sub_id` in a bounded retired ring (64 entries) so in-flight control messages
-or late reliable streams referencing a recently closed subscription are
-ignored cleanly rather than misrouted, while unsolicited IDs remain protocol
-errors. Because IDs are never reused, no alias-fence handshake is needed.
+`sub_id` in a 64-entry retired ring backed by per-category retired high-water
+marks so in-flight control messages or late reliable streams referencing any
+closed subscription are ignored cleanly even across heavy subscription churn,
+while unsolicited IDs remain protocol errors. Because IDs are never reused, no
+alias-fence handshake is needed.
 
 A **track descriptor** encodes `varint sub_id`, `u8 track_type`, `u8 flags`,
 `u8 name_len` (`0 .. 63`), and `name_len` name bytes.

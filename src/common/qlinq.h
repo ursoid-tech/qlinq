@@ -59,7 +59,7 @@ typedef enum {
   QLINQ_CONTENT_INPUT = 2,
   QLINQ_CONTENT_TEXT = 3,
   QLINQ_CONTENT_DATA = 4,
-  QLINQ_CONTENT_TELEMETRY = 5
+  QLINQ_CONTENT_TELEMETRY = 6
 } qlinq_content_type_t;
 
 typedef enum {

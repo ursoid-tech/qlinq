@@ -162,10 +162,89 @@ static void strict_alpn_rejection(void) {
   fixture_destroy(&f);
 }
 
+static void retired_checkpoint_after_churn(void) {
+  transport_fixture_t f;
+  fixture_create(&f, 19936, NULL, NULL);
+  moq_track_id_t ckpt = {.type = MOQ_TRACK_DATA,
+                         .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
+                         .name = "ckpt"};
+  fixture_subscribe(&f, &f.client, ckpt);
+  uint64_t ckpt_id = 0;
+  assert(transport_subscriptions_find_id(&f.client.conn->receive_subscriptions,
+                                         &ckpt, &ckpt_id) == 0);
+  assert(transport_unsubscribe(f.client.transport, ckpt));
+  for (size_t i = 0; i < 8; i++)
+    fixture_tick(&f);
+  /* churn 65 unrelated subscriptions so ckpt_id ages out of the 64-entry ring
+   */
+  for (unsigned n = 0; n < TRANSPORT_SUBSCRIPTION_RETIRED_RING + 1U; n++) {
+    moq_track_id_t tmp = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_RELIABLE};
+    snprintf(tmp.name, sizeof(tmp.name), "churn-%u", n);
+    fixture_subscribe(&f, &f.client, tmp);
+    assert(transport_unsubscribe(f.client.transport, tmp));
+    for (size_t i = 0; i < 4; i++)
+      fixture_tick(&f);
+  }
+  /* delayed checkpoint for the evicted ckpt_id must not disconnect peers */
+  assert(transport_stream_write_track_checkpoint_frame(f.server.conn->stream,
+                                                       ckpt_id, 0, 0, 0, true));
+  for (size_t i = 0; i < 20; i++)
+    fixture_tick(&f);
+  assert(!f.client.disconnected && !f.server.disconnected);
+  fixture_destroy(&f);
+}
+
+static void reliable_remap_reopens_stream(void) {
+  transport_fixture_t f;
+  fixture_create(&f, 19937, NULL, NULL);
+  moq_track_id_t track = {.type = MOQ_TRACK_DATA,
+                          .flags = MOQ_TRACK_FLAG_RELIABLE,
+                          .name = "remap"};
+  fixture_subscribe(&f, &f.client, track);
+  uint8_t first = 11, second = 22;
+  moq_object_t obj = {.track_id = track, .data = &first, .size = 1};
+  assert(transport_publish_ex(f.server.transport, &obj) == QLINQ_SEND_SENT);
+  fixture_receive(&f, &f.client, 1);
+  /* remap subscription to a new sub_id on both sides without unsubscribing */
+  uint64_t new_id = transport_subscriptions_allocate_id(
+      &f.client.conn->receive_subscriptions);
+  assert(transport_subscriptions_add(&f.client.conn->receive_subscriptions,
+                                     track.type, track.flags, track.name,
+                                     new_id));
+  assert(transport_subscriptions_add(&f.server.conn->send_subscriptions,
+                                     track.type, track.flags, track.name,
+                                     new_id));
+  obj.object_id = 1;
+  obj.data = &second;
+  assert(transport_publish_ex(f.server.transport, &obj) == QLINQ_SEND_SENT);
+  fixture_receive(&f, &f.client, 2);
+  assert(!f.client.disconnected && !f.server.disconnected);
+  fixture_destroy(&f);
+}
+
+static void unknown_reliable_preface_rejected(void) {
+  transport_fixture_t f;
+  fixture_create(&f, 19938, NULL, NULL);
+  f.client.allow_disconnect = true;
+  f.server.allow_disconnect = true;
+  quicly_stream_t *bogus = NULL;
+  assert(quicly_open_stream(f.server.conn->quic, &bogus, 1) == 0);
+  uint8_t payload = 7;
+  moq_object_t obj = {.data = &payload, .size = 1};
+  assert(transport_stream_write_object_frame(bogus, 999, &obj, NULL));
+  FIXTURE_PUMP_UNTIL(&f, f.client.disconnected, 2000);
+  assert(f.client.disconnected);
+  fixture_destroy(&f);
+}
+
 int main(void) {
   monotonic_subscription_ids();
   delayed_reliable_streams(MOQ_TRACK_FLAG_RELIABLE);
   delayed_reliable_streams(0);
+  retired_checkpoint_after_churn();
+  reliable_remap_reopens_stream();
+  unknown_reliable_preface_rejected();
   strict_alpn_rejection();
   run_mode(MOQ_TRACK_FLAG_RELIABLE);
   run_mode(0);

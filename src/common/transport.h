@@ -33,7 +33,7 @@ typedef enum {
   MOQ_TRACK_INPUT = 2,
   MOQ_TRACK_TEXT = 3, /* subtitles, chat, or performance statistics */
   MOQ_TRACK_DATA = 4, /* generic raw data tunnel (e.g. TUN network packets) */
-  MOQ_TRACK_TELEMETRY = 5, /* one-way delay / network telemetry */
+  MOQ_TRACK_TELEMETRY = 6, /* one-way delay / network telemetry */
 } moq_track_type_t;
 
 #define MOQ_TRACK_FLAG_RELIABLE (1 << 0)

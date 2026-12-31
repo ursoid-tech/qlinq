@@ -1509,9 +1509,9 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
   moq_track_id_t track;
   if (transport_subscriptions_find_by_id(&conn->receive_subscriptions,
                                          bind->sub_id, &track) != 0) {
-    if (transport_subscriptions_find_retired_by_id(&conn->receive_subscriptions,
-                                                   bind->sub_id, &track) != 0 ||
-        (track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
+    if (!transport_subscriptions_is_retired(&conn->receive_subscriptions,
+                                            bind->sub_id,
+                                            TRANSPORT_SUB_RETIRED_DATAGRAM))
       return false;
     transport_flexicast_flow_t *stale = find_flow(t, bind->flow_id);
     if (stale) {

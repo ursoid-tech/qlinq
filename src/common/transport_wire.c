@@ -672,8 +672,12 @@ static bool fec_extended(const qlinq_wire_fec_header_t *h) {
     return true;
   if (h->flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK)
     return h->symbol_index != 0;
+  uint32_t orig =
+      ((h->flags & QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED) && h->original_size == 0)
+          ? (uint32_t)h->symbol_size * h->data_symbols
+          : h->original_size;
   return h->data_symbols != 1U || h->total_symbols > 32U ||
-         h->original_size != h->symbol_size ||
+         orig != h->symbol_size ||
          (h->wire_payload_size && h->wire_payload_size != h->symbol_size);
 }
 

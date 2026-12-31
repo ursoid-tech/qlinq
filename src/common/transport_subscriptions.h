@@ -27,6 +27,12 @@ typedef struct {
   uint8_t flags;
 } transport_retired_sub_t;
 
+typedef enum {
+  TRANSPORT_SUB_RETIRED_CHECKPOINT = 1,
+  TRANSPORT_SUB_RETIRED_DATAGRAM = 2,
+  TRANSPORT_SUB_RETIRED_RELIABLE = 3
+} transport_retired_kind_t;
+
 typedef struct {
   track_subscription_t *entries;
   size_t capacity;
@@ -39,6 +45,10 @@ typedef struct {
   uint16_t pending_unsubscribe_count;
   transport_retired_sub_t retired[TRANSPORT_SUBSCRIPTION_RETIRED_RING];
   size_t retired_cursor;
+  uint64_t evicted_retired_max_id;
+  uint64_t max_retired_checkpoint_sub_id;
+  uint64_t max_retired_datagram_sub_id;
+  uint64_t max_retired_reliable_sub_id;
 } transport_subscription_table_t;
 
 bool transport_subscriptions_init(transport_subscription_table_t *table,
@@ -64,6 +74,9 @@ int transport_subscriptions_find_by_id(
 int transport_subscriptions_find_retired_by_id(
     const transport_subscription_table_t *table, uint64_t sub_id,
     moq_track_id_t *out_track);
+bool transport_subscriptions_is_retired(
+    const transport_subscription_table_t *table, uint64_t sub_id,
+    transport_retired_kind_t kind);
 int transport_subscriptions_find_id(const transport_subscription_table_t *table,
                                     const moq_track_id_t *track,
                                     uint64_t *out_sub_id);
