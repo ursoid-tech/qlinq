@@ -70,6 +70,11 @@ typedef enum {
 } qlinq_delivery_t;
 
 typedef enum {
+  QLINQ_PROTOCOL_V2 = 0,
+  QLINQ_PROTOCOL_MOQ_LITE_07 = 1
+} qlinq_protocol_t;
+
+typedef enum {
   QLINQ_STREAM_OPEN = 0,
   QLINQ_STREAM_CLOSED
 } qlinq_stream_state_t;
@@ -355,6 +360,8 @@ typedef struct {
   /* optional interface for each explicit bind address; when set, initial
    * binding and subsequent restoration both require the specified interface */
   const char *bind_interface_names[QLINQ_MAX_PATHS];
+  /* wire protocol selection; zero selects QLINQ_PROTOCOL_V2 */
+  qlinq_protocol_t protocol;
 } qlinq_endpoint_config_t;
 
 typedef struct {

@@ -316,8 +316,7 @@ bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
 static bool transport_dgram_lane_can_send(transport_conn_t *conn) {
   if (!tq_conn_has_stream_work(conn))
     return true;
-  if (transport_stream_control_pending(conn->stream) &&
-      quicly_stream_can_send(conn->stream, !quicly_is_blocked(conn->quic)))
+  if (transport_conn_control_can_send(conn))
     return false;
   return conn->dgram_drr_deficit > 0;
 }

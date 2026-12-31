@@ -1707,7 +1707,7 @@ plan_datagrams(transport_t *t, transport_conn_t *conn, const moq_object_t *obj,
   }
 
   /* yield new datagram admission until pending control can be emitted */
-  if (transport_stream_control_pending(conn->stream)) {
+  if (transport_conn_control_pending(conn)) {
     t->stats.ep.publish_blocked_control_pending++;
     return QLINQ_SEND_WOULD_BLOCK;
   }

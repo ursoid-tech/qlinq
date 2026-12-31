@@ -1577,15 +1577,29 @@ static void release_deferred(transport_conn_t *conn, quicly_stream_t *stream) {
   conn->tls_deferred = conn->tls_deferred_head != NULL;
 }
 
-static void on_stream_destroy(quicly_stream_t *stream, quicly_error_t err) {
-  transport_conn_t *conn = *quicly_get_data(stream->conn);
+static void v2_on_stream_destroy(transport_t *t, transport_conn_t *conn,
+                                 quicly_stream_t *stream, quicly_error_t err) {
+  (void)t;
+  (void)err;
   if (conn) {
     if (conn->stream == stream)
       conn->stream = NULL;
+    transport_subscriptions_clear_stream(&conn->send_subscriptions, stream);
+  }
+}
+
+static void on_stream_destroy(quicly_stream_t *stream, quicly_error_t err) {
+  transport_conn_t *conn = *quicly_get_data(stream->conn);
+  if (conn) {
     transport_stream_ctx_t *ctx = stream->data;
     if (ctx)
       release_deferred(conn, stream);
-    transport_subscriptions_clear_stream(&conn->send_subscriptions, stream);
+    const transport_protocol_ops_t *ops =
+        conn->transport ? conn->transport->protocol_ops : NULL;
+    if (ops && ops->on_stream_destroy)
+      ops->on_stream_destroy(conn->transport, conn, stream, err);
+    else
+      v2_on_stream_destroy(conn->transport, conn, stream, err);
   }
   transport_stream_destroy(stream, err);
 }
@@ -1699,25 +1713,49 @@ static void parse_track_stream_messages(transport_t *t, transport_conn_t *conn,
     transport_stream_ingress_shift(stream, consumed);
 }
 
+static void v2_on_stream_receive(transport_t *t, transport_conn_t *conn,
+                                 quicly_stream_t *stream) {
+  if (transport_stream_is_control(stream))
+    parse_control_messages(t, conn, stream);
+  else
+    parse_track_stream_messages(t, conn, stream);
+}
+
 /* Pending application input stays in QUIC's ingress buffer, under explicit
  * per-stream and per-connection bounds. ACK/CRYPTO processing is unaffected. */
 static void dispatch_stream(transport_conn_t *conn, quicly_stream_t *stream) {
-  transport_stream_ctx_t *ctx = stream->data;
   release_deferred(conn, stream);
-  if (ctx->is_control)
-    parse_control_messages(conn->transport, conn, stream);
+  const transport_protocol_ops_t *ops =
+      conn->transport ? conn->transport->protocol_ops : NULL;
+  if (ops && ops->on_stream_receive)
+    ops->on_stream_receive(conn->transport, conn, stream);
   else
-    parse_track_stream_messages(conn->transport, conn, stream);
+    v2_on_stream_receive(conn->transport, conn, stream);
 }
 
 void transport_protocol_resume_deferred(transport_conn_t *conn) {
   if (!conn->tls_deferred || !transport_tls_application_allowed(conn))
     return;
-  /* Pop owned stream entries rather than walking Quicly's mutable hash table:
-   * application callbacks can open/reset streams while controls are replayed.
+  /* Replay deferred control streams before data streams. Pop owned entries
+   * rather than walking Quicly's hash table: callbacks can open/reset streams.
    */
-  if (conn->stream &&
-      ((transport_stream_ctx_t *)conn->stream->data)->tls_deferred)
+  for (;;) {
+    quicly_stream_t *deferred_ctrl = NULL;
+    for (quicly_stream_t *s = conn->control_streams; s;) {
+      transport_stream_ctx_t *sctx = s->data;
+      if (sctx && sctx->tls_deferred) {
+        deferred_ctrl = s;
+        break;
+      }
+      s = sctx ? sctx->control_next : NULL;
+    }
+    if (!deferred_ctrl || !transport_tls_application_allowed(conn))
+      break;
+    dispatch_stream(conn, deferred_ctrl);
+  }
+  if (conn->stream && conn->stream->data &&
+      ((transport_stream_ctx_t *)conn->stream->data)->tls_deferred &&
+      transport_tls_application_allowed(conn))
     dispatch_stream(conn, conn->stream);
   while (conn->tls_deferred_head && transport_tls_application_allowed(conn))
     dispatch_stream(conn, conn->tls_deferred_head);
@@ -1766,11 +1804,12 @@ static void on_receive(quicly_stream_t *stream, size_t off, const void *src,
   dispatch_stream(conn, stream);
 }
 
-static void on_stop_sending(quicly_stream_t *stream, quicly_error_t err) {
+static void v2_on_stream_stop_sending(transport_t *t, transport_conn_t *conn,
+                                      quicly_stream_t *stream,
+                                      quicly_error_t err) {
+  (void)t;
   (void)err;
-  transport_stream_ctx_t *ctx = (transport_stream_ctx_t *)stream->data;
-  transport_conn_t *conn = *quicly_get_data(stream->conn);
-  if (ctx && ctx->is_control) {
+  if (transport_stream_is_control(stream)) {
     quicly_close(stream->conn, 0, "");
   } else if (conn) {
     /* quicly resets sendstate before invoking on_send_stop */
@@ -1778,10 +1817,22 @@ static void on_stop_sending(quicly_stream_t *stream, quicly_error_t err) {
   }
 }
 
-static void on_receive_reset(quicly_stream_t *stream, quicly_error_t err) {
+static void on_stop_sending(quicly_stream_t *stream, quicly_error_t err) {
+  transport_conn_t *conn = *quicly_get_data(stream->conn);
+  const transport_protocol_ops_t *ops =
+      (conn && conn->transport) ? conn->transport->protocol_ops : NULL;
+  if (ops && ops->on_stream_stop_sending)
+    ops->on_stream_stop_sending(conn->transport, conn, stream, err);
+  else
+    v2_on_stream_stop_sending(conn ? conn->transport : NULL, conn, stream, err);
+}
+
+static void v2_on_stream_reset(transport_t *t, transport_conn_t *conn,
+                               quicly_stream_t *stream, quicly_error_t err) {
+  (void)t;
+  (void)conn;
   (void)err;
-  transport_stream_ctx_t *ctx = (transport_stream_ctx_t *)stream->data;
-  if (ctx && ctx->is_control) {
+  if (transport_stream_is_control(stream)) {
     quicly_close(stream->conn, 0, "");
   } else if (quicly_stream_has_send_side(quicly_is_client(stream->conn),
                                          stream->stream_id) &&
@@ -1790,6 +1841,55 @@ static void on_receive_reset(quicly_stream_t *stream, quicly_error_t err) {
                  QUICLY_SENDSTATE_EOS_TYPE_RESET) {
     quicly_reset_stream(stream, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0));
   }
+}
+
+static void on_receive_reset(quicly_stream_t *stream, quicly_error_t err) {
+  transport_conn_t *conn = *quicly_get_data(stream->conn);
+  const transport_protocol_ops_t *ops =
+      (conn && conn->transport) ? conn->transport->protocol_ops : NULL;
+  if (ops && ops->on_stream_reset)
+    ops->on_stream_reset(conn->transport, conn, stream, err);
+  else
+    v2_on_stream_reset(conn ? conn->transport : NULL, conn, stream, err);
+}
+
+static bool v2_on_connection_open(transport_t *t, transport_conn_t *conn,
+                                  bool is_client) {
+  (void)t;
+  if (!is_client)
+    return true;
+  return quicly_open_stream(conn->quic, &conn->stream, 0) == 0 &&
+         conn->stream != NULL;
+}
+
+static void v2_on_connection_service(transport_t *t, transport_conn_t *conn) {
+  (void)t;
+  if (conn->quic_ready)
+    (void)transport_protocol_send_hello(conn);
+  transport_protocol_maybe_emit_connected(conn);
+}
+
+static quicly_error_t v2_on_stream_open(transport_t *t, transport_conn_t *conn,
+                                        quicly_stream_t *stream) {
+  (void)t;
+  bool is_control = (stream->stream_id == 0);
+  transport_stream_set_role(stream, is_control ? TRANSPORT_STREAM_ROLE_CONTROL
+                                               : TRANSPORT_STREAM_ROLE_DATA);
+  if (stream->stream_id != 0 &&
+      !quicly_stream_is_unidirectional(stream->stream_id) &&
+      quicly_stream_is_client_initiated(stream->stream_id) !=
+          quicly_is_client(stream->conn)) {
+    if (conn)
+      (void)transport_protocol_close_error(
+          conn, "protocol error: unexpected bidirectional stream");
+    else
+      quicly_close(stream->conn, TRANSPORT_APP_ERROR_PROTOCOL,
+                   "protocol error: unexpected bidirectional stream");
+    return 0;
+  }
+  if (conn && is_control)
+    conn->stream = stream;
+  return 0;
 }
 
 static quicly_error_t on_stream_open(quicly_stream_open_t *self,
@@ -1815,36 +1915,123 @@ static quicly_error_t on_stream_open(quicly_stream_open_t *self,
   ctx->tls_deferred = false;
   ctx->tls_deferred_next = NULL;
   ctx->tls_deferred_extent = 0;
-  ctx->is_control = (stream->stream_id == 0);
+  ctx->role = TRANSPORT_STREAM_ROLE_UNCLASSIFIED;
+  ctx->control_next = NULL;
+  ctx->control_linked = false;
   ctx->preface_sent = false;
   ctx->preface_received = false;
   ctx->sub_id = 0;
 
   transport_conn_t *conn = *quicly_get_data(stream->conn);
-  if (stream->stream_id != 0 &&
-      !quicly_stream_is_unidirectional(stream->stream_id) &&
-      quicly_stream_is_client_initiated(stream->stream_id) !=
-          quicly_is_client(stream->conn)) {
-    if (conn)
-      (void)transport_protocol_close_error(
-          conn, "protocol error: unexpected bidirectional stream");
-    else
-      quicly_close(stream->conn, TRANSPORT_APP_ERROR_PROTOCOL,
-                   "protocol error: unexpected bidirectional stream");
-    return 0;
-  }
-  if (conn && ctx->is_control) {
-    conn->stream = stream;
-  }
+  const transport_protocol_ops_t *ops =
+      (conn && conn->transport) ? conn->transport->protocol_ops : NULL;
+  if (ops && ops->on_stream_open)
+    return ops->on_stream_open(conn->transport, conn, stream);
+  return v2_on_stream_open(conn ? conn->transport : NULL, conn, stream);
+}
 
-  return 0;
+static void v2_on_datagram(transport_t *t, transport_conn_t *conn,
+                           ptls_iovec_t payload) {
+  (void)t;
+  transport_protocol_receive_datagram(conn, payload, true, 0);
+}
+
+static uint64_t v2_max_streams_bidi(const transport_t *t) {
+  (void)t;
+  return 1U;
+}
+
+static size_t v2_datagram_overhead(const transport_t *t,
+                                   const transport_conn_t *conn) {
+  (void)t;
+  (void)conn;
+  return QLINQ_WIRE_FEC_HEADER_SIZE;
+}
+
+static size_t v2_datagram_body_cap(const transport_t *t,
+                                   const transport_conn_t *conn) {
+  (void)t;
+  (void)conn;
+  return SIZE_MAX;
+}
+
+static size_t v2_max_stream_frame_bytes(const transport_t *t) {
+  (void)t;
+  return TRANSPORT_WIRE_MAX_STREAM_PAYLOAD + QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+         QLINQ_WIRE_STREAM_PREFACE_MAX_SIZE;
+}
+
+const transport_protocol_ops_t qlinq_protocol_v2_ops = {
+    .protocol = QLINQ_PROTOCOL_V2,
+    .alpn = TRANSPORT_ALPN,
+    .alpn_len = sizeof(TRANSPORT_ALPN) - 1U,
+    .on_connection_open = v2_on_connection_open,
+    .on_connection_service = v2_on_connection_service,
+    .on_connection_close = NULL,
+    .on_stream_open = v2_on_stream_open,
+    .on_stream_receive = v2_on_stream_receive,
+    .on_stream_stop_sending = v2_on_stream_stop_sending,
+    .on_stream_reset = v2_on_stream_reset,
+    .on_stream_destroy = v2_on_stream_destroy,
+    .on_datagram = v2_on_datagram,
+    .max_streams_bidi = v2_max_streams_bidi,
+    .datagram_overhead = v2_datagram_overhead,
+    .datagram_body_cap = v2_datagram_body_cap,
+    .max_stream_frame_bytes = v2_max_stream_frame_bytes,
+};
+
+const transport_protocol_ops_t *
+transport_protocol_ops_for(qlinq_protocol_t protocol) {
+  switch (protocol) {
+  case QLINQ_PROTOCOL_V2:
+    return &qlinq_protocol_v2_ops;
+  case QLINQ_PROTOCOL_MOQ_LITE_07:
+    return NULL;
+  }
+  return NULL;
+}
+
+size_t transport_protocol_datagram_overhead(const transport_t *t,
+                                            const transport_conn_t *conn) {
+  const transport_protocol_ops_t *ops = t ? t->protocol_ops : NULL;
+  if (ops && ops->datagram_overhead)
+    return ops->datagram_overhead(t, conn);
+  return QLINQ_WIRE_FEC_HEADER_SIZE;
+}
+
+size_t transport_protocol_datagram_body_cap(const transport_t *t,
+                                            const transport_conn_t *conn) {
+  const transport_protocol_ops_t *ops = t ? t->protocol_ops : NULL;
+  if (ops && ops->datagram_body_cap)
+    return ops->datagram_body_cap(t, conn);
+  return SIZE_MAX;
+}
+
+size_t transport_protocol_usable_datagram_payload(transport_conn_t *conn,
+                                                  size_t path_index) {
+  if (!conn)
+    return 0;
+  size_t limit = transport_datagram_payload_limit(conn, path_index);
+  size_t cap = transport_protocol_datagram_body_cap(conn->transport, conn);
+  if (limit > cap)
+    limit = cap;
+  size_t overhead = transport_protocol_datagram_overhead(conn->transport, conn);
+  return limit > overhead ? limit - overhead : 0;
 }
 
 static void on_receive_datagram_frame(quicly_receive_datagram_frame_t *self,
                                       quicly_conn_t *conn,
                                       ptls_iovec_t payload) {
   (void)self;
-  transport_protocol_receive_datagram(*quicly_get_data(conn), payload, true, 0);
+  transport_conn_t *tconn = *quicly_get_data(conn);
+  if (!tconn)
+    return;
+  const transport_protocol_ops_t *ops =
+      tconn->transport ? tconn->transport->protocol_ops : NULL;
+  if (ops && ops->on_datagram)
+    ops->on_datagram(tconn->transport, tconn, payload);
+  else
+    v2_on_datagram(tconn->transport, tconn, payload);
 }
 
 #if QUICLY_HAVE_FLEXICAST

@@ -53,7 +53,7 @@ static bool dispose(transport_t *t) {
   transport_conn_t *conn = t->client_conn;
   if (conn) {
     quicly_free(conn->quic);
-    control_released = conn->stream == NULL;
+    control_released = conn->stream == NULL && conn->control_streams == NULL;
     transport_subscriptions_destroy(&conn->send_subscriptions);
     transport_subscriptions_destroy(&conn->receive_subscriptions);
     if (conn->receive) {
@@ -1609,9 +1609,174 @@ cleanup:
   return failed;
 }
 
+static size_t test_lite_overhead(const transport_t *t,
+                                 const transport_conn_t *conn) {
+  (void)t;
+  (void)conn;
+  return 32U;
+}
+
+static size_t test_lite_body_cap(const transport_t *t,
+                                 const transport_conn_t *conn) {
+  (void)t;
+  (void)conn;
+  return 1200U;
+}
+
+static size_t test_tiny_body_cap(const transport_t *t,
+                                 const transport_conn_t *conn) {
+  (void)t;
+  (void)conn;
+  return 16U;
+}
+
+typedef struct {
+  unsigned stream_destroys;
+  unsigned conn_closes;
+  bool stream_destroyed_before_conn_close;
+} test_teardown_order_t;
+
+static void test_record_stream_destroy(transport_t *t, transport_conn_t *conn,
+                                       quicly_stream_t *stream,
+                                       quicly_error_t err) {
+  test_teardown_order_t *order = conn ? conn->proto_state : NULL;
+  if (order) {
+    order->stream_destroys++;
+    if (order->conn_closes == 0)
+      order->stream_destroyed_before_conn_close = true;
+  }
+  if (qlinq_protocol_v2_ops.on_stream_destroy)
+    qlinq_protocol_v2_ops.on_stream_destroy(t, conn, stream, err);
+}
+
+static void test_record_conn_close(transport_t *t, transport_conn_t *conn) {
+  (void)t;
+  test_teardown_order_t *order = conn ? conn->proto_state : NULL;
+  if (order) {
+    order->conn_closes++;
+    conn->proto_state = NULL;
+  }
+}
+
+static int protocol_ops_and_multi_control_streams(void) {
+  int failed = 0;
+  transport_t *server = NULL;
+  transport_t *t = repair_fixture(&server);
+  CHECK(t && server && t->client_conn && t->client_conn->stream);
+  transport_conn_t *conn = t->client_conn;
+
+  /* protocol ops registry and fail-fast endpoint config validation */
+  const transport_protocol_ops_t *v2 =
+      transport_protocol_ops_for(QLINQ_PROTOCOL_V2);
+  CHECK(v2 == &qlinq_protocol_v2_ops);
+  CHECK(v2->protocol == QLINQ_PROTOCOL_V2 &&
+        v2->alpn_len == sizeof(TRANSPORT_ALPN) - 1U &&
+        memcmp(v2->alpn, TRANSPORT_ALPN, v2->alpn_len) == 0);
+  CHECK(v2->max_streams_bidi && v2->max_streams_bidi(t) == 1U);
+  CHECK(v2->on_connection_service != NULL);
+  CHECK(transport_protocol_ops_for(QLINQ_PROTOCOL_MOQ_LITE_07) == NULL);
+  CHECK(transport_protocol_ops_for((qlinq_protocol_t)99) == NULL);
+  CHECK(transport_protocol_datagram_overhead(t, conn) ==
+        QLINQ_WIRE_FEC_HEADER_SIZE);
+  CHECK(transport_protocol_datagram_body_cap(t, conn) == SIZE_MAX);
+
+  qlinq_endpoint_config_t cfg = {
+      .bind_addresses = {"127.0.0.1"},
+      .bind_address_count = 1,
+      .port = 19869,
+  };
+  CHECK(cfg.protocol == QLINQ_PROTOCOL_V2);
+  CHECK(transport_endpoint_config_valid(&cfg, true));
+  cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  CHECK(!transport_endpoint_config_valid(&cfg, true));
+  cfg.protocol = (qlinq_protocol_t)99;
+  CHECK(!transport_endpoint_config_valid(&cfg, true));
+
+  /* datagram usable payload obeys both body_cap and overhead */
+  size_t raw_limit = transport_datagram_payload_limit(conn, 0);
+  CHECK(raw_limit > QLINQ_WIRE_FEC_HEADER_SIZE);
+  CHECK(transport_protocol_usable_datagram_payload(conn, 0) ==
+        raw_limit - QLINQ_WIRE_FEC_HEADER_SIZE);
+  transport_protocol_ops_t capped_ops = qlinq_protocol_v2_ops;
+  capped_ops.datagram_overhead = test_lite_overhead;
+  capped_ops.datagram_body_cap = test_lite_body_cap;
+  t->protocol_ops = &capped_ops;
+  size_t expected_cap = raw_limit < 1200U ? raw_limit : 1200U;
+  CHECK(transport_protocol_usable_datagram_payload(conn, 0) ==
+        expected_cap - 32U);
+  capped_ops.datagram_body_cap = test_tiny_body_cap;
+  CHECK(transport_protocol_usable_datagram_payload(conn, 0) == 0);
+  t->protocol_ops = &qlinq_protocol_v2_ops;
+
+  /* multi-control-stream roles and protocol-neutral retained writes */
+  quicly_sendbuf_t *primary_sb =
+      &((transport_stream_ctx_t *)conn->stream->data)->streambuf.egress;
+  if (primary_sb->bytes_written > conn->stream->sendstate.acked.ranges[0].end) {
+    CHECK(acknowledge(conn->stream,
+                      primary_sb->bytes_written -
+                          conn->stream->sendstate.acked.ranges[0].end));
+  }
+  CHECK(!transport_conn_control_pending(conn));
+  CHECK(!transport_conn_control_can_send(conn));
+
+  quicly_stream_t *ctrl2 = NULL;
+  CHECK(quicly_open_stream(conn->quic, &ctrl2, 1) == 0 && ctrl2 != NULL);
+  CHECK(transport_stream_is_data(ctrl2) && !transport_stream_is_control(ctrl2));
+  transport_stream_set_role(ctrl2, TRANSPORT_STREAM_ROLE_UNCLASSIFIED);
+  CHECK(!transport_stream_is_control(ctrl2) &&
+        !transport_stream_is_data(ctrl2));
+  transport_stream_set_role(ctrl2, TRANSPORT_STREAM_ROLE_CONTROL);
+  CHECK(transport_stream_is_control(ctrl2) && !transport_stream_is_data(ctrl2));
+  const uint8_t p0[] = {0x10, 0x20};
+  const uint8_t p1[] = {0x30, 0x40, 0x50};
+  const uint8_t p2[] = {0x60};
+  CHECK(transport_stream_write_retained(ctrl2, false, p0, sizeof(p0), p1,
+                                        sizeof(p1), p2, sizeof(p2)));
+  CHECK(transport_conn_control_pending(conn));
+  CHECK(transport_conn_control_can_send(conn));
+  uint8_t emitted[16] = {0};
+  size_t emit_len = sizeof(emitted);
+  int wrote_all = 0;
+  ctrl2->callbacks->on_send_emit(ctrl2, 0, emitted, &emit_len, &wrote_all);
+  const uint8_t expected_bytes[] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
+  CHECK(emit_len == sizeof(expected_bytes) && wrote_all == 1 &&
+        memcmp(emitted, expected_bytes, sizeof(expected_bytes)) == 0);
+
+  /* switching ctrl2 to data unlinks it from conn->control_streams */
+  transport_stream_set_role(ctrl2, TRANSPORT_STREAM_ROLE_DATA);
+  CHECK(!transport_stream_is_control(ctrl2) && transport_stream_is_data(ctrl2));
+  CHECK(!transport_conn_control_pending(conn));
+  CHECK(!transport_conn_control_can_send(conn));
+
+  /* re-link as control and verify teardown releases all retained bytes */
+  transport_stream_set_role(ctrl2, TRANSPORT_STREAM_ROLE_CONTROL);
+  CHECK(transport_conn_control_pending(conn));
+
+  /* verify destroy_connection destroys streams before on_connection_close */
+  test_teardown_order_t order = {0};
+  transport_protocol_ops_t order_ops = qlinq_protocol_v2_ops;
+  order_ops.on_stream_destroy = test_record_stream_destroy;
+  order_ops.on_connection_close = test_record_conn_close;
+  server->protocol_ops = &order_ops;
+  CHECK(server->conn_count == 1 && server->conns[0]);
+  server->conns[0]->proto_state = &order;
+  transport_destroy(server);
+  server = NULL;
+  CHECK(order.stream_destroys >= 1 && order.conn_closes == 1 &&
+        order.stream_destroyed_before_conn_close);
+cleanup:
+  if (t)
+    t->protocol_ops = &qlinq_protocol_v2_ops;
+  if (!dispose(t))
+    failed = 1;
+  transport_destroy(server);
+  return failed;
+}
+
 int main(void) {
   int failed =
       stream_emission_cursor() || ingress_compaction() ||
+      protocol_ops_and_multi_control_streams() ||
       track_dispatch_consumption() || control_dispatch_consumption() ||
       control_error_accounting() || checkpoint_ack_pressure() ||
       repair_response_outcomes() || repair_queue_preflight(64, 24) ||

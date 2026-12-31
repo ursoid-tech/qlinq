@@ -42,7 +42,8 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
        ep->pacing == QLINQ_PACING_DISABLED) ||
       (ep->repair_mode != QLINQ_REPAIR_AUTO &&
        ep->repair_mode != QLINQ_REPAIR_INDEXED &&
-       ep->repair_mode != QLINQ_REPAIR_RATELESS))
+       ep->repair_mode != QLINQ_REPAIR_RATELESS) ||
+      ep->protocol != QLINQ_PROTOCOL_V2)
     return false;
   for (size_t i = 0; i < ep->bind_address_count; i++) {
     if (ep->bind_interface_names[i] &&

@@ -394,8 +394,7 @@ static bool subblock_deadline_terminally_unsendable(
     transport_conn_t *conn = transport_connection_at(t, c);
     if (!tp_recipient_eligible_for_meta(t, conn, &track_obj->track_id, &cmeta))
       continue;
-    if (transport_stream_control_pending(conn->stream) ||
-        conn->dgram_stage_count != 0)
+    if (transport_conn_control_pending(conn) || conn->dgram_stage_count != 0)
       return false;
     if (t->has_scheduler_ops) {
       const track_subscription_t *sub = transport_subscriptions_find_const(

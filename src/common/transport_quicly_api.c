@@ -694,10 +694,9 @@ bool transport_mock_native_path_state(transport_t *t, transport_conn_t *conn,
 size_t transport_connection_datagram_symbol_size(transport_conn_t *conn) {
   size_t symbol_size = 0;
   for (size_t path = 0; path < TRANSPORT_MAX_QUIC_PATHS; path++) {
-    size_t limit = transport_datagram_payload_limit(conn, path);
-    if (limit <= QLINQ_WIRE_FEC_HEADER_SIZE)
+    size_t size = transport_protocol_usable_datagram_payload(conn, path);
+    if (size == 0)
       continue;
-    size_t size = limit - QLINQ_WIRE_FEC_HEADER_SIZE;
     if (size > QLINQ_FEC_MAX_SYMBOL_SIZE)
       size = QLINQ_FEC_MAX_SYMBOL_SIZE;
     if (symbol_size == 0 || size < symbol_size)
@@ -834,7 +833,7 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
           return false;
       }
     } else {
-      if (transport_stream_control_pending(conn->stream))
+      if (transport_conn_control_pending(conn))
         return false;
       uint8_t importance = transport_classify_object_importance(
           track_id, false, 0, profile.checkpoint_recovery, 0, NULL);

@@ -27,6 +27,12 @@
 #define TRANSPORT_STREAM_ENDPOINT_CONTROL_BYTE_RESERVE (2U * 1024U * 1024U)
 #define TRANSPORT_STREAM_ENDPOINT_CONTROL_VECTOR_RESERVE 256U
 
+typedef enum {
+  TRANSPORT_STREAM_ROLE_UNCLASSIFIED = 0,
+  TRANSPORT_STREAM_ROLE_CONTROL = 1,
+  TRANSPORT_STREAM_ROLE_DATA = 2
+} transport_stream_role_t;
+
 typedef struct {
   quicly_streambuf_t streambuf;
   transport_t *owner;
@@ -37,7 +43,9 @@ typedef struct {
   quicly_stream_t *tls_deferred_next;
   bool tls_deferred;
   size_t tls_deferred_extent;
-  bool is_control;
+  transport_stream_role_t role;
+  quicly_stream_t *control_next;
+  bool control_linked;
   bool preface_sent;
   bool preface_received;
   uint64_t sub_id;
@@ -49,8 +57,15 @@ typedef struct {
   size_t emitted_bytes;
 } transport_stream_ctx_t;
 
+void transport_stream_set_role(quicly_stream_t *stream,
+                               transport_stream_role_t role);
+bool transport_stream_is_control(const quicly_stream_t *stream);
+bool transport_stream_is_data(const quicly_stream_t *stream);
+
 /* yield new datagram admission while control bytes need sending */
 bool transport_stream_control_pending(const quicly_stream_t *stream);
+bool transport_conn_control_pending(const transport_conn_t *conn);
+bool transport_conn_control_can_send(transport_conn_t *conn);
 
 /* frame_len includes the qlinq frame header. Application data and retryable
  * requests preserve the essential-control reserve. This is advisory; writers
@@ -76,6 +91,12 @@ int transport_stream_ingress_receive(quicly_stream_t *stream, size_t off,
 void transport_stream_ingress_shift(quicly_stream_t *stream, size_t delta);
 void transport_stream_destroy(quicly_stream_t *stream, quicly_error_t err);
 
+/* protocol-neutral retained stream write enforcing stream/endpoint budgets */
+bool transport_stream_write_retained(quicly_stream_t *stream,
+                                     bool application_data, const void *part0,
+                                     size_t len0, const void *part1,
+                                     size_t len1, const void *part2,
+                                     size_t len2);
 bool transport_stream_write_parts(quicly_stream_t *stream, uint8_t type,
                                   const void *prefix, size_t prefix_len,
                                   const void *payload, size_t payload_len);

@@ -225,7 +225,8 @@ static bool transport_conn_has_sendable_datagrams(transport_conn_t *conn) {
 
 static bool is_reliable_app_stream(const transport_conn_t *conn,
                                    const quicly_stream_t *stream) {
-  return conn && stream && stream->stream_id >= 0 && stream != conn->stream;
+  return conn && stream && stream->stream_id >= 0 &&
+         transport_stream_is_data(stream);
 }
 
 static bool stream_allowed_on_uplink(const transport_conn_t *conn,
