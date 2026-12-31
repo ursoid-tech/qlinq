@@ -188,7 +188,7 @@ static int restage_retained_fec(void *context,
       /* retire original EAGAIN-dropped token so loss is not double-counted */
       for (size_t k = 0; k < TRANSPORT_RACK_RING_CAP; k++) {
         transport_rack_inflight_t *slot = &conn->rack_ring[k];
-        if (slot->active && slot->alias == hdr.alias &&
+        if (slot->active && slot->sub_id == hdr.sub_id &&
             slot->group_id == hdr.group_id &&
             slot->object_id == hdr.object_id &&
             slot->symbol_index == hdr.symbol_index) {
@@ -630,8 +630,8 @@ static bool start_client_connection(transport_t *t) {
     return false;
   }
 
-  static const ptls_iovec_t offered_protocol = {
-      (uint8_t *)TRANSPORT_FENCE_ALPN, sizeof(TRANSPORT_FENCE_ALPN) - 1};
+  static const ptls_iovec_t offered_protocol = {(uint8_t *)TRANSPORT_ALPN,
+                                                sizeof(TRANSPORT_ALPN) - 1};
   ptls_handshake_properties_t handshake = {0};
   handshake.client.negotiated_protocols.list = &offered_protocol;
   handshake.client.negotiated_protocols.count = 1;
@@ -729,20 +729,18 @@ static bool validate_drive_config(const transport_config_t *config,
   return true;
 }
 
-static int select_fence_alpn(ptls_on_client_hello_t *self, ptls_t *tls,
-                             ptls_on_client_hello_parameters_t *params) {
+static int select_alpn(ptls_on_client_hello_t *self, ptls_t *tls,
+                       ptls_on_client_hello_parameters_t *params) {
   (void)self;
   for (size_t i = 0; i < params->negotiated_protocols.count; i++) {
     ptls_iovec_t protocol = params->negotiated_protocols.list[i];
-    if (protocol.len == strlen(TRANSPORT_FENCE_ALPN) &&
-        memcmp(protocol.base, TRANSPORT_FENCE_ALPN, protocol.len) == 0)
-      return ptls_set_negotiated_protocol(tls, TRANSPORT_FENCE_ALPN,
-                                          protocol.len);
+    if (protocol.len == strlen(TRANSPORT_ALPN) &&
+        memcmp(protocol.base, TRANSPORT_ALPN, protocol.len) == 0)
+      return ptls_set_negotiated_protocol(tls, TRANSPORT_ALPN, protocol.len);
   }
-  /* legacy clients offered no ALPN; keep their existing wire behavior */
-  return 0;
+  return PTLS_ALERT_NO_APPLICATION_PROTOCOL;
 }
-static ptls_on_client_hello_t fence_client_hello = {select_fence_alpn};
+static ptls_on_client_hello_t alpn_client_hello = {select_alpn};
 
 static bool init_drive_quic_context(transport_t *t,
                                     const transport_config_t *config) {
@@ -752,7 +750,7 @@ static bool init_drive_quic_context(transport_t *t,
   /* setup cryptographic context */
   t->tls_ctx.random_bytes = ptls_openssl_random_bytes;
   t->tls_ctx.get_time = &ptls_get_time;
-  t->tls_ctx.on_client_hello = &fence_client_hello;
+  t->tls_ctx.on_client_hello = &alpn_client_hello;
   if (!transport_tls_configure_groups(t, sec->tls_group_policy))
     return false;
   if (!transport_tls_configure_crypto_backend(t))
@@ -849,7 +847,8 @@ static bool init_drive_quic_context(transport_t *t,
   uint64_t reliable_stream_window = t->limits.max_stream_egress_bytes;
   uint64_t reliable_object_window =
       (uint64_t)t->limits.max_reliable_record_bytes +
-      QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE;
+      QLINQ_WIRE_STREAM_PREFACE_MAX_SIZE +
+      QLINQ_WIRE_RELIABLE_RECORD_HEADER_MAX_SIZE;
   if (reliable_stream_window < reliable_object_window)
     reliable_stream_window = reliable_object_window;
   t->quic_ctx.transport_params.max_stream_data.uni = reliable_stream_window;
@@ -1645,9 +1644,11 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
 
   transport_conn_t *flexicast_source = NULL;
   ptls_iovec_t flexicast_payload = ptls_iovec_init(NULL, 0);
+  uint64_t flexicast_sub_id = 0;
   const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
-  if (fc && fc->receive_unicast_ecn(t, buf, len, psa, &flexicast_source,
-                                    &flexicast_payload, ecn)) {
+  if (fc &&
+      fc->receive_unicast_ecn(t, buf, len, psa, &flexicast_source,
+                              &flexicast_payload, &flexicast_sub_id, ecn)) {
     if (flexicast_source && flexicast_payload.base &&
         !(flexicast_source->authenticated &&
           transport_simulated_loss(t, t->simulated_loss_rate))) {
@@ -1655,7 +1656,7 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
           t, flexicast_source, fd_idx, (struct sockaddr *)&effective_dest, psa);
       (void)fc_dest;
       transport_protocol_receive_datagram(flexicast_source, flexicast_payload,
-                                          false);
+                                          false, flexicast_sub_id);
       end_active_rx(flexicast_source);
     }
     return;
@@ -2186,7 +2187,6 @@ void transport_engine_end_turn(transport_t *t) {
   uint64_t now = transport_now_ms(t);
   tq_update_path_measurements(t, now);
   transport_retry_unsubscribes(t);
-  transport_retry_reliable_fences(t);
   transport_recovery_tick(t, (int64_t)now);
   service_connections(t, now);
   t->tick_active = false;

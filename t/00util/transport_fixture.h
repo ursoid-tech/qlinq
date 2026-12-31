@@ -278,21 +278,21 @@ static inline void fixture_receive(transport_fixture_t *fixture,
   assert(receiver->objects == expected);
 }
 
-static inline void fixture_inject_nack(quicly_stream_t *stream, uint8_t alias,
+static inline void fixture_inject_nack(quicly_stream_t *stream, uint64_t sub_id,
                                        uint8_t flags, uint64_t group_id,
                                        uint64_t object_id,
                                        const uint16_t *missing,
                                        uint16_t count) {
-  uint8_t frame[128];
+  uint8_t payload[128];
   size_t nack_len = 0;
-  assert(qlinq_wire_encode_nack(frame + QLINQ_WIRE_FRAME_HEADER_SIZE,
-                                sizeof(frame) - QLINQ_WIRE_FRAME_HEADER_SIZE,
-                                alias, flags, group_id, object_id, missing,
-                                count, &nack_len) == QLINQ_WIRE_OK);
-  assert(qlinq_wire_encode_frame_header(
-             frame, sizeof(frame), QLINQ_WIRE_NACK, nack_len,
-             TRANSPORT_WIRE_MAX_STREAM_PAYLOAD) == QLINQ_WIRE_OK);
-  size_t total_len = QLINQ_WIRE_FRAME_HEADER_SIZE + nack_len;
+  assert(qlinq_wire_encode_nack(payload, sizeof(payload), sub_id, flags,
+                                group_id, object_id, missing, count,
+                                &nack_len) == QLINQ_WIRE_OK);
+  uint8_t frame[144];
+  size_t total_len = 0;
+  assert(qlinq_wire_encode_frame(frame, sizeof(frame), QLINQ_WIRE_NACK, payload,
+                                 nack_len, TRANSPORT_WIRE_MAX_STREAM_PAYLOAD,
+                                 &total_len) == QLINQ_WIRE_OK);
   size_t offset = transport_stream_ingress_get(stream).len;
   size_t received = total_len;
   uint64_t abs_off = stream->recvstate.data_off + offset;

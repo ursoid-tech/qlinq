@@ -42,8 +42,9 @@ static bool stream_can_accept_reserved(quicly_stream_t *stream,
   if (!stream || !stream->conn || !stream->data ||
       !quicly_sendstate_is_open(&stream->sendstate) ||
       quicly_get_state(stream->conn) >= QUICLY_STATE_CLOSING ||
-      frame_len >
-          TRANSPORT_WIRE_MAX_STREAM_PAYLOAD + QLINQ_WIRE_FRAME_HEADER_SIZE)
+      frame_len > TRANSPORT_WIRE_MAX_STREAM_PAYLOAD +
+                      QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+                      QLINQ_WIRE_STREAM_PREFACE_MAX_SIZE)
     return false;
   transport_t *t = stream_owner(stream);
   if (!t)
@@ -56,9 +57,8 @@ static bool stream_can_accept_reserved(quicly_stream_t *stream,
   size_t scaled_vectors = endpoint_limit / 2048U;
   if (scaled_vectors > vector_limit)
     vector_limit = scaled_vectors;
-  /* Bound tiny control frames without making large-object throughput depend on
-   * a fixed frame count. The retained-byte and vector budgets below remain the
-   * hard resource limits. */
+  /* bound tiny control frames without making large-object throughput depend on
+   * a fixed frame count */
   size_t frame_limit =
       stream_limit / TRANSPORT_STREAM_MIN_FRAME_ACCOUNTING_BYTES;
   if (frame_limit > vector_limit)
@@ -80,9 +80,7 @@ static bool stream_can_accept_reserved(quicly_stream_t *stream,
   if (frame_limit == 0)
     return false;
   size_t frame_bytes = sizeof(retained_frame_t) + frame_len;
-  /* Check the backlog before adding the next whole frame. One frame can cross
-   * the threshold, so even a frame larger than it can make progress. QUIC's
-   * high-water mark includes sent bytes still waiting for acknowledgement. */
+  /* check the backlog before adding the next whole frame */
   if (!ctx->is_control && t->limits.max_stream_unsent_bytes &&
       sb->bytes_written > stream->sendstate.size_inflight &&
       sb->bytes_written - stream->sendstate.size_inflight >=
@@ -100,8 +98,6 @@ static bool stream_can_accept_reserved(quicly_stream_t *stream,
       *reserved_vectors >
           vector_limit - t->stats.ep.stream_egress_vector_capacity)
     return false;
-  /* Quicly normally doubles the vector array. Near a byte/vector limit, use
-   * the remaining capacity instead of stranding up to half the budget. */
   size_t growth = vector_growth(sb);
   size_t available = vector_limit - t->stats.ep.stream_egress_vector_capacity -
                      *reserved_vectors;
@@ -168,27 +164,22 @@ bool transport_stream_has_retained_frame(quicly_stream_t *stream, uint8_t type,
       (payload_len != 0 && !payload) ||
       payload_len > TRANSPORT_WIRE_MAX_STREAM_PAYLOAD)
     return false;
-  uint8_t header[QLINQ_WIRE_FRAME_HEADER_SIZE];
+  uint8_t header[QLINQ_WIRE_FRAME_HEADER_MAX_SIZE];
+  size_t hdr_len = 0;
   if (qlinq_wire_encode_frame_header(header, sizeof(header), type, payload_len,
-                                     TRANSPORT_WIRE_MAX_STREAM_PAYLOAD) !=
-      QLINQ_WIRE_OK)
+                                     TRANSPORT_WIRE_MAX_STREAM_PAYLOAD,
+                                     &hdr_len) != QLINQ_WIRE_OK)
     return false;
   transport_stream_ctx_t *ctx = stream->data;
   const quicly_sendbuf_t *sb = &ctx->streambuf.egress;
-  /* QUIC owns retransmission while the request is retained, including partial
-   * ACKs and later ACKed ranges held behind an unacknowledged prefix. Once the
-   * complete frame shifts out, a missing repair response can trigger a fresh
-   * application request. The frame budget bounds this scan; no index is
-   * allocated. */
   for (size_t i = sb->vecs.size; i != 0; i--) {
     const quicly_sendbuf_vec_t *vec = &sb->vecs.entries[i - 1];
-    if (vec->cb != &retained_callbacks ||
-        vec->len != sizeof(header) + payload_len)
+    if (vec->cb != &retained_callbacks || vec->len != hdr_len + payload_len)
       continue;
     const retained_frame_t *frame = vec->cbdata;
-    if (memcmp(frame->bytes, header, sizeof(header)) == 0 &&
+    if (memcmp(frame->bytes, header, hdr_len) == 0 &&
         (payload_len == 0 ||
-         memcmp(frame->bytes + sizeof(header), payload, payload_len) == 0))
+         memcmp(frame->bytes + hdr_len, payload, payload_len) == 0))
       return true;
   }
   return false;
@@ -218,9 +209,6 @@ void transport_stream_egress_shift(quicly_stream_t *stream, size_t delta) {
     ctx->emit_index -= removed;
     ctx->emit_prefix -= first_offset + delta - sb->off_in_first_vec;
   }
-  /* Quicly keeps a vector array at its historical high-water capacity until
-   * the stream becomes empty. Many concurrent control streams can accumulate
-   * that slack across peers. */
   if (sb->vecs.capacity > 4 && sb->vecs.size <= sb->vecs.capacity / 4) {
     size_t compact = 4;
     while (compact < sb->vecs.size)
@@ -232,9 +220,6 @@ void transport_stream_egress_shift(quicly_stream_t *stream, size_t delta) {
       sb->vecs.capacity = compact;
     }
   }
-  /* Partial ACKs keep their entire frame allocation charged. Quicly also
-   * retains its vector array until the last entry is released unless the
-   * compaction above reclaims its unused tail. */
   release_vector_capacity(ctx, capacity - sb->vecs.capacity);
 }
 
@@ -256,8 +241,6 @@ void transport_stream_egress_emit(quicly_stream_t *stream, size_t off,
          position - prefix >= sb->vecs.entries[index].len) {
     prefix += sb->vecs.entries[index++].len;
   }
-  /* Retransmitting older bytes must not discard the forward-send cursor.
-   * Indices also survive append reallocations and ACK-driven compaction. */
   if (prefix >= ctx->emit_prefix) {
     ctx->emit_index = index;
     ctx->emit_prefix = prefix;
@@ -297,10 +280,6 @@ int transport_stream_ingress_receive(quicly_stream_t *stream, size_t off,
     return -1;
   }
   size_t remaining = buffer->off - ctx->ingress_prefix;
-  /* Keep the consumed prefix while the allocation has room. Moving an
-   * out-of-order tail on every consumption threshold wastes bandwidth even
-   * when subsequent input only fills holes in the existing extent. Compact
-   * before growing, and copy no more bytes than have been consumed. */
   if (off + ctx->ingress_prefix + len > buffer->capacity &&
       ctx->ingress_prefix != 0 && ctx->ingress_prefix >= remaining) {
     memmove(buffer->base, buffer->base + ctx->ingress_prefix, remaining);
@@ -317,8 +296,6 @@ void transport_stream_ingress_shift(quicly_stream_t *stream, size_t delta) {
   assert(delta <= buffer->off - ctx->ingress_prefix);
   ctx->ingress_prefix += delta;
   size_t remaining = buffer->off - ctx->ingress_prefix;
-  /* An empty buffer can reuse its allocation immediately. Otherwise defer
-   * compaction until receiving more bytes would need additional capacity. */
   if (remaining == 0) {
     buffer->off = 0;
     ctx->ingress_prefix = 0;
@@ -345,23 +322,11 @@ static bool write_failed(quicly_stream_t *stream, bool application_data) {
   return false;
 }
 
-bool transport_stream_write_parts(quicly_stream_t *stream, uint8_t type,
-                                  const void *prefix, size_t prefix_len,
-                                  const void *payload, size_t payload_len) {
-  if (!stream || !stream->conn || !stream->data ||
-      prefix_len > SIZE_MAX - payload_len || (prefix_len > 0 && !prefix) ||
-      (payload_len > 0 && !payload))
-    return false;
-  if (!transport_tls_application_allowed(*quicly_get_data(stream->conn)))
-    return false;
-  size_t wire_payload_len = prefix_len + payload_len;
-  if (wire_payload_len > TRANSPORT_WIRE_MAX_STREAM_PAYLOAD ||
-      wire_payload_len > SIZE_MAX - QLINQ_WIRE_FRAME_HEADER_SIZE)
-    return false;
-
-  bool application_data =
-      type == QLINQ_WIRE_TRACK_OBJECT || type == QLINQ_WIRE_UNICAST;
-  size_t frame_len = QLINQ_WIRE_FRAME_HEADER_SIZE + wire_payload_len;
+static bool write_retained_bytes(quicly_stream_t *stream, bool application_data,
+                                 const void *hdr, size_t hdr_len,
+                                 const void *prefix, size_t prefix_len,
+                                 const void *payload, size_t payload_len) {
+  size_t frame_len = hdr_len + prefix_len + payload_len;
   size_t reserved_bytes = 0, planned_growth = 0;
   if (!stream_can_accept_reserved(stream, frame_len, application_data,
                                   &reserved_bytes, &planned_growth)) {
@@ -377,17 +342,12 @@ bool transport_stream_write_parts(quicly_stream_t *stream, uint8_t type,
     return write_failed(stream, application_data);
   retained->ctx = ctx;
   uint8_t *frame = retained->bytes;
-  if (qlinq_wire_encode_frame_header(frame, frame_len, type, wire_payload_len,
-                                     TRANSPORT_WIRE_MAX_STREAM_PAYLOAD) !=
-      QLINQ_WIRE_OK) {
-    free(retained);
-    return false;
-  }
+  if (hdr_len > 0)
+    memcpy(frame, hdr, hdr_len);
   if (prefix_len > 0)
-    memcpy(frame + QLINQ_WIRE_FRAME_HEADER_SIZE, prefix, prefix_len);
+    memcpy(frame + hdr_len, prefix, prefix_len);
   if (payload_len > 0)
-    memcpy(frame + QLINQ_WIRE_FRAME_HEADER_SIZE + prefix_len, payload,
-           payload_len);
+    memcpy(frame + hdr_len + prefix_len, payload, payload_len);
 
   quicly_sendbuf_vec_t vec = {&retained_callbacks, frame_len, retained};
   quicly_sendbuf_t *sb = &ctx->streambuf.egress;
@@ -427,10 +387,27 @@ bool transport_stream_write_parts(quicly_stream_t *stream, uint8_t type,
       stats->ep.stream_egress_peak_vectors)
     stats->ep.stream_egress_peak_vectors =
         stats->ep.stream_egress_vector_capacity;
-  /* A send-state allocation can fail after Quicly appended the vector. The
-   * stream owns it in that case; fail the connection rather than free it twice
-   * or let an application retry a frame that could subsequently be sent. */
   return ret == 0 ? true : write_failed(stream, application_data && !appended);
+}
+
+bool transport_stream_write_parts(quicly_stream_t *stream, uint8_t type,
+                                  const void *prefix, size_t prefix_len,
+                                  const void *payload, size_t payload_len) {
+  if (!stream || !stream->conn || !stream->data ||
+      prefix_len > SIZE_MAX - payload_len || (prefix_len > 0 && !prefix) ||
+      (payload_len > 0 && !payload))
+    return false;
+  if (!transport_tls_application_allowed(*quicly_get_data(stream->conn)))
+    return false;
+  size_t wire_payload_len = prefix_len + payload_len;
+  uint8_t header[QLINQ_WIRE_FRAME_HEADER_MAX_SIZE];
+  size_t hdr_len = 0;
+  if (qlinq_wire_encode_frame_header(
+          header, sizeof(header), type, wire_payload_len,
+          TRANSPORT_WIRE_MAX_STREAM_PAYLOAD, &hdr_len) != QLINQ_WIRE_OK)
+    return false;
+  return write_retained_bytes(stream, false, header, hdr_len, prefix,
+                              prefix_len, payload, payload_len);
 }
 
 bool transport_stream_write_frame(quicly_stream_t *stream, uint8_t type,
@@ -440,7 +417,7 @@ bool transport_stream_write_frame(quicly_stream_t *stream, uint8_t type,
 }
 
 bool transport_stream_write_track_frame(quicly_stream_t *stream, uint8_t type,
-                                        uint8_t alias,
+                                        uint64_t sub_id,
                                         const moq_track_id_t *track_id) {
   if (!track_id)
     return false;
@@ -448,12 +425,12 @@ bool transport_stream_write_track_frame(quicly_stream_t *stream, uint8_t type,
   if (name_len > QLINQ_WIRE_MAX_TRACK_NAME)
     return false;
 
-  qlinq_wire_track_t wire_track = {.alias = alias,
+  qlinq_wire_track_t wire_track = {.sub_id = sub_id,
                                    .track_type = (uint8_t)track_id->type,
                                    .flags = track_id->flags};
   memcpy(wire_track.name, track_id->name, name_len);
   wire_track.name[name_len] = '\0';
-  uint8_t payload[4 + QLINQ_WIRE_MAX_TRACK_NAME];
+  uint8_t payload[QLINQ_WIRE_TRACK_MAX_SIZE];
   size_t encoded_len = 0;
   if (qlinq_wire_encode_track(payload, sizeof(payload), &wire_track,
                               &encoded_len) != QLINQ_WIRE_OK)
@@ -461,74 +438,123 @@ bool transport_stream_write_track_frame(quicly_stream_t *stream, uint8_t type,
   return transport_stream_write_frame(stream, type, payload, encoded_len);
 }
 
-bool transport_stream_write_object_frame(quicly_stream_t *stream, uint8_t alias,
-                                         const moq_object_t *object) {
-  if (!stream || !object || (object->size > 0 && !object->data) ||
+size_t transport_stream_object_frame_size(const quicly_stream_t *stream,
+                                          uint64_t sub_id,
+                                          const moq_object_t *object) {
+  if (!object)
+    return 0;
+  qlinq_wire_reliable_record_t rec = {.is_keyframe = object->is_keyframe,
+                                      .priority = object->priority,
+                                      .group_id = object->group_id,
+                                      .object_id = object->object_id};
+  size_t preface = 0;
+  const transport_stream_ctx_t *ctx = stream ? stream->data : NULL;
+  if (!ctx || !ctx->preface_sent)
+    preface = 1U + qlinq_wire_varint_size(sub_id);
+  size_t rec_hdr = qlinq_wire_reliable_record_header_size(&rec, object->size);
+  if (!rec_hdr)
+    return 0;
+  return preface + rec_hdr + object->size;
+}
+
+bool transport_stream_write_object_frame(quicly_stream_t *stream,
+                                         uint64_t sub_id,
+                                         const moq_object_t *object,
+                                         size_t *framing_bytes_out) {
+  if (!stream || !stream->conn || !stream->data || !object ||
+      (object->size > 0 && !object->data) ||
       object->size > TRANSPORT_MAX_RELIABLE_OBJECT_SIZE)
     return false;
-  uint8_t header[QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE];
-  qlinq_wire_track_object_t wire_object = {.alias = alias,
-                                           .is_keyframe = object->is_keyframe,
-                                           .priority = object->priority,
-                                           .group_id = object->group_id,
-                                           .object_id = object->object_id};
-  if (qlinq_wire_encode_track_object(header, sizeof(header), &wire_object) !=
-      QLINQ_WIRE_OK)
+  if (!transport_tls_application_allowed(*quicly_get_data(stream->conn)))
     return false;
-  return transport_stream_write_parts(stream, QLINQ_WIRE_TRACK_OBJECT, header,
-                                      sizeof(header), object->data,
-                                      object->size);
+  transport_stream_ctx_t *ctx = stream->data;
+  uint8_t preface[QLINQ_WIRE_STREAM_PREFACE_MAX_SIZE];
+  size_t preface_len = 0;
+  if (!ctx->preface_sent) {
+    if (qlinq_wire_encode_stream_preface(preface, sizeof(preface),
+                                         QLINQ_WIRE_STREAM_TYPE_RELIABLE,
+                                         sub_id, &preface_len) != QLINQ_WIRE_OK)
+      return false;
+  } else if (ctx->sub_id != sub_id) {
+    return false;
+  }
+  qlinq_wire_reliable_record_t rec = {.is_keyframe = object->is_keyframe,
+                                      .priority = object->priority,
+                                      .group_id = object->group_id,
+                                      .object_id = object->object_id};
+  uint8_t rec_hdr[QLINQ_WIRE_RELIABLE_RECORD_HEADER_MAX_SIZE];
+  size_t rec_hdr_len = 0;
+  if (qlinq_wire_encode_reliable_record_header(
+          rec_hdr, sizeof(rec_hdr), &rec, object->size,
+          TRANSPORT_MAX_RELIABLE_OBJECT_SIZE, &rec_hdr_len) != QLINQ_WIRE_OK)
+    return false;
+  if (!write_retained_bytes(stream, true, preface, preface_len, rec_hdr,
+                            rec_hdr_len, object->data, object->size))
+    return false;
+  if (!ctx->preface_sent) {
+    ctx->preface_sent = true;
+    ctx->sub_id = sub_id;
+  }
+  if (framing_bytes_out)
+    *framing_bytes_out = preface_len + rec_hdr_len;
+  return true;
 }
 
 bool transport_stream_write_track_end_frame(quicly_stream_t *stream,
-                                            uint8_t alias, uint64_t group_id,
+                                            uint64_t sub_id, uint64_t group_id,
                                             uint64_t final_object_id) {
-  uint8_t payload[QLINQ_WIRE_TRACK_END_SIZE];
-  qlinq_wire_track_end_t end = {
-      .alias = alias, .group_id = group_id, .final_object_id = final_object_id};
-  if (qlinq_wire_encode_track_end(payload, sizeof(payload), &end) !=
+  uint8_t payload[QLINQ_WIRE_TRACK_END_MAX_SIZE];
+  size_t written = 0;
+  qlinq_wire_track_end_t end = {.sub_id = sub_id,
+                                .group_id = group_id,
+                                .final_object_id = final_object_id};
+  if (qlinq_wire_encode_track_end(payload, sizeof(payload), &end, &written) !=
       QLINQ_WIRE_OK)
     return false;
   return transport_stream_write_frame(stream, QLINQ_WIRE_TRACK_END, payload,
-                                      sizeof(payload));
+                                      written);
 }
 
 bool transport_stream_write_track_checkpoint_frame(
-    quicly_stream_t *stream, uint8_t alias, uint64_t group_id,
+    quicly_stream_t *stream, uint64_t sub_id, uint64_t group_id,
     uint64_t first_object_id, uint64_t final_object_id, bool baseline) {
-  uint8_t payload[QLINQ_WIRE_TRACK_CHECKPOINT_SIZE];
+  uint8_t payload[QLINQ_WIRE_TRACK_CHECKPOINT_MAX_SIZE];
+  size_t written = 0;
   qlinq_wire_track_checkpoint_t checkpoint = {
-      .alias = alias,
+      .sub_id = sub_id,
       .flags = baseline ? QLINQ_WIRE_CHECKPOINT_BASELINE : 0,
       .group_id = group_id,
       .first_object_id = first_object_id,
       .final_object_id = final_object_id};
-  if (qlinq_wire_encode_track_checkpoint(payload, sizeof(payload),
-                                         &checkpoint) != QLINQ_WIRE_OK)
+  if (qlinq_wire_encode_track_checkpoint(payload, sizeof(payload), &checkpoint,
+                                         &written) != QLINQ_WIRE_OK)
     return false;
   return transport_stream_write_frame(stream, QLINQ_WIRE_TRACK_CHECKPOINT,
-                                      payload, sizeof(payload));
+                                      payload, written);
 }
 
 bool transport_stream_write_track_checkpoint_ack_frame(
-    quicly_stream_t *stream, uint8_t alias, uint64_t group_id,
+    quicly_stream_t *stream, uint64_t sub_id, uint64_t group_id,
     uint64_t final_object_id) {
-  uint8_t payload[QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE];
-  qlinq_wire_track_checkpoint_ack_t ack = {
-      .alias = alias, .group_id = group_id, .final_object_id = final_object_id};
-  if (qlinq_wire_encode_track_checkpoint_ack(payload, sizeof(payload), &ack) !=
-      QLINQ_WIRE_OK)
+  uint8_t payload[QLINQ_WIRE_TRACK_CHECKPOINT_ACK_MAX_SIZE];
+  size_t written = 0;
+  qlinq_wire_track_checkpoint_ack_t ack = {.sub_id = sub_id,
+                                           .group_id = group_id,
+                                           .final_object_id = final_object_id};
+  if (qlinq_wire_encode_track_checkpoint_ack(payload, sizeof(payload), &ack,
+                                             &written) != QLINQ_WIRE_OK)
     return false;
   return transport_stream_write_frame(stream, QLINQ_WIRE_TRACK_CHECKPOINT_ACK,
-                                      payload, sizeof(payload));
+                                      payload, written);
 }
 
 bool transport_stream_write_block_frontier_frame(
-    quicly_stream_t *stream, uint8_t alias, uint64_t group_id,
+    quicly_stream_t *stream, uint64_t sub_id, uint64_t group_id,
     uint64_t object_id, uint16_t final_k, bool group_end, uint64_t send_time_ns,
     uint64_t remaining_budget_us) {
-  uint8_t payload[QLINQ_WIRE_BLOCK_FRONTIER_SIZE];
-  qlinq_wire_block_frontier_t frontier = {.alias = alias,
+  uint8_t payload[QLINQ_WIRE_BLOCK_FRONTIER_MAX_SIZE];
+  size_t written = 0;
+  qlinq_wire_block_frontier_t frontier = {.sub_id = sub_id,
                                           .group_id = group_id,
                                           .object_id = object_id,
                                           .final_k = final_k,
@@ -536,9 +562,9 @@ bool transport_stream_write_block_frontier_frame(
                                           .send_time_ns = send_time_ns,
                                           .remaining_budget_us =
                                               remaining_budget_us};
-  if (qlinq_wire_encode_block_frontier(payload, sizeof(payload), &frontier) !=
-      QLINQ_WIRE_OK)
+  if (qlinq_wire_encode_block_frontier(payload, sizeof(payload), &frontier,
+                                       &written) != QLINQ_WIRE_OK)
     return false;
   return transport_stream_write_frame(stream, QLINQ_WIRE_BLOCK_FRONTIER,
-                                      payload, sizeof(payload));
+                                      payload, written);
 }

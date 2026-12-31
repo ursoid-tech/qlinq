@@ -427,7 +427,7 @@ static void test_mixed_control_standby(qlinq_context_t *ctx, transport_t *tx,
   assert(qlinq_stream_send(pub, &rec) == QLINQ_SEND_SENT);
   for (size_t i = 0; i < 200; i++)
     assert(transport_stream_write_track_frame(
-        conn->stream, QLINQ_WIRE_KEYFRAME_REQUEST, sub->alias, &pub->track));
+        conn->stream, QLINQ_WIRE_KEYFRAME_REQUEST, sub->sub_id, &pub->track));
   assert(transport_stream_control_pending(conn->stream));
   for (size_t i = 0; i < 100 && app->emitted_bytes == emitted &&
                      transport_stream_control_pending(conn->stream);
@@ -1269,8 +1269,8 @@ int main(void) {
   assert(cached_fixed->total_symbols == cached_fixed->data_symbols);
   assert(cached_fixed->remaining_repair_symbols == 1);
 
-  uint8_t fixed_alias = 0;
-  assert(transport_subscriptions_find_alias(
+  uint64_t fixed_alias = 0;
+  assert(transport_subscriptions_find_id(
              &client->transport->client_conn->receive_subscriptions,
              &fixed_sub->track, &fixed_alias) == 0);
   uint64_t prev_sent = server->transport->stats.ep.repair_symbols_sent;

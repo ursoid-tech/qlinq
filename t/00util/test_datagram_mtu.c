@@ -211,9 +211,9 @@ static void receive_object(mtu_fixture_t *f, size_t expected,
          memcmp(client->payload, payload, size) == 0);
 }
 
-static void inject_nack(quicly_stream_t *stream, uint8_t alias, uint64_t group,
-                        uint64_t object, uint16_t missing) {
-  fixture_inject_nack(stream, alias, 0, group, object, &missing, 1);
+static void inject_nack(quicly_stream_t *stream, uint64_t sub_id,
+                        uint64_t group, uint64_t object, uint16_t missing) {
+  fixture_inject_nack(stream, sub_id, 0, group, object, &missing, 1);
 }
 
 /* Synthetic cached publications must retain the recipient's original geometry
@@ -273,14 +273,14 @@ static void differing_path_mtu(void) {
   sent_object_cache_t *cached =
       transport_sent_cache_find(&t->sent_cache, &track, 900, 0);
   assert(cached && cached->symbol_size == symbol_size);
-  uint8_t alias;
-  assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,
-                                            &alias) == 0);
+  uint64_t sub_id;
+  assert(transport_subscriptions_find_id(&conn->send_subscriptions, &track,
+                                         &sub_id) == 0);
   size_t before[2] = {
       quicly_get_num_datagram_frames_path(conn->quic, paths[0]),
       quicly_get_num_datagram_frames_path(conn->quic, paths[1])};
   f->endpoints[1].observe_group = 900;
-  inject_nack(conn->stream, alias, 900, 0, 0);
+  inject_nack(conn->stream, sub_id, 900, 0, 0);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0]) ==
          before[0]);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[1]) ==
@@ -578,9 +578,9 @@ static void mtu_blackhole_fallback(void) {
                                    ptls_iovec_init(payload, large_limit)));
   /* A cached repair cannot be resized after its object envelope was sent.
    * With no sufficiently large path, it must remain out of the native queue. */
-  uint8_t alias;
-  assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,
-                                            &alias) == 0);
+  uint64_t alias;
+  assert(transport_subscriptions_find_id(&conn->send_subscriptions, &track,
+                                         &alias) == 0);
   size_t queued = quicly_get_num_datagram_frames_path(conn->quic, path);
   uint64_t failures = t->stats.ep.repair_queue_failures;
   inject_nack(conn->stream, alias, 54, 0, 0);
@@ -690,9 +690,9 @@ static void shared_socket_mtu(void) {
                          .size = sizeof(payload)};
   size_t symbol_size = limits[1] - QLINQ_WIRE_FEC_HEADER_SIZE;
   retain_for_repair(t, conn, &object, 2, (uint16_t)symbol_size);
-  uint8_t alias;
-  assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,
-                                            &alias) == 0);
+  uint64_t alias;
+  assert(transport_subscriptions_find_id(&conn->send_subscriptions, &track,
+                                         &alias) == 0);
   size_t before[2] = {
       quicly_get_num_datagram_frames_path(conn->quic, paths[0]),
       quicly_get_num_datagram_frames_path(conn->quic, paths[1])};
@@ -747,9 +747,9 @@ static void implicit_source_tails(void) {
     }
     if (flags[mode] == MOQ_TRACK_FLAG_FEC_ENABLED) {
       /* NACK for the final systematic symbol trims its zero tail */
-      uint8_t alias;
-      assert(transport_subscriptions_find_alias(&conn->send_subscriptions,
-                                                &track, &alias) == 0);
+      uint64_t alias;
+      assert(transport_subscriptions_find_id(&conn->send_subscriptions, &track,
+                                             &alias) == 0);
       moq_object_t retained = {.track_id = track,
                                .group_id = receiver->observe_group,
                                .data = data,
@@ -777,9 +777,9 @@ static void implicit_tail_recovery(void) {
     subscribe(f, track);
     transport_t *t = f->endpoints[1].base.transport;
     transport_conn_t *conn = f->endpoints[1].base.conn;
-    uint8_t alias;
-    assert(transport_subscriptions_find_alias(&conn->receive_subscriptions,
-                                              &track, &alias) == 0);
+    uint64_t sub_id;
+    assert(transport_subscriptions_find_id(&conn->receive_subscriptions, &track,
+                                           &sub_id) == 0);
     uint8_t source[3][700] = {{0}}, parity[8][700];
     const uint8_t *sources[] = {source[0], source[1], source[2]};
     uint8_t *repairs[8];
@@ -803,37 +803,38 @@ static void implicit_tail_recovery(void) {
       memset(conn->receive->assemblers[0].buffers[i], 0xa5, 700);
     conn->receive->assembler_index = 0;
     uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 701] = {0};
-    qlinq_wire_fec_header_t header = {.alias = alias,
+    qlinq_wire_fec_header_t header = {.sub_id = sub_id,
                                       .group_id = 2000,
                                       .data_symbols = 3,
                                       .total_symbols = 11,
                                       .symbol_size = 700,
                                       .original_size = 1401,
                                       .symbol_index = 2};
-    assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
-           QLINQ_WIRE_OK);
+    size_t hdr_len = qlinq_wire_fec_header_size(&header);
+    assert(hdr_len > 0 &&
+           qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
+               QLINQ_WIRE_OK);
     const size_t invalid_sizes[] = {0, 2, 700, 701};
     for (size_t i = 0; i < sizeof(invalid_sizes) / sizeof(invalid_sizes[0]);
          i++) {
       uint64_t before = t->stats.ep.malformed_datagrams;
       t->receive_datagram.cb(
           &t->receive_datagram, conn->quic,
-          ptls_iovec_init(packet,
-                          QLINQ_WIRE_FEC_HEADER_SIZE + invalid_sizes[i]));
+          ptls_iovec_init(packet, hdr_len + invalid_sizes[i]));
       assert(t->stats.ep.malformed_datagrams == before + 1);
       assert(f->endpoints[1].base.objects == 0);
     }
     /* lose source zero; keep the compact tail and enough repair equations */
     for (uint16_t i = 1; i < 11 && !f->endpoints[1].base.objects; i++) {
       header.symbol_index = i;
-      assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
-             QLINQ_WIRE_OK);
+      size_t sym_hdr = qlinq_wire_fec_header_size(&header);
+      assert(sym_hdr > 0 &&
+             qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
+                 QLINQ_WIRE_OK);
       size_t bytes = i == 2 ? 1 : 700;
-      memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE,
-             i < 3 ? source[i] : parity[i - 3], bytes);
-      t->receive_datagram.cb(
-          &t->receive_datagram, conn->quic,
-          ptls_iovec_init(packet, QLINQ_WIRE_FEC_HEADER_SIZE + bytes));
+      memcpy(packet + sym_hdr, i < 3 ? source[i] : parity[i - 3], bytes);
+      t->receive_datagram.cb(&t->receive_datagram, conn->quic,
+                             ptls_iovec_init(packet, sym_hdr + bytes));
       if (i == 1) {
         step(f, 95);
         transport_stats_t pending, repeated;

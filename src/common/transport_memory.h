@@ -43,7 +43,7 @@ typedef struct {
    */
   struct transport_conn_t *owner;
   uint16_t hash_next; /* Slot index + 1; zero terminates the bucket chain. */
-  uint8_t track_id;
+  uint64_t track_id;
   uint64_t group_id;
   uint64_t object_id;
   uint16_t total_symbols;

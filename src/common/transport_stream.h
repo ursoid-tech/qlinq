@@ -8,7 +8,8 @@
 #include "quicly/streambuf.h"
 
 #define TRANSPORT_WIRE_MAX_STREAM_PAYLOAD                                      \
-  (TRANSPORT_MAX_RELIABLE_OBJECT_SIZE + QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE)
+  (TRANSPORT_MAX_RELIABLE_OBJECT_SIZE +                                        \
+   QLINQ_WIRE_RELIABLE_RECORD_HEADER_MAX_SIZE)
 
 /* Allocation budgets, including retained frame headers and vector capacity.
  * Application data and retryable repair requests leave room for authentication
@@ -37,8 +38,9 @@ typedef struct {
   bool tls_deferred;
   size_t tls_deferred_extent;
   bool is_control;
-  bool alias_bound;
-  uint8_t alias;
+  bool preface_sent;
+  bool preface_received;
+  uint64_t sub_id;
   uint64_t work_id;
   moq_track_id_t track_id;
   uint8_t priority;
@@ -80,21 +82,26 @@ bool transport_stream_write_parts(quicly_stream_t *stream, uint8_t type,
 bool transport_stream_write_frame(quicly_stream_t *stream, uint8_t type,
                                   const void *payload, size_t payload_len);
 bool transport_stream_write_track_frame(quicly_stream_t *stream, uint8_t type,
-                                        uint8_t alias,
+                                        uint64_t sub_id,
                                         const moq_track_id_t *track_id);
-bool transport_stream_write_object_frame(quicly_stream_t *stream, uint8_t alias,
-                                         const moq_object_t *object);
+size_t transport_stream_object_frame_size(const quicly_stream_t *stream,
+                                          uint64_t sub_id,
+                                          const moq_object_t *object);
+bool transport_stream_write_object_frame(quicly_stream_t *stream,
+                                         uint64_t sub_id,
+                                         const moq_object_t *object,
+                                         size_t *framing_bytes_out);
 bool transport_stream_write_track_end_frame(quicly_stream_t *stream,
-                                            uint8_t alias, uint64_t group_id,
+                                            uint64_t sub_id, uint64_t group_id,
                                             uint64_t final_object_id);
 bool transport_stream_write_track_checkpoint_frame(
-    quicly_stream_t *stream, uint8_t alias, uint64_t group_id,
+    quicly_stream_t *stream, uint64_t sub_id, uint64_t group_id,
     uint64_t first_object_id, uint64_t final_object_id, bool baseline);
 bool transport_stream_write_track_checkpoint_ack_frame(
-    quicly_stream_t *stream, uint8_t alias, uint64_t group_id,
+    quicly_stream_t *stream, uint64_t sub_id, uint64_t group_id,
     uint64_t final_object_id);
 bool transport_stream_write_block_frontier_frame(
-    quicly_stream_t *stream, uint8_t alias, uint64_t group_id,
+    quicly_stream_t *stream, uint64_t sub_id, uint64_t group_id,
     uint64_t object_id, uint16_t final_k, bool group_end, uint64_t send_time_ns,
     uint64_t remaining_budget_us);
 

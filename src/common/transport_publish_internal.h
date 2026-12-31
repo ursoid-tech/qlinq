@@ -182,7 +182,7 @@ void tp_checkpoint_mark_sent(transport_t *t,
                              transport_checkpoint_ack_state_t *state,
                              uint64_t group_id, uint64_t object_id);
 bool tp_flush_checkpoint_baseline(transport_t *t, transport_conn_t *conn,
-                                  uint8_t alias,
+                                  uint64_t sub_id,
                                   transport_checkpoint_ack_state_t *ack);
 void tp_reap_expired_sent_cache(transport_t *t, uint64_t now_ns);
 bool tp_checkpoint_cache_is_protected(transport_t *t,
@@ -193,10 +193,10 @@ void tp_append_pending_window(transport_checkpoint_ack_state_t *ack,
 uint64_t tp_track_uncheckpointed_objects(const transport_fec_track_state_t *ts);
 bool tp_retire_head_finite_pending_window(
     transport_t *t, transport_conn_t *conn, const moq_track_id_t *track_id,
-    uint8_t alias, transport_checkpoint_ack_state_t *ack, uint64_t now_ns);
+    uint64_t sub_id, transport_checkpoint_ack_state_t *ack, uint64_t now_ns);
 void tp_service_expired_pending_windows(transport_t *t, transport_conn_t *conn,
                                         const moq_track_id_t *track_id,
-                                        uint8_t alias,
+                                        uint64_t sub_id,
                                         transport_checkpoint_ack_state_t *ack,
                                         uint64_t now_ns);
 bool tp_conn_control_stream_ready(const transport_conn_t *conn);

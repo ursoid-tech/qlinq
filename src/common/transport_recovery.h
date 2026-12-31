@@ -16,9 +16,9 @@ bool transport_recovery_was_retired(const transport_object_gap_state_t *state,
                                     uint64_t object_id);
 bool transport_recovery_is_terminal(const transport_object_gap_state_t *state,
                                     uint64_t group_id, uint64_t object_id);
-bool transport_recovery_send_retire(transport_conn_t *conn, uint8_t alias,
+bool transport_recovery_send_retire(transport_conn_t *conn, uint64_t sub_id,
                                     uint64_t group_id, uint64_t object_id);
-bool transport_recovery_retire(transport_conn_t *conn, uint8_t alias,
+bool transport_recovery_retire(transport_conn_t *conn, uint64_t sub_id,
                                uint64_t group_id, uint64_t object_id);
 void transport_recovery_note_object_deadline(
     transport_subscription_state_t *sub_state, uint64_t group_id,
@@ -33,8 +33,8 @@ void transport_recovery_observe_frontier(transport_object_gap_state_t *gap,
                                          uint64_t object_id,
                                          bool has_active_assembler);
 void transport_recovery_refill_frontier_gaps(transport_conn_t *conn,
-                                             uint8_t alias, int64_t now_ms);
-void transport_recovery_delivered(transport_conn_t *conn, uint8_t alias,
+                                             uint64_t sub_id, int64_t now_ms);
+void transport_recovery_delivered(transport_conn_t *conn, uint64_t sub_id,
                                   uint64_t group_id, uint64_t object_id);
 bool transport_dedup_should_drop(const transport_dedup_horizon_t *horizon,
                                  uint64_t group_id, uint64_t object_id);
@@ -87,7 +87,7 @@ transport_recovery_checkpoint(transport_conn_t *conn,
 const char *transport_recovery_finish(transport_conn_t *conn,
                                       const qlinq_wire_track_end_t *end);
 void transport_recovery_flush_acks(transport_conn_t *conn);
-bool transport_recovery_send_nack(transport_conn_t *conn, uint8_t alias,
+bool transport_recovery_send_nack(transport_conn_t *conn, uint64_t sub_id,
                                   uint64_t group_id, uint64_t object_id,
                                   const uint16_t *missing, uint16_t count,
                                   bool whole_object);
@@ -103,7 +103,7 @@ int64_t transport_recovery_deadline(const transport_conn_t *conn);
 int64_t transport_recovery_deadline_at(const transport_conn_t *conn,
                                        uint64_t now_ns, int64_t now_ms);
 int64_t transport_recovery_fast_gap_delay_ms(const transport_conn_t *conn,
-                                             uint8_t alias);
+                                             uint64_t sub_id);
 bool transport_recovery_deadline_rem_us_viable(const transport_conn_t *conn,
                                                uint64_t rem_us);
 
@@ -136,10 +136,10 @@ bool transport_rx_history_load_partial(
 void transport_rx_history_mark_terminal(
     transport_subscription_state_t *sub_state, uint64_t group_id,
     uint64_t object_id);
-void transport_rx_history_complete(transport_conn_t *conn, uint8_t alias,
+void transport_rx_history_complete(transport_conn_t *conn, uint64_t sub_id,
                                    bool checkpoint_recovery, uint64_t group_id,
                                    uint64_t object_id);
-bool transport_rx_history_retire(transport_conn_t *conn, uint8_t alias,
+bool transport_rx_history_retire(transport_conn_t *conn, uint64_t sub_id,
                                  uint64_t group_id, uint64_t object_id,
                                  bool note_control_group);
 bool transport_rx_history_has_assembler(transport_conn_t *conn,

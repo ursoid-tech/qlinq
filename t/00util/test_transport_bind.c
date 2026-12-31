@@ -145,6 +145,9 @@ static int run_last_interface_recovery(void) {
   client.transport = transport_create(&config);
   if (!server.transport || !client.transport)
     goto Exit;
+  moq_track_id_t ret_track = {.type = MOQ_TRACK_DATA,
+                              .flags = MOQ_TRACK_FLAG_RELIABLE,
+                              .name = "returned"};
   for (unsigned session = 1; session <= 3; session++) {
     int64_t deadline = transport_get_time_ms() + 3000;
     while (client.authenticated < session &&
@@ -153,8 +156,23 @@ static int run_last_interface_recovery(void) {
       transport_tick(client.transport);
       usleep(1000);
     }
-    if (client.authenticated != session || !client.conn ||
-        !transport_send_unicast(client.transport, client.conn, "returned", 8))
+    if (client.authenticated != session || !client.conn || !server.conn ||
+        !transport_subscribe_conn(server.transport, server.conn, ret_track))
+      goto Exit;
+    deadline = transport_get_time_ms() + 3000;
+    while (!transport_subscriptions_find_const(&client.conn->send_subscriptions,
+                                               &ret_track) &&
+           transport_get_time_ms() < deadline) {
+      transport_tick(server.transport);
+      transport_tick(client.transport);
+      usleep(1000);
+    }
+    moq_object_t obj = {.track_id = ret_track,
+                        .group_id = session,
+                        .object_id = 0,
+                        .data = (const uint8_t *)"returned",
+                        .size = 8};
+    if (transport_publish_ex(client.transport, &obj) != QLINQ_SEND_SENT)
       goto Exit;
     server.received = false;
     deadline = transport_get_time_ms() + 3000;

@@ -59,7 +59,7 @@ typedef enum {
   QLINQ_CONTENT_INPUT = 2,
   QLINQ_CONTENT_TEXT = 3,
   QLINQ_CONTENT_DATA = 4,
-  QLINQ_CONTENT_TELEMETRY = 6
+  QLINQ_CONTENT_TELEMETRY = 5
 } qlinq_content_type_t;
 
 typedef enum {
@@ -769,8 +769,12 @@ bool qlinq_endpoint_is_drained(qlinq_endpoint_t *endpoint);
 qlinq_status_t qlinq_endpoint_disconnect_peer(qlinq_endpoint_t *endpoint,
                                               uint32_t peer_id,
                                               const char *reason);
+/* protocol close codes stay below QLINQ_APP_ERROR_MIN (0x40); callers may
+ * pass 0 (NO_ERROR) or QLINQ_APP_ERROR_MIN..((1ULL << 62) - 1) */
+#define QLINQ_APP_ERROR_MIN UINT64_C(0x40)
+
 /* like qlinq_endpoint_disconnect_peer(), but sends a caller-defined QUIC
- * application error code (0..((1ULL << 62) - 1); 0 sends QUIC NO_ERROR) */
+ * application error code (0 or QLINQ_APP_ERROR_MIN..((1ULL << 62) - 1)) */
 qlinq_status_t qlinq_endpoint_disconnect_peer_with_error(
     qlinq_endpoint_t *endpoint, uint32_t peer_id, uint64_t app_error_code,
     const char *reason);

@@ -463,9 +463,9 @@ static void emit_open_systematic_symbols(transport_t *t,
     if (conn->fec_blocks_symbols_sent[group - t->pending_groups] >=
         group->sealed_symbols)
       continue;
-    uint8_t alias = 0;
-    if (transport_subscriptions_find_alias(&conn->send_subscriptions,
-                                           &group->track_id, &alias) != 0)
+    uint64_t sub_id = 0;
+    if (transport_subscriptions_find_id(&conn->send_subscriptions,
+                                        &group->track_id, &sub_id) != 0)
       continue;
     if (transport_stream_control_pending(conn->stream))
       continue;
@@ -561,25 +561,23 @@ static void emit_open_systematic_symbols(transport_t *t,
       }
       size_t mapped = paths[scheduled].quic;
       uint16_t wire_len = group->rows[s].len;
-      qlinq_wire_fec_header_t hdr = {
-          .alias = alias,
-          .compact =
-              (conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC) != 0,
-          .is_keyframe = group->is_keyframe,
-          .flags = QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |
-                   QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK,
-          .priority = group->priority,
-          .path_id = (uint8_t)mapped,
-          .group_id = group->group_id,
-          .object_id = object_id,
-          .symbol_index = (uint16_t)s,
-          .total_symbols = 0,
-          .data_symbols = 0,
-          .symbol_size = (uint16_t)sym_size,
-          .original_size = 0,
-          .send_time_ns = send_now_ns,
-          .wire_payload_size = wire_len,
-          .prev_block_k = prev_k};
+      qlinq_wire_fec_header_t hdr = {.sub_id = sub_id,
+                                     .is_keyframe = group->is_keyframe,
+                                     .flags =
+                                         QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED |
+                                         QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK,
+                                     .priority = group->priority,
+                                     .path_id = (uint8_t)mapped,
+                                     .group_id = group->group_id,
+                                     .object_id = object_id,
+                                     .symbol_index = (uint16_t)s,
+                                     .total_symbols = 0,
+                                     .data_symbols = 0,
+                                     .symbol_size = (uint16_t)sym_size,
+                                     .original_size = 0,
+                                     .send_time_ns = send_now_ns,
+                                     .wire_payload_size = wire_len,
+                                     .prev_block_k = prev_k};
       stamp_pending_group_row(group, (uint16_t)s, hdr.send_time_ns, false);
       qlinq_wire_set_fec_deadline(
           &hdr, deadline.origin_time_ns, deadline.expires_at_ns,
@@ -683,17 +681,16 @@ void transport_publish_service_open_blocks(transport_t *t) {
   size_t active_count = transport_connection_count(t);
   for (size_t i = 0; i < active_count; i++) {
     transport_conn_t *conn = transport_connection_at(t, i);
-    if (!tp_conn_control_stream_ready(conn) ||
-        (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0)
+    if (!tp_conn_control_stream_ready(conn))
       continue;
     for (size_t s = 0; s < conn->send_subscriptions.capacity; s++) {
       const track_subscription_t *sub = &conn->send_subscriptions.entries[s];
       if (!sub->active)
         continue;
       transport_checkpoint_ack_state_t *ack =
-          transport_checkpoint_ack(conn, sub->alias);
+          transport_checkpoint_ack(conn, sub->sub_id);
       if (ack && ack->pending_window_count > 0)
-        tp_service_expired_pending_windows(t, conn, &sub->track_id, sub->alias,
+        tp_service_expired_pending_windows(t, conn, &sub->track_id, sub->sub_id,
                                            ack, now_ns);
     }
   }
