@@ -73,6 +73,8 @@ struct qlinq_stream {
   uint64_t end_group_id;
   uint64_t end_object_id;
   transport_conn_t *active_sub_conn;
+  transport_conn_t *rejected_sub_conns[TRANSPORT_HARD_MAX_CONNECTIONS];
+  size_t rejected_sub_conn_count;
   qlinq_stream_reorder_t *reorders;
   qlinq_track_end_cb_t track_end_callback;
   qlinq_pre_disconnect_cb_t pre_disconnect_callback;
@@ -836,6 +838,38 @@ static bool stream_end_bound_can_settle_on_disconnect(qlinq_stream_t *stream,
                        stream->end_group_id, stream->end_object_id);
 }
 
+static bool stream_conn_rejected(const qlinq_stream_t *stream,
+                                 const transport_conn_t *conn) {
+  if (!stream || !conn)
+    return false;
+  for (size_t i = 0; i < stream->rejected_sub_conn_count; i++) {
+    if (stream->rejected_sub_conns[i] == conn)
+      return true;
+  }
+  return false;
+}
+
+static void stream_mark_conn_rejected(qlinq_stream_t *stream,
+                                      transport_conn_t *conn) {
+  if (!stream || !conn || stream_conn_rejected(stream, conn))
+    return;
+  if (stream->rejected_sub_conn_count < TRANSPORT_HARD_MAX_CONNECTIONS)
+    stream->rejected_sub_conns[stream->rejected_sub_conn_count++] = conn;
+}
+
+static void stream_clear_conn_rejected(qlinq_stream_t *stream,
+                                       const transport_conn_t *conn) {
+  if (!stream || !conn)
+    return;
+  for (size_t i = 0; i < stream->rejected_sub_conn_count; i++) {
+    if (stream->rejected_sub_conns[i] == conn) {
+      stream->rejected_sub_conns[i] =
+          stream->rejected_sub_conns[--stream->rejected_sub_conn_count];
+      return;
+    }
+  }
+}
+
 static void failover_single_publisher(qlinq_endpoint_t *endpoint,
                                       qlinq_stream_t *stream,
                                       bool report_error) {
@@ -864,7 +898,8 @@ static void failover_single_publisher(qlinq_endpoint_t *endpoint,
     stream->pre_disconnect_callback(stream->bridge_hook_user_data, old_peer_id);
   bool tried = false;
   for (qlinq_peer_state_t *peer = endpoint->peers; peer; peer = peer->next) {
-    if (peer->ready && conn_is_open(peer->connection)) {
+    if (peer->ready && conn_is_open(peer->connection) &&
+        !stream_conn_rejected(stream, peer->connection)) {
       tried = true;
       if (activate_stream_for_peer(endpoint, stream, peer->connection, false))
         return;
@@ -1008,6 +1043,7 @@ static void on_transport_event(void *user_data,
     remove_peer(endpoint, source->conn);
     for (qlinq_stream_t *stream = endpoint->streams; stream;
          stream = stream->next) {
+      stream_clear_conn_rejected(stream, source->conn);
       if (stream->active_sub_conn == source->conn) {
         stream->active_sub_conn = NULL;
         failover_single_publisher(endpoint, stream, true);
@@ -1053,10 +1089,11 @@ static void on_transport_event(void *user_data,
         find_stream(endpoint, &source->track_id, QLINQ_STREAM_SUBSCRIBE);
     if (!stream)
       break;
+    /* suppress retries only on the rejecting peer so failover still works */
+    stream_mark_conn_rejected(stream, source->conn);
     if (stream->single_publisher && stream->active_sub_conn == source->conn) {
       stream->active_sub_conn = NULL;
-      /* Do not automatically resubmit a rejected request on every tick. */
-      stream->subscription_stopped = true;
+      failover_single_publisher(endpoint, stream, false);
     }
     qlinq_event_t event = {.type = QLINQ_EVENT_ERROR,
                            .endpoint = endpoint,
@@ -1984,7 +2021,8 @@ static void service_endpoint(qlinq_endpoint_t *endpoint,
       stream->subscription_activation_pending = false;
       for (qlinq_peer_state_t *peer = endpoint->peers; peer;
            peer = peer->next) {
-        if (!peer->ready || !conn_is_open(peer->connection))
+        if (!peer->ready || !conn_is_open(peer->connection) ||
+            stream_conn_rejected(stream, peer->connection))
           continue;
         const track_subscription_t *sub = transport_subscriptions_find_const(
             &peer->connection->receive_subscriptions, &stream->track);

@@ -620,6 +620,136 @@ static int test_mixed_protocol_bridge(void) {
                             QLINQ_DELIVERY_DATAGRAM, QLINQ_PROTOCOL_V2,
                             QLINQ_DELIVERY_DATAGRAM, false) != 0)
     return 1;
+
+  /* 5. replacement subscriber on v2 -> moq-lite-07 reliable bridge does not
+   * stall on queued group-0 records */
+  {
+    const char *secret = "bridge-repl";
+    const char *track = "demo/repl";
+    qlinq_context_t *ctx = qlinq_context_create(NULL);
+    CHECK(ctx != NULL, "create replacement bridge context");
+
+    qlinq_endpoint_config_t pub_cfg =
+        qlinq_test_endpoint_config(true, 22709, secret);
+    qlinq_endpoint_t *pub_ep = qlinq_listen(ctx, &pub_cfg);
+    CHECK(pub_ep != NULL, "listen replacement upstream publisher");
+    qlinq_stream_config_t pub_sc = qlinq_test_stream_config(
+        QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, track);
+    qlinq_stream_t *pub_s = qlinq_publish(pub_ep, &pub_sc);
+    CHECK(pub_s != NULL, "publish replacement upstream track");
+
+    qlinq_bridge_config_t bcfg = {
+        .upstream = {.listen = false,
+                     .endpoint =
+                         qlinq_test_endpoint_config(false, 22709, secret),
+                     .stream = qlinq_test_stream_config(
+                         QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, track)},
+        .downstream = {.listen = true,
+                       .endpoint =
+                           qlinq_test_endpoint_config(true, 22710, secret),
+                       .stream = qlinq_test_stream_config(
+                           QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, track)},
+    };
+    bcfg.downstream.endpoint.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+    qlinq_bridge_t *bridge = qlinq_bridge_open(&bcfg);
+    CHECK(bridge != NULL, "open replacement bridge");
+
+    qlinq_endpoint_config_t v_cfg =
+        qlinq_test_endpoint_config(false, 22710, secret);
+    v_cfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+    qlinq_endpoint_t *v1 = qlinq_connect(ctx, &v_cfg);
+    qlinq_stream_config_t v_sc = qlinq_test_stream_config(
+        QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, track);
+    qlinq_stream_t *v1_s = qlinq_subscribe(v1, &v_sc);
+    CHECK(v1 && v1_s, "connect viewer 1");
+
+    qlinq_bridge_stats_t bst = {0};
+    qlinq_stream_stats_t pst = {0};
+    for (unsigned i = 0; i < 400; i++) {
+      CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service v1 join");
+      CHECK(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK,
+            "bridge v1 join");
+      qlinq_test_drain_events(ctx);
+      CHECK(qlinq_bridge_get_stats(bridge, &bst), "stats v1 join");
+      CHECK(qlinq_stream_get_stats(pub_s, &pst), "pub stats v1 join");
+      if (pst.subscribers >= 1 && bst.downstream_subscribers >= 1 &&
+          bst.upstream_subscribed)
+        break;
+    }
+    CHECK(pst.subscribers >= 1 && bst.downstream_subscribers >= 1 &&
+              bst.upstream_subscribed,
+          "v1 joined replacement bridge");
+
+    const uint8_t d0[] = "rec-0";
+    qlinq_record_t r0 = {
+        .group_id = 0, .sequence = 0, .data = d0, .size = sizeof(d0) - 1U};
+    CHECK(qlinq_stream_send(pub_s, &r0) == QLINQ_SEND_SENT, "send rec 0");
+    unsigned v1_rx = 0;
+    for (unsigned i = 0; i < 300 && v1_rx == 0; i++) {
+      CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service rec 0");
+      CHECK(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK, "bridge rec 0");
+      qlinq_event_t ev;
+      while (qlinq_next_event(ctx, &ev)) {
+        if (ev.endpoint == v1 && ev.type == QLINQ_EVENT_RECORD)
+          v1_rx++;
+        qlinq_event_release(&ev);
+      }
+    }
+    CHECK(v1_rx == 1, "v1 received group 0 record 0");
+
+    /* viewer 2 joins, viewer 1 leaves */
+    qlinq_endpoint_t *v2 = qlinq_connect(ctx, &v_cfg);
+    qlinq_stream_t *v2_s = qlinq_subscribe(v2, &v_sc);
+    CHECK(v2 && v2_s, "connect viewer 2");
+    for (unsigned i = 0; i < 400; i++) {
+      CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service v2 join");
+      CHECK(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK,
+            "bridge v2 join");
+      qlinq_test_drain_events(ctx);
+      CHECK(qlinq_bridge_get_stats(bridge, &bst), "stats v2 join");
+      if (bst.downstream_subscribers >= 2)
+        break;
+    }
+    CHECK(bst.downstream_subscribers == 2, "v2 joined before v1 left");
+    qlinq_stream_close(v1_s);
+    for (unsigned i = 0; i < 200; i++) {
+      CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service v1 leave");
+      CHECK(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK,
+            "bridge v1 leave");
+      qlinq_test_drain_events(ctx);
+      CHECK(qlinq_bridge_get_stats(bridge, &bst), "stats v1 leave");
+      if (bst.downstream_subscribers == 1)
+        break;
+    }
+    CHECK(bst.downstream_subscribers == 1, "v1 left, v2 active");
+
+    /* send another group-0 record and a group-1 record; v2 must get both */
+    const uint8_t d1[] = "rec-1";
+    const uint8_t d2[] = "rec-2";
+    qlinq_record_t r1 = {
+        .group_id = 0, .sequence = 1, .data = d1, .size = sizeof(d1) - 1U};
+    qlinq_record_t r2 = {
+        .group_id = 1, .sequence = 2, .data = d2, .size = sizeof(d2) - 1U};
+    CHECK(qlinq_stream_send(pub_s, &r1) == QLINQ_SEND_SENT, "send rec 1");
+    CHECK(qlinq_stream_send(pub_s, &r2) == QLINQ_SEND_SENT, "send rec 2");
+    unsigned v2_rx = 0;
+    for (unsigned i = 0; i < 400 && v2_rx < 2; i++) {
+      CHECK(qlinq_service(ctx, 2) >= QLINQ_STATUS_OK, "service v2 rx");
+      CHECK(qlinq_bridge_service(bridge, 2) == QLINQ_STATUS_OK, "bridge v2 rx");
+      qlinq_event_t ev;
+      while (qlinq_next_event(ctx, &ev)) {
+        if (ev.endpoint == v2 && ev.type == QLINQ_EVENT_RECORD)
+          v2_rx++;
+        qlinq_event_release(&ev);
+      }
+    }
+    CHECK(qlinq_bridge_get_stats(bridge, &bst), "final replacement stats");
+    CHECK(v2_rx == 2 && bst.records_forwarded == 3 && bst.queued_records == 0,
+          "replacement viewer received both records with zero bridge stall");
+
+    qlinq_bridge_close(bridge);
+    qlinq_context_destroy(ctx);
+  }
   return 0;
 }
 

@@ -74,6 +74,7 @@ struct qlinq_bridge {
   bool upstream_end_settled;
   bool downstream_finish_sent;
   bool downstream_blocked;
+  bool downstream_group_used;
   bool completed;
   bool shutting_down;
   bool service_pending;
@@ -526,6 +527,14 @@ static void bridge_on_downstream_control(void *user_data,
             bridge->upstream_track))
       bridge->service_pending = true;
   } else {
+    if ((event->type == QLINQ_EVENT_SUBSCRIBER_JOINED ||
+         event->type == QLINQ_EVENT_SUBSCRIBER_LEFT) &&
+        bridge->downstream_moq_lite &&
+        bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE &&
+        bridge->downstream_group_used) {
+      bridge->min_downstream_group_id++;
+      bridge->downstream_group_used = false;
+    }
     if (event->type == QLINQ_EVENT_SUBSCRIBER_JOINED &&
         bridge->queued_records != 0 &&
         downstream_subscriber_count(bridge) != 0) {
@@ -569,6 +578,12 @@ static void process_events(qlinq_bridge_t *bridge) {
             break;
           }
         }
+      } else if (ev.endpoint == bridge->downstream_ep &&
+                 bridge->downstream_moq_lite &&
+                 bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE &&
+                 bridge->downstream_group_used) {
+        bridge->min_downstream_group_id++;
+        bridge->downstream_group_used = false;
       }
       reconcile_subscriptions(bridge);
       break;
@@ -671,6 +686,14 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
       expire_queue_head(bridge);
       continue;
     }
+    if (res == QLINQ_SEND_NO_SUBSCRIBERS &&
+        downstream_subscriber_count(bridge) > 0) {
+      /* active subscribers filtered this position; do not stall later groups */
+      pop_queue_head(bridge);
+      bridge->records_dropped++;
+      bridge->service_pending = true;
+      continue;
+    }
     if (res == QLINQ_SEND_WOULD_BLOCK || res == QLINQ_SEND_NO_SUBSCRIBERS) {
       if (res == QLINQ_SEND_WOULD_BLOCK)
         bridge->downstream_backpressure++;
@@ -700,9 +723,11 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
       bridge->records_partial++;
 
     if (bridge->downstream_moq_lite &&
-        bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE &&
-        rec.group_id > bridge->min_downstream_group_id)
-      bridge->min_downstream_group_id = rec.group_id;
+        bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE) {
+      if (rec.group_id > bridge->min_downstream_group_id)
+        bridge->min_downstream_group_id = rec.group_id;
+      bridge->downstream_group_used = true;
+    }
     bridge->next_downstream_object_id++;
     bridge->records_forwarded++;
     bridge->bytes_forwarded += node->size;

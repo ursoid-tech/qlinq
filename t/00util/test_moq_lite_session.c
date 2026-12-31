@@ -115,9 +115,72 @@ static void rejected_subscription(qlinq_delivery_t delivery, uint16_t port) {
   qlinq_context_destroy(context);
 }
 
+static void rejected_subscription_failover(uint16_t port) {
+  qlinq_context_t *context = qlinq_context_create(NULL);
+  assert(context);
+  qlinq_endpoint_config_t lc = qlinq_test_endpoint_config(true, port, "test");
+  qlinq_endpoint_config_t pc = qlinq_test_endpoint_config(false, port, "test");
+  lc.protocol = pc.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  qlinq_endpoint_t *listener = qlinq_listen(context, &lc);
+  qlinq_endpoint_t *peer1 = qlinq_connect(context, &pc);
+  assert(listener && peer1);
+
+  qlinq_stream_config_t scfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "live/failover");
+  qlinq_stream_t *pub1 = qlinq_publish(peer1, &scfg);
+  scfg.single_publisher = true;
+  qlinq_stream_t *sub = qlinq_subscribe(listener, &scfg);
+  assert(pub1 && sub && qlinq_test_wait_joined(context, pub1, 500, 2));
+
+  /* peer1 rejects the subscription */
+  transport_t *p1_tp = qlinq_endpoint_transport(peer1);
+  assert(p1_tp && p1_tp->client_conn);
+  quicly_stream_t *ctrl = quicly_get_stream(p1_tp->client_conn->quic, 1);
+  assert(ctrl);
+  quicly_reset_stream(ctrl, QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(
+                                MOQ_LITE_STREAM_NOT_FOUND));
+  unsigned rejections = 0;
+  for (int i = 0; i < 60 && rejections == 0; ++i) {
+    qlinq_status_t st = qlinq_service(context, 2);
+    assert(st >= QLINQ_STATUS_OK || st == QLINQ_STATUS_STATE);
+    qlinq_event_t ev;
+    while (qlinq_next_event(context, &ev)) {
+      if (ev.type == QLINQ_EVENT_ERROR && ev.stream == sub)
+        rejections++;
+      qlinq_event_release(&ev);
+    }
+  }
+  assert(rejections == 1);
+
+  /* a replacement peer2 connects; the open single_publisher stream fails over
+   * cleanly instead of staying permanently stopped */
+  qlinq_endpoint_t *peer2 = qlinq_connect(context, &pc);
+  scfg.single_publisher = false;
+  qlinq_stream_t *pub2 = qlinq_publish(peer2, &scfg);
+  assert(peer2 && pub2 && qlinq_test_wait_joined(context, pub2, 500, 2));
+  const uint8_t msg[] = "failover-ok";
+  qlinq_record_t rec = {
+      .group_id = 0, .sequence = 0, .data = msg, .size = sizeof(msg) - 1U};
+  assert(qlinq_stream_send(pub2, &rec) == QLINQ_SEND_SENT);
+  bool got = false;
+  for (int i = 0; i < 200 && !got; ++i) {
+    assert(qlinq_service(context, 2) >= QLINQ_STATUS_OK);
+    qlinq_event_t ev;
+    while (qlinq_next_event(context, &ev)) {
+      if (ev.endpoint == listener && ev.type == QLINQ_EVENT_RECORD &&
+          ev.record.size == sizeof(msg) - 1U)
+        got = true;
+      qlinq_event_release(&ev);
+    }
+  }
+  assert(got);
+  qlinq_context_destroy(context);
+}
+
 int main(void) {
   rejected_subscription(QLINQ_DELIVERY_RELIABLE, 29517);
   rejected_subscription(QLINQ_DELIVERY_DATAGRAM, 29518);
+  rejected_subscription_failover(29519);
   scheduler_case();
   shutdown_case(true, 29493);
   shutdown_case(false, 29515);
