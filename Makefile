@@ -176,7 +176,7 @@ TRANSPORT_OBJS = src/common/qlinq.o src/common/qlinq_bridge.o src/common/qlinq_r
 
 COMMON_OBJS = $(TRANSPORT_OBJS)
 
-APP_OBJS = src/app/bridge.o src/app/main.o src/app/xfer.o src/app/xfer_file.o
+APP_OBJS = src/app/bridge.o src/app/vultitap.o src/app/main.o src/app/xfer.o src/app/xfer_file.o
 
 FEC_OBJS = src/common/fec.o \
            deps/nanors/rs.o \
@@ -444,6 +444,9 @@ $(API_TESTS): %: %.o libqlinq.a
 t/00util/test_transport_wire: t/00util/test_transport_wire.o src/common/transport_wire.o
 	$(CC) -o $@ t/00util/test_transport_wire.o src/common/transport_wire.o $(LDFLAGS)
 
+t/00util/test_vultitap_timing: t/00util/test_vultitap_timing.o src/app/vultitap.o
+	$(CC) -o $@ $^ $(LDFLAGS)
+
 t/00util/test_moq_lite_wire: t/00util/test_moq_lite_wire.o src/common/moq_lite_wire.o
 	$(CC) -o $@ t/00util/test_moq_lite_wire.o src/common/moq_lite_wire.o $(LDFLAGS)
 
@@ -536,6 +539,7 @@ CHECK_BINARIES = $(TRANSPORT_TESTS) $(API_TESTS) $(TUN_UNIT_TESTS) \
 	t/00util/test_xfer_protocol t/00util/test_fec \
 	t/00util/test_publication_deadlines t/00util/test_egress_errors \
 	t/00util/test_transport_ifmon t/00util/test_transport_wire \
+	t/00util/test_vultitap_timing \
 	t/00util/test_moq_lite_wire \
 	t/00util/test_udp_gso_prefix t/00util/test_udp_receive \
 	t/00util/test_udp_gro t/00util/test_ifmon

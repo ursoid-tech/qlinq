@@ -74,6 +74,49 @@ Delivery mode names are shared by `qlinq-app` and `qlinq-tun`:
 `datagram`, `reliable`, `fixedrate` (also accepted as `fec`), and `rateless`.
 Each tool keeps its existing default mode.
 
+## Export Vultitap presentation timestamps to MoQ Lite
+
+Run a bridge for each Vultitap track you want to export. The host supplies a
+watch credential and TLS trust information. The upstream credential file
+contains the binary authentication bytes for that connection. For a Vultitap
+watch invite, the normal client sends the 32-byte invite credential followed
+by a fresh 32-byte reconnect credential. Supply those 64 bytes in a private
+file and use a separate watch invite for each bridge.
+
+For example, these arguments subscribe to a native H.264 track and publish it
+to a relay using system TLS trust.
+
+```bash
+./qlinq-app --network-mode bridge --vultitap-export h264 \
+  --upstream-protocol qlinq-2 --upstream-peer "$HOST_ADDRESS" \
+  --upstream-tls-server-name "$HOST_TLS_NAME" --upstream-ca "$HOST_CA" \
+  --upstream-cert "$CLIENT_CERT" --upstream-key "$CLIENT_KEY" \
+  --upstream-auth-token-file "$WATCH_CREDENTIAL_FILE" \
+  --upstream-track video/h264 --upstream-mode fixedrate \
+  --downstream-protocol moq-lite-07 --downstream-peer "$RELAY_ADDRESS" \
+  --downstream-moq-path "$RELAY_PATH" --downstream-auth-token "$RELAY_TOKEN" \
+  --downstream-track "$BROADCAST/video" --downstream-mode reliable
+```
+
+Select `hevc` with `video/hevc` for HEVC. Select `opus` with `audio/opus`
+and `datagram`, or `audio/opus-fec` and `fixedrate`, for Opus. Use a
+distinct downstream track for each bridge. On relays that bind a broadcast
+name to one publisher connection, give the two bridge processes distinct
+broadcast names. Both tracks retain the same native timeline.
+
+Each MoQ frame carries the complete original VTS1 payload. Its track has a
+timescale of 1,000,000 ticks per second. Its timestamp is the unsigned VTS1
+presentation time at byte 32 divided by 1,000, including zero. The audio and
+video exports therefore share the source epoch and retain timestamp gaps. An
+application reading these tracks must understand VTS1.
+
+Video groups start at keyframes. The bridge waits for a keyframe after a
+sequence gap or resubscription. Audio groups start on the first packet, after
+a sequence gap or resubscription, and on the first packet at least 100 ms
+after the previous group start. Duplicate sequences and overrun control
+records are skipped. A new source generation, a changed binding, or a
+backwards PTS on a new sequence requires starting a new publication.
+
 ## Managed packet tunnel
 
 See the [two-machine quickstart](docs/tun-tool.md) for installation, secure

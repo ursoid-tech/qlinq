@@ -11,6 +11,12 @@ subtest 'moq-lite-07 standalone wire codec' => sub {
          'leading-ones varints, paths, SETUP, AUTH, SUBSCRIBE, GROUP/FRAME and datagram codec pass');
 };
 
+subtest 'Vultitap bridge maps VTS1 samples to a shared MoQ clock' => sub {
+    my $out = run_prog('./t/00util/test_vultitap_timing');
+    like($out, qr/===VULTITAP TIMING OK===/,
+         'source timestamps, sliced keyframes, replay, resubscription and malformed records');
+};
+
 subtest 'moq-lite-07 endpoint isolation, fail-fast, delivery and mixed bridge' => sub {
     my $out = run_prog('./t/00util/test_moq_lite_endpoint');
     like($out, qr/===MOQ LITE ENDPOINT OK===/,

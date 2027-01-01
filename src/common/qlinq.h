@@ -397,6 +397,8 @@ typedef struct {
   bool single_publisher;
   /* optional per-stream route policy override */
   qlinq_route_policy_t route_policy;
+  /* Lite publications only: timestamp ticks per second. Zero is scale-less. */
+  uint64_t moq_timescale;
 } qlinq_stream_config_t;
 
 /* Payload bytes retain transport.h wire compatibility. FEC DATA records are
@@ -418,6 +420,13 @@ typedef struct {
   /* populated on received QLINQ_EVENT_RECORD when a playout deadline exists */
   bool has_playout_deadline;
   uint64_t playout_expires_ns; /* CLOCK_MONOTONIC nanoseconds */
+  /* Timed MoQ Lite publication: group_id is the first frame's timestamp.
+   * Subsequent frame timestamps are nondecreasing and precede the next group.
+   * Datagram timestamps are independent of sequence. Zero is a valid tick. */
+  uint64_t moq_timestamp;
+  /* Receive only: decoded track timescale; zero for native/scale-less tracks.
+   */
+  uint64_t moq_timescale;
 } qlinq_record_t;
 
 typedef enum {

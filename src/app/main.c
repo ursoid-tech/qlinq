@@ -9,6 +9,7 @@
 #include "moq_lite_wire.h"
 #include "qlinq.h"
 #include "qlinq_bridge.h"
+#include "vultitap.h"
 #include "xfer.h"
 #include "xfer_file.h"
 
@@ -18,6 +19,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <netdb.h>
+#include <openssl/crypto.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -64,6 +66,7 @@ typedef struct {
   const char *key_file;
   const char *ca_file;
   const char *auth_token;
+  const char *auth_token_file;
   const char *moq_path;
   const char *tls_server_name;
   qlinq_protocol_t protocol;
@@ -83,6 +86,7 @@ typedef struct {
 
   /* bridge per-leg options */
   bridge_leg_opts_t legs[2];
+  app_vultitap_codec_t vultitap_export;
   qlinq_delivery_t default_delivery;
   bool mode_set;
   bool eager_subscribe;
@@ -224,6 +228,10 @@ static void show_help(FILE *out, const char *program) {
       "  --upstream-auth-token TOK   per-leg authentication token override\n"
       "  --downstream-auth-token TOK per-leg authentication token override\n"
       "  --upstream-insecure-no-verify / --downstream-insecure-no-verify\n"
+      "  --vultitap-export h264|hevc|opus  export unchanged VTS1 records on a "
+      "timed MoQ Lite track\n"
+      "  --upstream-auth-token-file FILE  exact binary credential for upstream "
+      "qlinq-2\n"
       "  --eager-subscribe           subscribe upstream without waiting\n"
       "  --unordered                 skip FEC coding-object reordering\n\n"
       "Network:\n"
@@ -916,6 +924,15 @@ static int validate_bridge_options(options_t *options) {
       return 0;
   }
 
+  if (options->vultitap_export &&
+      (up->protocol != QLINQ_PROTOCOL_V2 ||
+       down->protocol != QLINQ_PROTOCOL_MOQ_LITE_07 ||
+       down->delivery != QLINQ_DELIVERY_RELIABLE))
+    return 0;
+  if (up->auth_token_file &&
+      (up->auth_token || up->protocol != QLINQ_PROTOCOL_V2))
+    return 0;
+
   uint64_t limit =
       options->count_limit != 0 ? options->count_limit : options->receive_limit;
   if (options->one_shot && limit == 0 &&
@@ -948,7 +965,8 @@ static int validate_bridge_options(options_t *options) {
     if (leg->protocol == QLINQ_PROTOCOL_MOQ_LITE_07) {
       if (auth && strlen(auth) > 65532U)
         return 0;
-    } else if (!auth || !auth[0] || strlen(auth) > UINT16_MAX) {
+    } else if (!leg->auth_token_file &&
+               (!auth || !auth[0] || strlen(auth) > UINT16_MAX)) {
       return 0;
     }
   }
@@ -1074,6 +1092,18 @@ static bool parse_options(int argc, char **argv, options_t *options) {
       if (!cli_parse_u64(value, UINT16_MAX, &parsed) || parsed == 0)
         goto invalid;
       options->group_port = (uint16_t)parsed;
+    } else if (strcmp(arg, "--vultitap-export") == 0) {
+      bridge_only = true;
+      if (!strcmp(value, "h264"))
+        options->vultitap_export = APP_VULTITAP_H264;
+      else if (!strcmp(value, "hevc"))
+        options->vultitap_export = APP_VULTITAP_HEVC;
+      else if (!strcmp(value, "opus"))
+        options->vultitap_export = APP_VULTITAP_OPUS;
+      else
+        goto invalid;
+    } else if (strcmp(arg, "--upstream-auth-token-file") == 0) {
+      options->legs[LEG_UPSTREAM].auth_token_file = value;
     } else if (strncmp(arg, "--upstream-", 11) == 0) {
       if (!parse_bridge_leg_opt(&options->legs[LEG_UPSTREAM], arg + 11, value,
                                 false))
@@ -2009,6 +2039,32 @@ static bool configure_bridge_leg(qlinq_bridge_leg_config_t *dst,
   return true;
 }
 
+static bool read_bridge_auth(const char *path, uint8_t **bytes, size_t *size) {
+  FILE *file = fopen(path, "rb");
+  if (!file) {
+    perror("qlinq-app: upstream auth token file");
+    return false;
+  }
+  uint8_t *buffer = malloc((size_t)UINT16_MAX + 1);
+  if (!buffer) {
+    fclose(file);
+    return false;
+  }
+  size_t n = fread(buffer, 1, (size_t)UINT16_MAX + 1, file);
+  bool valid = !ferror(file) && n > 0 && n <= UINT16_MAX;
+  fclose(file);
+  if (!valid) {
+    OPENSSL_cleanse(buffer, n);
+    free(buffer);
+    fputs("qlinq-app: expected 1..65535 bytes in upstream auth token file\n",
+          stderr);
+    return false;
+  }
+  *bytes = buffer;
+  *size = n;
+  return true;
+}
+
 static int run_bridge_app(const options_t *options) {
   char peer_hosts[2][QLINQ_MAX_PATHS][256];
   char resolved_sni[2][256];
@@ -2053,7 +2109,30 @@ static int run_bridge_app(const options_t *options) {
 
   fprintf(stderr, "qlinq-app: tls-group-policy=%s\n",
           qlinq_tls_group_policy_name(options->tls_group_policy));
-  return app_bridge_run(&bopt);
+  app_vultitap_export_t timing = {.codec = options->vultitap_export};
+  if (timing.codec) {
+    bopt.bridge.upstream.stream.content_type = timing.codec == APP_VULTITAP_OPUS
+                                                   ? QLINQ_CONTENT_AUDIO
+                                                   : QLINQ_CONTENT_VIDEO;
+    bopt.bridge.downstream.stream.moq_timescale = 1000000;
+    bopt.bridge.timing_callback = app_vultitap_timing;
+    bopt.bridge.timing_user_data = &timing;
+  }
+  uint8_t *credential = NULL;
+  size_t credential_size = 0;
+  if (options->legs[LEG_UPSTREAM].auth_token_file) {
+    if (!read_bridge_auth(options->legs[LEG_UPSTREAM].auth_token_file,
+                          &credential, &credential_size))
+      return 1;
+    bopt.bridge.upstream.endpoint.security.shared_secret = credential;
+    bopt.bridge.upstream.endpoint.security.shared_secret_size = credential_size;
+  }
+  int result = app_bridge_run(&bopt);
+  if (credential) {
+    OPENSSL_cleanse(credential, credential_size);
+    free(credential);
+  }
+  return result;
 }
 
 int main(int argc, char **argv) {

@@ -29,6 +29,8 @@ typedef struct {
   size_t record_count;
   uint64_t groups[32];
   uint64_t seqs[32];
+  uint64_t timestamps[32];
+  uint64_t timescales[32];
   size_t sizes[32];
   uint8_t first_byte[32];
   qlinq_delivery_t deliveries[32];
@@ -256,7 +258,7 @@ static int test_cross_protocol_rejection(void) {
   return 0;
 }
 
-static int test_lite_delivery_and_coexistence(void) {
+static int test_lite_delivery_and_coexistence(bool timed, bool early_demand) {
   static const char lite_secret[] = "lite-room-secret";
   static const char v2_secret[] = "v2-private-secret";
   qlinq_context_t *ctx = qlinq_context_create(NULL);
@@ -302,19 +304,26 @@ static int test_lite_delivery_and_coexistence(void) {
   qlinq_stream_config_t v2_cfg = qlinq_test_stream_config(
       QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "private/vpn");
 
-  qlinq_stream_t *l_rpub = qlinq_publish(l_srv, &rel_cfg);
-  qlinq_stream_t *l_dpub = qlinq_publish(l_srv, &dg_cfg);
+  qlinq_stream_config_t rel_pub_cfg = rel_cfg, dg_pub_cfg = dg_cfg;
+  rel_pub_cfg.moq_timescale = timed ? 1000000 : 0;
+  dg_pub_cfg.moq_timescale = timed ? 48000 : 0;
   qlinq_stream_t *l_rsub = qlinq_subscribe(l_cli, &rel_cfg);
   qlinq_stream_t *l_dsub = qlinq_subscribe(l_cli, &dg_cfg);
+  qlinq_stream_t *l_rpub =
+      early_demand ? NULL : qlinq_publish(l_srv, &rel_pub_cfg);
+  qlinq_stream_t *l_dpub =
+      early_demand ? NULL : qlinq_publish(l_srv, &dg_pub_cfg);
   qlinq_stream_t *v_pub = qlinq_publish(v_srv, &v2_cfg);
   qlinq_stream_t *v_sub = qlinq_subscribe(v_cli, &v2_cfg);
-  CHECK(l_rpub && l_dpub && l_rsub && l_dsub && v_pub && v_sub,
+  CHECK(l_rsub && l_dsub && v_pub && v_sub,
         "create streams on both Lite and v2 endpoints");
 
   endpoint_obs_t ls = {0}, lc = {0}, vs = {0}, vc = {0};
+  unsigned demanded = 0;
   for (unsigned i = 0;
-       i < 400 && !(ls.peer_ready && lc.peer_ready && ls.sub_joined == 2 &&
-                    vs.peer_ready && vc.peer_ready && vs.sub_joined == 1);
+       i < 400 && !(ls.peer_ready && lc.peer_ready &&
+                    (early_demand || ls.sub_joined == 2) && vs.peer_ready &&
+                    vc.peer_ready && vs.sub_joined == 1 && l_rpub && l_dpub);
        i++) {
     CHECK(qlinq_service(ctx, 5) >= QLINQ_STATUS_OK, "service handshake+subs");
     qlinq_event_t ev;
@@ -332,8 +341,15 @@ static int test_lite_delivery_and_coexistence(void) {
       }
       qlinq_event_release(&ev);
     }
+    if (early_demand && !l_rpub &&
+        qlinq_endpoint_transport(l_srv)->lite_pending_track_info &&
+        ++demanded == 10) {
+      l_rpub = qlinq_publish(l_srv, &rel_pub_cfg);
+      l_dpub = qlinq_publish(l_srv, &dg_pub_cfg);
+    }
   }
-  CHECK(ls.peer_ready == 1 && lc.peer_ready == 1 && ls.sub_joined == 2,
+  CHECK(l_rpub && l_dpub && ls.peer_ready == 1 && lc.peer_ready == 1 &&
+            (early_demand || ls.sub_joined == 2),
         "Lite pair authenticated and subscribed to Group + Datagram tracks");
   CHECK(vs.peer_ready == 1 && vc.peer_ready == 1 && vs.sub_joined == 1,
         "v2 pair authenticated and subscribed in same context");
@@ -354,10 +370,29 @@ static int test_lite_delivery_and_coexistence(void) {
       .group_id = 0, .sequence = 2, .data = g0f2, .size = sizeof(g0f2) - 1U};
   qlinq_record_t r3 = {
       .group_id = 1, .sequence = 0, .data = g1f0, .size = sizeof(g1f0) - 1U};
+  if (timed) {
+    r1.moq_timestamp = 3000;
+    r2.moq_timestamp = 7500;
+    r3.group_id = 12500;
+    r3.moq_timestamp = r3.group_id;
+    qlinq_record_t bad = r0;
+    bad.moq_timestamp = 100;
+    CHECK(qlinq_stream_send(l_rpub, &bad) == QLINQ_SEND_INVALID,
+          "first frame timestamp must equal Group Start");
+  }
   CHECK(qlinq_stream_send(l_rpub, &r0) == QLINQ_SEND_SENT, "send g0 f0");
   CHECK(qlinq_stream_send(l_rpub, &r1) == QLINQ_SEND_SENT,
         "send g0 f1 empty frame");
   CHECK(qlinq_stream_send(l_rpub, &r2) == QLINQ_SEND_SENT, "send g0 f2");
+  if (timed) {
+    qlinq_record_t bad = r2;
+    bad.moq_timestamp--;
+    CHECK(qlinq_stream_send(l_rpub, &bad) == QLINQ_SEND_INVALID,
+          "reject a backwards frame timestamp");
+    bad.group_id = bad.moq_timestamp;
+    CHECK(qlinq_stream_send(l_rpub, &bad) == QLINQ_SEND_INVALID,
+          "reject a new group overlapping the preceding group");
+  }
   CHECK(qlinq_stream_send(l_rpub, &r3) == QLINQ_SEND_SENT, "send g1 f0");
   CHECK(qlinq_stream_finish(l_rpub) == QLINQ_STATUS_OK,
         "finish Lite reliable track (GROUP_END + SUBSCRIBE_END)");
@@ -367,6 +402,7 @@ static int test_lite_delivery_and_coexistence(void) {
   memset(dpay, 0x55, sizeof(dpay));
   qlinq_record_t drec = {
       .group_id = 0, .sequence = 77, .data = dpay, .size = sizeof(dpay)};
+  drec.moq_timestamp = timed ? 960 : 0;
   CHECK(qlinq_stream_send(l_dpub, &drec) == QLINQ_SEND_SENT,
         "send Lite Track Datagram");
   uint8_t big_dpay[1199];
@@ -401,6 +437,8 @@ static int test_lite_delivery_and_coexistence(void) {
         size_t idx = obs->record_count++;
         obs->groups[idx] = ev.record.group_id;
         obs->seqs[idx] = ev.record.sequence;
+        obs->timestamps[idx] = ev.record.moq_timestamp;
+        obs->timescales[idx] = ev.record.moq_timescale;
         obs->sizes[idx] = ev.record.size;
         obs->first_byte[idx] = (ev.record.size > 0 && ev.record.data)
                                    ? ((const uint8_t *)ev.record.data)[0]
@@ -413,19 +451,36 @@ static int test_lite_delivery_and_coexistence(void) {
 
   CHECK(vc.record_count == 1 && vc.sizes[0] == sizeof(v2_msg) - 1U,
         "v2 subscriber received exact record while coexisting with Lite");
+  CHECK(vc.timescales[0] == 0 && vc.timestamps[0] == 0,
+        "native records expose no MoQ timing metadata");
   CHECK(lc.record_count == 5,
         "Lite subscriber received all 4 Group frames + 1 Track Datagram");
 
   bool saw_empty = false, saw_g1 = false, saw_dgram = false;
   for (size_t i = 0; i < lc.record_count; i++) {
+    if (lc.deliveries[i] == QLINQ_DELIVERY_RELIABLE) {
+      const uint64_t group_zero_pts[] = {0, 3000, 7500};
+      CHECK(lc.seqs[i] < 3, "valid group frame index");
+      uint64_t pts =
+          lc.groups[i] ? r3.moq_timestamp : group_zero_pts[lc.seqs[i]];
+      CHECK(lc.timescales[i] == (timed ? 1000000U : 0U) &&
+                lc.timestamps[i] == (timed ? pts : 0U),
+            "decoded reliable frame timing");
+    } else {
+      CHECK(lc.timescales[i] == (timed ? 48000U : 0U) &&
+                lc.timestamps[i] == drec.moq_timestamp,
+            "decoded datagram timing");
+    }
     if (lc.deliveries[i] == QLINQ_DELIVERY_RELIABLE && lc.groups[i] == 0 &&
         lc.seqs[i] == 1 && lc.sizes[i] == 0)
       saw_empty = true;
-    if (lc.deliveries[i] == QLINQ_DELIVERY_RELIABLE && lc.groups[i] == 1 &&
-        lc.seqs[i] == 0 && lc.sizes[i] == sizeof(g1f0) - 1U)
+    if (lc.deliveries[i] == QLINQ_DELIVERY_RELIABLE &&
+        lc.groups[i] == r3.group_id && lc.seqs[i] == 0 &&
+        lc.sizes[i] == sizeof(g1f0) - 1U)
       saw_g1 = true;
-    if (lc.deliveries[i] == QLINQ_DELIVERY_DATAGRAM && lc.seqs[i] == 77 &&
-        lc.sizes[i] == sizeof(dpay) && lc.first_byte[i] == 0x55)
+    if (lc.deliveries[i] == QLINQ_DELIVERY_DATAGRAM &&
+        lc.seqs[i] == (timed ? 960U : 77U) && lc.sizes[i] == sizeof(dpay) &&
+        lc.first_byte[i] == 0x55)
       saw_dgram = true;
   }
   CHECK(saw_empty, "received empty 0-byte Lite FRAME distinct from GROUP_END");
@@ -1269,7 +1324,10 @@ int main(void) {
   if (portable_socket_init() != 0)
     return 1;
   int rc = test_fail_fast_contract() || test_cross_protocol_rejection() ||
-           test_lite_delivery_and_coexistence() ||
+           test_lite_delivery_and_coexistence(false, false) ||
+           test_lite_delivery_and_coexistence(true, false) ||
+           test_lite_delivery_and_coexistence(false, true) ||
+           test_lite_delivery_and_coexistence(true, true) ||
            test_mixed_protocol_bridge() || test_lite_review_regressions() ||
            test_independent_frame_identity() ||
            test_hybrid_admission_and_reopen();

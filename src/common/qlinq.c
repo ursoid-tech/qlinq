@@ -534,6 +534,8 @@ static bool deliver_record(qlinq_endpoint_t *endpoint, transport_conn_t *conn,
       .peer_id = peer_id(endpoint, conn),
       .record = {.group_id = object->group_id,
                  .sequence = object->object_id,
+                 .moq_timestamp = object->moq_timestamp,
+                 .moq_timescale = object->track_id.moq_timescale,
                  .data = data,
                  .size = size,
                  .keyframe = object->is_keyframe,
@@ -1632,7 +1634,8 @@ bool qlinq_validate_stream_config(
 void qlinq_stream_to_track(const qlinq_stream_config_t *config,
                            moq_track_id_t *out) {
   *out = (moq_track_id_t){.type = (moq_track_type_t)config->content_type,
-                          .flags = qlinq_delivery_flags(config->delivery)};
+                          .flags = qlinq_delivery_flags(config->delivery),
+                          .moq_timescale = config->moq_timescale};
   memcpy(out->name, config->name, strlen(config->name) + 1U);
 }
 
@@ -1661,6 +1664,9 @@ static qlinq_stream_t *open_stream(qlinq_endpoint_t *endpoint,
   bool is_lite = endpoint_is_moq_lite(endpoint);
   if (!endpoint->active || !endpoint->transport ||
       !qlinq_validate_stream_config(config, &endpoint->repair_policy) ||
+      (config->moq_timescale &&
+       (!is_lite || direction != QLINQ_STREAM_PUBLISH ||
+        config->moq_timescale > MOQ_LITE_MAX_TIMESCALE)) ||
       (is_lite && ((config->delivery != QLINQ_DELIVERY_RELIABLE &&
                     config->delivery != QLINQ_DELIVERY_DATAGRAM) ||
                    (direction == QLINQ_STREAM_PUBLISH &&
@@ -1871,6 +1877,7 @@ static qlinq_send_result_t stream_send(qlinq_stream_t *stream,
   moq_object_t object = {.track_id = stream->track,
                          .group_id = record->group_id,
                          .object_id = record->sequence,
+                         .moq_timestamp = record->moq_timestamp,
                          .data = record->data,
                          .size = record->size,
                          .is_keyframe = record->keyframe,

@@ -18,6 +18,7 @@
 typedef struct bridge_record {
   struct bridge_record *next;
   uint64_t group_id;
+  uint64_t timestamp;
   uint64_t playout_expires_ns;
   size_t size;
   bool keyframe;
@@ -50,6 +51,11 @@ struct qlinq_bridge {
   bool upstream_moq_lite;
   bool downstream_moq_lite;
   uint64_t min_downstream_group_id;
+  uint64_t downstream_timescale;
+  qlinq_bridge_timing_callback_t timing_callback;
+  void *timing_user_data;
+  bool subscription_start;
+  uint32_t timing_peer_id;
 
   size_t subscriber_threshold;
   bool eager_subscribe;
@@ -262,15 +268,10 @@ static void maybe_latch_upstream_end(qlinq_bridge_t *bridge) {
 }
 
 static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
-                           const uint8_t *data, size_t size, bool keyframe,
-                           uint8_t priority, bool has_playout_deadline,
+                           uint64_t timestamp, const uint8_t *data, size_t size,
+                           bool keyframe, uint8_t priority,
+                           bool has_playout_deadline,
                            uint64_t playout_expires_ns) {
-  if ((bridge->record_limit != 0 &&
-       bridge->records_forwarded >= bridge->record_limit) ||
-      (bridge->receive_record_limit != 0 &&
-       bridge->records_received >= bridge->receive_record_limit))
-    return true;
-
   /* queued records without an upstream deadline can still expire under the
    * downstream repair policy. keep replacements for those records */
   if (bridge->record_limit &&
@@ -331,6 +332,7 @@ static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
 
   node->next = NULL;
   node->group_id = group_id;
+  node->timestamp = timestamp;
   node->playout_expires_ns = has_playout_deadline ? playout_expires_ns : 0;
   node->size = size;
   node->keyframe = keyframe;
@@ -365,14 +367,50 @@ static bool enqueue_record(qlinq_bridge_t *bridge, uint64_t group_id,
 
 static bool bridge_on_record(void *user_data, const qlinq_event_t *ev) {
   qlinq_bridge_t *bridge = user_data;
-  if (!bridge || bridge->shutting_down || ev->stream != bridge->upstream_stream)
+  if (!bridge || bridge->failed || bridge->shutting_down ||
+      ev->stream != bridge->upstream_stream)
     return true;
+  if ((bridge->record_limit != 0 &&
+       bridge->records_forwarded >= bridge->record_limit) ||
+      (bridge->receive_record_limit != 0 &&
+       bridge->records_received >= bridge->receive_record_limit))
+    return true;
+
   if (ignored_after_one_shot_end(bridge, ev->record.group_id,
                                  ev->record.sequence))
     return true;
-  if (!enqueue_record(bridge, ev->record.group_id, ev->record.data,
-                      ev->record.size, ev->record.keyframe, ev->record.priority,
-                      ev->record.has_playout_deadline,
+  qlinq_bridge_timing_t timing = {.group_id = ev->record.group_id};
+  if (bridge->downstream_timescale) {
+    if (bridge->timing_callback) {
+      bool start =
+          bridge->subscription_start || ev->peer_id != bridge->timing_peer_id;
+      bridge->subscription_start = false;
+      bridge->timing_peer_id = ev->peer_id;
+      qlinq_status_t rc =
+          bridge->timing_callback(bridge->timing_user_data, ev, start, &timing);
+      if (rc == QLINQ_STATUS_AGAIN) {
+        bridge->records_received++;
+        bridge->bytes_received += ev->record.size;
+        bridge->records_dropped++;
+        bridge->service_pending = true;
+        return true;
+      }
+      if (rc != QLINQ_STATUS_OK) {
+        bridge->failed = true;
+        bridge->failure_status = rc;
+        return false;
+      }
+    } else if (ev->record.moq_timescale == bridge->downstream_timescale) {
+      timing.timestamp = ev->record.moq_timestamp;
+    } else {
+      bridge->failed = true;
+      bridge->failure_status = QLINQ_STATUS_INVALID;
+      return false;
+    }
+  }
+  if (!enqueue_record(bridge, timing.group_id, timing.timestamp,
+                      ev->record.data, ev->record.size, ev->record.keyframe,
+                      ev->record.priority, ev->record.has_playout_deadline,
                       ev->record.playout_expires_ns))
     return false;
   maybe_latch_upstream_end(bridge);
@@ -448,6 +486,7 @@ static bool close_upstream_stream(qlinq_bridge_t *bridge, bool count_unsub) {
 }
 
 static void open_upstream_stream(qlinq_bridge_t *bridge) {
+  bridge->subscription_start = true;
   bridge->upstream_stream =
       qlinq_subscribe(bridge->upstream_ep, &bridge->upstream_stream_cfg);
   /* Wire backpressure leaves a live stream with a pending subscription. */
@@ -531,7 +570,9 @@ static void bridge_on_downstream_control(void *user_data,
          event->type == QLINQ_EVENT_SUBSCRIBER_LEFT) &&
         bridge->downstream_moq_lite &&
         bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE &&
-        bridge->downstream_group_used) {
+        bridge->downstream_group_used &&
+        (!bridge->downstream_timescale ||
+         downstream_subscriber_count(bridge) == 0)) {
       bridge->min_downstream_group_id++;
       bridge->downstream_group_used = false;
     }
@@ -581,7 +622,9 @@ static void process_events(qlinq_bridge_t *bridge) {
       } else if (ev.endpoint == bridge->downstream_ep &&
                  bridge->downstream_moq_lite &&
                  bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE &&
-                 bridge->downstream_group_used) {
+                 bridge->downstream_group_used &&
+                 (!bridge->downstream_timescale ||
+                  downstream_subscriber_count(bridge) == 0)) {
         bridge->min_downstream_group_id++;
         bridge->downstream_group_used = false;
       }
@@ -647,9 +690,22 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
 
     uint64_t send_group_id = node->group_id;
     if (bridge->downstream_moq_lite &&
-        bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE &&
-        send_group_id < bridge->min_downstream_group_id)
-      send_group_id = bridge->min_downstream_group_id;
+        bridge->downstream_delivery == QLINQ_DELIVERY_RELIABLE) {
+      if (bridge->downstream_timescale) {
+        /* A subscriber that missed a group's start must wait for a real
+         * boundary. Never rewrite a timestamp to manufacture a new group. */
+        if (send_group_id < bridge->min_downstream_group_id ||
+            ((!bridge->downstream_group_used ||
+              send_group_id != bridge->min_downstream_group_id) &&
+             node->timestamp != send_group_id)) {
+          pop_queue_head(bridge);
+          bridge->records_dropped++;
+          continue;
+        }
+      } else if (send_group_id < bridge->min_downstream_group_id) {
+        send_group_id = bridge->min_downstream_group_id;
+      }
+    }
     /* Lite groups arrive independently. v2 FEC streams require monotonically
      * non-decreasing group IDs across all content types. */
     if (bridge->upstream_moq_lite && !bridge->downstream_moq_lite &&
@@ -658,6 +714,7 @@ static void drain_forwarding_queue(qlinq_bridge_t *bridge) {
          bridge->downstream_delivery == QLINQ_DELIVERY_FIXEDRATE))
       send_group_id = bridge->next_downstream_object_id;
     qlinq_record_t rec = {.group_id = send_group_id,
+                          .moq_timestamp = node->timestamp,
                           .sequence = bridge->next_downstream_object_id,
                           .data = node->data,
                           .size = node->size,
@@ -792,7 +849,12 @@ static void maybe_complete_downstream(qlinq_bridge_t *bridge) {
 
 qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config) {
   if (!config || !validate_leg(&config->upstream, true) ||
-      !validate_leg(&config->downstream, false)) {
+      !validate_leg(&config->downstream, false) ||
+      (config->timing_callback && !config->downstream.stream.moq_timescale) ||
+      (config->downstream.stream.moq_timescale &&
+       (config->downstream.endpoint.protocol != QLINQ_PROTOCOL_MOQ_LITE_07 ||
+        (!config->timing_callback &&
+         config->upstream.endpoint.protocol != QLINQ_PROTOCOL_MOQ_LITE_07)))) {
     errno = EINVAL;
     return NULL;
   }
@@ -825,6 +887,9 @@ qlinq_bridge_t *qlinq_bridge_open(const qlinq_bridge_config_t *config) {
   bridge->downstream_grouped_data = down_prof.grouped_records;
   bridge->downstream_checkpoint_recovery = down_prof.checkpoint_recovery;
 
+  bridge->downstream_timescale = config->downstream.stream.moq_timescale;
+  bridge->timing_callback = config->timing_callback;
+  bridge->timing_user_data = config->timing_user_data;
   bridge->eager_subscribe = config->eager_subscribe;
   bridge->subscriber_threshold = config->min_downstream_subscribers
                                      ? config->min_downstream_subscribers

@@ -452,11 +452,13 @@ struct transport_t {
   char moq_session_path[256];
   moq_track_id_t pub_tracks[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
   size_t pub_track_count;
+  bool lite_pending_track_info;
   struct {
     bool active;
     char name[64];
     uint64_t group_id;
     uint64_t next_frame_index;
+    uint64_t last_timestamp;
   } lite_track_pos[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
   ptls_on_client_hello_t alpn_client_hello;
   ptls_iovec_t offered_alpn;

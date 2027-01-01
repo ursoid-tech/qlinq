@@ -2785,7 +2785,7 @@ cleanup:
 }
 
 static bool lite_test_subscribe(transport_conn_t *conn, uint64_t id,
-                                bool slice) {
+                                uint64_t first_frame, uint64_t end_frame) {
   quicly_stream_t *stream = NULL;
   if (quicly_get_or_open_stream(conn->quic, 64 + 4 * id, &stream) != 0)
     return false;
@@ -2798,12 +2798,12 @@ static bool lite_test_subscribe(transport_conn_t *conn, uint64_t id,
                   .group_order = MOQ_LITE_GROUP_ORDER_ASCENDING,
                   .start = {.type = MOQ_LITE_ANCHOR_NONE},
                   .end = {.type = MOQ_LITE_ANCHOR_NONE}}}};
-  if (slice) {
+  if (first_frame)
     sub.ranges[0].start = (moq_lite_anchor_t){
-        .type = MOQ_LITE_ANCHOR_POSITION, .timestamp = 6, .frame = 1};
+        .type = MOQ_LITE_ANCHOR_POSITION, .timestamp = 6, .frame = first_frame};
+  if (end_frame)
     sub.ranges[0].end = (moq_lite_anchor_t){
-        .type = MOQ_LITE_ANCHOR_POSITION, .timestamp = 6, .frame = 2};
-  }
+        .type = MOQ_LITE_ANCHOR_POSITION, .timestamp = 6, .frame = end_frame};
   uint8_t buf[256] = {MOQ_LITE_STREAM_BIDI_SUBSCRIBE};
   size_t len = 0;
   return moq_lite_encode_subscribe(buf + 1, sizeof(buf) - 1, &sub, &len) ==
@@ -2829,7 +2829,7 @@ static int moq_lite_publisher_regressions(bool slice) {
                       .size = 3};
   f.server.transport->protocol_ops->on_publish_track(f.server.transport,
                                                      &obj.track_id, true);
-  CHECK(lite_test_subscribe(f.server.conn, 1, slice));
+  CHECK(lite_test_subscribe(f.server.conn, 1, slice ? 1 : 0, slice ? 2 : 0));
   if (slice) {
     CHECK(transport_publish_ex(f.server.transport, &obj) ==
           QLINQ_SEND_NO_SUBSCRIBERS);
@@ -2852,7 +2852,7 @@ static int moq_lite_publisher_regressions(bool slice) {
               ->streambuf.egress.bytes_written == bytes);
   } else {
     CHECK(transport_publish_ex(f.server.transport, &obj) == QLINQ_SEND_SENT);
-    CHECK(lite_test_subscribe(f.server.conn, 2, false));
+    CHECK(lite_test_subscribe(f.server.conn, 2, 0, 0));
     size_t frames = f.server.transport->stats.ep.stream_egress_frames;
     obj.group_id = 6;
     CHECK(transport_publish_ex(f.server.transport, &obj) ==
@@ -2864,11 +2864,107 @@ cleanup:
   return failed;
 }
 
+/* A newly positioned reader and an existing reader of the same GROUP have
+ * different first timestamp deltas. Inspect the actual QUIC egress buffers,
+ * including the exclusive GROUP_END, independently of the Lite decoder. */
+static int moq_lite_timed_positioned_join(void) {
+  int failed = 0;
+  transport_fixture_t f = {0};
+  transport_config_t sc =
+      transport_test_loopback_config(true, 19880, fixture_event, &f.server);
+  transport_config_t cc =
+      transport_test_loopback_config(false, 19880, fixture_event, &f.client);
+  sc.ep.protocol = cc.ep.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  fixture_create_configs(&f, &sc, &cc);
+  uint8_t payload = 0xa0;
+  moq_object_t obj = {.track_id = {.type = MOQ_TRACK_DATA,
+                                   .name = "live/data",
+                                   .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                   .moq_timescale = 1000},
+                      .group_id = 6,
+                      .size = 1,
+                      .data = &payload};
+  f.server.transport->protocol_ops->on_publish_track(f.server.transport,
+                                                     &obj.track_id, true);
+  CHECK(lite_test_subscribe(f.server.conn, 1, 0, 0));
+  const uint64_t timestamps[] = {6, 10, 25, 31, 50};
+  for (size_t i = 0; i < 5; ++i) {
+    if (i == 2) {
+      CHECK(lite_test_subscribe(f.server.conn, 2, 2, 0));
+      /* late whole-group join after last_timestamp=10 starts at 11, not 7 */
+      CHECK(lite_test_subscribe(f.server.conn, 3, 0, 0));
+    }
+    obj.moq_timestamp = timestamps[i];
+    obj.object_id = i;
+    if (i == 4)
+      obj.group_id = timestamps[i];
+    CHECK(transport_publish_ex(f.server.transport, &obj) == QLINQ_SEND_SENT);
+    ++payload;
+  }
+
+  quicly_stream_t *late_ctrl = quicly_get_stream(f.server.conn->quic, 76);
+  CHECK(late_ctrl != NULL);
+  uint8_t lbuf[64];
+  size_t llen = sizeof(lbuf);
+  int ldone = 0;
+  late_ctrl->callbacks->on_send_emit(late_ctrl, 0, lbuf, &llen, &ldone);
+  uint64_t lmtype = 0;
+  moq_lite_bytes_t lbody = {0};
+  size_t lused = 0;
+  CHECK(moq_lite_peek_typed_message(lbuf, llen, &lmtype, &lbody, &lused) ==
+            MOQ_LITE_OK &&
+        lmtype == MOQ_LITE_SUBSCRIBE_START);
+  moq_lite_subscribe_start_t lstart = {0};
+  CHECK(moq_lite_decode_subscribe_start_body(lbody.data, lbody.len, &lstart) ==
+            MOQ_LITE_OK &&
+        lstart.range_start.present && lstart.range_start.value == 11);
+
+  const uint8_t whole[] = {MOQ_LITE_STREAM_UNI_GROUP,
+                           3,
+                           1,
+                           6,
+                           0,
+                           2,
+                           0xa0,
+                           2,
+                           4,
+                           0xa1,
+                           2,
+                           15,
+                           0xa2,
+                           2,
+                           6,
+                           0xa3,
+                           0,
+                           19};
+  const uint8_t slice[] = {
+      MOQ_LITE_STREAM_UNI_GROUP, 3, 2, 6, 2, 2, 19, 0xa2, 2, 6, 0xa3, 0, 19};
+  bool got_whole = false, got_slice = false;
+  for (int64_t sid = 3; sid < 128; sid += 4) {
+    quicly_stream_t *stream = quicly_get_stream(f.server.conn->quic, sid);
+    if (!stream || !transport_stream_is_data(stream) ||
+        quicly_sendstate_is_open(&stream->sendstate))
+      continue;
+    uint8_t bytes[64];
+    size_t len = sizeof(bytes);
+    int complete = 0;
+    stream->callbacks->on_send_emit(stream, 0, bytes, &len, &complete);
+    CHECK(complete);
+    got_whole |= len == sizeof(whole) && memcmp(bytes, whole, len) == 0;
+    got_slice |= len == sizeof(slice) && memcmp(bytes, slice, len) == 0;
+  }
+  CHECK(got_whole && got_slice);
+cleanup:
+  fixture_destroy(&f);
+  return failed;
+}
+
 int main(void) {
   int failed =
       stream_emission_cursor() || ingress_compaction() ||
       protocol_ops_and_multi_control_streams() ||
       moq_lite_session_edge_cases() || moq_lite_review_regressions() ||
+      moq_lite_timed_positioned_join() ||
       moq_lite_publisher_regressions(false) ||
       moq_lite_publisher_regressions(true) || track_dispatch_consumption() ||
       control_dispatch_consumption() || control_error_accounting() ||

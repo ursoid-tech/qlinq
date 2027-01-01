@@ -38,6 +38,9 @@ struct moq_lite_pub_sub {
   quicly_stream_t *group_stream;
   bool has_active_group;
   uint64_t active_group_start;
+  /* Absolute timestamp of the last frame written to this particular stream.
+   * For scale-less tracks it stays equal to active_group_start. */
+  uint64_t active_last_timestamp;
   bool has_opened_group;
   uint64_t max_opened_group;
   uint64_t next_group_start;
@@ -96,7 +99,11 @@ struct moq_lite_stream {
   uint64_t stream_type;
   bool first_msg_parsed;
   bool tracks_live;
-  char tracks_broadcast[64];
+  bool waiting_info;
+  union {
+    char tracks_broadcast[64]; /* TRACKS listing */
+    char pending_track[64]; /* TRACK or DATAGRAMS demand before publication */
+  };
   bool group_end_seen;
   uint64_t group_end_pos;
   bool group_ended;
@@ -665,7 +672,7 @@ static bool lite_sub_all_ranges_past(const moq_lite_pub_sub_t *ps,
 }
 
 static uint64_t lite_sub_min_range_start(const moq_lite_pub_sub_t *ps);
-static bool close_active_group(moq_lite_pub_sub_t *ps, uint64_t end_delta);
+static bool close_active_group(moq_lite_pub_sub_t *ps, uint64_t end);
 
 static void lite_maybe_complete_bounded_sub(transport_t *t,
                                             moq_lite_pub_sub_t *ps,
@@ -685,8 +692,7 @@ static void lite_maybe_complete_bounded_sub(transport_t *t,
           ps->abandoned_group > ps->active_group_start &&
           ps->abandoned_group < close_end)
         close_end = ps->abandoned_group;
-      uint64_t delta = close_end - ps->active_group_start;
-      if (close_active_group(ps, delta) && close_end > ps->next_group_start)
+      if (close_active_group(ps, close_end) && close_end > ps->next_group_start)
         ps->next_group_start = close_end;
     }
   }
@@ -1866,6 +1872,83 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
   }
 }
 
+static const moq_track_id_t *
+lite_published_track(const transport_t *t, const char *name, bool datagram) {
+  for (size_t i = 0; i < t->pub_track_count; ++i) {
+    const moq_track_id_t *track = &t->pub_tracks[i];
+    if ((transport_track_delivery(track->flags) == QLINQ_DELIVERY_DATAGRAM) ==
+            datagram &&
+        strcmp(name, track->name) == 0)
+      return track;
+  }
+  return NULL;
+}
+
+/* Track properties are immutable. A demand can arrive before the application
+ * creates its publisher; reply once its actual timescale is known. */
+static void lite_reply_info(quicly_stream_t *stream, bool datagram,
+                            uint64_t timescale) {
+  uint8_t buf[32];
+  size_t len = 0;
+  moq_lite_result_t result;
+  if (datagram) {
+    moq_lite_datagrams_info_t info = {.publisher_priority = 128,
+                                      .timescale = timescale};
+    result = moq_lite_encode_datagrams_info(buf, sizeof(buf), &info, &len);
+  } else {
+    moq_lite_track_info_t info = {.publisher_priority = 128,
+                                  .timescale = timescale,
+                                  .compression = MOQ_LITE_COMPRESSION_NONE};
+    result = moq_lite_encode_track_info(buf, sizeof(buf), &info, &len);
+  }
+  if (result != MOQ_LITE_OK || !transport_stream_write_retained(
+                                   stream, false, buf, len, NULL, 0, NULL, 0)) {
+    lite_reset_stream(stream, MOQ_LITE_STREAM_INTERNAL_ERROR);
+  } else if (!datagram) {
+    lite_fin_stream(stream);
+  }
+}
+
+static void lite_request_info(transport_t *t, quicly_stream_t *stream,
+                              moq_lite_stream_t *st, const char *name,
+                              bool datagram) {
+  const moq_track_id_t *track = lite_published_track(t, name, datagram);
+  if (track) {
+    lite_reply_info(stream, datagram, track->moq_timescale);
+    return;
+  }
+  snprintf(st->pending_track, sizeof(st->pending_track), "%s", name);
+  st->waiting_info = true;
+  t->lite_pending_track_info = true;
+}
+
+static void lite_resolve_pending_info(transport_t *t,
+                                      const moq_track_id_t *track) {
+  if (!t->lite_pending_track_info)
+    return;
+  bool datagram =
+      transport_track_delivery(track->flags) == QLINQ_DELIVERY_DATAGRAM;
+  t->lite_pending_track_info = false;
+  size_t count = transport_connection_count(t);
+  for (size_t c = 0; c < count; c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    for (quicly_stream_t *stream = conn ? conn->control_streams : NULL; stream;
+         stream = ((transport_stream_ctx_t *)stream->data)->control_next) {
+      moq_lite_stream_t *st = lite_stream_state(stream);
+      if (!st || !st->waiting_info ||
+          !quicly_sendstate_is_open(&stream->sendstate))
+        continue;
+      if ((st->stream_type == MOQ_LITE_STREAM_BIDI_DATAGRAMS) != datagram ||
+          strcmp(st->pending_track, track->name) != 0) {
+        t->lite_pending_track_info = true;
+        continue;
+      }
+      st->waiting_info = false;
+      lite_reply_info(stream, datagram, track->moq_timescale);
+    }
+  }
+}
+
 static void handle_track_rx(transport_t *t, transport_conn_t *conn,
                             moq_lite_conn_t *lite, quicly_stream_t *stream,
                             moq_lite_stream_t *st) {
@@ -1891,7 +1974,6 @@ static void handle_track_rx(transport_t *t, transport_conn_t *conn,
                          "invalid TRACK");
       return;
     }
-    transport_stream_ingress_shift(stream, consumed);
     st->first_msg_parsed = true;
     if (!conn->authenticated) {
       lite_reset_stream(stream, MOQ_LITE_STREAM_UNAUTHORIZED);
@@ -1901,17 +1983,14 @@ static void handle_track_rx(transport_t *t, transport_conn_t *conn,
       lite_reset_stream(stream, MOQ_LITE_STREAM_UNROUTABLE);
       return;
     }
-    moq_lite_track_info_t info = {.publisher_priority = 128,
-                                  .timescale = 0,
-                                  .compression = MOQ_LITE_COMPRESSION_NONE};
-    uint8_t buf[32];
-    size_t len = 0;
-    if (moq_lite_encode_track_info(buf, sizeof(buf), &info, &len) ==
-        MOQ_LITE_OK) {
-      (void)transport_stream_write_retained(stream, false, buf, len, NULL, 0,
-                                            NULL, 0);
-      lite_fin_stream(stream);
+    char full_name[64];
+    if (!moq_lite_join_stream_name(req.target.broadcast_path, req.track_name,
+                                   full_name, sizeof(full_name))) {
+      lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_FOUND);
+      return;
     }
+    transport_stream_ingress_shift(stream, consumed);
+    lite_request_info(t, stream, st, full_name, false);
     return;
   }
 
@@ -1947,6 +2026,7 @@ static void handle_track_rx(transport_t *t, transport_conn_t *conn,
   if (rs) {
     rs->info_received = true;
     rs->timescale = info.timescale;
+    rs->track_id.moq_timescale = info.timescale;
     rs->compression = info.compression;
     if (info.compression != MOQ_LITE_COMPRESSION_NONE) {
       if (rs->ctrl_stream)
@@ -2065,10 +2145,10 @@ static void handle_tracks_rx(transport_t *t, transport_conn_t *conn,
     bool is_dgram = transport_track_delivery(t->pub_tracks[i].flags) ==
                     QLINQ_DELIVERY_DATAGRAM;
     moq_lite_track_info_t ginfo = {.publisher_priority = 128,
-                                   .timescale = 0,
+                                   .timescale = t->pub_tracks[i].moq_timescale,
                                    .compression = MOQ_LITE_COMPRESSION_NONE};
-    moq_lite_datagrams_info_t dinfo = {.publisher_priority = 128,
-                                       .timescale = 0};
+    moq_lite_datagrams_info_t dinfo = {
+        .publisher_priority = 128, .timescale = t->pub_tracks[i].moq_timescale};
     uint8_t abuf[160];
     size_t alen = 0;
     if (moq_lite_encode_tracks_add(
@@ -2165,6 +2245,10 @@ static void handle_subscribe_rx(transport_t *t, transport_conn_t *conn,
         for (size_t i = 0; i < sub.range_count; i++) {
           if (!lite_anchor_supported(&sub.ranges[i].start) ||
               !lite_anchor_supported(&sub.ranges[i].end)) {
+            transport_log(t, QLINQ_LOG_DEBUG, "moq-lite", conn->id, SIZE_MAX,
+                          "unsupported sub range anchors: start=%llu end=%llu",
+                          (unsigned long long)sub.ranges[i].start.type,
+                          (unsigned long long)sub.ranges[i].end.type);
             transport_stream_ingress_shift(stream, consumed);
             lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_SUPPORTED);
             return;
@@ -2218,7 +2302,9 @@ static void handle_subscribe_rx(transport_t *t, transport_conn_t *conn,
             track_has_pos = true;
             track_group = t->lite_track_pos[k].group_id;
             track_frame = t->lite_track_pos[k].next_frame_index;
-            live_group_start = track_frame > 0 ? track_group + 1U : track_group;
+            live_group_start = track_frame > 0
+                                   ? t->lite_track_pos[k].last_timestamp + 1U
+                                   : track_group;
             break;
           }
         }
@@ -2290,6 +2376,10 @@ static void handle_subscribe_rx(transport_t *t, transport_conn_t *conn,
         for (size_t i = 0; i < upd.range_count; i++) {
           if (!lite_anchor_supported(&upd.ranges[i].start) ||
               !lite_anchor_supported(&upd.ranges[i].end)) {
+            transport_log(t, QLINQ_LOG_DEBUG, "moq-lite", conn->id, SIZE_MAX,
+                          "unsupported upd range anchors: start=%llu end=%llu",
+                          (unsigned long long)upd.ranges[i].start.type,
+                          (unsigned long long)upd.ranges[i].end.type);
             transport_stream_ingress_shift(stream, consumed);
             lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_SUPPORTED);
             return;
@@ -2321,8 +2411,9 @@ static void handle_subscribe_rx(transport_t *t, transport_conn_t *conn,
             track_has_pos = true;
             track_group = t->lite_track_pos[k].group_id;
             track_frame = t->lite_track_pos[k].next_frame_index;
-            uint64_t pos_start =
-                track_frame > 0 ? track_group + 1U : track_group;
+            uint64_t pos_start = track_frame > 0
+                                     ? t->lite_track_pos[k].last_timestamp + 1U
+                                     : track_group;
             if (pos_start > live_group_start)
               live_group_start = pos_start;
             break;
@@ -2573,14 +2664,7 @@ static void handle_datagrams_rx(transport_t *t, transport_conn_t *conn,
         st->sub_id = req.subscribe_id;
         transport_stream_ingress_shift(stream, consumed);
 
-        moq_lite_datagrams_info_t info = {.publisher_priority = 128,
-                                          .timescale = 0};
-        uint8_t ibuf[24];
-        size_t ilen = 0;
-        if (moq_lite_encode_datagrams_info(ibuf, sizeof(ibuf), &info, &ilen) ==
-            MOQ_LITE_OK)
-          (void)transport_stream_write_retained(stream, false, ibuf, ilen, NULL,
-                                                0, NULL, 0);
+        lite_request_info(t, stream, st, full_name, true);
         ps->started = true;
         transport_event_t ev = {.type = TRANSPORT_EVENT_SUBSCRIBE,
                                 .conn = conn,
@@ -2651,6 +2735,7 @@ static void handle_datagrams_rx(transport_t *t, transport_conn_t *conn,
   if (rs) {
     rs->info_received = true;
     rs->timescale = info.timescale;
+    rs->track_id.moq_timescale = info.timescale;
   }
   if (transport_stream_ingress_get(stream).len == 0 &&
       quicly_recvstate_transfer_complete(&stream->recvstate)) {
@@ -2888,6 +2973,7 @@ static void handle_group_rx(transport_t *t, transport_conn_t *conn,
                 .track_id = rs->track_id,
                 .group_id = st->group_start,
                 .object_id = cur_index,
+                .moq_timestamp = rs->timescale ? ts : 0,
                 .data = copy,
                 .size = payload_len,
                 .is_keyframe = keyframe,
@@ -3039,6 +3125,7 @@ static void lite_on_datagram(transport_t *t, transport_conn_t *conn,
               .track_id = rs->track_id,
               .group_id = 0,
               .object_id = dg.timestamp,
+              .moq_timestamp = rs->timescale ? dg.timestamp : 0,
               .data = dg.payload.data,
               .size = dg.payload.len,
               .is_keyframe = false,
@@ -3266,7 +3353,7 @@ static bool lite_unsubscribe(transport_t *t, transport_conn_t *conn,
   return true;
 }
 
-static bool close_active_group(moq_lite_pub_sub_t *ps, uint64_t end_delta) {
+static bool close_active_group(moq_lite_pub_sub_t *ps, uint64_t end) {
   if (!ps->has_active_group || !ps->group_stream) {
     ps->has_active_group = false;
     ps->group_stream = NULL;
@@ -3274,8 +3361,10 @@ static bool close_active_group(moq_lite_pub_sub_t *ps, uint64_t end_delta) {
   }
   uint8_t ebuf[24];
   size_t elen = 0;
-  if (moq_lite_encode_group_end(ebuf, sizeof(ebuf), end_delta, &elen) !=
-      MOQ_LITE_OK)
+  if (end < ps->active_last_timestamp ||
+      moq_lite_encode_group_end(ebuf, sizeof(ebuf),
+                                end - ps->active_last_timestamp,
+                                &elen) != MOQ_LITE_OK)
     return false;
   if (!transport_stream_write_retained(ps->group_stream, true, ebuf, elen, NULL,
                                        0, NULL, 0))
@@ -3320,13 +3409,20 @@ static size_t lite_find_or_create_track_pos(transport_t *t, const char *name) {
 
 static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
                                         bool independent) {
+  bool timed = obj->track_id.moq_timescale != 0;
   if (t->shutting_down || obj->target_peer_id != 0 ||
-      obj->deadline_mode == QLINQ_DEADLINE_FINITE)
+      obj->deadline_mode == QLINQ_DEADLINE_FINITE ||
+      (timed && obj->moq_timestamp > MOQ_LITE_MAX_TIMESTAMP))
     return QLINQ_SEND_INVALID;
   qlinq_delivery_t delivery = transport_track_delivery(obj->track_id.flags);
   if (delivery != QLINQ_DELIVERY_RELIABLE &&
       delivery != QLINQ_DELIVERY_DATAGRAM)
     return QLINQ_SEND_INVALID;
+  /* Low-level transport publishers can send without qlinq_publish(). */
+  if (t->lite_pending_track_info &&
+      !lite_published_track(t, obj->track_id.name,
+                            delivery == QLINQ_DELIVERY_DATAGRAM))
+    lite_resolve_pending_info(t, &obj->track_id);
   if (delivery == QLINQ_DELIVERY_RELIABLE) {
     if (obj->size > t->limits.max_reliable_record_bytes ||
         obj->group_id == MOQ_LITE_RESERVED_GROUP_START)
@@ -3362,7 +3458,7 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
         moq_lite_datagram_t dg = {
             .type = MOQ_LITE_DGRAM_TYPE_TRACK,
             .subscribe_id = ps->sub_id,
-            .timestamp = obj->object_id,
+            .timestamp = timed ? obj->moq_timestamp : obj->object_id,
             .payload = {obj->data, obj->size},
         };
         size_t dgram_len = 0;
@@ -3456,17 +3552,25 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
           ? t->lite_track_pos[pos_idx].next_frame_index
           : 0U;
 
-  uint8_t fhdr[32];
-  size_t fhdr_len = 0;
-  if (moq_lite_encode_frame_header(fhdr, sizeof(fhdr), obj->size, false, 0,
-                                   false, 0, &fhdr_len) != MOQ_LITE_OK)
-    return QLINQ_SEND_INVALID;
+  uint64_t timestamp = timed ? obj->moq_timestamp : obj->group_id;
+  if (timed) {
+    bool previous = have_pos && t->lite_track_pos[pos_idx].active;
+    if (!have_pos || timestamp < obj->group_id ||
+        (pub_frame_index == 0 && timestamp != obj->group_id) ||
+        (previous &&
+         (pub_frame_index == 0
+              ? timestamp <= t->lite_track_pos[pos_idx].last_timestamp
+              : timestamp < t->lite_track_pos[pos_idx].last_timestamp)))
+      return QLINQ_SEND_INVALID;
+  }
 
   typedef struct {
     transport_conn_t *conn;
     moq_lite_pub_sub_t *ps;
     bool open_new;
-    uint64_t close_delta;
+    uint64_t close_end;
+    uint8_t fhdr[32];
+    size_t fhdr_len;
     uint8_t ghdr[48];
     size_t ghdr_len;
     uint8_t skip[32];
@@ -3547,7 +3651,15 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
       bool open_new = !ps->has_active_group || !ps->group_stream ||
                       ps->active_group_start != obj->group_id ||
                       !quicly_sendstate_is_open(&ps->group_stream->sendstate);
-      uint64_t close_delta = 0;
+      /* A positioned slice begins its own delta chain at Group Start. */
+      uint64_t base = open_new ? obj->group_id : ps->active_last_timestamp;
+      uint8_t fhdr[32];
+      size_t fhdr_len = 0;
+      if (moq_lite_encode_frame_header(
+              fhdr, sizeof(fhdr), obj->size, timed && pub_frame_index != 0,
+              timestamp - base, false, 0, &fhdr_len) != MOQ_LITE_OK)
+        return QLINQ_SEND_INVALID;
+      uint64_t close_end = 0;
       uint64_t gap_start = ps->next_group_start;
       uint8_t ghdr[48];
       size_t ghdr_len = 0;
@@ -3580,7 +3692,7 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
         bool fits = true;
         if (ps->has_active_group && ps->group_stream &&
             ps->active_group_start != obj->group_id) {
-          uint64_t close_end = obj->group_id;
+          close_end = obj->group_id;
           if (ps->abandoned_group_valid &&
               ps->abandoned_group > ps->active_group_start &&
               ps->abandoned_group < close_end)
@@ -3590,7 +3702,7 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
                        ps->active_group_start &&
                    t->lite_track_pos[pos_idx].group_id < close_end)
             close_end = t->lite_track_pos[pos_idx].group_id;
-          close_delta = close_end - ps->active_group_start;
+          uint64_t close_delta = close_end - ps->active_last_timestamp;
           gap_start = close_end;
           uint8_t end[24];
           size_t end_len = 0;
@@ -3666,7 +3778,9 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
         targets[target_count].conn = conn;
         targets[target_count].ps = ps;
         targets[target_count].open_new = open_new;
-        targets[target_count].close_delta = close_delta;
+        targets[target_count].close_end = close_end;
+        targets[target_count].fhdr_len = fhdr_len;
+        memcpy(targets[target_count].fhdr, fhdr, fhdr_len);
         targets[target_count].ghdr_len = ghdr_len;
         if (ghdr_len > 0)
           memcpy(targets[target_count].ghdr, ghdr, ghdr_len);
@@ -3686,6 +3800,7 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
       t->lite_track_pos[pos_idx].active = true;
       t->lite_track_pos[pos_idx].group_id = obj->group_id;
       t->lite_track_pos[pos_idx].next_frame_index = pub_frame_index + 1U;
+      t->lite_track_pos[pos_idx].last_timestamp = timestamp;
     }
     return QLINQ_SEND_NO_SUBSCRIBERS;
   }
@@ -3696,18 +3811,15 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
     moq_lite_pub_sub_t *ps = targets[i].ps;
     const uint8_t *pay_ptr = ps->meta ? NULL : obj->data;
     size_t pay_len = ps->meta ? 0U : obj->size;
+    const uint8_t *fhdr = targets[i].fhdr;
+    size_t fhdr_len = targets[i].fhdr_len;
     if (targets[i].open_new) {
       if (ps->has_active_group && ps->group_stream) {
-        uint64_t delta = targets[i].close_delta
-                             ? targets[i].close_delta
-                             : (obj->group_id > ps->active_group_start
-                                    ? obj->group_id - ps->active_group_start
-                                    : 1U);
         if (ps->active_group_start == obj->group_id) {
           lite_fin_stream(ps->group_stream);
           ps->group_stream = NULL;
           ps->has_active_group = false;
-        } else if (!close_active_group(ps, delta)) {
+        } else if (!close_active_group(ps, targets[i].close_end)) {
           blocked++;
           continue;
         }
@@ -3767,6 +3879,7 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
       ps->frames_in_group++;
       sent++;
     }
+    ps->active_last_timestamp = timestamp;
   }
 
   if (sent > 0 && have_pos) {
@@ -3803,6 +3916,7 @@ static qlinq_send_result_t lite_publish(transport_t *t, const moq_object_t *obj,
     t->lite_track_pos[pos_idx].active = true;
     t->lite_track_pos[pos_idx].group_id = obj->group_id;
     t->lite_track_pos[pos_idx].next_frame_index = pub_frame_index + 1U;
+    t->lite_track_pos[pos_idx].last_timestamp = timestamp;
   }
 
   if (invalid > 0 && sent == 0 && blocked == 0)
@@ -3832,10 +3946,10 @@ static bool lite_finish_subscription(transport_t *t, transport_conn_t *conn,
     bool has_pos = (pos < TRANSPORT_HARD_MAX_SUBSCRIPTIONS &&
                     t->lite_track_pos[pos].active);
     uint64_t published_end = ps->next_group_start;
-    if (has_pos && t->lite_track_pos[pos].group_id + 1U > published_end)
-      published_end = t->lite_track_pos[pos].group_id + 1U;
-    if (ps->has_active_group && ps->active_group_start + 1U > published_end)
-      published_end = ps->active_group_start + 1U;
+    if (has_pos && t->lite_track_pos[pos].last_timestamp + 1U > published_end)
+      published_end = t->lite_track_pos[pos].last_timestamp + 1U;
+    if (ps->has_active_group && ps->active_last_timestamp + 1U > published_end)
+      published_end = ps->active_last_timestamp + 1U;
 
     if (ps->has_active_group) {
       uint64_t close_end = published_end;
@@ -3847,14 +3961,10 @@ static bool lite_finish_subscription(transport_t *t, transport_conn_t *conn,
                t->lite_track_pos[pos].group_id > ps->active_group_start &&
                t->lite_track_pos[pos].group_id < close_end)
         close_end = t->lite_track_pos[pos].group_id;
-      uint64_t end_delta = close_end > ps->active_group_start
-                               ? close_end - ps->active_group_start
-                               : 1U;
-      uint64_t closed_at = ps->active_group_start + end_delta;
-      if (!close_active_group(ps, end_delta))
+      if (!close_active_group(ps, close_end))
         return false;
-      if (closed_at > ps->next_group_start)
-        ps->next_group_start = closed_at;
+      if (close_end > ps->next_group_start)
+        ps->next_group_start = close_end;
     }
 
     uint64_t gap_start = ps->next_group_start;
@@ -4041,6 +4151,7 @@ static void lite_update_track_listing(transport_t *t,
     if (found == TRANSPORT_HARD_MAX_SUBSCRIPTIONS &&
         t->pub_track_count < TRANSPORT_HARD_MAX_SUBSCRIPTIONS)
       t->pub_tracks[t->pub_track_count++] = *track_id;
+    lite_resolve_pending_info(t, track_id);
   } else if (found < t->pub_track_count) {
     if (!finished) {
       /* finish any active subscriptions before clearing track position so a
@@ -4103,8 +4214,10 @@ static void lite_update_track_listing(transport_t *t,
       size_t len = 0;
       uint64_t kind =
           is_dgram ? MOQ_LITE_TRACK_KIND_DATAGRAM : MOQ_LITE_TRACK_KIND_GROUP;
-      moq_lite_track_info_t gi = {.publisher_priority = 128};
-      moq_lite_datagrams_info_t di = {.publisher_priority = 128};
+      moq_lite_track_info_t gi = {.publisher_priority = 128,
+                                  .timescale = track_id->moq_timescale};
+      moq_lite_datagrams_info_t di = {.publisher_priority = 128,
+                                      .timescale = track_id->moq_timescale};
       moq_lite_result_t r =
           active ? moq_lite_encode_tracks_add(buf, sizeof(buf), kind, name,
                                               is_dgram ? NULL : &gi,
