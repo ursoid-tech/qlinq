@@ -138,6 +138,48 @@ static void alternating_drops_270(void) {
   fixture_destroy(&f);
 }
 
+/* A retained timed track can announce all timestamp gaps on its control
+ * stream before the first batch of GROUP streams arrives. */
+static void cached_timestamp_gaps(void) {
+  const uint64_t groups = 300, step = 116100;
+  transport_fixture_t f = {0};
+  lite_fixture_create(&f, 29497);
+  fixture_subscribe(&f, &f.client, lite_fixture_track);
+  quicly_stream_t *sub = quicly_get_stream(f.server.conn->quic, 4);
+  assert(sub);
+  uint8_t buf[64];
+  size_t n;
+  for (uint64_t i = 0; i < groups; ++i) {
+    moq_lite_subscribe_span_t span = {.group_start = i * step + 1,
+                                      .group_end = (i + 1) * step};
+    assert(moq_lite_encode_subscribe_span(buf, sizeof(buf),
+                                          MOQ_LITE_SUBSCRIBE_SKIP, &span,
+                                          &n) == MOQ_LITE_OK);
+    assert(transport_stream_write_retained(sub, false, buf, n, NULL, 0, NULL,
+                                           0));
+  }
+  moq_lite_subscribe_end_t end = {.group_end = groups * step};
+  assert(moq_lite_encode_subscribe_end(buf, sizeof(buf), &end, &n) ==
+         MOQ_LITE_OK);
+  assert(transport_stream_write_retained(sub, false, buf, n, NULL, 0, NULL, 0));
+  for (int i = 0; i < 20; ++i)
+    fixture_tick(&f);
+  assert(f.client.transport->stats.ep.protocol_errors == 0);
+  assert(f.client.track_ends == 0);
+
+  for (uint64_t i = 0; i < groups; ++i) {
+    lite_fixture_send_group(f.server.conn, i * step, 1);
+    if (i % 12 == 11)
+      for (int tick = 0; tick < 6; ++tick)
+        fixture_tick(&f);
+  }
+  for (int i = 0; i < 40; ++i)
+    fixture_tick(&f);
+  assert(f.client.objects == groups && f.client.track_ends == 1);
+  assert(f.client.transport->stats.ep.protocol_errors == 0);
+  fixture_destroy(&f);
+}
+
 int main(void) {
   before_metadata(0);
   before_metadata(1);
@@ -147,5 +189,6 @@ int main(void) {
   skipped_prefix(MOQ_LITE_SUBSCRIBE_OLD);
   reset_request();
   alternating_drops_270();
+  cached_timestamp_gaps();
   return 0;
 }

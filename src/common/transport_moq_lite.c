@@ -6,6 +6,7 @@
 #include "transport_stream.h"
 #include "transport_tls.h"
 
+#include <quicly/ranges.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,7 +14,8 @@
 #define MOQ_LITE_MAX_PREFIXES 32U
 #define MOQ_LITE_MAX_PENDING_GROUPS 256U
 #define MOQ_LITE_MAX_PENDING_BYTES (4U * 1024U * 1024U)
-#define MOQ_LITE_MAX_SETTLED_SPANS 256U
+/* Each sorted range set grows on demand, to at most 512 KiB per set. */
+#define MOQ_LITE_SPAN_CAPACITY (512U * 1024U / sizeof(quicly_range_t))
 #define MOQ_LITE_SHUTDOWN_TIMEOUT_MS 2000
 
 typedef struct moq_lite_pub_sub moq_lite_pub_sub_t;
@@ -74,14 +76,8 @@ struct moq_lite_rx_sub {
   uint64_t settled_through;
   bool settlement_overflow;
   size_t pending_count;
-  size_t settled_count;
-  struct {
-    uint64_t start, end;
-  } settled[MOQ_LITE_MAX_SETTLED_SPANS];
-  size_t dropped_count;
-  struct {
-    uint64_t start, end;
-  } dropped[MOQ_LITE_MAX_SETTLED_SPANS];
+  quicly_ranges_t settled;
+  quicly_ranges_t dropped;
   moq_lite_stream_t *pending_groups;
   size_t pending_bytes;
   uint64_t end_group;
@@ -375,46 +371,36 @@ static void lite_unlink_group_stream(moq_lite_rx_sub_t *rs,
   }
 }
 
-static void lite_rx_prune_dropped(moq_lite_rx_sub_t *rs) {
-  if (!rs)
-    return;
-  for (size_t i = 0; i < rs->dropped_count;) {
-    if (rs->dropped[i].end <= rs->settled_through) {
-      rs->dropped[i] = rs->dropped[--rs->dropped_count];
-    } else {
-      if (rs->dropped[i].start < rs->settled_through)
-        rs->dropped[i].start = rs->settled_through;
-      i++;
-    }
-  }
+/* Cached subscriptions can deliver many disjoint SKIP spans on the control
+ * stream before the corresponding independent GROUP streams finish. */
+static void lite_add_span(moq_lite_rx_sub_t *rs, quicly_ranges_t *spans,
+                          uint64_t start, uint64_t end) {
+  if (!rs->settlement_overflow &&
+      (quicly_ranges_add(spans, start, end) != 0 ||
+       spans->num_ranges >= MOQ_LITE_SPAN_CAPACITY))
+    rs->settlement_overflow = true;
 }
 
-/* Settlement is a union of half-open spans, independent of stream arrival
- * order. */
 static void lite_settle(moq_lite_rx_sub_t *rs, uint64_t start, uint64_t end) {
   if (end <= start || end <= rs->settled_through)
     return;
-  if (start < rs->settled_through)
-    start = rs->settled_through;
-  for (size_t i = 0; i < rs->settled_count;) {
-    if (rs->settled[i].start <= end && rs->settled[i].end >= start) {
-      if (rs->settled[i].start < start)
-        start = rs->settled[i].start;
-      if (rs->settled[i].end > end)
-        end = rs->settled[i].end;
-      rs->settled[i] = rs->settled[--rs->settled_count];
-      i = 0;
-    } else
-      ++i;
+  if (start > rs->settled_through) {
+    lite_add_span(rs, &rs->settled, start, end);
+    return;
   }
-  if (start <= rs->settled_through) {
-    rs->settled_through = end;
-    lite_rx_prune_dropped(rs);
-  } else if (rs->settled_count < MOQ_LITE_MAX_SETTLED_SPANS) {
-    rs->settled[rs->settled_count].start = start;
-    rs->settled[rs->settled_count++].end = end;
-  } else
-    rs->settlement_overflow = true;
+
+  size_t count = 0;
+  while (count < rs->settled.num_ranges &&
+         rs->settled.ranges[count].start <= end) {
+    if (rs->settled.ranges[count].end > end)
+      end = rs->settled.ranges[count].end;
+    ++count;
+  }
+  if (count)
+    quicly_ranges_drop_by_range_indices(&rs->settled, 0, count);
+  rs->settled_through = end;
+  /* Subtracting a prefix never splits a range or allocates memory. */
+  (void)quicly_ranges_subtract(&rs->dropped, 0, end);
 }
 
 static void lite_rx_record_dropped(moq_lite_rx_sub_t *rs, uint64_t start,
@@ -423,24 +409,7 @@ static void lite_rx_record_dropped(moq_lite_rx_sub_t *rs, uint64_t start,
     return;
   if (start < rs->settled_through)
     start = rs->settled_through;
-  for (size_t i = 0; i < rs->dropped_count;) {
-    if (rs->dropped[i].start <= end && rs->dropped[i].end >= start) {
-      if (rs->dropped[i].start < start)
-        start = rs->dropped[i].start;
-      if (rs->dropped[i].end > end)
-        end = rs->dropped[i].end;
-      rs->dropped[i] = rs->dropped[--rs->dropped_count];
-      i = 0;
-    } else {
-      i++;
-    }
-  }
-  if (rs->dropped_count < MOQ_LITE_MAX_SETTLED_SPANS) {
-    rs->dropped[rs->dropped_count].start = start;
-    rs->dropped[rs->dropped_count++].end = end;
-  } else {
-    rs->settlement_overflow = true;
-  }
+  lite_add_span(rs, &rs->dropped, start, end);
 }
 
 static bool lite_rx_is_dropped(const moq_lite_rx_sub_t *rs,
@@ -449,8 +418,16 @@ static bool lite_rx_is_dropped(const moq_lite_rx_sub_t *rs,
     return false;
   if (rs->end_emitted || group_start < rs->settled_through)
     return true;
-  for (size_t i = 0; i < rs->dropped_count; i++) {
-    if (group_start >= rs->dropped[i].start && group_start < rs->dropped[i].end)
+
+  size_t lo = 0, hi = rs->dropped.num_ranges;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    quicly_range_t span = rs->dropped.ranges[mid];
+    if (group_start < span.start)
+      hi = mid;
+    else if (group_start >= span.end)
+      lo = mid + 1;
+    else
       return true;
   }
   return false;
@@ -842,6 +819,8 @@ static void remove_rx_sub(moq_lite_conn_t *lite, moq_lite_rx_sub_t *target) {
     free(pending->saved);
     free(pending);
   }
+  quicly_ranges_clear(&target->settled);
+  quicly_ranges_clear(&target->dropped);
   free(target);
 }
 
@@ -973,8 +952,8 @@ static void lite_on_connection_service(transport_t *t, transport_conn_t *conn) {
   /* emit deferred SUBSCRIBE_END once in-flight groups below end_group settle */
   for (moq_lite_rx_sub_t *rs = lite->rx_subs; rs; rs = rs->next) {
     if (rs->settlement_overflow) {
-      lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
-                         "too many unsettled GROUP spans");
+      lite_close_session(conn, MOQ_LITE_SESSION_INTERNAL_ERROR,
+                         "GROUP span storage exhausted");
       return;
     }
     if (!rs->has_end_group || rs->end_emitted)
@@ -3333,6 +3312,8 @@ static bool lite_subscribe(transport_t *t, transport_conn_t *conn,
     free(rs);
     return false;
   }
+  quicly_ranges_init(&rs->settled);
+  quicly_ranges_init(&rs->dropped);
   rs->ctrl_stream = ctrl;
   rs->next = lite->rx_subs;
   lite->rx_subs = rs;
