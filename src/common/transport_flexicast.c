@@ -146,38 +146,31 @@ static transport_flexicast_flow_t *alloc_flow(transport_t *t) {
   return NULL;
 }
 
-static bool retired_flow_epoch(const transport_t *t, uint64_t flow_id,
-                               uint32_t *epoch) {
-  const transport_flexicast_retired_t *r = t ? t->flexicast.retired : NULL;
-  if (!r)
-    return false;
-  for (size_t i = 0; i < r->count; i++) {
-    if (r->ids[i] == flow_id) {
-      if (epoch)
-        *epoch = r->epochs[i];
-      return true;
-    }
-  }
-  return false;
+static transport_flexicast_retired_flow_t *find_retired_flow(transport_t *t,
+                                                             uint64_t id) {
+  transport_flexicast_retired_t *r = t->flexicast.retired;
+  for (size_t i = 0; r && i < r->count; i++)
+    if (r->flows[i].id == id)
+      return &r->flows[i];
+  return NULL;
 }
 
-static void retire_flow_id(transport_t *t, uint64_t flow_id, uint32_t epoch) {
-  if (!t || !t->flexicast.retired)
-    return;
+static transport_flexicast_retired_flow_t *
+retire_flow_id(transport_t *t, uint64_t id, uint32_t epoch) {
   transport_flexicast_retired_t *r = t->flexicast.retired;
-  for (size_t i = 0; i < r->count; i++) {
-    if (r->ids[i] != flow_id)
-      continue;
-    if (epoch > r->epochs[i])
-      r->epochs[i] = epoch;
-    return;
+  if (!r)
+    return NULL;
+  transport_flexicast_retired_flow_t *entry = find_retired_flow(t, id);
+  if (!entry) {
+    entry = &r->flows[r->next];
+    *entry = (transport_flexicast_retired_flow_t){.id = id};
+    r->next = (r->next + 1U) % TRANSPORT_FLEXICAST_MAX_FLOWS;
+    if (r->count < TRANSPORT_FLEXICAST_MAX_FLOWS)
+      r->count++;
   }
-  size_t slot = r->next;
-  r->ids[slot] = flow_id;
-  r->epochs[slot] = epoch;
-  r->next = (slot + 1U) % TRANSPORT_FLEXICAST_MAX_FLOWS;
-  if (r->count < TRANSPORT_FLEXICAST_MAX_FLOWS)
-    r->count++;
+  if (epoch > entry->bind_generation)
+    entry->bind_generation = epoch;
+  return entry;
 }
 
 static quicly_flexicast_flow_id_t flexicast_wire_id(uint64_t flow_id);
@@ -1099,9 +1092,18 @@ bool tf_rotate_source_flow(transport_t *t, transport_flexicast_flow_t *flow) {
   return false;
 }
 
+bool tf_receiver_subscription_closing(const transport_flexicast_flow_t *flow) {
+  if (!flow->binding_received || !flow->control_conn)
+    return false;
+  const track_subscription_t *sub = transport_subscriptions_find_entry_by_id(
+      &flow->control_conn->receive_subscriptions, flow->sub_id);
+  return !sub || sub->pending_unsubscribe;
+}
+
 static bool acquire_receiver_membership(transport_t *t,
                                         transport_flexicast_flow_t *flow) {
-  if (!flow->binding_received || flow->remote_leave)
+  if (!flow->binding_received || flow->remote_leave ||
+      tf_receiver_subscription_closing(flow))
     return false;
   if (t->flexicast_interface_down &&
       quicly_flexicast_classify_announce(&flow->announce) ==
@@ -1121,8 +1123,8 @@ static bool maybe_join_receiver_flow(transport_t *t,
   if (!t || !flow)
     return false;
   /* withhold JOIN on local group-join failure to stay on unicast */
-  if (flow->remote_leave || flow->multicast_unavailable ||
-      flow->join_credit_expired)
+  if (tf_receiver_subscription_closing(flow) || flow->remote_leave ||
+      flow->multicast_unavailable || flow->join_credit_expired)
     return true;
   if (flow->source || flow->join_sent || !flow->binding_received ||
       !flow->announcement_received || !flow->control_conn ||
@@ -1138,16 +1140,23 @@ static bool maybe_join_receiver_flow(transport_t *t,
   if (ret == QUICLY_FLEXICAST_OK) {
     flow->join_sent = true;
     flow->ack_path_wait_deadline_ms = 0;
+    flow->ack_path_wait_started = false;
     return true;
   }
   if (ret == QUICLY_FLEXICAST_ERROR_SEND_WINDOW) {
     int64_t wait_ms = flow->policy.receiver_join_wait_ms;
+    int64_t now = transport_now_ms(t);
+    if (!flow->ack_path_wait_started) {
+      flow->ack_path_wait_started = true;
+      flow->ack_path_wait_start_ms = now;
+    }
     if (wait_ms == 0)
       return true;
-    int64_t now = transport_now_ms(t);
     if (flow->ack_path_wait_deadline_ms == 0)
       flow->ack_path_wait_deadline_ms =
-          now > INT64_MAX - wait_ms ? INT64_MAX : now + wait_ms;
+          flow->ack_path_wait_start_ms > INT64_MAX - wait_ms
+              ? INT64_MAX
+              : flow->ack_path_wait_start_ms + wait_ms;
     if (now >= flow->ack_path_wait_deadline_ms) {
       flow->join_credit_expired = true;
       t->stats.ep.group_fallbacks++;
@@ -1199,6 +1208,7 @@ on_receiver_announce(quicly_flexicast_receiver_t *receiver,
     return;
   }
   flow->ack_path_wait_deadline_ms = 0;
+  flow->ack_path_wait_started = false;
   flow->join_credit_expired = false;
   flow->multicast_unavailable = false;
   if (flow->binding_received && !flow->join_sent &&
@@ -1254,25 +1264,6 @@ static void on_receiver_leave(quicly_flexicast_receiver_t *receiver,
   }
 }
 
-static void on_receiver_withdraw(quicly_flexicast_receiver_t *receiver,
-                                 const quicly_flexicast_flow_id_t *wire_flow_id,
-                                 void *cb_ctx) {
-  (void)receiver;
-  transport_conn_t *conn = cb_ctx;
-  uint64_t flow_id;
-  if (!conn || !conn->transport || !wire_flow_id ||
-      !flexicast_host_id(wire_flow_id, &flow_id))
-    return;
-  transport_t *t = conn->transport;
-  transport_flexicast_flow_t *flow = find_flow(t, flow_id);
-  if (!flow || flow->source || flow->control_conn != conn)
-    return;
-  flow->crypto = NULL;
-  flow->join_sent = false;
-  retire_flow_id(t, flow->flow_id, UINT32_MAX);
-  release_flow(t, flow);
-}
-
 static bool ensure_receiver_session(transport_t *t, transport_conn_t *conn) {
   if (!t || !conn || !conn->quic)
     return false;
@@ -1285,8 +1276,7 @@ static bool ensure_receiver_session(transport_t *t, transport_conn_t *conn) {
       .max_flows = t->flexicast.capacity,
       .callbacks = {.on_announce = on_receiver_announce,
                     .on_key = on_receiver_key,
-                    .on_leave = on_receiver_leave,
-                    .on_withdraw = on_receiver_withdraw},
+                    .on_leave = on_receiver_leave},
       .cb_ctx = conn};
   return quicly_flexicast_receiver_create(&conn->fc_receiver, &cfg) ==
          QUICLY_FLEXICAST_OK;
@@ -1373,6 +1363,7 @@ void transport_flexicast_interface_added(transport_t *t, uint8_t ip_version,
             QUICLY_FLEXICAST_ANNOUNCE_SSM)
       continue;
     flow->ack_path_wait_deadline_ms = 0;
+    flow->ack_path_wait_started = false;
     flow->join_credit_expired = false;
     flow->multicast_unavailable = false;
     if (acquire_receiver_membership(t, flow) &&
@@ -1594,16 +1585,27 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
   if (!t || !conn || !bind || !t->flexicast_enabled || t->is_server ||
       bind->ack_path_id == 0)
     return false;
-  uint32_t retired_epoch;
-  if (retired_flow_epoch(t, bind->flow_id, &retired_epoch) &&
-      bind->key_epoch <= retired_epoch)
-    return true;
-  moq_track_id_t track;
-  if (transport_subscriptions_find_by_id(&conn->receive_subscriptions,
-                                         bind->sub_id, &track) != 0) {
-    if (!transport_subscriptions_is_retired(&conn->receive_subscriptions,
-                                            bind->sub_id,
-                                            TRANSPORT_SUB_RETIRED_DATAGRAM))
+  /* BINDs are reliable and ordered; consume the cancelled offer's delayed
+   * generation before accepting a subsequent offer on this flow ID */
+  transport_flexicast_retired_flow_t *retired =
+      find_retired_flow(t, bind->flow_id);
+  if (retired) {
+    if (bind->key_epoch <= retired->bind_generation)
+      return true;
+    if (retired->awaiting_retired_bind) {
+      retired->awaiting_retired_bind = false;
+      retired->bind_generation = bind->key_epoch;
+      return true;
+    }
+  }
+  const track_subscription_t *sub = transport_subscriptions_find_entry_by_id(
+      &conn->receive_subscriptions, bind->sub_id);
+  if (sub && (sub->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
+    return false;
+  if (!sub || sub->pending_unsubscribe) {
+    if (!sub && !transport_subscriptions_is_retired(
+                    &conn->receive_subscriptions, bind->sub_id,
+                    TRANSPORT_SUB_RETIRED_DATAGRAM))
       return false;
     transport_flexicast_flow_t *stale = find_flow(t, bind->flow_id);
     if (stale) {
@@ -1624,6 +1626,7 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
     }
     return true;
   }
+  moq_track_id_t track = sub->track_id;
   if ((track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
     return false;
   if (!ensure_receiver_session(t, conn))
@@ -1672,6 +1675,7 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
     flow->remote_leave = false;
     flow->multicast_unavailable = false;
     flow->ack_path_wait_deadline_ms = 0;
+    flow->ack_path_wait_started = false;
     flow->join_credit_expired = false;
   }
   if (flow->announcement_received && !flow->membership_acquired)
@@ -1753,27 +1757,53 @@ bool transport_flexicast_receive_quic_frame(
   if (!t->is_server) {
     if (!ensure_receiver_session(t, conn))
       return false;
-    int ret = quicly_flexicast_receiver_on_frame(conn->fc_receiver, frame, now);
-    if (ret == 0 && frame->type == QUICLY_FRAME_TYPE_FC_ANNOUNCE &&
-        quicly_flexicast_classify_announce(&frame->data.announce) ==
-            QUICLY_FLEXICAST_ANNOUNCE_WITHDRAW) {
-      /* unknown announcements do not invoke quicly's withdrawal callback;
-       * retire reliable BINDs as well, including those arriving later */
-      transport_flexicast_flow_t *flow = find_flow(t, flow_id);
-      if (!flow || !flow->announcement_received)
-        retire_flow_id(t, flow_id, UINT32_MAX);
-      if (flow && !flow->source && flow->control_conn == conn &&
-          !flow->announcement_received)
-        release_flow(t, flow);
+    if (frame->type != QUICLY_FRAME_TYPE_FC_ANNOUNCE ||
+        quicly_flexicast_classify_announce(&frame->data.announce) !=
+            QUICLY_FLEXICAST_ANNOUNCE_WITHDRAW)
+      return quicly_flexicast_receiver_on_frame(conn->fc_receiver, frame,
+                                                now) == 0;
+
+    /* BIND and ANNOUNCE travel separately; a replayed withdrawal must not
+     * discard a replacement BIND that arrived ahead of its announcement */
+    uint64_t sequence = frame->data.announce.sequence;
+    transport_flexicast_retired_flow_t *retired = find_retired_flow(t, flow_id);
+    transport_flexicast_flow_t *flow = find_flow(t, flow_id);
+    if (flow && (flow->source || flow->control_conn != conn))
+      flow = NULL;
+    if ((retired && retired->withdrawn &&
+         sequence <= retired->withdrawal_sequence) ||
+        (flow && flow->announcement_received &&
+         sequence <= flow->announce.sequence))
+      return true;
+    if (quicly_flexicast_receiver_on_frame(conn->fc_receiver, frame, now) != 0)
+      return false;
+
+    /* quicly has released the receiver's packet state; retire the application
+     * binding too, even when the withdrawal preceded the first ANNOUNCE */
+    bool bound = flow && flow->binding_received;
+    bool was_withdrawn = retired && retired->withdrawn;
+    bool had_retired_bind = retired && retired->bind_generation != 0;
+    retired = retire_flow_id(t, flow_id, bound ? flow->bind_generation : 0);
+    if (retired) {
+      retired->withdrawn = true;
+      retired->withdrawal_sequence = sequence;
+      if (bound)
+        retired->awaiting_retired_bind = false;
+      else if (flow || (!was_withdrawn && !had_retired_bind))
+        retired->awaiting_retired_bind = true;
     }
-    return ret == 0;
+    if (flow) {
+      flow->crypto = NULL;
+      release_flow(t, flow);
+    }
+    return true;
   }
   if (frame->type != QUICLY_FRAME_TYPE_FC_STATE)
     return false;
   transport_flexicast_flow_t *flow = find_flow(t, flow_id);
   if (!flow) {
     /* ignore late LEAVE or state after cohort teardown retired the flow */
-    return retired_flow_epoch(t, flow_id, NULL) ||
+    return find_retired_flow(t, flow_id) ||
            frame->data.state.action == QUICLY_FLEXICAST_STATE_LEAVE;
   }
   if (!flow->source || !flow->source_session)
@@ -1942,11 +1972,14 @@ void tf_evaluate_slow_members(transport_t *t, transport_flexicast_flow_t *flow,
   uint64_t rates[TRANSPORT_HARD_MAX_CONNECTIONS];
   uint64_t lows[TRANSPORT_HARD_MAX_CONNECTIONS];
   bool different_lows = false;
+  int64_t comparison_since = 0;
   size_t rate_count = 0;
   if (ratio_pct && flow->listening_count >= 2) {
     for (size_t i = 0; i < count; i++) {
       transport_group_cc_member_info_t info;
       if (fresh_delivery(flow, &flow->members[i], now, &info)) {
+        if (comparison_since < info.delivery_since)
+          comparison_since = info.delivery_since;
         different_lows |= info.delivery_low != info.recent_delivery;
         lows[rate_count] = info.delivery_low;
         rates[rate_count++] = info.recent_delivery;
@@ -1986,9 +2019,31 @@ void tf_evaluate_slow_members(transport_t *t, transport_flexicast_flow_t *flow,
                         !qlinq_mul_le_mul_u64(low_reference, ratio_pct,
                                               info.delivery_high, 100U);
       /* the comparison can first turn true on another receiver's ACK */
+      bool floor_continuous = info.delivery_high < floor;
+      bool peer_gap = false;
+      if (m->slow_since_ms && m->slow_since_ms < comparison_since &&
+          !(m->slow_floor_continuous && floor_continuous)) {
+        /* only a changed comparison interval needs this extra scan; count
+         * peers that supported the upper median throughout the old timer;
+         * a newly measured, irrelevant peer must not restart it */
+        size_t supporting = 0;
+        for (size_t j = 0; j < count; j++) {
+          transport_group_cc_member_info_t peer;
+          if (j != i && fresh_delivery(flow, &flow->members[j], now, &peer) &&
+              peer.delivery_since <= m->slow_since_ms &&
+              !qlinq_mul_le_mul_u64(peer.delivery_low, ratio_pct,
+                                    info.delivery_high, 100U))
+            supporting++;
+        }
+        peer_gap = rate_count < 2 || supporting < rate_count / 2;
+      }
       if (!m->slow_since_ms || m->slow_since_ms < info.delivery_since ||
-          !continuous)
+          !continuous || peer_gap) {
         m->slow_since_ms = now;
+        m->slow_floor_continuous = floor_continuous;
+      } else {
+        m->slow_floor_continuous &= floor_continuous;
+      }
       if (info.delivery_at - m->slow_since_ms >= (int64_t)sustain_ms) {
         bool take =
             !victim || (is_limiting && !victim_is_limiting) ||
@@ -2027,7 +2082,8 @@ void transport_flexicast_on_policy_updated(transport_t *t,
   if (!t->is_server) {
     for (size_t f = 0; f < t->flexicast.capacity; f++) {
       transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
-      if (!flow->active || flow->source)
+      if (!flow->active || flow->source ||
+          tf_receiver_subscription_closing(flow))
         continue;
       if (track && (!flow->binding_received ||
                     !transport_track_id_equal(&flow->track_id, track)))
@@ -2041,11 +2097,13 @@ void transport_flexicast_on_policy_updated(transport_t *t,
       bool was_enabled = flow->policy.enabled;
       flow->policy = pol;
       if (pol.enabled && was_enabled && old_wait != pol.receiver_join_wait_ms &&
-          flow->ack_path_wait_deadline_ms != 0) {
-        int64_t start = flow->ack_path_wait_deadline_ms - old_wait;
+          flow->ack_path_wait_started) {
+        int64_t start = flow->ack_path_wait_start_ms;
         int64_t wait = pol.receiver_join_wait_ms;
-        flow->ack_path_wait_deadline_ms =
-            start > INT64_MAX - wait ? INT64_MAX : start + wait;
+        flow->ack_path_wait_deadline_ms = wait == 0 ? 0
+                                          : start > INT64_MAX - wait
+                                              ? INT64_MAX
+                                              : start + wait;
         if (wait == 0 || now < flow->ack_path_wait_deadline_ms)
           flow->join_credit_expired = false;
       }
@@ -2060,12 +2118,14 @@ void transport_flexicast_on_policy_updated(transport_t *t,
         flow->join_sent = false;
         flow->join_credit_expired = false;
         flow->ack_path_wait_deadline_ms = 0;
+        flow->ack_path_wait_started = false;
       } else {
         if (!was_enabled) {
           flow->remote_leave = false;
           flow->multicast_unavailable = false;
           flow->join_credit_expired = false;
           flow->ack_path_wait_deadline_ms = 0;
+          flow->ack_path_wait_started = false;
         }
         if (flow->binding_received && flow->announcement_received &&
             !flow->membership_acquired && !flow->remote_leave &&
@@ -2085,6 +2145,10 @@ void transport_flexicast_on_policy_updated(transport_t *t,
     return;
   }
 
+  bool aggregate_changed = t->flexicast.aggregate_pacer.rate_bytes_per_second !=
+                           t->flexicast_cc_aggregate_rate_limit;
+  if (aggregate_changed)
+    tf_refresh_aggregate_pacer(t, now);
   for (size_t f = 0; f < t->flexicast.capacity; f++) {
     transport_flexicast_flow_t *flow = &t->flexicast.flows[f];
     if (!flow->active || !flow->source || flow->withdrawing)
@@ -2100,6 +2164,13 @@ void transport_flexicast_on_policy_updated(transport_t *t,
             flow->policy.slow_member_ratio_percent ||
         pol.enabled != flow->policy.enabled)
       reset_flow_slow_timers(flow);
+    bool pacing_changed = aggregate_changed ||
+                          pol.startup_rate_bytes_per_second !=
+                              flow->policy.startup_rate_bytes_per_second ||
+                          pol.minimum_rate_bytes_per_second !=
+                              flow->policy.minimum_rate_bytes_per_second ||
+                          pol.maximum_rate_bytes_per_second !=
+                              flow->policy.maximum_rate_bytes_per_second;
     flow->policy = pol;
     flow->cc_config.startup_rate_bytes_per_second =
         pol.startup_rate_bytes_per_second;
@@ -2110,7 +2181,7 @@ void transport_flexicast_on_policy_updated(transport_t *t,
     flow->cc_config.feedback_timeout_msec = pol.feedback_timeout_ms;
     transport_group_cc_mcbbr_update_config(flow->cc, &flow->cc_config, now);
     t->flexicast.cohort_count = 0;
-    tf_refresh_pacer(t, flow, now);
+    tf_refresh_pacer(t, flow, now, pacing_changed, aggregate_changed);
     maybe_withdraw_source_flow(t, flow, now);
   }
 

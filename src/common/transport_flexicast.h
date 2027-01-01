@@ -49,6 +49,7 @@ typedef struct transport_flexicast_member_t {
   uint64_t acknowledged_delivery_epoch;
   int64_t first_unacknowledged_ms; /* zero when no active delivery debt */
   int64_t slow_since_ms;           /* zero when not violating slow thresholds */
+  bool slow_floor_continuous;      /* floor evidence covers the whole timer */
   /* Stable queue tags still owed to this member, including across rekeys. */
   uint64_t pending_queue_tags[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS];
   int64_t dispatch_retry_at_ms;
@@ -111,6 +112,8 @@ typedef struct transport_flexicast_flow_t {
   uint32_t bind_generation;
   uint32_t next_bind_epoch;
   int64_t ack_path_wait_deadline_ms;
+  int64_t ack_path_wait_start_ms;
+  bool ack_path_wait_started;
   uint64_t flow_id;
   moq_track_id_t track_id;
   transport_t *owner;
@@ -165,9 +168,16 @@ typedef struct transport_flexicast_membership_t {
   size_t references;
 } transport_flexicast_membership_t;
 
+typedef struct {
+  uint64_t id;
+  uint64_t withdrawal_sequence;
+  uint32_t bind_generation;
+  bool withdrawn;
+  bool awaiting_retired_bind;
+} transport_flexicast_retired_flow_t;
+
 typedef struct transport_flexicast_retired_t {
-  uint64_t ids[TRANSPORT_FLEXICAST_MAX_FLOWS];
-  uint32_t epochs[TRANSPORT_FLEXICAST_MAX_FLOWS];
+  transport_flexicast_retired_flow_t flows[TRANSPORT_FLEXICAST_MAX_FLOWS];
   size_t count;
   size_t next;
 } transport_flexicast_retired_t;
@@ -274,8 +284,10 @@ bool tf_enqueue_payload_deadline(transport_t *, transport_flexicast_flow_t *,
                                  transport_deadline_meta_t deadline,
                                  uint64_t min_transit_us);
 void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow);
+bool tf_receiver_subscription_closing(const transport_flexicast_flow_t *flow);
+void tf_refresh_aggregate_pacer(transport_t *t, int64_t now);
 void tf_refresh_pacer(transport_t *t, transport_flexicast_flow_t *flow,
-                      int64_t now);
+                      int64_t now, bool pacing_changed, bool aggregate_changed);
 
 #else /* !QUICLY_HAVE_FLEXICAST */
 

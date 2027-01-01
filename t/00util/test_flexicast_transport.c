@@ -662,7 +662,7 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
       qlinq_wire_flexicast_bind_t bind = {.sub_id = credit_sub_id,
                                           .flow_id = UINT64_C(0xfeedbeef50) +
                                                      bind_first,
-                                          .key_epoch = 1,
+                                          .key_epoch = 3,
                                           .ack_path_id = 1};
       quicly_flexicast_frame_t withdraw = {.type =
                                                QUICLY_FRAME_TYPE_FC_ANNOUNCE};
@@ -679,6 +679,80 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
           client_a, client_a->client_conn, &withdraw));
       assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
                                               &bind));
+      assert(!client_a->flexicast.active_count);
+      quicly_flexicast_frame_t reoffer = late_ann;
+      reoffer.data.announce.flow_id = withdraw.data.announce.flow_id;
+      reoffer.data.announce.sequence = 3;
+      bind.key_epoch = 4;
+      bind.ack_path_id =
+          (uint32_t)quicly_get_remote_max_path_id(client_a->client_conn->quic) -
+          1U - bind_first;
+      if (bind_first)
+        assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                                &bind));
+      /* a duplicate withdrawal cannot discard the new BIND-only offer */
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &withdraw));
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &reoffer));
+      assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                              &bind));
+      assert(client_a->flexicast.active_count == 1);
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &withdraw));
+      assert(client_a->flexicast.active_count == 1);
+      transport_flexicast_flow_t *reoffered = NULL;
+      for (size_t j = 0; j < client_a->flexicast.capacity; j++)
+        if (client_a->flexicast.flows[j].active &&
+            client_a->flexicast.flows[j].flow_id == bind.flow_id)
+          reoffered = &client_a->flexicast.flows[j];
+      assert(reoffered && reoffered->binding_received &&
+             reoffered->announcement_received && reoffered->join_sent &&
+             reoffered->bind_generation == 4);
+      transport_flexicast_unsubscribe(client_a, client_a->client_conn,
+                                      &credit_track);
+      assert(!client_a->flexicast.active_count);
+    }
+
+    /* unsubscribe retiring a BIND before WITHDRAW must not arm
+     * awaiting_retired_bind and eat a later re-offer on the same flow ID */
+    {
+      uint64_t reuse_id = UINT64_C(0xfeedbeef52);
+      qlinq_wire_flexicast_bind_t rbind = {
+          .sub_id = credit_sub_id,
+          .flow_id = reuse_id,
+          .key_epoch = 1,
+          .ack_path_id = (uint32_t)quicly_get_remote_max_path_id(
+                             client_a->client_conn->quic) -
+                         3U};
+      quicly_flexicast_frame_t rann = late_ann;
+      rann.data.announce.flow_id.len = TRANSPORT_FLEXICAST_FLOW_ID_SIZE;
+      quicly_encode64(rann.data.announce.flow_id.bytes, reuse_id);
+      rann.data.announce.sequence = 1;
+      assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                              &rbind));
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &rann));
+      assert(client_a->flexicast.active_count == 1);
+      transport_flexicast_unsubscribe(client_a, client_a->client_conn,
+                                      &credit_track);
+      assert(!client_a->flexicast.active_count);
+      quicly_flexicast_frame_t rwithdraw = {.type =
+                                                QUICLY_FRAME_TYPE_FC_ANNOUNCE};
+      rwithdraw.data.announce.ip_version = 4;
+      rwithdraw.data.announce.sequence = 2;
+      rwithdraw.data.announce.flow_id = rann.data.announce.flow_id;
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &rwithdraw));
+      rann.data.announce.sequence = 3;
+      rbind.key_epoch = 2;
+      assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                              &rbind));
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &rann));
+      assert(client_a->flexicast.active_count == 1);
+      transport_flexicast_unsubscribe(client_a, client_a->client_conn,
+                                      &credit_track);
       assert(!client_a->flexicast.active_count);
     }
 
@@ -730,6 +804,8 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
       goto Fail;
     }
     cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
+    cflow->ack_path_wait_start_ms =
+        cflow->ack_path_wait_deadline_ms - cflow->policy.receiver_join_wait_ms;
     transport_flexicast_tick(client_a);
     if (!cflow->join_credit_expired || cflow->multicast_unavailable ||
         cflow->join_sent) {
@@ -751,6 +827,8 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     assert(transport_set_group_policy(client_a, &wait));
     assert(cflow->ack_path_wait_deadline_ms == expired_at + 5000);
     cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
+    cflow->ack_path_wait_start_ms =
+        cflow->ack_path_wait_deadline_ms - cflow->policy.receiver_join_wait_ms;
     transport_flexicast_tick(client_a);
     assert(cflow->join_credit_expired);
     assert(transport_set_group_policy(client_a, &off));
@@ -759,6 +837,8 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     assert(cflow->membership_acquired && !cflow->join_credit_expired &&
            cflow->ack_path_wait_deadline_ms > transport_now_ms(client_a));
     cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
+    cflow->ack_path_wait_start_ms =
+        cflow->ack_path_wait_deadline_ms - cflow->policy.receiver_join_wait_ms;
     transport_flexicast_tick(client_a);
     assert(cflow->join_credit_expired);
     /* fresh announce resets wait deadline instead of immediately re-expiring */
@@ -771,11 +851,31 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
       goto Fail;
     }
     cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
+    cflow->ack_path_wait_start_ms =
+        cflow->ack_path_wait_deadline_ms - cflow->policy.receiver_join_wait_ms;
     transport_flexicast_tick(client_a);
     if (!cflow->join_credit_expired) {
       fprintf(stderr, "second credit wait expiration did not fall back\n");
       goto Fail;
     }
+    /* unlimited waits retain their first blocked attempt across live toggles */
+    assert(transport_set_group_policy(client_a, &off));
+    wait.receiver_join_wait_ms = 0;
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(cflow->ack_path_wait_started && !cflow->ack_path_wait_deadline_ms);
+    /* the original unlimited wait has already lasted six seconds */
+    cflow->ack_path_wait_start_ms -= 6000;
+    int64_t blocked_at = cflow->ack_path_wait_start_ms;
+    wait.receiver_join_wait_ms = 10000;
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(cflow->ack_path_wait_deadline_ms == blocked_at + 10000);
+    wait.receiver_join_wait_ms = 0;
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(!cflow->ack_path_wait_deadline_ms);
+    wait.receiver_join_wait_ms = 5000;
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(cflow->ack_path_wait_deadline_ms == blocked_at + 5000 &&
+           cflow->join_credit_expired);
     /* fresh BIND with available ack_path_id clears timeout and sends JOIN */
     credit_bind.key_epoch = 2;
     credit_bind.ack_path_id = (uint32_t)max_pid;
@@ -786,7 +886,46 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
       fprintf(stderr, "fresh BIND did not recover from ACK-path timeout\n");
       goto Fail;
     }
-    (void)transport_unsubscribe(client_a, credit_track);
+    /* deferred UNSUBSCRIBE suppresses policy, ANNOUNCE, timeout and BIND */
+    assert(transport_set_group_policy(client_a, &off));
+    size_t stream_limit = client_a->limits.max_stream_egress_bytes;
+    client_a->limits.max_stream_egress_bytes = 0;
+    transport_unsubscribe_deferred(client_a, credit_track);
+    assert(client_a->client_conn->receive_subscriptions
+               .pending_unsubscribe_count == 1);
+    assert(transport_set_group_policy(client_a, &(qlinq_group_policy_t){0}));
+    assert(!cflow->membership_acquired && !cflow->join_sent);
+    assert(transport_flexicast_get_first_timeout(client_a) == INT64_MAX);
+    credit_ann.data.announce.sequence++;
+    assert(transport_flexicast_receive_quic_frame(
+        client_a, client_a->client_conn, &credit_ann));
+    assert(!cflow->membership_acquired && !cflow->join_sent);
+    assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                            &credit_bind));
+    assert(!client_a->flexicast.active_count);
+    /* reliable subscription with deferred UNSUBSCRIBE still rejects BIND */
+    moq_track_id_t rel_track = {.type = MOQ_TRACK_DATA,
+                                .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                .name = "rel/deferred"};
+    uint64_t rel_sub_id = 0;
+    client_a->limits.max_stream_egress_bytes = stream_limit;
+    assert(transport_subscribe(client_a, rel_track) &&
+           transport_subscriptions_find_id(
+               &client_a->client_conn->receive_subscriptions, &rel_track,
+               &rel_sub_id) == 0);
+    client_a->limits.max_stream_egress_bytes = 0;
+    transport_unsubscribe_deferred(client_a, rel_track);
+    qlinq_wire_flexicast_bind_t bad_rel_bind = {.sub_id = rel_sub_id,
+                                                .flow_id =
+                                                    UINT64_C(0xfeedbeef53),
+                                                .key_epoch = 1,
+                                                .ack_path_id = 1};
+    assert(!transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                             &bad_rel_bind));
+    client_a->limits.max_stream_egress_bytes = stream_limit;
+    transport_retry_unsubscribes(client_a);
+    assert(!client_a->client_conn->receive_subscriptions
+                .pending_unsubscribe_count);
   }
 
   printf(ipv6 ? "===FLEXICAST IPV6 UNSUBSCRIBE OK===\n"
@@ -1297,6 +1436,85 @@ static bool check_joiner_native_multicast(transport_t *server,
   return ok;
 }
 
+static bool check_live_pacing_credit(transport_t *server,
+                                     transport_flexicast_flow_t *flow) {
+  uint64_t saved = server->flexicast_cc_aggregate_rate_limit;
+  const uint64_t caps[] = {2048, 65536, 0, saved};
+  for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i) {
+    int64_t now = transport_now_ms(server);
+    flow->pacer.tokens = 0;
+    flow->pacer.last_refill_at = now;
+    server->flexicast.aggregate_pacer.tokens = 0;
+    server->flexicast.aggregate_pacer.last_refill_at = now;
+    /* tightening must replace expired deadlines; raising must replace future
+     * deadlines; removing the shared cap must clear shared classification */
+    flow->cc_idle_ready_at_ms = i % 2 ? INT64_MAX : 1;
+    server->flexicast.shared_credit_ready_at_ms = i % 2 ? INT64_MAX : 1;
+    qlinq_group_policy_t update = {.present = QLINQ_GROUP_AGGREGATE_RATE,
+                                   .aggregate_rate_bytes_per_second = caps[i]};
+    if (!transport_set_group_policy(server, &update))
+      return false;
+    int64_t at = flow->pacer.last_refill_at;
+    const quicly_flexicast_pacer_t *aggregate =
+        caps[i] ? &server->flexicast.aggregate_pacer : NULL;
+    int64_t expected = quicly_flexicast_pacer_ready_at(
+        &flow->pacer, aggregate, server->limits.max_udp_payload_bytes, at);
+    if (i % 2 == 0 && expected <= at)
+      expected = 1;
+    if (flow->cc_idle_ready_at_ms != expected ||
+        server->flexicast.shared_credit_ready_at_ms !=
+            (aggregate ? quicly_flexicast_pacer_ready_at(
+                             aggregate, NULL,
+                             server->limits.max_udp_payload_bytes, at)
+                       : 0))
+      return false;
+  }
+  uint64_t saved_maximum = flow->policy.maximum_rate_bytes_per_second;
+  const uint64_t rates[] = {4096, 65536, saved_maximum};
+  for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); ++i) {
+    flow->cc_idle_ready_at_ms = INT64_MAX;
+    quicly_flexicast_pacer_t previous = flow->pacer;
+    qlinq_group_policy_t update = {.present = QLINQ_GROUP_MAX_RATE,
+                                   .maximum_rate_bytes_per_second = rates[i]};
+    if (!transport_set_group_policy(server, &update))
+      return false;
+    bool changed = previous.rate_numerator != flow->pacer.rate_numerator ||
+                   previous.rate_divisor != flow->pacer.rate_divisor ||
+                   previous.burst_bytes != flow->pacer.burst_bytes;
+    if (changed == (flow->cc_idle_ready_at_ms == INT64_MAX))
+      return false;
+  }
+  /* credit available across a real cap change retains the elapsed interval,
+   * allowing an enqueue in this same millisecond to be app-limited */
+  flow->pacer.tokens = flow->pacer.burst_bytes;
+  server->flexicast.aggregate_pacer.tokens =
+      server->flexicast.aggregate_pacer.burst_bytes;
+  flow->cc_idle_ready_at_ms = 1;
+  server->flexicast.shared_credit_ready_at_ms = 1;
+  qlinq_group_policy_t raised = {.present = QLINQ_GROUP_AGGREGATE_RATE,
+                                 .aggregate_rate_bytes_per_second = saved * 2};
+  if (!transport_set_group_policy(server, &raised) ||
+      flow->cc_idle_ready_at_ms != 1 ||
+      server->flexicast.shared_credit_ready_at_ms != 1)
+    return false;
+  qlinq_group_policy_t restore = {.present = QLINQ_GROUP_AGGREGATE_RATE,
+                                  .aggregate_rate_bytes_per_second = saved};
+  if (!transport_set_group_policy(server, &restore))
+    return false;
+  flow->cc_idle_ready_at_ms = 123;
+  server->flexicast.shared_credit_ready_at_ms = 456;
+  qlinq_group_policy_t unrelated = {.present = QLINQ_GROUP_SLOW_MEMBER_RATIO,
+                                    .slow_member_ratio_percent =
+                                        flow->policy.slow_member_ratio_percent};
+  if (!transport_set_group_policy(server, &unrelated) ||
+      flow->cc_idle_ready_at_ms != 123 ||
+      server->flexicast.shared_credit_ready_at_ms != 456)
+    return false;
+  flow->cc_idle_ready_at_ms = 0;
+  server->flexicast.shared_credit_ready_at_ms = 0;
+  return true;
+}
+
 static bool check_shared_credit(transport_t *server, transport_t *a,
                                 transport_t *b,
                                 transport_flexicast_flow_t *flow,
@@ -1350,7 +1568,7 @@ static bool check_shared_credit(transport_t *server, transport_t *a,
     transport_flexicast_tick(server);
     ++object.object_id;
   }
-  return true;
+  return check_live_pacing_credit(server, flow);
 }
 
 static transport_flexicast_flow_t *
@@ -1474,6 +1692,59 @@ static void test_policy_ratio_and_batched_recovery(void) {
       assert(members[0].slow_since_ms == 100056);
     }
     transport_group_cc_mcbbr_free(flow.cc);
+  }
+  free(server);
+}
+
+/* peer silence must break ratio evidence even without an expiry service turn */
+static void test_policy_peer_delivery_gap(void) {
+  transport_t *server = calloc(1, sizeof(*server));
+  assert(server);
+  for (unsigned variant = 0; variant < 4; ++variant) {
+    bool floor = variant == 2;
+    size_t count = variant == 3 ? 4 : 2;
+    quicly_flexicast_cc_config_t config = {.maximum_members = 4,
+                                           .startup_rate_bytes_per_second =
+                                               32000,
+                                           .minimum_rate_bytes_per_second = 250,
+                                           .maximum_datagram_size = 1200,
+                                           .feedback_timeout_msec = 200};
+    transport_conn_t *conns = calloc(count, sizeof(*conns));
+    assert(conns);
+    transport_flexicast_member_t members[4] = {0};
+    transport_flexicast_flow_t flow = {
+        .cc = transport_group_cc_mcbbr_new(&config, 100000),
+        .members = members,
+        .member_count = count,
+        .listening_count = count,
+        .policy = {.enabled = true,
+                   .slow_member_sustain_ms = 250,
+                   .slow_member_ratio_percent = 60,
+                   .slow_member_min_rate_bytes_per_second = floor ? 50000 : 0}};
+    assert(flow.cc);
+    for (size_t i = 0; i < count; i++) {
+      conns[i].id = i + 1;
+      members[i].conn = &conns[i];
+      members[i].listening = true;
+      assert(!quicly_flexicast_cc_on_member_added(flow.cc, i + 1, 100000));
+    }
+    for (unsigned elapsed = 0; elapsed <= 350; elapsed += 50) {
+      int64_t now = 100000 + elapsed;
+      if (elapsed % 100 == 0 || elapsed == 350) {
+        deterministic_policy_sample(&flow, 1, now, elapsed + 1, 10000);
+        for (size_t i = 1; i < count; i++)
+          if (elapsed == 0 || elapsed >= 300 || (count == 4 && i < 3))
+            deterministic_policy_sample(&flow, i + 1, now, elapsed + 1, 100000);
+      }
+      /* variant 1 omits every service turn inside the stale interval */
+      if (variant != 1 || elapsed <= 200 || elapsed >= 300)
+        tf_evaluate_slow_members(server, &flow, now);
+      if (elapsed == 350)
+        assert(members[0].slow_since_ms ==
+               (floor || count == 4 ? 100000 : 100300));
+    }
+    transport_group_cc_mcbbr_free(flow.cc);
+    free(conns);
   }
   free(server);
 }
@@ -1635,6 +1906,7 @@ static int run_group_policy_tests(void) {
   test_native_withdrawal(true);
   test_policy_measurement_clock();
   test_policy_ratio_and_batched_recovery();
+  test_policy_peer_delivery_gap();
   flexicast_test_state_t server_state = {0}, a_state = {0}, b_state = {0};
   transport_config_t srv_cfg = transport_test_multipath_config(
       true, 10071, "127.0.0.1", NULL, NULL, NULL, on_server, &server_state);

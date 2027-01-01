@@ -335,6 +335,15 @@ static uint64_t mcbbr_pacing_burst(const transport_t *t, uint64_t rate,
   return burst > maximum ? maximum : burst;
 }
 
+static void update_aggregate_pacer(transport_t *t, int64_t now) {
+  uint64_t rate = t->flexicast_cc_aggregate_rate_limit;
+  uint64_t burst = quicly_flexicast_pacer_calc_burst(
+      rate, 0, t->limits.max_udp_payload_bytes,
+      t->limits.max_egress_bytes_per_socket);
+  quicly_flexicast_pacer_update(&t->flexicast.aggregate_pacer, rate, 1, burst,
+                                now);
+}
+
 static void refresh_pacer_at(transport_t *t, transport_flexicast_flow_t *flow,
                              int64_t now) {
   size_t active = update_controller_hints(t, flow, now);
@@ -366,21 +375,11 @@ static void refresh_pacer_at(transport_t *t, transport_flexicast_flow_t *flow,
     divisor = (uint32_t)active;
     rate = numerator / divisor + (numerator % divisor != 0);
   }
-  size_t max_burst = t->limits.max_egress_bytes_per_socket;
   uint64_t burst = mcbbr_pacing_burst(
       t, rate, transport_group_cc_mcbbr_burst_bytes(flow->cc));
   quicly_flexicast_pacer_update(&flow->pacer, numerator, divisor, burst, now);
-  if (aggregate != 0) {
-    uint64_t aggregate_burst = quicly_flexicast_pacer_calc_burst(
-        aggregate, 0, t->limits.max_udp_payload_bytes, max_burst);
-    quicly_flexicast_pacer_update(&t->flexicast.aggregate_pacer, aggregate, 1,
-                                  aggregate_burst, now);
-  }
-}
-
-void tf_refresh_pacer(transport_t *t, transport_flexicast_flow_t *flow,
-                      int64_t now) {
-  refresh_pacer_at(t, flow, now);
+  if (aggregate != 0)
+    update_aggregate_pacer(t, now);
 }
 
 static uint64_t pacing_available(const transport_t *t,
@@ -406,6 +405,47 @@ static void record_mcbbr_idle(const transport_t *t,
                               transport_flexicast_flow_t *flow, int64_t now) {
   flow->cc_idle_ready_at_ms =
       pacing_ready_at(t, flow, t->limits.max_udp_payload_bytes, now);
+}
+
+/* retain an elapsed credit opportunity if it remains available */
+static int64_t revised_credit_deadline(int64_t previous, int64_t ready,
+                                       int64_t now) {
+  return previous > 0 && previous <= now && ready <= now ? previous : ready;
+}
+
+void tf_refresh_aggregate_pacer(transport_t *t, int64_t now) {
+  transport_flexicast_registry_t *registry = &t->flexicast;
+  uint64_t rate = t->flexicast_cc_aggregate_rate_limit;
+  if (rate == 0) {
+    memset(&registry->aggregate_pacer, 0, sizeof(registry->aggregate_pacer));
+    registry->shared_credit_ready_at_ms = 0;
+    return;
+  }
+  update_aggregate_pacer(t, now);
+  int64_t ready = quicly_flexicast_pacer_ready_at(
+      &registry->aggregate_pacer, NULL, t->limits.max_udp_payload_bytes, now);
+  registry->shared_credit_ready_at_ms =
+      revised_credit_deadline(registry->shared_credit_ready_at_ms, ready, now);
+}
+
+/* policy changes alter the credit opportunity recorded for an empty queue;
+ * keep historical idle intervals intact when the effective pacing is unchanged
+ */
+void tf_refresh_pacer(transport_t *t, transport_flexicast_flow_t *flow,
+                      int64_t now, bool pacing_changed,
+                      bool aggregate_changed) {
+  quicly_flexicast_pacer_t previous = flow->pacer;
+  refresh_pacer_at(t, flow, now);
+  bool rate_changed = previous.rate_numerator != flow->pacer.rate_numerator ||
+                      previous.rate_divisor != flow->pacer.rate_divisor ||
+                      previous.burst_bytes != flow->pacer.burst_bytes;
+  if (pacing_changed && (rate_changed || aggregate_changed) &&
+      flow->cc_idle_ready_at_ms != 0) {
+    int64_t ready =
+        pacing_ready_at(t, flow, t->limits.max_udp_payload_bytes, now);
+    flow->cc_idle_ready_at_ms =
+        revised_credit_deadline(flow->cc_idle_ready_at_ms, ready, now);
+  }
 }
 
 static size_t pacing_cost(const transport_flexicast_flow_t *flow,
@@ -976,7 +1016,7 @@ int64_t transport_flexicast_get_first_timeout(transport_t *t) {
     if (flow->binding_received && flow->announcement_received &&
         !flow->join_sent && !flow->remote_leave &&
         !flow->multicast_unavailable && !flow->join_credit_expired &&
-        flow->policy.enabled) {
+        !tf_receiver_subscription_closing(flow) && flow->policy.enabled) {
       int64_t retry = now > INT64_MAX - 10 ? INT64_MAX : now + 10;
       if (retry < first_timeout)
         first_timeout = retry;

@@ -353,11 +353,11 @@ typedef struct {
   void *scheduler_user_data;
   /* Maximum concurrently scheduled native paths. Zero selects four. */
   uint8_t max_active_paths;
-  /* default group delivery policy for Flexicast streams on this endpoint */
-  qlinq_group_policy_t group_policy;
   /* optional interface for each explicit bind address; when set, initial
    * binding and subsequent restoration both require the specified interface */
   const char *bind_interface_names[QLINQ_MAX_PATHS];
+  /* default group delivery policy for Flexicast streams on this endpoint */
+  qlinq_group_policy_t group_policy;
 } qlinq_endpoint_config_t;
 
 typedef struct {
