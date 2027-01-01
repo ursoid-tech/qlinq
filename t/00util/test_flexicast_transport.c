@@ -1,6 +1,7 @@
 #include "portable_sockets.h"
 #include "transport_fixture.h"
 #include "transport_group_cc.h"
+#include "quicly/defaults.h"
 
 #ifdef __linux__
 #include <ifaddrs.h>
@@ -295,7 +296,85 @@ static transport_config_t fc_config(bool server, bool ipv6, uint16_t port,
   return cfg;
 }
 
+/* remote throttling retains an offer, but must not retry it automatically */
+static void check_throttled_rejoin(bool ipv6) {
+  flexicast_test_state_t ss = {0}, cs = {0};
+  transport_config_t sc =
+      fc_config(true, ipv6, 10061, ipv6 ? "ff32::8000:61" : "232.42.42.61",
+                10062, NULL, &ss);
+  transport_config_t cc = fc_config(false, ipv6, 10061, NULL, 0, NULL, &cs);
+  transport_t *server = transport_create(&sc), *client = transport_create(&cc);
+  assert(server && client);
+  ss.transport = server;
+  cs.transport = client;
+  for (int i = 0; i < 1200 && !cs.connected; i++) {
+    drive(server, client, NULL);
+    usleep(5000);
+  }
+  assert(cs.connected);
+  qlinq_group_policy_t limit = {.present = QLINQ_GROUP_MAX_TRANSITIONS_PER_SEC |
+                                           QLINQ_GROUP_REKEY_HOLDOFF,
+                                .max_transitions_per_sec = 1,
+                                .rekey_holdoff_ms = 0};
+  assert(transport_set_group_policy(server, &limit));
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO, .name = "throttle/video"};
+  assert(transport_subscribe(client, track));
+  transport_stats_t stats;
+  for (int i = 0; i < 600; i++) {
+    drive(server, client, NULL);
+    assert(transport_get_stats(server, &stats));
+    if (stats.ep.active_group_members == 1)
+      break;
+    usleep(1000);
+  }
+  assert(stats.ep.active_group_members == 1);
+  qlinq_group_policy_t off = {.present = QLINQ_GROUP_MODE,
+                              .mode = QLINQ_GROUP_MODE_UNICAST_ONLY};
+  assert(transport_set_directional_track_group_policy(client, &track, &off,
+                                                      TRANSPORT_TRACK_RECEIVE));
+  for (int i = 0; i < 20; i++) {
+    drive(server, client, NULL);
+    usleep(1000);
+  }
+  assert(transport_set_directional_track_group_policy(
+      client, &track, &(qlinq_group_policy_t){0}, TRANSPORT_TRACK_RECEIVE));
+  for (int i = 0; i < 200; i++) {
+    drive(server, client, NULL);
+    usleep(1000);
+  }
+  assert(transport_get_stats(server, &stats));
+  assert(stats.flexicast_control_frames_throttled > 0);
+  assert(stats.ep.active_group_members == 0);
+  assert(transport_get_stats(client, &stats));
+  assert(stats.flexicast_active_memberships == 0);
+  /* let the throttle expire while enabled: this must stay dormant */
+  for (int i = 0; i < 1200; i++) {
+    drive(server, client, NULL);
+    usleep(1000);
+  }
+  assert(transport_get_stats(server, &stats));
+  assert(stats.ep.active_group_members == 0);
+  assert(transport_set_directional_track_group_policy(client, &track, &off,
+                                                      TRANSPORT_TRACK_RECEIVE));
+  assert(transport_set_directional_track_group_policy(
+      client, &track, &(qlinq_group_policy_t){0}, TRANSPORT_TRACK_RECEIVE));
+  for (int i = 0; i < 600; i++) {
+    drive(server, client, NULL);
+    assert(transport_get_stats(server, &stats));
+    if (stats.ep.active_group_members == 1)
+      break;
+    usleep(5000);
+  }
+  assert(stats.ep.active_group_members == 1);
+  assert(transport_unsubscribe(client, track));
+  assert(transport_get_stats(client, &stats));
+  assert(stats.ep.active_group_flows == 0);
+  transport_destroy(client);
+  transport_destroy(server);
+}
+
 static int run_unsubscribe_lifecycle(bool ipv6) {
+  check_throttled_rejoin(ipv6);
   flexicast_test_state_t server_state = {0}, client_a_state = {0},
                          client_b_state = {0};
   transport_config_t server_config =
@@ -550,8 +629,8 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     if (!transport_flexicast_receive_quic_frame(client_a, client_a->client_conn,
                                                 &late_ann) ||
         !transport_get_stats(client_a, &a_stats) ||
-        a_stats.flexicast_active_memberships != 1) {
-      fprintf(stderr, "unbound announce did not stage SSM membership\n");
+        a_stats.flexicast_active_memberships != 0) {
+      fprintf(stderr, "unbound announce acquired SSM membership\n");
       goto Fail;
     }
     qlinq_wire_flexicast_bind_t late_bind = {.sub_id = retired_sub_id,
@@ -578,6 +657,105 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
       fprintf(stderr, "failed to stage credit recovery subscription\n");
       goto Fail;
     }
+    /* both message orders must retire a BIND whose ANNOUNCE was cancelled */
+    for (int bind_first = 0; bind_first <= 1; bind_first++) {
+      qlinq_wire_flexicast_bind_t bind = {.sub_id = credit_sub_id,
+                                          .flow_id = UINT64_C(0xfeedbeef50) +
+                                                     bind_first,
+                                          .key_epoch = 3,
+                                          .ack_path_id = 1};
+      quicly_flexicast_frame_t withdraw = {.type =
+                                               QUICLY_FRAME_TYPE_FC_ANNOUNCE};
+      withdraw.data.announce.ip_version = 4;
+      withdraw.data.announce.sequence = 2;
+      withdraw.data.announce.flow_id.len = TRANSPORT_FLEXICAST_FLOW_ID_SIZE;
+      quicly_encode64(withdraw.data.announce.flow_id.bytes, bind.flow_id);
+      if (bind_first) {
+        assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                                &bind));
+        assert(client_a->flexicast.active_count == 1);
+      }
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &withdraw));
+      assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                              &bind));
+      assert(!client_a->flexicast.active_count);
+      quicly_flexicast_frame_t reoffer = late_ann;
+      reoffer.data.announce.flow_id = withdraw.data.announce.flow_id;
+      reoffer.data.announce.sequence = 3;
+      bind.key_epoch = 4;
+      bind.ack_path_id =
+          (uint32_t)quicly_get_remote_max_path_id(client_a->client_conn->quic) -
+          1U - bind_first;
+      if (bind_first)
+        assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                                &bind));
+      /* a duplicate withdrawal cannot discard the new BIND-only offer */
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &withdraw));
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &reoffer));
+      assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                              &bind));
+      assert(client_a->flexicast.active_count == 1);
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &withdraw));
+      assert(client_a->flexicast.active_count == 1);
+      transport_flexicast_flow_t *reoffered = NULL;
+      for (size_t j = 0; j < client_a->flexicast.capacity; j++)
+        if (client_a->flexicast.flows[j].active &&
+            client_a->flexicast.flows[j].flow_id == bind.flow_id)
+          reoffered = &client_a->flexicast.flows[j];
+      assert(reoffered && reoffered->binding_received &&
+             reoffered->announcement_received && reoffered->join_sent &&
+             reoffered->bind_generation == 4);
+      transport_flexicast_unsubscribe(client_a, client_a->client_conn,
+                                      &credit_track);
+      assert(!client_a->flexicast.active_count);
+    }
+
+    /* unsubscribe retiring a BIND before WITHDRAW must not arm
+     * awaiting_retired_bind and eat a later re-offer on the same flow ID */
+    {
+      uint64_t reuse_id = UINT64_C(0xfeedbeef52);
+      qlinq_wire_flexicast_bind_t rbind = {
+          .sub_id = credit_sub_id,
+          .flow_id = reuse_id,
+          .key_epoch = 1,
+          .ack_path_id = (uint32_t)quicly_get_remote_max_path_id(
+                             client_a->client_conn->quic) -
+                         3U};
+      quicly_flexicast_frame_t rann = late_ann;
+      rann.data.announce.flow_id.len = TRANSPORT_FLEXICAST_FLOW_ID_SIZE;
+      quicly_encode64(rann.data.announce.flow_id.bytes, reuse_id);
+      rann.data.announce.sequence = 1;
+      assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                              &rbind));
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &rann));
+      assert(client_a->flexicast.active_count == 1);
+      transport_flexicast_unsubscribe(client_a, client_a->client_conn,
+                                      &credit_track);
+      assert(!client_a->flexicast.active_count);
+      quicly_flexicast_frame_t rwithdraw = {.type =
+                                                QUICLY_FRAME_TYPE_FC_ANNOUNCE};
+      rwithdraw.data.announce.ip_version = 4;
+      rwithdraw.data.announce.sequence = 2;
+      rwithdraw.data.announce.flow_id = rann.data.announce.flow_id;
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &rwithdraw));
+      rann.data.announce.sequence = 3;
+      rbind.key_epoch = 2;
+      assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                              &rbind));
+      assert(transport_flexicast_receive_quic_frame(
+          client_a, client_a->client_conn, &rann));
+      assert(client_a->flexicast.active_count == 1);
+      transport_flexicast_unsubscribe(client_a, client_a->client_conn,
+                                      &credit_track);
+      assert(!client_a->flexicast.active_count);
+    }
+
     const uint64_t credit_flow_id = UINT64_C(0xfeedbeef43);
     quicly_flexicast_frame_t credit_ann = {.type =
                                                QUICLY_FRAME_TYPE_FC_ANNOUNCE};
@@ -600,6 +778,9 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
                                                .key_epoch = 1,
                                                .ack_path_id =
                                                    (uint32_t)(max_pid + 1U)};
+    qlinq_group_policy_t off = {.present = QLINQ_GROUP_MODE,
+                                .mode = QLINQ_GROUP_MODE_UNICAST_ONLY};
+    assert(transport_set_group_policy(client_a, &off));
     if (!transport_flexicast_receive_quic_frame(client_a, client_a->client_conn,
                                                 &credit_ann) ||
         !transport_flexicast_receive_bind(client_a, client_a->client_conn,
@@ -615,43 +796,165 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
         break;
       }
     }
-    if (!cflow || cflow->join_sent || cflow->multicast_unavailable ||
-        cflow->ack_path_wait_deadline_ms <= 0) {
+    assert(cflow && !cflow->membership_acquired && !cflow->join_sent);
+    assert(transport_set_group_policy(client_a, &(qlinq_group_policy_t){0}));
+    if (!cflow->membership_acquired || cflow->join_sent ||
+        cflow->multicast_unavailable || cflow->ack_path_wait_deadline_ms <= 0) {
       fprintf(stderr, "receiver did not enter ACK-path credit wait\n");
       goto Fail;
     }
+    cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) + 3;
+    assert(transport_flexicast_get_first_timeout(client_a) ==
+           cflow->ack_path_wait_deadline_ms);
     cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
+    cflow->ack_path_wait_start_ms =
+        cflow->ack_path_wait_deadline_ms - cflow->policy.receiver_join_wait_ms;
     transport_flexicast_tick(client_a);
-    if (!cflow->multicast_unavailable || cflow->join_sent) {
+    if (!cflow->join_credit_expired || cflow->multicast_unavailable ||
+        cflow->join_sent) {
       fprintf(stderr, "expired ACK-path credit wait did not fall back\n");
       goto Fail;
     }
+    /* a live extension retries credit without resetting the wait start;
+     * unrelated changes must not keep extending it */
+    int64_t expired_at = cflow->ack_path_wait_deadline_ms;
+    qlinq_group_policy_t wait = {.present = QLINQ_GROUP_RECEIVER_JOIN_WAIT,
+                                 .receiver_join_wait_ms =
+                                     QLINQ_GROUP_DEFAULT_RECEIVER_JOIN_WAIT_MS +
+                                     5000};
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(!cflow->join_credit_expired &&
+           cflow->ack_path_wait_deadline_ms == expired_at + 5000);
+    wait.present |= QLINQ_GROUP_FEEDBACK_TIMEOUT;
+    wait.feedback_timeout_ms = 250;
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(cflow->ack_path_wait_deadline_ms == expired_at + 5000);
+    cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
+    cflow->ack_path_wait_start_ms =
+        cflow->ack_path_wait_deadline_ms - cflow->policy.receiver_join_wait_ms;
+    transport_flexicast_tick(client_a);
+    assert(cflow->join_credit_expired);
+    assert(transport_set_group_policy(client_a, &off));
+    assert(!cflow->membership_acquired && !cflow->join_sent);
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(cflow->membership_acquired && !cflow->join_credit_expired &&
+           cflow->ack_path_wait_deadline_ms > transport_now_ms(client_a));
+    cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
+    cflow->ack_path_wait_start_ms =
+        cflow->ack_path_wait_deadline_ms - cflow->policy.receiver_join_wait_ms;
+    transport_flexicast_tick(client_a);
+    assert(cflow->join_credit_expired);
     /* fresh announce resets wait deadline instead of immediately re-expiring */
     credit_ann.data.announce.sequence = 2;
     if (!transport_flexicast_receive_quic_frame(client_a, client_a->client_conn,
                                                 &credit_ann) ||
-        cflow->multicast_unavailable ||
+        cflow->multicast_unavailable || cflow->join_credit_expired ||
         cflow->ack_path_wait_deadline_ms <= transport_now_ms(client_a)) {
       fprintf(stderr, "fresh announce did not reset credit wait deadline\n");
       goto Fail;
     }
     cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
+    cflow->ack_path_wait_start_ms =
+        cflow->ack_path_wait_deadline_ms - cflow->policy.receiver_join_wait_ms;
     transport_flexicast_tick(client_a);
-    if (!cflow->multicast_unavailable) {
+    if (!cflow->join_credit_expired) {
       fprintf(stderr, "second credit wait expiration did not fall back\n");
       goto Fail;
     }
+    /* unlimited waits retain their first blocked attempt across live toggles */
+    assert(transport_set_group_policy(client_a, &off));
+    wait.receiver_join_wait_ms = 0;
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(cflow->ack_path_wait_started && !cflow->ack_path_wait_deadline_ms);
+    /* the original unlimited wait has already lasted six seconds */
+    cflow->ack_path_wait_start_ms -= 6000;
+    int64_t blocked_at = cflow->ack_path_wait_start_ms;
+    wait.receiver_join_wait_ms = 10000;
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(cflow->ack_path_wait_deadline_ms == blocked_at + 10000);
+    wait.receiver_join_wait_ms = 0;
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(!cflow->ack_path_wait_deadline_ms);
+    wait.receiver_join_wait_ms = 5000;
+    assert(transport_set_group_policy(client_a, &wait));
+    assert(cflow->ack_path_wait_deadline_ms == blocked_at + 5000 &&
+           cflow->join_credit_expired);
     /* fresh BIND with available ack_path_id clears timeout and sends JOIN */
     credit_bind.key_epoch = 2;
     credit_bind.ack_path_id = (uint32_t)max_pid;
     if (!transport_flexicast_receive_bind(client_a, client_a->client_conn,
                                           &credit_bind) ||
-        cflow->multicast_unavailable || !cflow->join_sent ||
-        cflow->ack_path_wait_deadline_ms != 0) {
+        cflow->multicast_unavailable || cflow->join_credit_expired ||
+        !cflow->join_sent || cflow->ack_path_wait_deadline_ms != 0) {
       fprintf(stderr, "fresh BIND did not recover from ACK-path timeout\n");
       goto Fail;
     }
-    (void)transport_unsubscribe(client_a, credit_track);
+    /* deferred UNSUBSCRIBE suppresses policy, ANNOUNCE, timeout and BIND */
+    assert(transport_set_group_policy(client_a, &off));
+    size_t stream_limit = client_a->limits.max_stream_egress_bytes;
+    client_a->limits.max_stream_egress_bytes = 0;
+    transport_unsubscribe_deferred(client_a, credit_track);
+    assert(client_a->client_conn->receive_subscriptions
+               .pending_unsubscribe_count == 1);
+    assert(transport_set_group_policy(client_a, &(qlinq_group_policy_t){0}));
+    assert(!cflow->membership_acquired && !cflow->join_sent);
+    assert(transport_flexicast_get_first_timeout(client_a) == INT64_MAX);
+    credit_ann.data.announce.sequence++;
+    assert(transport_flexicast_receive_quic_frame(
+        client_a, client_a->client_conn, &credit_ann));
+    assert(!cflow->membership_acquired && !cflow->join_sent);
+    assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                            &credit_bind));
+    assert(!client_a->flexicast.active_count);
+    /* reliable subscription with deferred UNSUBSCRIBE still rejects BIND */
+    moq_track_id_t rel_track = {.type = MOQ_TRACK_DATA,
+                                .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                .name = "rel/deferred"};
+    uint64_t rel_sub_id = 0;
+    client_a->limits.max_stream_egress_bytes = stream_limit;
+    assert(transport_subscribe(client_a, rel_track) &&
+           transport_subscriptions_find_id(
+               &client_a->client_conn->receive_subscriptions, &rel_track,
+               &rel_sub_id) == 0);
+    client_a->limits.max_stream_egress_bytes = 0;
+    transport_unsubscribe_deferred(client_a, rel_track);
+    qlinq_wire_flexicast_bind_t bad_rel_bind = {.sub_id = rel_sub_id,
+                                                .flow_id =
+                                                    UINT64_C(0xfeedbeef53),
+                                                .key_epoch = 1,
+                                                .ack_path_id = 1};
+    assert(!transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                             &bad_rel_bind));
+    client_a->limits.max_stream_egress_bytes = stream_limit;
+    transport_retry_unsubscribes(client_a);
+    assert(!client_a->client_conn->receive_subscriptions
+                .pending_unsubscribe_count);
+  }
+
+  /* connection teardown also retires the old connection's sequence space */
+  assert(client_a->flexicast.retired->count != 0);
+  transport_flexicast_remove_connection(client_a, client_a->client_conn);
+  assert(client_a->flexicast.retired->count == 0);
+  {
+    moq_track_id_t track = {.type = MOQ_TRACK_VIDEO, .name = "reset/reoffer"};
+    uint64_t sub_id = 0;
+    assert(transport_subscribe(client_a, track));
+    assert(transport_subscriptions_find_id(
+               &client_a->client_conn->receive_subscriptions, &track,
+               &sub_id) == 0);
+    qlinq_wire_flexicast_bind_t bind = {.sub_id = sub_id,
+                                        .flow_id = UINT64_C(0xfeedbeef50),
+                                        .key_epoch = 1,
+                                        .ack_path_id = 1};
+    assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                            &bind));
+    assert(client_a->flexicast.active_count == 1);
+    transport_flexicast_flow_t *flow = NULL;
+    for (size_t i = 0; i < client_a->flexicast.capacity; i++)
+      if (client_a->flexicast.flows[i].active)
+        flow = &client_a->flexicast.flows[i];
+    assert(flow && flow->binding_received && flow->bind_generation == 1);
+    transport_flexicast_unsubscribe(client_a, client_a->client_conn, &track);
   }
 
   printf(ipv6 ? "===FLEXICAST IPV6 UNSUBSCRIBE OK===\n"
@@ -703,6 +1006,11 @@ static int run_membership_lifecycle(bool ipv6) {
   moq_track_id_t tracks[2] = {
       {.type = MOQ_TRACK_VIDEO, .name = "membership/video"},
       {.type = MOQ_TRACK_AUDIO, .name = "membership/audio"}};
+  qlinq_group_policy_t initial_off = {.present = QLINQ_GROUP_MODE,
+                                      .mode = QLINQ_GROUP_MODE_UNICAST_ONLY};
+  for (size_t i = 0; i < 2; i++)
+    assert(transport_set_directional_track_group_policy(
+        client, &tracks[i], &initial_off, TRANSPORT_TRACK_RECEIVE));
   if (!transport_subscribe(client, tracks[0]) ||
       !transport_subscribe(client, tracks[1])) {
     fprintf(stderr, "membership lifecycle subscriptions failed\n");
@@ -710,6 +1018,44 @@ static int run_membership_lifecycle(bool ipv6) {
   }
 
   transport_stats_t source_stats = {0}, receiver_stats = {0};
+  for (int i = 0; i < 200; i++) {
+    drive(server, client, NULL);
+    usleep(5000);
+  }
+  assert(transport_get_stats(client, &receiver_stats));
+  assert(receiver_stats.flexicast_membership_joins == 0);
+  assert(receiver_stats.flexicast_membership_leaves == 0);
+  assert(transport_get_stats(server, &source_stats));
+  assert(source_stats.ep.active_group_members == 0);
+  /* a family mismatch makes each explicit enable fail once; reapplying
+   * an unrelated policy must not count the same failed transition again */
+  int saved_family = client->flexicast_interface_family;
+  client->flexicast_interface_family = ipv6 ? AF_INET : AF_INET6;
+  uint64_t fallbacks = receiver_stats.ep.group_fallbacks;
+  for (size_t i = 0; i < 2; i++)
+    assert(transport_set_directional_track_group_policy(
+        client, &tracks[i], &(qlinq_group_policy_t){0},
+        TRANSPORT_TRACK_RECEIVE));
+  assert(transport_get_stats(client, &receiver_stats));
+  assert(receiver_stats.ep.group_fallbacks == fallbacks + 2);
+  for (size_t i = 0; i < 2; i++)
+    assert(transport_set_directional_track_group_policy(
+        client, &tracks[i], &(qlinq_group_policy_t){0},
+        TRANSPORT_TRACK_RECEIVE));
+  assert(transport_get_stats(client, &receiver_stats));
+  assert(receiver_stats.ep.group_fallbacks == fallbacks + 2);
+  /* a new disable/enable cycle is a distinct attempt */
+  assert(transport_set_directional_track_group_policy(
+      client, &tracks[0], &initial_off, TRANSPORT_TRACK_RECEIVE));
+  assert(transport_set_directional_track_group_policy(
+      client, &tracks[0], &(qlinq_group_policy_t){0}, TRANSPORT_TRACK_RECEIVE));
+  assert(transport_get_stats(client, &receiver_stats));
+  assert(receiver_stats.ep.group_fallbacks == fallbacks + 3);
+  client->flexicast_interface_family = saved_family;
+  for (size_t i = 0; i < 2; i++)
+    assert(transport_set_directional_track_group_policy(
+        client, &tracks[i], &(qlinq_group_policy_t){0},
+        TRANSPORT_TRACK_RECEIVE));
   retries = 600;
   while (retries-- > 0) {
     drive(server, client, NULL);
@@ -743,6 +1089,18 @@ static int run_membership_lifecycle(bool ipv6) {
     fprintf(stderr, "unable to identify loopback multicast interface\n");
     goto Fail;
   }
+  /* switching one subscriber must preserve the other flow's shared socket */
+  qlinq_group_policy_t off = {.present = QLINQ_GROUP_MODE,
+                              .mode = QLINQ_GROUP_MODE_UNICAST_ONLY};
+  assert(transport_set_directional_track_group_policy(client, &tracks[0], &off,
+                                                      TRANSPORT_TRACK_RECEIVE));
+  assert(transport_get_stats(client, &receiver_stats));
+  assert(receiver_stats.flexicast_active_memberships == 1 &&
+         receiver_stats.flexicast_membership_leaves == 0);
+  assert(transport_set_directional_track_group_policy(
+      client, &tracks[0], &(qlinq_group_policy_t){0}, TRANSPORT_TRACK_RECEIVE));
+  assert(transport_get_stats(client, &receiver_stats));
+  assert(receiver_stats.flexicast_membership_joins == 1);
   /* exercise interface index-only teardown path */
   transport_flexicast_interface_removed(client, 0, NULL, interface_index);
   (void)transport_get_stats(client, &receiver_stats);
@@ -764,6 +1122,13 @@ static int run_membership_lifecycle(bool ipv6) {
     fprintf(stderr, "source did not fall back after interface loss\n");
     goto Fail;
   }
+
+  qlinq_group_policy_t feedback_update = {
+      .present = QLINQ_GROUP_FEEDBACK_TIMEOUT, .feedback_timeout_ms = 2000};
+  assert(transport_set_group_policy(client, &feedback_update));
+  assert(transport_get_stats(client, &receiver_stats));
+  assert(receiver_stats.flexicast_active_memberships == 0);
+  assert(receiver_stats.flexicast_membership_joins == 1);
 
   transport_flexicast_interface_added(client, ipv6 ? 6U : 4U, interface_address,
                                       interface_index);
@@ -1100,6 +1465,179 @@ static bool check_joiner_native_multicast(transport_t *server,
   return ok;
 }
 
+/* freeze the transport turn so policy refresh and enqueue share a millisecond
+ */
+static bool check_policy_pacing_changes(transport_t *server,
+                                        transport_flexicast_flow_t *flow,
+                                        moq_object_t object) {
+  transport_flexicast_flow_t *other = NULL;
+  for (size_t i = 0; i < server->flexicast.capacity; ++i) {
+    transport_flexicast_flow_t *candidate = &server->flexicast.flows[i];
+    if (candidate != flow && candidate->active && candidate->source &&
+        candidate->listening_count != 0)
+      other = candidate;
+  }
+  if (!other)
+    return false;
+  uint64_t cap = server->flexicast_cc_aggregate_rate_limit;
+  qlinq_group_policy_t restore = {
+      .present = QLINQ_GROUP_AGGREGATE_RATE | QLINQ_GROUP_FEEDBACK_TIMEOUT |
+                 QLINQ_GROUP_MIN_RATE | QLINQ_GROUP_MAX_RATE,
+      .aggregate_rate_bytes_per_second = cap,
+      .feedback_timeout_ms = flow->policy.feedback_timeout_ms,
+      .minimum_rate_bytes_per_second =
+          flow->policy.minimum_rate_bytes_per_second,
+      .maximum_rate_bytes_per_second =
+          flow->policy.maximum_rate_bytes_per_second};
+  bool turn = server->turn_active;
+  uint64_t clock = server->drive_now_ns;
+  int64_t now = transport_now_ms(server);
+  server->drive_now_ns = (uint64_t)now * 1000000U;
+  server->turn_active = true;
+  int64_t last = flow->last_payload_sent_ms;
+  int64_t other_last = other->last_payload_sent_ms;
+  flow->last_payload_sent_ms = now;
+  other->last_payload_sent_ms = now - 500;
+  qlinq_group_policy_t setup = {.present = restore.present,
+                                .aggregate_rate_bytes_per_second = 32000,
+                                .feedback_timeout_ms = 100,
+                                .minimum_rate_bytes_per_second = 65536,
+                                .maximum_rate_bytes_per_second = 65536};
+  bool ok = transport_set_group_policy(server, &setup);
+  flow->pacer.tokens = 0;
+  flow->pacer.last_refill_at = now;
+  flow->cc_idle_ready_at_ms = quicly_flexicast_pacer_ready_at(
+      &flow->pacer, NULL, server->limits.max_udp_payload_bytes, now);
+  int64_t old_ready = flow->cc_idle_ready_at_ms;
+  qlinq_group_policy_t timeout = {.present = QLINQ_GROUP_FEEDBACK_TIMEOUT,
+                                  .feedback_timeout_ms = 1000};
+  ok = ok && transport_set_group_policy(server, &timeout);
+  int64_t expected = quicly_flexicast_pacer_ready_at(
+      &flow->pacer, &server->flexicast.aggregate_pacer,
+      server->limits.max_udp_payload_bytes, now);
+  ok = ok && flow->pacer.rate_numerator / flow->pacer.rate_divisor == 16000 &&
+       expected > old_ready && flow->cc_idle_ready_at_ms == expected;
+
+  /* a changed effective share keeps an already elapsed opportunity when
+   * both buckets still have a full datagram available */
+  flow->pacer.tokens = flow->pacer.burst_bytes;
+  server->flexicast.aggregate_pacer.tokens =
+      server->flexicast.aggregate_pacer.burst_bytes;
+  flow->cc_idle_ready_at_ms = now - 1;
+  timeout.feedback_timeout_ms = 100;
+  ok = ok && transport_set_group_policy(server, &timeout) &&
+       flow->cc_idle_ready_at_ms == now - 1;
+
+  /* a newly enabled, full bucket preserves unlimited shared idle credit */
+  setup.present = QLINQ_GROUP_AGGREGATE_RATE;
+  setup.aggregate_rate_bytes_per_second = 0;
+  ok = ok && transport_set_group_policy(server, &setup);
+  flow->pacer.tokens = flow->pacer.burst_bytes;
+  flow->cc_idle_ready_at_ms = now - 1;
+  setup.aggregate_rate_bytes_per_second = 32000;
+  ok = ok && transport_set_group_policy(server, &setup) &&
+       server->flexicast.shared_credit_ready_at_ms == 0 &&
+       quicly_flexicast_pacer_ready_at(&server->flexicast.aggregate_pacer, NULL,
+                                       server->limits.max_udp_payload_bytes,
+                                       now) == now;
+  /* hold dispatch after enqueue to inspect the actual classification */
+  flow->dispatch_retry_at_ms = INT64_MAX;
+  object.object_id += 10000;
+  ok = ok && transport_publish(server, &object) && flow->data_queue.count == 1;
+  if (ok) {
+    const transport_flexicast_queued_payload_t *queued =
+        &flow->data_queue.entries[flow->data_queue.head];
+    ok = (queued->cc_sample_flags & QUICLY_FLEXICAST_SAMPLE_APP_LIMITED) != 0;
+  }
+  flow->dispatch_retry_at_ms = 0;
+  flow->last_payload_sent_ms = last;
+  other->last_payload_sent_ms = other_last;
+  bool restored = transport_set_group_policy(server, &restore);
+  server->turn_active = turn;
+  server->drive_now_ns = clock;
+  transport_flexicast_tick(server);
+  return ok && restored;
+}
+
+static bool check_live_pacing_credit(transport_t *server,
+                                     transport_flexicast_flow_t *flow) {
+  uint64_t saved = server->flexicast_cc_aggregate_rate_limit;
+  const uint64_t caps[] = {2048, 65536, 0, saved};
+  for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i) {
+    int64_t now = transport_now_ms(server);
+    flow->pacer.tokens = 0;
+    flow->pacer.last_refill_at = now;
+    server->flexicast.aggregate_pacer.tokens = 0;
+    server->flexicast.aggregate_pacer.last_refill_at = now;
+    /* tightening must replace expired deadlines; raising must replace future
+     * deadlines; removing the shared cap must clear shared classification */
+    flow->cc_idle_ready_at_ms = i % 2 ? INT64_MAX : 1;
+    server->flexicast.shared_credit_ready_at_ms = i % 2 ? INT64_MAX : 1;
+    qlinq_group_policy_t update = {.present = QLINQ_GROUP_AGGREGATE_RATE,
+                                   .aggregate_rate_bytes_per_second = caps[i]};
+    if (!transport_set_group_policy(server, &update))
+      return false;
+    int64_t at = flow->pacer.last_refill_at;
+    const quicly_flexicast_pacer_t *aggregate =
+        caps[i] ? &server->flexicast.aggregate_pacer : NULL;
+    int64_t expected = quicly_flexicast_pacer_ready_at(
+        &flow->pacer, aggregate, server->limits.max_udp_payload_bytes, at);
+    if (i % 2 == 0 && expected <= at)
+      expected = 1;
+    if (flow->cc_idle_ready_at_ms != expected ||
+        server->flexicast.shared_credit_ready_at_ms !=
+            (aggregate ? quicly_flexicast_pacer_ready_at(
+                             aggregate, NULL,
+                             server->limits.max_udp_payload_bytes, at)
+                       : 0))
+      return false;
+  }
+  uint64_t saved_maximum = flow->policy.maximum_rate_bytes_per_second;
+  const uint64_t rates[] = {4096, 65536, saved_maximum};
+  for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); ++i) {
+    flow->cc_idle_ready_at_ms = INT64_MAX;
+    quicly_flexicast_pacer_t previous = flow->pacer;
+    qlinq_group_policy_t update = {.present = QLINQ_GROUP_MAX_RATE,
+                                   .maximum_rate_bytes_per_second = rates[i]};
+    if (!transport_set_group_policy(server, &update))
+      return false;
+    bool changed = previous.rate_numerator != flow->pacer.rate_numerator ||
+                   previous.rate_divisor != flow->pacer.rate_divisor ||
+                   previous.burst_bytes != flow->pacer.burst_bytes;
+    if (changed == (flow->cc_idle_ready_at_ms == INT64_MAX))
+      return false;
+  }
+  /* credit available across a real cap change retains the elapsed interval,
+   * allowing an enqueue in this same millisecond to be app-limited */
+  flow->pacer.tokens = flow->pacer.burst_bytes;
+  server->flexicast.aggregate_pacer.tokens =
+      server->flexicast.aggregate_pacer.burst_bytes;
+  flow->cc_idle_ready_at_ms = 1;
+  server->flexicast.shared_credit_ready_at_ms = 1;
+  qlinq_group_policy_t raised = {.present = QLINQ_GROUP_AGGREGATE_RATE,
+                                 .aggregate_rate_bytes_per_second = saved * 2};
+  if (!transport_set_group_policy(server, &raised) ||
+      flow->cc_idle_ready_at_ms != 1 ||
+      server->flexicast.shared_credit_ready_at_ms != 1)
+    return false;
+  qlinq_group_policy_t restore = {.present = QLINQ_GROUP_AGGREGATE_RATE,
+                                  .aggregate_rate_bytes_per_second = saved};
+  if (!transport_set_group_policy(server, &restore))
+    return false;
+  flow->cc_idle_ready_at_ms = 123;
+  server->flexicast.shared_credit_ready_at_ms = 456;
+  qlinq_group_policy_t unrelated = {.present = QLINQ_GROUP_SLOW_MEMBER_RATIO,
+                                    .slow_member_ratio_percent =
+                                        flow->policy.slow_member_ratio_percent};
+  if (!transport_set_group_policy(server, &unrelated) ||
+      flow->cc_idle_ready_at_ms != 123 ||
+      server->flexicast.shared_credit_ready_at_ms != 456)
+    return false;
+  flow->cc_idle_ready_at_ms = 0;
+  server->flexicast.shared_credit_ready_at_ms = 0;
+  return true;
+}
+
 static bool check_shared_credit(transport_t *server, transport_t *a,
                                 transport_t *b,
                                 transport_flexicast_flow_t *flow,
@@ -1153,11 +1691,767 @@ static bool check_shared_credit(transport_t *server, transport_t *a,
     transport_flexicast_tick(server);
     ++object.object_id;
   }
-  return true;
+  return check_policy_pacing_changes(server, flow, object) &&
+         check_live_pacing_credit(server, flow);
+}
+
+static transport_flexicast_flow_t *
+find_source_flow(transport_t *server, const moq_track_id_t *track) {
+  for (size_t i = 0; i < server->flexicast.capacity; i++) {
+    if (server->flexicast.flows[i].active &&
+        server->flexicast.flows[i].source &&
+        !server->flexicast.flows[i].withdrawing &&
+        transport_track_id_equal(&server->flexicast.flows[i].track_id, track))
+      return &server->flexicast.flows[i];
+  }
+  return NULL;
+}
+
+/* report one measured interval for the current replicas; record the send as
+ * well, so MCBBR can match each ACK to the packet's physical fanout */
+static void policy_delivery_sample(transport_flexicast_flow_t *flow,
+                                   uint64_t epoch, uint64_t second_rate) {
+  int64_t now = transport_now_ms(flow->owner);
+  uint32_t fanout = second_rate ? 2 : 1;
+  quicly_flexicast_feedback_t feedback = {
+      .epoch = epoch,
+      .largest_acknowledged = epoch * 10,
+      .acked_packets = 10,
+      .acked_bytes = 12000,
+      .delivered_bytes = 12000,
+      .delivery_rate_sample_epoch = epoch,
+      .delivery_sample_flags = QUICLY_FLEXICAST_SAMPLE_VALID,
+      .latest_rtt_msec = 10,
+      .minimum_rtt_msec = 10,
+      .smoothed_rtt_msec = 10,
+      .rtt_sample_status = QUICLY_FLEXICAST_RTT_FRESH,
+      .now = now};
+  transport_group_cc_mcbbr_on_packet_submitted(
+      flow->cc, feedback.largest_acknowledged, 500000 * fanout, fanout,
+      now - 10);
+  for (uint32_t i = 0; i < fanout; ++i) {
+    feedback.member_id = flow->members[i].conn->id;
+    feedback.delivery_rate_bytes_per_second = i ? second_rate : 500000;
+    quicly_flexicast_cc_on_feedback(flow->cc, &feedback);
+  }
+  transport_flexicast_tick(flow->owner);
+}
+
+static void deterministic_policy_sample(transport_flexicast_flow_t *flow,
+                                        uint64_t id, int64_t now,
+                                        uint64_t epoch, uint64_t rate) {
+  quicly_flexicast_feedback_t feedback = {
+      .member_id = id,
+      .now = now,
+      .epoch = epoch,
+      .largest_acknowledged = epoch,
+      .acked_packets = 1,
+      .acked_bytes = 1200,
+      .delivered_bytes = 1200 * epoch,
+      .delivery_rate_sample_epoch = epoch,
+      .delivery_sample_flags = QUICLY_FLEXICAST_SAMPLE_VALID,
+      .delivery_rate_bytes_per_second = rate,
+      .latest_rtt_msec = 10,
+      .minimum_rtt_msec = 10,
+      .smoothed_rtt_msec = 10,
+      .rtt_sample_status = QUICLY_FLEXICAST_RTT_FRESH};
+  transport_group_cc_mcbbr_on_packet_submitted(flow->cc, epoch, 32000, 1,
+                                               now - 10);
+  quicly_flexicast_cc_on_feedback(flow->cc, &feedback);
+}
+
+static void test_policy_ratio_and_batched_recovery(void) {
+  transport_t *server = calloc(1, sizeof(*server));
+  assert(server);
+  for (unsigned ratio = 0; ratio < 2; ++ratio) {
+    quicly_flexicast_cc_config_t config = {.maximum_members = 4,
+                                           .startup_rate_bytes_per_second =
+                                               32000,
+                                           .minimum_rate_bytes_per_second = 250,
+                                           .maximum_datagram_size = 1200,
+                                           .feedback_timeout_msec = 200};
+    transport_conn_t conns[2] = {{.id = 1}, {.id = 2}};
+    transport_flexicast_member_t members[2] = {
+        {.conn = &conns[0], .listening = true},
+        {.conn = &conns[1], .listening = true}};
+    transport_flexicast_flow_t flow = {
+        .cc = transport_group_cc_mcbbr_new(&config, 100000),
+        .members = members,
+        .member_count = 2,
+        .listening_count = 2,
+        .policy = {.enabled = true,
+                   .slow_member_sustain_ms = 50,
+                   .slow_member_min_rate_bytes_per_second = ratio ? 0 : 50000,
+                   .slow_member_ratio_percent = ratio ? 60 : 0}};
+    assert(flow.cc);
+    assert(!quicly_flexicast_cc_on_member_added(flow.cc, 1, 100000));
+    assert(!quicly_flexicast_cc_on_member_added(flow.cc, 2, 100000));
+    deterministic_policy_sample(&flow, 1, 100000, 1, 10000);
+    deterministic_policy_sample(&flow, 2, 100000, 1, 10000);
+    tf_evaluate_slow_members(server, &flow, 100000);
+    if (ratio) {
+      assert(members[0].slow_since_ms == 0);
+      deterministic_policy_sample(&flow, 2, 100080, 2, 100000);
+      tf_evaluate_slow_members(server, &flow, 100080);
+      deterministic_policy_sample(&flow, 1, 100081, 3, 10000);
+      tf_evaluate_slow_members(server, &flow, 100081);
+      assert(members[0].slow_since_ms >= 100080);
+      assert(members[0].slow_since_ms <= 100081);
+      /* a temporary change in the peer reference also breaks the streak */
+      deterministic_policy_sample(&flow, 2, 100130, 4, 10000);
+      deterministic_policy_sample(&flow, 2, 100140, 5, 100000);
+      deterministic_policy_sample(&flow, 1, 100141, 6, 10000);
+      tf_evaluate_slow_members(server, &flow, 100141);
+      assert(members[0].slow_since_ms == 100141);
+      /* dropping below two listeners clears ratio-only slow timers */
+      flow.listening_count = 1;
+      tf_evaluate_slow_members(server, &flow, 100142);
+      assert(members[0].slow_since_ms == 0);
+    } else {
+      assert(members[0].slow_since_ms == 100000);
+      /* both feedback callbacks happen before the next service turn */
+      deterministic_policy_sample(&flow, 1, 100055, 2, 100000);
+      deterministic_policy_sample(&flow, 1, 100056, 3, 10000);
+      tf_evaluate_slow_members(server, &flow, 100056);
+      assert(members[0].slow_since_ms == 100056);
+    }
+    transport_group_cc_mcbbr_free(flow.cc);
+  }
+  free(server);
+}
+
+/* peer silence must break ratio evidence even without an expiry service turn */
+static void test_policy_peer_delivery_gap(void) {
+  transport_t *server = calloc(1, sizeof(*server));
+  assert(server);
+  for (unsigned variant = 0; variant < 4; ++variant) {
+    bool floor = variant == 2;
+    size_t count = variant == 3 ? 4 : 2;
+    quicly_flexicast_cc_config_t config = {.maximum_members = 4,
+                                           .startup_rate_bytes_per_second =
+                                               32000,
+                                           .minimum_rate_bytes_per_second = 250,
+                                           .maximum_datagram_size = 1200,
+                                           .feedback_timeout_msec = 200};
+    transport_conn_t *conns = calloc(count, sizeof(*conns));
+    assert(conns);
+    transport_flexicast_member_t members[4] = {0};
+    transport_flexicast_flow_t flow = {
+        .cc = transport_group_cc_mcbbr_new(&config, 100000),
+        .members = members,
+        .member_count = count,
+        .listening_count = count,
+        .policy = {.enabled = true,
+                   .slow_member_sustain_ms = 250,
+                   .slow_member_ratio_percent = 60,
+                   .slow_member_min_rate_bytes_per_second = floor ? 50000 : 0}};
+    assert(flow.cc);
+    for (size_t i = 0; i < count; i++) {
+      conns[i].id = i + 1;
+      members[i].conn = &conns[i];
+      members[i].listening = true;
+      assert(!quicly_flexicast_cc_on_member_added(flow.cc, i + 1, 100000));
+    }
+    for (unsigned elapsed = 0; elapsed <= 350; elapsed += 50) {
+      int64_t now = 100000 + elapsed;
+      if (elapsed % 100 == 0 || elapsed == 350) {
+        deterministic_policy_sample(&flow, 1, now, elapsed + 1, 10000);
+        for (size_t i = 1; i < count; i++)
+          if (elapsed == 0 || elapsed >= 300 || (count == 4 && i < 3))
+            deterministic_policy_sample(&flow, i + 1, now, elapsed + 1, 100000);
+      }
+      /* variant 1 omits every service turn inside the stale interval */
+      if (variant != 1 || elapsed <= 200 || elapsed >= 300)
+        tf_evaluate_slow_members(server, &flow, now);
+      if (elapsed == 350)
+        assert(members[0].slow_since_ms ==
+               (floor || count == 4 ? 100000 : 100300));
+    }
+    transport_group_cc_mcbbr_free(flow.cc);
+    free(conns);
+  }
+  free(server);
+}
+
+/* real quicly ACK publication must retain the completed interval clock */
+static void test_policy_measurement_clock(void) {
+  for (unsigned resumed = 0; resumed < 2; ++resumed) {
+    quicly_flexicast_cc_config_t cc_config = {
+        .maximum_members = 4,
+        .startup_rate_bytes_per_second = 32000,
+        .minimum_rate_bytes_per_second = 250,
+        .maximum_datagram_size = 1200,
+        .feedback_timeout_msec = 200};
+    quicly_flexicast_cc_t *cc =
+        transport_group_cc_mcbbr_new(&cc_config, 100000);
+    assert(cc);
+    uint8_t secret[PTLS_MAX_DIGEST_SIZE] = {0};
+    quicly_flexicast_config_t config = {
+        .flow_id = {.len = 8, .bytes = {0, 0, 0, 0, 0, 0, 0, 42}},
+        .cipher_suite = &ptls_openssl_aes128gcmsha256,
+        .crypto_engine = &quicly_default_crypto_engine,
+        .traffic_secret = ptls_iovec_init(
+            secret, ptls_openssl_aes128gcmsha256.hash->digest_size),
+        .cc = cc,
+        .max_members = 4,
+        .packet_reordering_threshold = 3,
+        .now = 100000};
+    quicly_flexicast_flow_t *crypto = NULL;
+    assert(!quicly_flexicast_flow_create(&crypto, &config));
+    assert(!quicly_flexicast_attach(crypto, 1, 100000));
+    uint64_t pn[4];
+    uint8_t packet[1200], payload[1100] = {1};
+    /* first three ACKs establish two completed measurement intervals;
+     * the final ACK publishes the latter after an idle gap */
+    for (unsigned step = 0; step < 8; ++step) {
+      bool send = step < (resumed ? 3U : 4U) || (resumed && step == 6);
+      unsigned k = send ? (step == 6 ? 3 : step)
+                        : (step == 7 ? 3 : step - (resumed ? 3 : 4));
+      int64_t now = send ? 100010 : 100020 + k;
+      if (k == 3)
+        now = send ? (resumed ? 100110 : 100010) : 100120;
+      if (send) {
+        size_t len;
+        quicly_flexicast_send_context_t context = {
+            .pacing_rate_bytes_per_second = 32000,
+            .physical_fanout = 1,
+            .flags = QUICLY_FLEXICAST_SAMPLE_VALID};
+        if (resumed && k == 3)
+          context.flags |= QUICLY_FLEXICAST_SAMPLE_APP_LIMITED;
+        assert(!quicly_flexicast_send_datagram(
+            crypto, ptls_iovec_init(payload, sizeof(payload)), packet,
+            sizeof(packet), &len, &pn[k], now));
+        assert(
+            !quicly_flexicast_mark_submitted(crypto, 1, pn[k], now, &context));
+        transport_group_cc_mcbbr_on_packet_submitted(cc, pn[k], 32000, 1, now);
+      } else {
+        quicly_ack_frame_t ack = {.largest_acknowledged = pn[k],
+                                  .smallest_acknowledged = pn[k],
+                                  .ack_block_lengths = {1}};
+        size_t acked = 0, lost = 0, completed = 0;
+        assert(!quicly_flexicast_ack_frame(crypto, 1, &ack, 0, &acked, &lost,
+                                           &completed, now));
+        if (k >= 2) {
+          transport_group_cc_member_info_t info;
+          assert(transport_group_cc_mcbbr_get_member_info(cc, 1, &info));
+          assert(info.delivery_at == 100019 + k);
+          assert(info.delivery_since == 100021);
+        }
+      }
+    }
+    quicly_flexicast_flow_free(crypto);
+    transport_group_cc_mcbbr_free(cc);
+  }
+}
+
+static void test_native_withdrawal(bool suppress_feedback) {
+  flexicast_test_state_t ss = {0}, cs = {0};
+  transport_config_t sc =
+      fc_config(true, false, 10072, "232.42.42.72", 19972, NULL, &ss);
+  transport_config_t cc = fc_config(false, false, 10072, NULL, 0, NULL, &cs);
+  cc.ep.limits.max_packets_per_service = 2;
+  transport_t *server = ss.transport = transport_create(&sc);
+  transport_t *client = cs.transport = transport_create(&cc);
+  assert(server && client);
+  for (int i = 0; i < 2000 && !cs.connected; ++i) {
+    drive(server, client, NULL);
+    usleep(1000);
+  }
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO, .name = "drain"};
+  qlinq_group_policy_t policy = {.present = QLINQ_GROUP_FEEDBACK_TIMEOUT |
+                                            QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS,
+                                 .feedback_timeout_ms = 200,
+                                 .missed_feedback_windows = 3};
+  assert(cs.connected &&
+         transport_set_track_group_policy(server, &track, &policy));
+  assert(transport_subscribe(client, track));
+  transport_flexicast_flow_t *flow = NULL;
+  for (int i = 0; i < 2000; ++i) {
+    drive(server, client, NULL);
+    flow = find_source_flow(server, &track);
+    if (flow && flow->listening_count)
+      break;
+    usleep(1000);
+  }
+  assert(flow && flow->listening_count == 1);
+  static const uint8_t data[] = "drain";
+  moq_object_t object = {
+      .track_id = track, .group_id = 1, .data = data, .size = sizeof(data)};
+  for (unsigned i = 1; i <= 8; ++i) {
+    if (i == 2 && !suppress_feedback)
+      flow->dispatch_retry_at_ms = INT64_MAX;
+    object.object_id = i;
+    assert(transport_publish_ex(server, &object) == QLINQ_SEND_SENT);
+  }
+  assert(flow->data_queue.count == (suppress_feedback ? 0U : 7U));
+  transport_flexicast_member_t *member = &flow->members[0];
+  int64_t start = member->first_unacknowledged_ms;
+  assert(start > 0 && tf_member_feedback_deadline(flow, member) == start + 600);
+  policy.present |= QLINQ_GROUP_MODE;
+  policy.mode = QLINQ_GROUP_MODE_UNICAST_ONLY;
+  policy.feedback_timeout_ms = suppress_feedback ? 100 : 2000;
+  policy.missed_feedback_windows = suppress_feedback ? 0 : 1;
+  assert(transport_set_track_group_policy(server, &track, &policy));
+  assert(flow->active && !flow->withdrawing);
+  if (suppress_feedback) {
+    /* no queued work, no ACKs and no eviction timer; withdrawal still has
+     * its own wakeup and must complete without any further publications */
+    int64_t until = flow->last_payload_sent_ms + 100;
+    assert(transport_flexicast_get_first_timeout(server) <= until);
+    while (find_source_flow(server, &track) &&
+           transport_now_ms(server) < until + 500) {
+      transport_tick(server);
+      usleep(1000);
+    }
+    assert(transport_now_ms(server) >= until);
+  } else {
+    assert(tf_member_feedback_deadline(flow, member) == start + 2000);
+    assert(flow->cc->config.feedback_timeout_msec == 2000);
+    flow->dispatch_retry_at_ms = 0;
+    drive(server, client, NULL);
+    assert(cs.objects_received < 8 && client->flexicast.active_count == 1);
+    for (int i = 0; i < 800 && client->flexicast.active_count; ++i) {
+      drive(server, client, NULL);
+      usleep(1000);
+    }
+    assert(cs.objects_received == 8 && !client->flexicast.active_count);
+  }
+  assert(!find_source_flow(server, &track));
+  transport_stats_t stats;
+  assert(transport_get_stats(server, &stats));
+  assert(stats.ep.group_native_packets_sent == 8);
+  assert(!stats.flexicast_pacing_dropped && !stats.ep.group_feedback_fallbacks);
+  transport_destroy(client);
+  transport_destroy(server);
+}
+
+static int run_group_policy_tests(void) {
+  test_native_withdrawal(false);
+  test_native_withdrawal(true);
+  test_policy_measurement_clock();
+  test_policy_ratio_and_batched_recovery();
+  test_policy_peer_delivery_gap();
+  flexicast_test_state_t server_state = {0}, a_state = {0}, b_state = {0};
+  transport_config_t srv_cfg = transport_test_multipath_config(
+      true, 10071, "127.0.0.1", NULL, NULL, NULL, on_server, &server_state);
+  srv_cfg.ep.group_delivery.enabled = true;
+  srv_cfg.ep.group_policy = (qlinq_group_policy_t){
+      .present = QLINQ_GROUP_FEEDBACK_TIMEOUT |
+                 QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS | QLINQ_GROUP_MAX_RATE,
+      .feedback_timeout_ms = 200,
+      .missed_feedback_windows = 3,
+      .maximum_rate_bytes_per_second = 4000000};
+  transport_config_t a_cfg = transport_test_multipath_config(
+      false, 10071, "127.0.0.1", NULL, "127.0.0.1", NULL, on_client, &a_state);
+  a_cfg.ep.group_delivery.enabled = true;
+  transport_config_t b_cfg = a_cfg;
+  b_cfg.user_data = &b_state;
+
+  transport_t *server = transport_create(&srv_cfg);
+  transport_t *client_a = transport_create(&a_cfg);
+  transport_t *client_b = NULL;
+  if (!server || !client_a)
+    goto Fail;
+  server_state.transport = server;
+  a_state.transport = client_a;
+
+  for (int i = 0; i < 1000 && !a_state.connected; i++) {
+    drive(server, client_a, NULL);
+    usleep(5000);
+  }
+  if (!a_state.connected)
+    goto Fail;
+
+  client_b = transport_create(&b_cfg);
+  if (!client_b)
+    goto Fail;
+  b_state.transport = client_b;
+  for (int i = 0; i < 1000 && !b_state.connected; i++) {
+    drive(server, client_a, client_b);
+    usleep(5000);
+  }
+  if (!b_state.connected)
+    goto Fail;
+
+  moq_track_id_t track = {.type = MOQ_TRACK_VIDEO, .flags = 0};
+  strcpy(track.name, "policy-track");
+  if (!transport_subscribe(client_a, track) ||
+      !transport_subscribe(client_b, track))
+    goto Fail;
+
+  transport_stats_t stats = {0};
+  for (int i = 0; i < 400; i++) {
+    drive(server, client_a, client_b);
+    (void)transport_get_stats(server, &stats);
+    if (stats.ep.active_group_members == 2)
+      break;
+    usleep(5000);
+  }
+  if (stats.ep.active_group_members != 2) {
+    fprintf(stderr, "policy test: initial 2 listeners not reached (%zu)\n",
+            stats.ep.active_group_members);
+    goto Fail;
+  }
+
+  /* switch with one partially dispatched and one fully blocked packet;
+   * the third publication must bypass the draining group immediately */
+  transport_flexicast_flow_t *flow = find_source_flow(server, &track);
+  assert(flow && flow->member_count == 2);
+  static const uint8_t uni_msg[] = "policy payload";
+  moq_object_t obj = {.track_id = track,
+                      .group_id = 1,
+                      .object_id = 1,
+                      .data = uni_msg,
+                      .size = sizeof(uni_msg)};
+  flow->members[1].dispatch_retry_at_ms = INT64_MAX;
+  assert(transport_publish_ex(server, &obj) == QLINQ_SEND_SENT);
+  assert(flow->data_queue.count == 1 &&
+         flow->data_queue.entries[flow->data_queue.head].counted);
+  flow->dispatch_retry_at_ms = INT64_MAX;
+  obj.object_id++;
+  assert(transport_publish_ex(server, &obj) == QLINQ_SEND_SENT);
+  assert(flow->data_queue.count == 2);
+
+  qlinq_group_policy_t uni_only = {.present = QLINQ_GROUP_MODE,
+                                   .mode = QLINQ_GROUP_MODE_UNICAST_ONLY};
+  assert(transport_set_track_group_policy(server, &track, &uni_only));
+  obj.object_id++;
+  assert(transport_publish_ex(server, &obj) == QLINQ_SEND_SENT);
+  assert(flow->data_queue.count == 2);
+  for (int i = 0; i < 200 && (!a_state.received || !b_state.received); i++) {
+    drive(server, client_a, client_b);
+    usleep(2000);
+  }
+  assert(a_state.received && b_state.received);
+  flow->dispatch_retry_at_ms = 0;
+  flow->members[1].dispatch_retry_at_ms = 0;
+  for (int i = 0; i < 200; i++) {
+    drive(server, client_a, client_b);
+    if (a_state.objects_received == 3 && b_state.objects_received == 3 &&
+        !client_a->flexicast.active_count && !client_b->flexicast.active_count)
+      break;
+    usleep(2000);
+  }
+  assert(transport_get_stats(server, &stats));
+  assert(!stats.ep.active_group_members && !find_source_flow(server, &track));
+  assert(!stats.flexicast_pacing_dropped && stats.ep.group_packets_sent == 2);
+  assert(a_state.objects_received == 3 && b_state.objects_received == 3);
+
+  /* 2. switching back to ALLOW live re-offers Flexicast to both subscribers */
+  qlinq_group_policy_t allow_gp = {.present = QLINQ_GROUP_MODE,
+                                   .mode = QLINQ_GROUP_MODE_ALLOW};
+  /* a withdrawal can overtake the reliable BIND if ANNOUNCE was cancelled */
+  for (int i = 0; i < 3; i++) {
+    assert(transport_set_track_group_policy(server, &track, &allow_gp));
+    assert(transport_set_track_group_policy(server, &track, &uni_only));
+    for (int tick = 0; tick < 15; tick++) {
+      drive(server, client_a, client_b);
+      usleep(1000);
+    }
+    assert(!client_a->flexicast.active_count &&
+           !client_b->flexicast.active_count);
+  }
+  if (!transport_set_track_group_policy(server, &track, &allow_gp))
+    goto Fail;
+  for (int i = 0; i < 400; i++) {
+    drive(server, client_a, client_b);
+    (void)transport_get_stats(server, &stats);
+    if (stats.ep.active_group_members == 2)
+      break;
+    usleep(5000);
+  }
+  flow = find_source_flow(server, &track);
+  if (!flow || stats.ep.active_group_members != 2) {
+    fprintf(stderr, "policy test: ALLOW re-offer failed (%zu)\n",
+            stats.ep.active_group_members);
+    goto Fail;
+  }
+
+  /* 3. live rate bound update clamps active mcbbr output immediately */
+  qlinq_group_policy_t tight_rate = {.present = QLINQ_GROUP_MAX_RATE,
+                                     .maximum_rate_bytes_per_second = 20000};
+  if (!transport_set_track_group_policy(server, &track, &tight_rate))
+    goto Fail;
+  if (flow->cc->output.rate_bytes_per_second > 20000) {
+    fprintf(stderr, "policy test: live max rate did not clamp mcbbr\n");
+    goto Fail;
+  }
+  qlinq_group_policy_t wide_rate = {.present = QLINQ_GROUP_MAX_RATE,
+                                    .maximum_rate_bytes_per_second = 4000000};
+  if (!transport_set_track_group_policy(server, &track, &wide_rate))
+    goto Fail;
+
+  /* one acknowledged datagram followed by idle time cannot establish a
+   * sustained delivery-rate violation, even above the startup rate */
+  qlinq_group_policy_t idle_floor = {
+      .present =
+          QLINQ_GROUP_SLOW_MEMBER_MIN_RATE | QLINQ_GROUP_SLOW_MEMBER_SUSTAIN,
+      .slow_member_min_rate_bytes_per_second = 100000,
+      .slow_member_sustain_ms = 50};
+  assert(transport_set_track_group_policy(server, &track, &idle_floor));
+  obj.object_id++;
+  assert(transport_publish_ex(server, &obj) == QLINQ_SEND_SENT);
+  for (int i = 0; i < 100; ++i) {
+    drive(server, client_a, client_b);
+    usleep(2000);
+  }
+  assert(transport_get_stats(server, &stats));
+  assert(a_state.objects_received == 4 && b_state.objects_received == 4);
+  assert(stats.ep.active_group_members == 2 &&
+         stats.ep.group_slow_member_fallbacks == 0);
+
+  /* 4. missed_feedback_windows == 0 suppresses feedback eviction; setting 1
+   * re-enables it and updates group_feedback_fallbacks */
+  qlinq_group_policy_t no_fb_kick = {.present =
+                                         QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS |
+                                         QLINQ_GROUP_FEEDBACK_TIMEOUT,
+                                     .missed_feedback_windows = 0,
+                                     .feedback_timeout_ms = 100};
+  if (!transport_set_track_group_policy(server, &track, &no_fb_kick))
+    goto Fail;
+  client_b->simulated_flexicast_feedback_loss_rate = 100;
+  obj.group_id = 2;
+  obj.object_id = 1;
+  if (!transport_publish(server, &obj))
+    goto Fail;
+  for (int i = 0; i < 80; i++) {
+    drive(server, client_a, client_b);
+    usleep(5000);
+  }
+  (void)transport_get_stats(server, &stats);
+  if (stats.ep.active_group_members != 2 ||
+      stats.ep.group_feedback_fallbacks != 0) {
+    fprintf(stderr,
+            "policy test: missed_feedback_windows=0 still evicted "
+            "(members=%zu, fb=%" PRIu64 ")\n",
+            stats.ep.active_group_members, stats.ep.group_feedback_fallbacks);
+    goto Fail;
+  }
+  qlinq_group_policy_t one_fb_kick = {.present =
+                                          QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS |
+                                          QLINQ_GROUP_FEEDBACK_TIMEOUT,
+                                      .missed_feedback_windows = 1,
+                                      .feedback_timeout_ms = 100};
+  if (!transport_set_track_group_policy(server, &track, &one_fb_kick))
+    goto Fail;
+  for (int i = 0; i < 100; i++) {
+    drive(server, client_a, client_b);
+    (void)transport_get_stats(server, &stats);
+    if (stats.ep.group_feedback_fallbacks == 1 &&
+        stats.ep.active_group_members == 1)
+      break;
+    usleep(5000);
+  }
+  if (stats.ep.group_feedback_fallbacks != 1 ||
+      stats.ep.active_group_members != 1) {
+    fprintf(stderr,
+            "policy test: live missed_feedback_windows=1 did not kick "
+            "(members=%zu, fb=%" PRIu64 ")\n",
+            stats.ep.active_group_members, stats.ep.group_feedback_fallbacks);
+    goto Fail;
+  }
+
+  /* rejoin client_b so both are listening for slow-member tests */
+  client_b->simulated_flexicast_feedback_loss_rate = 0;
+  for (size_t i = 0; i < flow->member_count; i++) {
+    if (!flow->members[i].listening && flow->members[i].conn) {
+      if (!transport_flexicast_offer(server, flow->members[i].conn, &track,
+                                     flow->members[i].sub_id))
+        goto Fail;
+    }
+  }
+  for (int i = 0; i < 400; i++) {
+    drive(server, client_a, client_b);
+    if (transport_flexicast_listening_members(flow) == 2)
+      break;
+    usleep(5000);
+  }
+  if (transport_flexicast_listening_members(flow) != 2) {
+    fprintf(stderr, "policy test: client_b failed to rejoin\n");
+    goto Fail;
+  }
+
+  /* 5. slow-member relative ratio kicks only the slow member after sustain */
+  qlinq_group_policy_t slow_ratio = {.present =
+                                         QLINQ_GROUP_SLOW_MEMBER_RATIO |
+                                         QLINQ_GROUP_SLOW_MEMBER_SUSTAIN |
+                                         QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS,
+                                     .slow_member_ratio_percent = 60,
+                                     .slow_member_sustain_ms = 60,
+                                     .missed_feedback_windows = 0};
+  if (!transport_set_track_group_policy(server, &track, &slow_ratio))
+    goto Fail;
+  /* identical 500 kB/s replicas share 1 MB/s of physical sender bandwidth;
+   * comparing either member to 60% of that bandwidth would evict it */
+  uint64_t sample_epoch = 100;
+  for (int i = 0; i < 6; ++i) {
+    policy_delivery_sample(flow, sample_epoch++, 500000);
+    assert(flow->listening_count == 2);
+    usleep(35000);
+  }
+  transport_group_cc_cohort_info_t cohort;
+  assert(transport_group_cc_mcbbr_get_cohort_info(flow->cc, &cohort));
+  assert(cohort.bw_hi == 1000000);
+  policy_delivery_sample(flow, sample_epoch++, 20000);
+  (void)transport_get_stats(server, &stats);
+  if (stats.ep.group_slow_member_fallbacks != 0 ||
+      stats.ep.active_group_members != 2) {
+    fprintf(stderr, "policy test: slow member kicked before sustain elapsed\n");
+    goto Fail;
+  }
+  usleep(80000);
+  policy_delivery_sample(flow, sample_epoch++, 20000);
+  /* the ACK above published the previous interval; only the next one
+   * confirms a full sustain period of measured low delivery */
+  assert(flow->listening_count == 2);
+  usleep(5000);
+  policy_delivery_sample(flow, sample_epoch++, 20000);
+  drive(server, client_a, client_b);
+  (void)transport_get_stats(server, &stats);
+  if (stats.ep.group_slow_member_fallbacks != 1 ||
+      stats.ep.active_group_members != 1 || !flow->members[0].listening ||
+      flow->members[1].listening) {
+    fprintf(stderr,
+            "policy test: relative slow-member eviction failed "
+            "(slow_fb=%" PRIu64 ", members=%zu)\n",
+            stats.ep.group_slow_member_fallbacks,
+            stats.ep.active_group_members);
+    goto Fail;
+  }
+  /* evicted slow member still receives publications via unicast fallback */
+  a_state.received = b_state.received = false;
+  obj.group_id = 3;
+  obj.object_id = 1;
+  if (!transport_publish(server, &obj))
+    goto Fail;
+  for (int i = 0; i < 200 && (!a_state.received || !b_state.received); i++) {
+    drive(server, client_a, client_b);
+    usleep(2000);
+  }
+  if (!a_state.received || !b_state.received) {
+    fprintf(stderr,
+            "policy test: post-slow-eviction unicast delivery failed\n");
+    goto Fail;
+  }
+
+  /* let the remaining listener finish the rekey after its peer left */
+  for (int i = 0; i < 160; i++) {
+    drive(server, client_a, client_b);
+    usleep(2000);
+  }
+  assert(flow->listening_count == 1);
+
+  /* 6. absolute floor evicts even the sole remaining listener after sustain */
+  qlinq_group_policy_t abs_floor = {
+      .present =
+          QLINQ_GROUP_SLOW_MEMBER_MIN_RATE | QLINQ_GROUP_SLOW_MEMBER_RATIO |
+          QLINQ_GROUP_SLOW_MEMBER_SUSTAIN | QLINQ_GROUP_MISSED_FEEDBACK_WINDOWS,
+      .slow_member_min_rate_bytes_per_second = 1000000,
+      .slow_member_ratio_percent = 0,
+      .slow_member_sustain_ms = 50,
+      .missed_feedback_windows = 0};
+  if (!transport_set_track_group_policy(server, &track, &abs_floor))
+    goto Fail;
+  policy_delivery_sample(flow, sample_epoch++, 0);
+  /* a stale low sample cannot bridge a gap longer than the feedback window */
+  usleep(250000);
+  transport_flexicast_tick(server);
+  assert(flow->listening_count == 1);
+  policy_delivery_sample(flow, sample_epoch++, 0);
+  assert(flow->listening_count == 1);
+  usleep(70000);
+  policy_delivery_sample(flow, sample_epoch++, 0);
+  assert(flow->listening_count == 1);
+  usleep(70000);
+  policy_delivery_sample(flow, sample_epoch++, 0);
+  usleep(5000);
+  if (flow->listening_count)
+    policy_delivery_sample(flow, sample_epoch++, 0);
+  drive(server, client_a, client_b);
+  (void)transport_get_stats(server, &stats);
+  if (stats.ep.group_slow_member_fallbacks != 2 ||
+      stats.ep.active_group_members != 0) {
+    fprintf(stderr,
+            "policy test: absolute floor did not evict sole listener "
+            "(slow_fb=%" PRIu64 ", members=%zu)\n",
+            stats.ep.group_slow_member_fallbacks,
+            stats.ep.active_group_members);
+    goto Fail;
+  }
+
+  /* unrelated policy updates must not clear replicated-unicast failure state */
+  transport_flexicast_flow_t *rflow = NULL;
+  for (size_t i = 0; i < client_a->flexicast.capacity; i++) {
+    if (client_a->flexicast.flows[i].active &&
+        !client_a->flexicast.flows[i].source) {
+      rflow = &client_a->flexicast.flows[i];
+      break;
+    }
+  }
+  assert(rflow && rflow->binding_received && rflow->announcement_received);
+  uint64_t saved_ack_path_id = rflow->ack_path_id;
+  rflow->remote_leave = false;
+  rflow->join_sent = false;
+  rflow->multicast_unavailable = true;
+  rflow->ack_path_id = 0;
+  uint64_t client_fb = client_a->stats.ep.group_fallbacks;
+  qlinq_group_policy_t unrelated = {.present = QLINQ_GROUP_FEEDBACK_TIMEOUT,
+                                    .feedback_timeout_ms = 500};
+  assert(transport_set_group_policy(client_a, &unrelated));
+  assert(rflow->multicast_unavailable &&
+         client_a->stats.ep.group_fallbacks == client_fb);
+
+  /* unsupported cipher suite must retire and release the receiver flow slot */
+  qlinq_group_policy_t toggle_uni = {.present = QLINQ_GROUP_MODE,
+                                     .mode = QLINQ_GROUP_MODE_UNICAST_ONLY};
+  qlinq_group_policy_t toggle_allow = {.present = QLINQ_GROUP_MODE,
+                                       .mode = QLINQ_GROUP_MODE_ALLOW};
+  uint64_t unsup_flow_id = rflow->flow_id;
+  rflow->remote_leave = false;
+  rflow->multicast_unavailable = false;
+  rflow->join_sent = true;
+  rflow->ack_path_id = saved_ack_path_id;
+  uint64_t fb_before_unsup = client_a->stats.ep.group_fallbacks;
+  uint8_t dummy_secret[48] = {1};
+  quicly_flexicast_frame_t unsup_key = {.type = QUICLY_FRAME_TYPE_FC_KEY};
+  unsup_key.data.key.flow_id.len = TRANSPORT_FLEXICAST_FLOW_ID_SIZE;
+  quicly_encode64(unsup_key.data.key.flow_id.bytes, unsup_flow_id);
+  unsup_key.data.key.sequence = 100;
+  unsup_key.data.key.algorithm = 0x1302;
+  unsup_key.data.key.first_packet_number = 0;
+  unsup_key.data.key.key = ptls_iovec_init(dummy_secret, sizeof(dummy_secret));
+  assert(quicly_flexicast_receiver_join(client_a->client_conn->fc_receiver,
+                                        &unsup_key.data.key.flow_id,
+                                        saved_ack_path_id, 1) == 0);
+  assert(transport_flexicast_receive_quic_frame(client_a, client_a->client_conn,
+                                                &unsup_key));
+  assert(client_a->stats.ep.group_fallbacks == fb_before_unsup + 1);
+  assert(client_a->flexicast.active_count == 0);
+  assert(transport_set_group_policy(client_a, &toggle_uni));
+  assert(transport_set_group_policy(client_a, &toggle_allow));
+  assert(client_a->stats.ep.group_fallbacks == fb_before_unsup + 1);
+  assert(client_a->flexicast.active_count == 0);
+
+  printf("===FLEXICAST GROUP POLICY OK===\n");
+  transport_destroy(client_b);
+  transport_destroy(client_a);
+  transport_destroy(server);
+  return 0;
+
+Fail:
+  if (client_b)
+    transport_destroy(client_b);
+  if (client_a)
+    transport_destroy(client_a);
+  if (server)
+    transport_destroy(server);
+  return 1;
 }
 
 int main(int argc, char **argv) {
   const char *mode = argc == 2 ? argv[1] : NULL;
+  if (argc == 2 && strcmp(mode, "--policy") == 0)
+    return run_group_policy_tests();
   if (argc == 2 && strcmp(mode, "--membership") == 0)
     return run_membership_lifecycle(false);
   if (argc == 2 && strcmp(mode, "--membership6") == 0)
@@ -1688,6 +2982,7 @@ int main(int argc, char **argv) {
       usleep(5000);
     }
     if (source_stats.flexicast_feedback_fallbacks != 1 ||
+        source_stats.ep.group_feedback_fallbacks != 1 ||
         source_stats.ep.active_group_members != 1) {
       fprintf(stderr,
               "missing PATH_ACK did not demote one member (fallbacks=%" PRIu64

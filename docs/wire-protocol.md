@@ -60,6 +60,12 @@ payloads above the configured limit.
 | 16 | Block frontier | `varint sub_id`, `varint group_id`, `varint object_id`, `u16 final_k_and_flags`, `u64 send_time_ns`, `u48 remaining_budget_us` |
 | 3, 7, 17–255 | Reserved | Rejected by `qlinq-2` |
 
+After a Flexicast withdrawal, a publisher can re-offer the same flow ID with
+a newer ANNOUNCE and a higher BIND `key_epoch`. If the withdrawal reaches the
+receiver before the original BIND, the receiver treats the next BIND for that
+ID as the cancelled one. A publisher that never sent the original BIND can
+use a fresh flow ID for its replacement.
+
 ### HELLO
 
 `HELLO` is the first frame on the bidirectional control stream in each

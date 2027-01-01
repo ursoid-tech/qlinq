@@ -3453,6 +3453,36 @@ static void test_post_end_frontier_does_not_inflate_loss(void) {
   transport_destroy(src_state.tp);
 }
 
+static void test_group_policy_direction_validation(void) {
+  qlinq_bridge_config_t cfg =
+      make_p2p_bridge_cfg(21509, 21510, "loss-test", QLINQ_DELIVERY_DATAGRAM,
+                          QLINQ_DELIVERY_DATAGRAM, "policy");
+  cfg.upstream.stream.group_policy = (qlinq_group_policy_t){
+      .present = QLINQ_GROUP_MAX_RATE, .maximum_rate_bytes_per_second = 100000};
+  assert(!qlinq_bridge_open(&cfg));
+  cfg.upstream.stream.group_policy = (qlinq_group_policy_t){0};
+  cfg.downstream.stream.group_policy = (qlinq_group_policy_t){
+      .present = QLINQ_GROUP_RECEIVER_JOIN_WAIT, .receiver_join_wait_ms = 250};
+  assert(!qlinq_bridge_open(&cfg));
+  cfg.downstream.stream.group_policy = (qlinq_group_policy_t){
+      .present = QLINQ_GROUP_MAX_RATE, .maximum_rate_bytes_per_second = 50000};
+  cfg.downstream.endpoint.group_delivery.minimum_rate_bytes_per_second = 60000;
+  assert(!qlinq_bridge_open(&cfg));
+  cfg.downstream.endpoint.group_delivery.minimum_rate_bytes_per_second = 40000;
+  qlinq_bridge_t *bridge = qlinq_bridge_open(&cfg);
+  assert(bridge);
+  qlinq_bridge_close(bridge);
+  cfg.downstream.endpoint.group_delivery.minimum_rate_bytes_per_second = 0;
+  cfg.downstream.endpoint.group_delivery.startup_rate_bytes_per_second = 1000;
+  cfg.downstream.stream.group_policy = (qlinq_group_policy_t){
+      .present = QLINQ_GROUP_MIN_RATE | QLINQ_GROUP_MAX_RATE,
+      .minimum_rate_bytes_per_second = 500,
+      .maximum_rate_bytes_per_second = 2000};
+  bridge = qlinq_bridge_open(&cfg);
+  assert(bridge);
+  qlinq_bridge_close(bridge);
+}
+
 typedef struct {
   struct sockaddr_in dst;
   int64_t release_ms;
@@ -4326,6 +4356,7 @@ static void test_deadline_mixed_peer_scheduler_defer(void) {
 }
 
 int main(void) {
+  test_group_policy_direction_validation();
   test_loss_burst_end(1024);
   test_loss_burst_end(1025);
   test_limit_end_disconnect();

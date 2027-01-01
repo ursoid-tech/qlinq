@@ -227,7 +227,58 @@ hybrid-preferred (`QLINQ_TLS_GROUP_PREFER_HYBRID`), or hybrid-required
 replicated-unicast group delivery. Publishers pace group traffic with MCBBR
 using receiver feedback; tracks on the same publisher share pacing cohort
 state, while independent publishers each use their own receiver reports.
-These endpoint settings are fixed at creation and congestion control need not
+
+Set `group_policy` on `qlinq_endpoint_config_t` or `qlinq_stream_config_t`.
+Each `present` bit selects a field to override. Stream settings take precedence
+over endpoint settings, followed by the legacy rates and feedback timeout in
+`group_delivery`, then the library defaults. A live call to
+`qlinq_endpoint_set_group_policy` or `qlinq_stream_set_group_policy` replaces
+that layer. Clearing a bit restores inheritance. For fields that accept zero,
+setting the bit and supplying zero overrides the inherited value. The endpoint
+getter returns the configured policy. The stream getter can also return the
+effective policy. Stream bounds apply before the library clamps an inherited
+legacy startup rate to default bounds. Explicitly conflicting rates are
+rejected. Only the endpoint can set the aggregate rate limit.
+
+Switching a publisher to `QLINQ_GROUP_MODE_UNICAST_ONLY` routes new sends to
+unicast immediately. A new unicast packet can arrive before older packets in
+the group pacing queue. Once the queue empties, the publisher waits for
+outstanding group packets to settle before withdrawing. This wait ends one
+feedback window after the last group transmission, using the larger of the
+feedback timeout and the advertised ACK delay. Datagram delivery remains
+best effort.
+
+A subscriber waits for the stream binding before joining the multicast group.
+Switching to unicast releases that stream's membership reference. Other
+streams sharing the membership can keep using it. After a throttled JOIN or
+remote eviction, the subscriber waits for a new offer or an explicit switch
+from unicast back to `QLINQ_GROUP_MODE_ALLOW` before retrying; an unsupported
+cipher suite retires the flow instead. If the configured
+interface disappears, membership waits for the interface to return. Extending
+`receiver_join_wait_ms` measures the new wait from the original attempt.
+
+Startup rate changes apply until a flow begins sending. Live rate bounds
+clamp the current rate, and feedback timeout changes reschedule an outstanding
+wait. The session settings `rekey_holdoff_ms`, `ready_timeout_ms`, and
+`max_transitions_per_sec` apply to new flows.
+
+Slow-member fallback requires fresh delivery samples spanning
+`slow_member_sustain_ms`. The absolute floor applies even to a sole receiver.
+The ratio compares each receiver's rate with the median rate of the other
+measured receivers, including when the publisher replicates packets. Because
+MCBBR adapts the shared sending rate down to the slowest receiver's bottleneck,
+the ratio catches sustained relative delivery shortfalls (such as persistent
+loss or when `minimum_rate_bytes_per_second` holds the group rate above a slow
+receiver's capacity); use `slow_member_min_rate_bytes_per_second` to enforce a
+delivery floor once the group rate has adapted. A
+receiver must still measure below the threshold after the sustain period.
+Delayed ACKs and idle time alone cannot trigger this fallback. A recovery
+within a batch of ACKs restarts the interval. Missing feedback for outstanding
+packets is handled separately by `missed_feedback_windows`. Endpoint statistics
+report `group_fallbacks`, `group_feedback_fallbacks`, and
+`group_slow_member_fallbacks`.
+
+Congestion control and TLS group policy are fixed at endpoint creation and need not
 match the peer. To use the explicit CUBIC and pacing configuration measured in
 the [MPTCP comparison](mtcp-performance-progress.md), set these fields on the
 endpoint configuration before calling `qlinq_listen` or `qlinq_connect`:

@@ -31,7 +31,9 @@ bool qlinq_dispatch_interface(qlinq_interface_callback_t callback,
 bool qlinq_validate_endpoint_config(const qlinq_endpoint_config_t *config,
                                     bool listener);
 bool qlinq_validate_stream_config(const qlinq_stream_config_t *config,
-                                  const qlinq_repair_policy_t *endpoint_policy);
+                                  const qlinq_repair_policy_t *endpoint_policy,
+                                  const qlinq_group_policy_t *endpoint_group,
+                                  bool publish);
 void qlinq_stream_to_track(const qlinq_stream_config_t *config,
                            moq_track_id_t *out);
 void qlinq_populate_transport_config(const qlinq_endpoint_config_t *config,

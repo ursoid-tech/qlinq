@@ -63,6 +63,8 @@ typedef struct {
   uint64_t id, feedback_epoch, rtt_epoch, delivery_epoch, suspended_seq;
   uint64_t feedback_acked, feedback_lost;
   int64_t feedback_at, rtt_at, stable_at, flat_loss_valid_until;
+  int64_t delivery_at, delivery_since;
+  uint64_t delivery_low, delivery_high;
   uint32_t rtt, raw_rtt, flight_rtt, minimum_rtt, reference, stable_rtt, rising;
   uint32_t recent_ratio, supports_streak;
   uint64_t recent_delivery, ceiling;
@@ -84,7 +86,7 @@ typedef struct {
   mcbbr_map_entry_t *peer_map;
   mcbbr_sent_t *sent;
   size_t active, occupied, peer_capacity, peer_map_cap;
-  uint64_t suspend_seq, next_pn, ecn_recovery_pn, rng;
+  uint64_t suspend_seq, next_pn, ecn_recovery_pn, rng, delivery_version;
   uint64_t rate, bw_hi, leader_id, startup_bw_anchor, burst_bytes;
   int64_t last_cut, last_growth, blocked_until, next_timeout, last_timeout;
   int64_t phase_at, startup_round_at, service_sample_at, service_round;
@@ -94,7 +96,7 @@ typedef struct {
   bbr_phase_t bbr_phase;
   mcbbr_drain_t drain;
   bool cut_seen, congestion_seen, last_cut_was_timeout, growth_seen,
-      delivery_outstanding, ecn_recovery_active;
+      send_started, delivery_outstanding, ecn_recovery_active;
 } group_mcbbr_t;
 
 typedef struct {
@@ -150,6 +152,14 @@ static uint64_t datagram_size(const group_mcbbr_t *s) {
 
 static uint32_t peer_flight_rtt(const mcbbr_peer_t *m) {
   return m->flight_rtt ? m->flight_rtt : m->raw_rtt;
+}
+
+static uint32_t delivery_freshness_ms(const group_mcbbr_t *s,
+                                      const mcbbr_peer_t *m) {
+  uint32_t rtt = peer_flight_rtt(m);
+  return rtt > s->config.feedback_timeout_msec
+             ? rtt
+             : s->config.feedback_timeout_msec;
 }
 
 static int64_t rtt_sent_at(int64_t rtt_at, uint32_t raw_rtt) {
@@ -458,6 +468,8 @@ static void suspended(quicly_flexicast_cc_t *cc, uint64_t id, int64_t now) {
     s->service_sample_at = 0;
     m->active = false;
     m->suspended_seq = ++s->suspend_seq;
+    m->delivery_at = m->delivery_since = 0;
+    s->delivery_version++;
     m->feedback_acked = m->feedback_lost = 0;
     m->cur_bucket = (mcbbr_bucket_t){0};
     m->pub_bucket = (mcbbr_bucket_t){0};
@@ -506,6 +518,7 @@ static void epoch_reset(quicly_flexicast_cc_t *cc, int64_t now) {
   if (s->sent)
     memset(s->sent, 0, MCBBR_SENT_RING * sizeof(*s->sent));
   s->next_pn = s->ecn_recovery_pn = 0;
+  s->delivery_version++;
   s->last_cut = s->last_growth = s->blocked_until = s->service_sample_at = 0;
   s->leader_id = 0;
   s->drain = (mcbbr_drain_t){0};
@@ -594,6 +607,7 @@ static void packet_sent(quicly_flexicast_cc_t *cc, uint64_t pn, size_t size,
   group_mcbbr_t *s = (group_mcbbr_t *)cc;
   if (pn < UINT64_MAX && pn + 1U > s->next_pn)
     s->next_pn = pn + 1U;
+  s->send_started = true;
   mcbbr_sent_t *ring = ensure_sent_ring(s);
   if (!ring)
     return;
@@ -1129,6 +1143,19 @@ static void evaluate_delivery(group_mcbbr_t *s, mcbbr_peer_t *m,
   }
   m->recent_ratio = r;
   m->recent_delivery = f->delivery_rate_bytes_per_second;
+  /* only usable post-cut samples reach here; silence breaks the sustained
+   * delivery interval even if no service tick ran during the gap */
+  if (!m->delivery_at ||
+      ctx->sample_ack_end - m->delivery_at > delivery_freshness_ms(s, m)) {
+    m->delivery_since = ctx->sample_ack_end;
+    m->delivery_low = m->delivery_high = m->recent_delivery;
+  }
+  m->delivery_at = ctx->sample_ack_end;
+  if (m->delivery_low > m->recent_delivery)
+    m->delivery_low = m->recent_delivery;
+  if (m->delivery_high < m->recent_delivery)
+    m->delivery_high = m->recent_delivery;
+  s->delivery_version++;
   bool baseline_ready = ctx->rtt_calm && m->window_stable;
   bool first_calm = ctx->post_cut && m->rising == 0;
   if ((baseline_ready || (!m->clean_ratio && (ctx->rtt_calm || first_calm))) &&
@@ -1749,6 +1776,7 @@ void transport_group_cc_mcbbr_on_packet_submitted(quicly_flexicast_cc_t *cc,
   group_mcbbr_t *s = (group_mcbbr_t *)cc;
   if (packet_number < UINT64_MAX && packet_number + 1U > s->next_pn)
     s->next_pn = packet_number + 1U;
+  s->send_started = true;
   mcbbr_sent_t *ring = ensure_sent_ring(s);
   if (!ring)
     return;
@@ -1770,6 +1798,7 @@ void transport_group_cc_mcbbr_on_submitted(quicly_flexicast_cc_t *cc,
   group_mcbbr_t *s = (group_mcbbr_t *)cc;
   if (!s->active)
     return;
+  s->send_started = true;
   s->delivery_outstanding = true;
   s->unanswered = 0;
   s->last_timeout = now;
@@ -1852,6 +1881,83 @@ void transport_group_cc_mcbbr_set_hints(quicly_flexicast_cc_t *cc,
   quicly_flexicast_cc_normalize_output(&s->super);
 }
 
+void transport_group_cc_mcbbr_update_config(
+    quicly_flexicast_cc_t *cc, const quicly_flexicast_cc_config_t *config,
+    int64_t now) {
+  if (!transport_group_cc_mcbbr_is(cc) || !config)
+    return;
+  group_mcbbr_t *s = (group_mcbbr_t *)cc;
+  if (!s->send_started && config->startup_rate_bytes_per_second != 0 &&
+      config->startup_rate_bytes_per_second !=
+          s->config.startup_rate_bytes_per_second) {
+    s->config.startup_rate_bytes_per_second =
+        config->startup_rate_bytes_per_second;
+    /* packet numbers reset on rekey; the startup window does not reopen */
+    if (!s->growth_seen && !s->cut_seen)
+      s->rate = config->startup_rate_bytes_per_second;
+  }
+  if (config->minimum_rate_bytes_per_second != 0)
+    s->config.minimum_rate_bytes_per_second =
+        config->minimum_rate_bytes_per_second;
+  if (config->maximum_rate_bytes_per_second != 0)
+    s->config.maximum_rate_bytes_per_second =
+        config->maximum_rate_bytes_per_second;
+  if (config->feedback_timeout_msec != 0)
+    s->config.feedback_timeout_msec = config->feedback_timeout_msec;
+  s->super.config.startup_rate_bytes_per_second =
+      s->config.startup_rate_bytes_per_second;
+  s->super.config.maximum_rate_bytes_per_second =
+      s->config.maximum_rate_bytes_per_second;
+  s->super.config.feedback_timeout_msec = s->config.feedback_timeout_msec;
+  s->super.config.minimum_rate_bytes_per_second =
+      (s->hints.aggregate_rate_limit_bytes_per_second &&
+       s->hints.aggregate_rate_limit_bytes_per_second <
+           s->config.minimum_rate_bytes_per_second)
+          ? s->hints.aggregate_rate_limit_bytes_per_second
+          : s->config.minimum_rate_bytes_per_second;
+  s->rate = bound_config(s, s->rate);
+  if (s->bw_hi != 0)
+    s->bw_hi = bound_config(s, s->bw_hi);
+  if (s->delivery_outstanding)
+    s->next_timeout = after(s->last_timeout, control_flight(s, now));
+  output(s, s->leader_id, 0);
+  quicly_flexicast_cc_normalize_output(&s->super);
+}
+
+bool transport_group_cc_mcbbr_get_cohort_info(
+    const quicly_flexicast_cc_t *cc, transport_group_cc_cohort_info_t *info) {
+  if (!transport_group_cc_mcbbr_is(cc) || !info)
+    return false;
+  const group_mcbbr_t *s = (const group_mcbbr_t *)cc;
+  *info = (transport_group_cc_cohort_info_t){.bw_hi = s->bw_hi,
+                                             .limiting_member_id = s->leader_id,
+                                             .delivery_version =
+                                                 s->delivery_version};
+  return true;
+}
+
+bool transport_group_cc_mcbbr_get_member_info(
+    const quicly_flexicast_cc_t *cc, uint64_t member_id,
+    transport_group_cc_member_info_t *info) {
+  if (!transport_group_cc_mcbbr_is(cc) || !info)
+    return false;
+  memset(info, 0, sizeof(*info));
+  const group_mcbbr_t *s = (const group_mcbbr_t *)cc;
+  const mcbbr_peer_t *m = find((group_mcbbr_t *)s, member_id);
+  if (!m)
+    return true;
+  *info = (transport_group_cc_member_info_t){
+      .active = m->active,
+      .feedback_seen = m->feedback_seen,
+      .recent_delivery = m->recent_delivery,
+      .delivery_at = m->delivery_at,
+      .delivery_since = m->delivery_since,
+      .delivery_low = m->delivery_low,
+      .delivery_high = m->delivery_high,
+      .freshness_ms = delivery_freshness_ms(s, m)};
+  return true;
+}
+
 bool transport_group_cc_mcbbr_get_trace_state(
     const quicly_flexicast_cc_t *cc, uint64_t id,
     transport_group_cc_trace_state_t *t) {
@@ -1871,4 +1977,14 @@ bool transport_group_cc_mcbbr_get_trace_state(
     t->recent_delivery_ratio_ppm = m->recent_ratio;
   }
   return true;
+}
+
+void transport_group_cc_mcbbr_reset_delivery_ranges(quicly_flexicast_cc_t *cc) {
+  if (!transport_group_cc_mcbbr_is(cc))
+    return;
+  group_mcbbr_t *s = (group_mcbbr_t *)cc;
+  for (size_t i = 0; i < s->occupied; ++i) {
+    mcbbr_peer_t *m = &s->peers[i];
+    m->delivery_low = m->delivery_high = m->recent_delivery;
+  }
 }

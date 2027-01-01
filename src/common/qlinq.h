@@ -14,6 +14,7 @@
 #ifndef QLINQ_H
 #define QLINQ_H
 
+#include "group_policy.h"
 #include "repair_policy.h"
 
 #include <stdbool.h>
@@ -367,6 +368,8 @@ typedef struct {
   /* optional RFC 3986 path-abempty (with optional ?query) sent in client
    * moq-lite-07 SETUP parameter 0x2 (Path); NULL or empty uses default path */
   const char *moq_session_path;
+  /* default group delivery policy for Flexicast streams on this endpoint */
+  qlinq_group_policy_t group_policy;
 } qlinq_endpoint_config_t;
 
 typedef struct {
@@ -399,6 +402,8 @@ typedef struct {
   qlinq_route_policy_t route_policy;
   /* Lite publications only: timestamp ticks per second. Zero is scale-less. */
   uint64_t moq_timescale;
+  /* optional per-stream group policy override */
+  qlinq_group_policy_t group_policy;
 } qlinq_stream_config_t;
 
 /* Payload bytes retain transport.h wire compatibility. FEC DATA records are
@@ -661,6 +666,10 @@ typedef struct {
    * not end-to-end recovery latency; wholly missing prefixes are excluded */
   uint64_t fec_assembly_ms_total;
   uint64_t fec_assembly_ms_max;
+
+  /* breakdown of group_fallbacks by policy trigger */
+  uint64_t group_feedback_fallbacks;
+  uint64_t group_slow_member_fallbacks;
 } qlinq_endpoint_stats_t;
 
 typedef struct {
@@ -848,6 +857,17 @@ qlinq_stream_set_route_policy(qlinq_stream_t *stream,
 bool qlinq_stream_get_route_policy(qlinq_stream_t *stream,
                                    qlinq_route_policy_t *configured,
                                    qlinq_route_policy_t *effective);
+bool qlinq_endpoint_get_group_policy(qlinq_endpoint_t *endpoint,
+                                     qlinq_group_policy_t *configured);
+qlinq_status_t
+qlinq_endpoint_set_group_policy(qlinq_endpoint_t *endpoint,
+                                const qlinq_group_policy_t *policy);
+qlinq_status_t
+qlinq_stream_set_group_policy(qlinq_stream_t *stream,
+                              const qlinq_group_policy_t *policy);
+bool qlinq_stream_get_group_policy(qlinq_stream_t *stream,
+                                   qlinq_group_policy_t *configured,
+                                   qlinq_effective_group_policy_t *effective);
 qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                                       const qlinq_record_t *record);
 /* reliable records only; skips subscribers with full queues so PARTIAL means

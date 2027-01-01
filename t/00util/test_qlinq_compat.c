@@ -660,6 +660,10 @@ static void test_reliable_peer_send(void) {
 }
 
 int main(void) {
+  /* existing positional initializers end with the bind-interface array */
+  const qlinq_endpoint_config_t config = {.max_active_paths = 1, {"eth0"}};
+  assert(strcmp(config.bind_interface_names[0], "eth0") == 0);
+  assert(config.group_policy.present == 0);
   run(QLINQ_DELIVERY_DATAGRAM, 0);
   run(QLINQ_DELIVERY_RELIABLE, MOQ_TRACK_FLAG_RELIABLE);
   run(QLINQ_DELIVERY_FIXEDRATE, MOQ_TRACK_FLAG_FEC_ENABLED);

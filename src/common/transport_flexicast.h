@@ -48,6 +48,8 @@ typedef struct transport_flexicast_member_t {
   bool recovery_baseline_pending;
   uint64_t acknowledged_delivery_epoch;
   int64_t first_unacknowledged_ms; /* zero when no active delivery debt */
+  int64_t slow_since_ms;           /* zero when not violating slow thresholds */
+  bool slow_floor_continuous;      /* floor evidence covers the whole timer */
   /* Stable queue tags still owed to this member, including across rekeys. */
   uint64_t pending_queue_tags[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS];
   int64_t dispatch_retry_at_ms;
@@ -99,7 +101,9 @@ typedef struct transport_flexicast_flow_t {
   bool binding_received;
   bool announcement_received;
   bool join_sent;
+  bool remote_leave; /* dormant until re-enabled or a new offer arrives */
   bool multicast_unavailable;
+  bool join_credit_expired;
   bool membership_acquired;
   uint8_t ip_version;
   uint64_t sub_id;
@@ -108,6 +112,8 @@ typedef struct transport_flexicast_flow_t {
   uint32_t bind_generation;
   uint32_t next_bind_epoch;
   int64_t ack_path_wait_deadline_ms;
+  int64_t ack_path_wait_start_ms;
+  bool ack_path_wait_started;
   uint64_t flow_id;
   moq_track_id_t track_id;
   transport_t *owner;
@@ -126,8 +132,11 @@ typedef struct transport_flexicast_flow_t {
   int64_t dispatch_retry_at_ms;
   uint64_t active_queue_tags[TRANSPORT_FLEXICAST_QUEUE_TAG_WORDS];
   int64_t last_payload_sent_ms;
+  uint64_t drain_cursor;
+  qlinq_effective_group_policy_t policy;
   quicly_flexicast_cc_config_t cc_config;
   uint64_t cc_membership_epoch;
+  uint64_t slow_delivery_version;
   int64_t cc_idle_ready_at_ms;
   transport_flexicast_member_t *members;
   transport_flexicast_member_map_entry_t *member_map;
@@ -141,6 +150,14 @@ typedef struct transport_flexicast_flow_t {
   struct transport_flexicast_flow_t *hash_next;
 } transport_flexicast_flow_t;
 
+/* a disabled flow can still have listeners while draining its send queue */
+static inline bool tf_publishes_track(const transport_flexicast_flow_t *flow,
+                                      const moq_track_id_t *track) {
+  return flow->active && flow->source && flow->policy.enabled &&
+         flow->listening_count != 0 &&
+         transport_track_id_equal(&flow->track_id, track);
+}
+
 typedef struct transport_flexicast_membership_t {
   bool active;
   uint8_t ip_version;
@@ -151,9 +168,16 @@ typedef struct transport_flexicast_membership_t {
   size_t references;
 } transport_flexicast_membership_t;
 
+typedef struct {
+  uint64_t id;
+  uint64_t withdrawal_sequence;
+  uint32_t bind_generation;
+  bool withdrawn;
+  bool awaiting_retired_bind;
+} transport_flexicast_retired_flow_t;
+
 typedef struct transport_flexicast_retired_t {
-  uint64_t ids[TRANSPORT_FLEXICAST_MAX_FLOWS];
-  uint32_t epochs[TRANSPORT_FLEXICAST_MAX_FLOWS];
+  transport_flexicast_retired_flow_t flows[TRANSPORT_FLEXICAST_MAX_FLOWS];
   size_t count;
   size_t next;
 } transport_flexicast_retired_t;
@@ -187,6 +211,8 @@ void transport_flexicast_unsubscribe(transport_t *t, transport_conn_t *conn,
                                      const moq_track_id_t *track);
 void transport_flexicast_remove_connection(transport_t *t,
                                            transport_conn_t *conn);
+void transport_flexicast_on_policy_updated(transport_t *t,
+                                           const moq_track_id_t *track);
 void transport_flexicast_interface_removed(transport_t *t, uint8_t ip_version,
                                            const uint8_t *address,
                                            uint32_t interface_index);
@@ -246,6 +272,8 @@ void tf_record_delivery_submission(transport_t *, transport_flexicast_flow_t *,
 int64_t tf_member_feedback_deadline(const transport_flexicast_flow_t *,
                                     const transport_flexicast_member_t *);
 int64_t tf_cc_deadline(const transport_flexicast_flow_t *flow);
+void tf_evaluate_slow_members(transport_t *, transport_flexicast_flow_t *,
+                              int64_t now);
 size_t tf_clear_flow_queue(transport_flexicast_flow_t *flow);
 void tf_queue_dispose(transport_flexicast_queue_t *queue);
 bool tf_reserve_queue_slots(transport_flexicast_flow_t *flow, size_t count,
@@ -256,6 +284,10 @@ bool tf_enqueue_payload_deadline(transport_t *, transport_flexicast_flow_t *,
                                  transport_deadline_meta_t deadline,
                                  uint64_t min_transit_us);
 void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow);
+bool tf_receiver_subscription_closing(const transport_flexicast_flow_t *flow);
+void tf_refresh_aggregate_pacer(transport_t *t, int64_t now);
+void tf_refresh_pacer(transport_t *t, transport_flexicast_flow_t *flow,
+                      int64_t now, bool aggregate_changed);
 
 #else /* !QUICLY_HAVE_FLEXICAST */
 
@@ -280,6 +312,7 @@ typedef struct {
   void (*unsubscribe)(transport_t *t, transport_conn_t *conn,
                       const moq_track_id_t *track);
   void (*remove_connection)(transport_t *t, transport_conn_t *conn);
+  void (*on_policy_updated)(transport_t *t, const moq_track_id_t *track);
   void (*interface_added)(transport_t *t, uint8_t ip_version,
                           const uint8_t *address, uint32_t interface_index);
   void (*interface_removed)(transport_t *t, uint8_t ip_version,
@@ -298,7 +331,6 @@ typedef struct {
   bool (*receive_unicast_ecn)(transport_t *, uint8_t *, size_t,
                               const struct sockaddr *, transport_conn_t **,
                               ptls_iovec_t *, uint64_t *, uint8_t);
-  size_t (*listening_members)(const transport_flexicast_flow_t *flow);
   bool (*member_is_listening)(const transport_flexicast_flow_t *flow,
                               const transport_conn_t *conn);
   bool (*can_queue)(const transport_t *t,
