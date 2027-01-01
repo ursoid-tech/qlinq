@@ -275,12 +275,14 @@ subtest 'qlinq-app multicast-fanout and bridge CLI' => sub {
                     my @header_cols = split /\t/, $lines[0], -1;
                     my @cols        = split /\t/, $lines[-1], -1;
                     is($header_cols[18], 'partial_records', 'TSV column 18 header');
-                    is(scalar(@cols), 19, 'TSV row has 19 columns');
+                    is($header_cols[19], 'records_expired', 'TSV appends expiry counter');
+                    is(scalar(@cols), scalar(@header_cols), 'TSV data matches header width');
                     is($cols[1], 'edge-bridge', 'TSV node-id matches');
                     is(int($cols[2]), 64, 'TSV upstream records == 64');
                     is(int($cols[4]), 64, 'TSV downstream records == 64');
                     cmp_ok(int($cols[15]), '>', 0, 'group_native_packets_tx > 0');
                     is(int($cols[18]), 0, 'partial_records == 0');
+                    is($cols[19], '0', 'TSV reports zero expired records');
                 }
                 my $br_stderr = slurp_raw($br_log);
                 ok($br_stderr !~ /"partial":/ || $br_stderr =~ /"partial":0/,
@@ -372,6 +374,8 @@ subtest 'qlinq-app multicast-fanout and bridge CLI' => sub {
                    'egress P2P receiver payload matches') or $all_ok = 0;
                 like(slurp_raw("$root/egress-br.log"), qr/"partial":0/,
                      'egress bridge reports partial:0') or $all_ok = 0;
+                like(slurp_raw("$root/egress-br.log"), qr/"records_expired":0\b/,
+                     'egress bridge reports zero expired records') or $all_ok = 0;
 
                 dump_logs(@logs) unless $all_ok;
                 1;

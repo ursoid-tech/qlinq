@@ -117,14 +117,24 @@ static bool replay_emissions(quicly_stream_t *stream) {
          emission_matches(stream, remaining, 0);
 }
 
+static bool write_app_bytes(quicly_stream_t *stream, const void *data,
+                            size_t size, size_t *wire_len_out) {
+  moq_object_t obj = {.data = data, .size = size};
+  size_t framing = 0;
+  if (!transport_stream_write_object_frame(stream, 1, &obj, &framing))
+    return false;
+  if (wire_len_out)
+    *wire_len_out = framing + size;
+  return true;
+}
+
 static bool append_emission_frames(quicly_stream_t *stream, size_t count) {
   uint8_t payload[4096];
   for (size_t i = 0; i < count; i++) {
     size_t size = 1 + i * 997 % sizeof(payload);
     for (size_t j = 0; j < size; j++)
       payload[j] = (uint8_t)(i + j);
-    if (!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, payload,
-                                      size))
+    if (!write_app_bytes(stream, payload, size, NULL))
       return false;
   }
   return true;
@@ -164,9 +174,9 @@ static int entry_limit_and_control_failure(void) {
   transport_t *t = fixture();
   CHECK(t && t->client_conn && t->client_conn->stream);
   quicly_stream_t *stream = t->client_conn->stream;
-  size_t accepted = 0;
+  size_t accepted = 0, first_len = 0;
   while (accepted <= TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS &&
-         transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1))
+         write_app_bytes(stream, "x", 1, accepted == 0 ? &first_len : NULL))
     accepted++;
   CHECK(accepted > 0 && accepted < TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
   CHECK(quicly_get_state(stream->conn) < QUICLY_STATE_CLOSING);
@@ -175,11 +185,11 @@ static int entry_limit_and_control_failure(void) {
   CHECK(acknowledge(stream, 1));
   CHECK(t->stats.ep.stream_egress_bytes == retained &&
         t->stats.ep.stream_egress_frames == accepted);
-  CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
-  CHECK(acknowledge(stream, QLINQ_WIRE_FRAME_HEADER_SIZE));
+  CHECK(!write_app_bytes(stream, "x", 1, NULL));
+  CHECK(acknowledge(stream, first_len - 1));
   CHECK(t->stats.ep.stream_egress_bytes < retained &&
         t->stats.ep.stream_egress_vector_capacity == vectors);
-  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
+  CHECK(write_app_bytes(stream, "x", 1, NULL));
   size_t controls = 0;
   while (controls < TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS &&
          transport_stream_write_track_checkpoint_frame(stream, 1, 0, controls,
@@ -191,7 +201,7 @@ static int entry_limit_and_control_failure(void) {
         t->stats.ep.stream_control_failures == 1 &&
         t->stats.ep.resource_limit_errors == 1);
   CHECK(QUICLY_ERROR_GET_ERROR_CODE(
-            quicly_get_close_reason(stream->conn, NULL, NULL, NULL)) == 0x102);
+            quicly_get_close_reason(stream->conn, NULL, NULL, NULL)) == 0x04);
 cleanup:
   if (!dispose(t))
     failed = 1;
@@ -223,8 +233,8 @@ static int byte_limits_and_recovery(void) {
   CHECK(t->stats.ep.publish_blocked_stream_sendbuf == 1);
   size_t retained = t->stats.ep.stream_egress_bytes;
   CHECK(retained <= TRANSPORT_STREAM_MAX_BYTES);
-  size_t frame_size = QLINQ_WIRE_FRAME_HEADER_SIZE +
-                      QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE + object.size;
+  size_t frame_size =
+      ((transport_stream_ctx_t *)stream->data)->streambuf.egress.bytes_written;
   CHECK(acknowledge(stream, frame_size / 2));
   CHECK(t->stats.ep.stream_egress_bytes == retained);
   CHECK(transport_publish_ex(t, &object) == QLINQ_SEND_WOULD_BLOCK);
@@ -239,7 +249,7 @@ static int byte_limits_and_recovery(void) {
   size_t streams = 1;
   while (streams < 32) {
     CHECK(quicly_open_stream(conn->quic, &stream, 1) == 0);
-    if (!transport_stream_write_object_frame(stream, 1, &object))
+    if (!transport_stream_write_object_frame(stream, 1, &object, NULL))
       break;
     streams++;
   }
@@ -265,8 +275,7 @@ static int endpoint_vector_limit(void) {
     CHECK(quicly_open_stream(t->client_conn->quic, &stream, 1) == 0);
     size_t before = accepted;
     for (size_t i = 0; i < TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS; i++) {
-      if (!transport_stream_write_frame(stream, QLINQ_WIRE_TRACK_OBJECT, "x",
-                                        1))
+      if (!write_app_bytes(stream, "x", 1, NULL))
         break;
       accepted++;
     }
@@ -293,9 +302,11 @@ static int single_stream_vector_headroom(void) {
   CHECK(t && t->client_conn);
   quicly_stream_t *stream;
   CHECK(quicly_open_stream(t->client_conn->quic, &stream, 1) == 0);
-  size_t accepted = 0;
+  size_t accepted = 0, first_len = 0, next_len = 0;
   while (accepted < TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS &&
-         transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1))
+         write_app_bytes(stream, "x", 1,
+                         accepted == 0 ? &first_len
+                                       : (accepted == 1 ? &next_len : NULL)))
     accepted++;
   CHECK(accepted > 4096);
   CHECK(accepted >= 5000);
@@ -308,9 +319,8 @@ static int single_stream_vector_headroom(void) {
                                                       0, 0, 0, false));
   CHECK(t->stats.ep.stream_egress_vector_capacity <=
         TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
-  const size_t frame_size = QLINQ_WIRE_FRAME_HEADER_SIZE + 1;
-  CHECK(acknowledge(stream, (accepted - 5000) * frame_size));
-  CHECK(acknowledge(stream, 5000 * frame_size));
+  CHECK(acknowledge(stream, first_len + (accepted - 5001) * next_len));
+  CHECK(acknowledge(stream, 5000 * next_len));
   CHECK(((transport_stream_ctx_t *)stream->data)
             ->streambuf.egress.vecs.capacity == 0);
 cleanup:
@@ -324,15 +334,16 @@ static int vector_capacity_compaction(void) {
   transport_t *t = fixture();
   CHECK(t && t->client_conn && t->client_conn->stream);
   quicly_stream_t *stream = t->client_conn->stream;
-  const size_t frame_size = QLINQ_WIRE_FRAME_HEADER_SIZE + 1;
+  size_t first_len = 0, next_len = 0;
   for (size_t i = 0; i < 129; i++)
-    CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
+    CHECK(write_app_bytes(stream, "x", 1,
+                          i == 0 ? &first_len : (i == 1 ? &next_len : NULL)));
   CHECK(t->stats.ep.stream_egress_frames == 129 &&
         t->stats.ep.stream_egress_vector_capacity == 256);
-  CHECK(acknowledge(stream, 120 * frame_size));
+  CHECK(acknowledge(stream, first_len + 119 * next_len));
   CHECK(t->stats.ep.stream_egress_frames == 9 &&
         t->stats.ep.stream_egress_vector_capacity == 16);
-  CHECK(acknowledge(stream, 9 * frame_size));
+  CHECK(acknowledge(stream, 9 * next_len));
   CHECK(t->stats.ep.stream_egress_frames == 0 &&
         t->stats.ep.stream_egress_vector_capacity == 0);
 cleanup:
@@ -367,18 +378,14 @@ static int configurable_limits(void) {
   quicly_stream_t *stream;
   CHECK(quicly_open_stream(t->client_conn->quic, &stream, 1) == 0);
   uint8_t payload[64U * 1024U] = {0};
-  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, payload,
-                                     sizeof(payload)));
-  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, payload,
-                                     sizeof(payload)));
-  CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, payload,
-                                      sizeof(payload)));
+  size_t len1 = 0, len2 = 0;
+  CHECK(write_app_bytes(stream, payload, sizeof(payload), &len1));
+  CHECK(write_app_bytes(stream, payload, sizeof(payload), &len2));
+  CHECK(!write_app_bytes(stream, payload, sizeof(payload), NULL));
   CHECK(t->stats.ep.stream_egress_bytes <= requested.max_stream_egress_bytes);
-  CHECK(acknowledge(stream,
-                    2U * (sizeof(payload) + QLINQ_WIRE_FRAME_HEADER_SIZE)));
+  CHECK(acknowledge(stream, len1 + len2));
   CHECK(t->stats.ep.stream_egress_bytes == 0);
-  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, payload,
-                                     sizeof(payload)));
+  CHECK(write_app_bytes(stream, payload, sizeof(payload), NULL));
 cleanup:
   if (t && !dispose(t))
     failed = 1;
@@ -404,17 +411,16 @@ static int unsent_bql_and_scaled_vectors(void) {
    * after preflight has reserved endpoint memory for another recipient. */
   quicly_stream_t *other;
   CHECK(quicly_open_stream(t->client_conn->quic, &other, 1) == 0);
-  size_t frame_len = QLINQ_WIRE_FRAME_HEADER_SIZE + sizeof(big);
+  moq_object_t big_obj = {.data = big, .size = sizeof(big)};
+  size_t frame_len = transport_stream_object_frame_size(stream, 1, &big_obj);
   size_t bytes = 0, vectors = 0;
   CHECK(transport_stream_can_accept_batch(stream, frame_len, &bytes, &vectors));
   CHECK(transport_stream_can_accept_batch(other, frame_len, &bytes, &vectors));
-  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, big,
-                                     sizeof(big)));
-  CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
+  CHECK(write_app_bytes(stream, big, sizeof(big), NULL));
+  CHECK(!write_app_bytes(stream, "x", 1, NULL));
   /* The control stream can queue a checkpoint even with its own unsent
    * backlog above the data threshold. */
-  CHECK(transport_stream_write_frame(t->client_conn->stream, QLINQ_WIRE_UNICAST,
-                                     big, sizeof(big)));
+  CHECK(write_app_bytes(t->client_conn->stream, big, sizeof(big), NULL));
   CHECK(transport_stream_write_track_checkpoint_frame(t->client_conn->stream, 1,
                                                       0, 0, 0, false));
   /* Emitting bytes makes space before the peer's cumulative ACK. */
@@ -422,17 +428,13 @@ static int unsent_bql_and_scaled_vectors(void) {
       &((transport_stream_ctx_t *)stream->data)->streambuf.egress;
   stream->sendstate.size_inflight = sb->bytes_written;
   uint8_t chunk[2048] = {0};
-  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, chunk,
-                                     sizeof(chunk)));
-  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, chunk,
-                                     sizeof(chunk)));
-  CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, chunk,
-                                      sizeof(chunk)));
+  CHECK(write_app_bytes(stream, chunk, sizeof(chunk), NULL));
+  CHECK(write_app_bytes(stream, chunk, sizeof(chunk), NULL));
+  CHECK(!write_app_bytes(stream, chunk, sizeof(chunk), NULL));
   /* A 32 MiB total budget raises endpoint vector capacity above 8192. */
   t->limits.max_stream_unsent_bytes = 0U;
   size_t accepted = 0;
-  while (accepted < 12000U &&
-         transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1))
+  while (accepted < 12000U && write_app_bytes(stream, "x", 1, NULL))
     accepted++;
   CHECK(accepted == 12000U);
 cleanup:
@@ -454,13 +456,14 @@ static int configured_frame_capacity(size_t stream_bytes, size_t expected) {
   CHECK(t && t->client_conn);
   quicly_stream_t *stream;
   CHECK(quicly_open_stream(t->client_conn->quic, &stream, 1) == 0);
+  size_t first_len = 0;
   for (size_t i = 0; i < expected; i++)
-    CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
-  CHECK(!transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
+    CHECK(write_app_bytes(stream, "x", 1, i == 0 ? &first_len : NULL));
+  CHECK(!write_app_bytes(stream, "x", 1, NULL));
   CHECK(t->stats.ep.stream_egress_frames == expected &&
         t->stats.ep.stream_egress_bytes < stream_bytes);
-  CHECK(acknowledge(stream, QLINQ_WIRE_FRAME_HEADER_SIZE + 1));
-  CHECK(transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1));
+  CHECK(acknowledge(stream, first_len));
+  CHECK(write_app_bytes(stream, "x", 1, NULL));
   CHECK(transport_stream_write_track_checkpoint_frame(t->client_conn->stream, 1,
                                                       0, 0, 0, false));
 cleanup:
@@ -482,7 +485,6 @@ static int retained_nack_retries(bool rateless) {
       &((transport_stream_ctx_t *)stream->data)->streambuf.egress;
   uint8_t flags =
       MOQ_TRACK_FLAG_FEC_ENABLED | (rateless ? MOQ_TRACK_FLAG_FEC_RATELESS : 0);
-  conn->peer_capabilities |= QLINQ_WIRE_CAP_RATELESS_REPAIR;
   moq_track_id_t track = {
       .type = MOQ_TRACK_DATA, .flags = flags, .name = "nack-one"};
   CHECK(transport_get_effective_repair_mode(t, conn, &track) ==
@@ -563,13 +565,14 @@ static int retained_nack_retries(bool rateless) {
         t->stats.ep.stream_egress_frames == 6);
   CHECK(transport_recovery_send_nack(conn, 1, 7, 13, indices,
                                      QLINQ_WIRE_MAX_NACK_SYMBOLS, false));
-  uint8_t payload[20U + 2U * QLINQ_WIRE_MAX_NACK_SYMBOLS];
+  uint8_t payload[QLINQ_WIRE_NACK_HEADER_MAX_SIZE +
+                  2U * QLINQ_WIRE_MAX_NACK_SYMBOLS];
   size_t written = 0;
   CHECK(qlinq_wire_encode_nack(payload, sizeof(payload), 1,
                                rateless ? QLINQ_WIRE_NACK_RATELESS : 0, 7, 13,
                                indices, QLINQ_WIRE_MAX_NACK_SYMBOLS,
                                &written) == QLINQ_WIRE_OK);
-  CHECK(written == (rateless ? 20U : sizeof(payload)) &&
+  CHECK(written == (6U + (rateless ? 0U : 2U * QLINQ_WIRE_MAX_NACK_SYMBOLS)) &&
         transport_stream_has_retained_frame(stream, QLINQ_WIRE_NACK, payload,
                                             written));
 cleanup:
@@ -589,7 +592,6 @@ static int retained_nack_ack_gap(bool rateless) {
                                     .reactive_repair = true};
   CHECK(transport_set_repair_policy(t, &reactive));
   transport_conn_t *conn = t->client_conn;
-  conn->peer_capabilities |= QLINQ_WIRE_CAP_RATELESS_REPAIR;
   uint8_t flags =
       MOQ_TRACK_FLAG_FEC_ENABLED | (rateless ? MOQ_TRACK_FLAG_FEC_RATELESS : 0);
   CHECK(transport_subscriptions_add(&conn->receive_subscriptions,
@@ -641,7 +643,6 @@ static int repair_pressure(bool endpoint, bool rateless) {
                                     .reactive_repair = true};
   CHECK(transport_set_repair_policy(t, &reactive));
   transport_conn_t *conn = t->client_conn;
-  conn->peer_capabilities |= QLINQ_WIRE_CAP_RATELESS_REPAIR;
   uint8_t flags =
       MOQ_TRACK_FLAG_FEC_ENABLED | (rateless ? MOQ_TRACK_FLAG_FEC_RATELESS : 0);
   CHECK(transport_subscriptions_add(&conn->receive_subscriptions,
@@ -661,7 +662,7 @@ static int repair_pressure(bool endpoint, bool rateless) {
       if (n == 0)
         release = stream;
       size_t before = total;
-      while (transport_stream_write_frame(stream, QLINQ_WIRE_UNICAST, "x", 1))
+      while (write_app_bytes(stream, "x", 1, NULL))
         total++;
       if (total == before)
         break;
@@ -669,8 +670,7 @@ static int repair_pressure(bool endpoint, bool rateless) {
     CHECK(total > 256 && total <= TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
   } else {
     size_t total = 0;
-    while (
-        transport_stream_write_frame(conn->stream, QLINQ_WIRE_UNICAST, "x", 1))
+    while (write_app_bytes(conn->stream, "x", 1, NULL))
       total++;
     CHECK(total > 256 && total < TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
   }
@@ -808,7 +808,7 @@ static int ingress_compaction(void) {
         quicly_get_state(stream->conn) >= QUICLY_STATE_CLOSING);
   CHECK(t->stats.ep.resource_limit_errors == 1 &&
         QUICLY_ERROR_GET_ERROR_CODE(
-            quicly_get_close_reason(stream->conn, NULL, NULL, NULL)) == 0x102);
+            quicly_get_close_reason(stream->conn, NULL, NULL, NULL)) == 0x04);
 cleanup:
   free(data);
   if (!dispose(t))
@@ -819,13 +819,11 @@ cleanup:
 static bool receive_control(quicly_stream_t *stream, uint8_t type,
                             const uint8_t *payload, size_t payload_size) {
   uint8_t frame[128];
-  size_t size = QLINQ_WIRE_FRAME_HEADER_SIZE + payload_size;
-  if (size > sizeof(frame) ||
-      qlinq_wire_encode_frame_header(frame, sizeof(frame), type, payload_size,
-                                     TRANSPORT_WIRE_MAX_STREAM_PAYLOAD) !=
-          QLINQ_WIRE_OK)
+  size_t size = 0;
+  if (qlinq_wire_encode_frame(frame, sizeof(frame), type, payload, payload_size,
+                              TRANSPORT_WIRE_MAX_STREAM_PAYLOAD,
+                              &size) != QLINQ_WIRE_OK)
     return false;
-  memcpy(frame + QLINQ_WIRE_FRAME_HEADER_SIZE, payload, payload_size);
   if (!receive_bytes(stream, frame, size))
     return false;
   if (quicly_get_state(stream->conn) >= QUICLY_STATE_CLOSING) {
@@ -900,7 +898,7 @@ static int repair_response_outcomes(void) {
         stats.ep.reactive_repair_bytes_sent == 2 &&
         /* K=2 unframed, one-byte group and object identifiers. */
         stats.ep.datagram_framing_bytes_sent ==
-            QLINQ_WIRE_FEC_COMPACT_BASE_SIZE + 1U + 8U &&
+            QLINQ_WIRE_FEC_HEADER_BASE_SIZE + 1U + 8U &&
         stats.ep.repair_symbols_sent == 1 && stats.ep.protocol_errors == 0);
 cleanup:
   if (!dispose(t))
@@ -918,7 +916,6 @@ static int repair_queue_preflight(size_t queued, uint16_t first_esi) {
   transport_conn_t *conn = t->client_conn;
   conn->authenticated = conn->protocol_ready = conn->hello_received = true;
   conn->negotiated_limits = t->limits;
-  conn->peer_capabilities |= QLINQ_WIRE_CAP_RATELESS_REPAIR;
   CHECK(transport_subscriptions_add(&conn->send_subscriptions, MOQ_TRACK_DATA,
                                     MOQ_TRACK_FLAG_FEC_RATELESS, "repair", 7));
 
@@ -1018,7 +1015,8 @@ cleanup:
 }
 
 static void count_objects(void *data, const transport_event_t *event) {
-  if (event->type == TRANSPORT_EVENT_OBJECT)
+  if (event->type == TRANSPORT_EVENT_OBJECT ||
+      event->type == TRANSPORT_EVENT_KEYFRAME_REQUEST)
     (*(size_t *)data)++;
 }
 
@@ -1038,8 +1036,14 @@ static void check_track_object(void *data, const transport_event_t *event) {
       object->size != 8192 || strcmp(event->track_id.name, "burst") != 0;
   /* Publishing is allowed from a callback and must leave its borrowed input
    * valid until return, even with later objects waiting in the same buffer. */
-  if (!transport_send_unicast(state->transport, event->conn, object->data,
-                              object->size))
+  moq_object_t echo = {.track_id = {.type = MOQ_TRACK_DATA,
+                                    .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                    .name = "echo"},
+                       .group_id = object->group_id,
+                       .object_id = object->object_id,
+                       .data = object->data,
+                       .size = object->size};
+  if (transport_publish_ex(state->transport, &echo) != QLINQ_SEND_SENT)
     state->invalid = true;
   for (size_t i = 0; i < object->size; i++)
     state->invalid |= object->data[i] != (uint8_t)state->received;
@@ -1048,9 +1052,8 @@ static void check_track_object(void *data, const transport_event_t *event) {
 
 static int track_dispatch_consumption(void) {
   int failed = 0;
-  const size_t frame_size =
-      QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE + 8192;
-  uint8_t *frames = malloc(131 * frame_size);
+  uint8_t *frames = malloc(132 * (8192 + 32));
+  size_t offsets[132] = {0};
   transport_t *t = fixture();
   CHECK(t && t->client_conn && frames);
   track_dispatch_state_t state = {.transport = t};
@@ -1059,47 +1062,57 @@ static int track_dispatch_consumption(void) {
   transport_conn_t *conn = t->client_conn;
   conn->authenticated = conn->protocol_ready = true;
   conn->negotiated_limits = t->limits;
+  CHECK(transport_subscriptions_add(&conn->send_subscriptions, MOQ_TRACK_DATA,
+                                    MOQ_TRACK_FLAG_RELIABLE, "echo", 8));
   CHECK(transport_subscriptions_add(&conn->receive_subscriptions,
                                     MOQ_TRACK_DATA, MOQ_TRACK_FLAG_RELIABLE,
                                     "burst", 7));
   quicly_stream_t *stream = NULL;
   CHECK(quicly_get_or_open_stream(conn->quic, 3, &stream) == 0 && stream);
+  size_t pos = 0;
+  size_t preface_len = 0;
+  CHECK(qlinq_wire_encode_stream_preface(frames, 16,
+                                         QLINQ_WIRE_STREAM_TYPE_RELIABLE, 7,
+                                         &preface_len) == QLINQ_WIRE_OK);
+  pos += preface_len;
   for (size_t i = 0; i < 131; i++) {
-    uint8_t *frame = frames + i * frame_size;
-    qlinq_wire_track_object_t object = {
-        .alias = i == 130 ? 8 : 7, .group_id = 7, .object_id = i};
-    CHECK(qlinq_wire_encode_frame_header(
-              frame, frame_size, QLINQ_WIRE_TRACK_OBJECT,
-              frame_size - QLINQ_WIRE_FRAME_HEADER_SIZE,
-              TRANSPORT_WIRE_MAX_STREAM_PAYLOAD) == QLINQ_WIRE_OK);
-    CHECK(qlinq_wire_encode_track_object(frame + QLINQ_WIRE_FRAME_HEADER_SIZE,
-                                         QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE,
-                                         &object) == QLINQ_WIRE_OK);
-    memset(frame + frame_size - 8192, (uint8_t)i, 8192);
+    offsets[i] = pos;
+    qlinq_wire_reliable_record_t object = {.group_id = 7, .object_id = i};
+    size_t hdr_len = 0;
+    CHECK(qlinq_wire_encode_reliable_record_header(
+              frames + pos, 32, &object, 8192,
+              t->limits.max_reliable_record_bytes, &hdr_len) == QLINQ_WIRE_OK);
+    if (i == 130)
+      frames[pos] |= 0x80; /* invalid reserved flag bit */
+    memset(frames + pos + hdr_len, (uint8_t)i, 8192);
+    pos += hdr_len + 8192;
   }
+  offsets[131] = pos;
   /* A large contiguous burst ends first in a partial header, then in a
    * partial payload. Neither may repeat callbacks for the consumed prefix. */
-  size_t first = 128 * frame_size + 3;
+  size_t first = offsets[128] + 3;
   CHECK(receive_bytes(stream, frames, first));
   CHECK(!state.invalid && state.received == 128 &&
-        stream->recvstate.data_off == 128 * frame_size &&
+        stream->recvstate.data_off == offsets[128] &&
         transport_stream_ingress_get(stream).len == 3);
-  size_t second = frame_size - 8;
+  size_t rec128_len = offsets[129] - offsets[128];
+  size_t second = rec128_len - 8;
   CHECK(receive_bytes(stream, frames + first, second));
   ptls_iovec_t tail = transport_stream_ingress_get(stream);
-  CHECK(!state.invalid && state.received == 128 && tail.len == frame_size - 5 &&
-        memcmp(tail.base, frames + 128 * frame_size, tail.len) == 0);
-  /* An invalid alias after two complete objects must close the connection
+  CHECK(!state.invalid && state.received == 128 && tail.len == rec128_len - 5 &&
+        memcmp(tail.base, frames + offsets[128], tail.len) == 0);
+  /* An invalid record after two complete objects must close the connection
    * while retiring only the accepted prefix, including the previous tail. */
-  CHECK(receive_bytes(stream, frames + first + second, 2 * frame_size + 5));
+  size_t rest = offsets[131] - (first + second);
+  CHECK(receive_bytes(stream, frames + first + second, rest));
   tail = transport_stream_ingress_get(stream);
+  size_t rec130_len = offsets[131] - offsets[130];
   CHECK(!state.invalid && state.received == 130 &&
-        stream->recvstate.data_off == 130 * frame_size &&
-        tail.len == frame_size &&
-        memcmp(tail.base, frames + 130 * frame_size, tail.len) == 0);
+        stream->recvstate.data_off == offsets[130] && tail.len == rec130_len &&
+        memcmp(tail.base, frames + offsets[130], tail.len) == 0);
   CHECK(quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING &&
         t->stats.ep.protocol_errors == 1 &&
-        t->stats.ep.stream_frames_received == 131);
+        t->stats.ep.stream_frames_received == 130);
 cleanup:
   free(frames);
   if (!dispose(t))
@@ -1132,18 +1145,24 @@ static int control_dispatch_consumption(void) {
                                     object.track_id.type, object.track_id.flags,
                                     object.track_id.name, 1));
   CHECK(transport_sent_cache_store(&t->sent_cache, &object, 1, 1, 3, false));
-  uint8_t nack[20], frames[64];
-  size_t nack_size = 0, first_size = 0, second_size = 0;
+  uint8_t nack[20], kreq[QLINQ_WIRE_TRACK_MAX_SIZE], frames[128];
+  size_t nack_size = 0, kreq_size = 0, first_size = 0, second_size = 0;
   CHECK(qlinq_wire_encode_nack(nack, sizeof(nack), 1,
                                QLINQ_WIRE_NACK_WHOLE_OBJECT, 0, 0, NULL, 0,
                                &nack_size) == QLINQ_WIRE_OK);
   CHECK(qlinq_wire_encode_frame(frames, sizeof(frames), QLINQ_WIRE_NACK, nack,
                                 nack_size, TRANSPORT_WIRE_MAX_STREAM_PAYLOAD,
                                 &first_size) == QLINQ_WIRE_OK);
-  CHECK(qlinq_wire_encode_frame(frames + first_size,
-                                sizeof(frames) - first_size, QLINQ_WIRE_UNICAST,
-                                "x", 1, TRANSPORT_WIRE_MAX_STREAM_PAYLOAD,
-                                &second_size) == QLINQ_WIRE_OK);
+  qlinq_wire_track_t kf_track = {.sub_id = 1,
+                                 .track_type = (uint8_t)object.track_id.type,
+                                 .flags = object.track_id.flags};
+  strcpy(kf_track.name, object.track_id.name);
+  CHECK(qlinq_wire_encode_track(kreq, sizeof(kreq), &kf_track, &kreq_size) ==
+        QLINQ_WIRE_OK);
+  CHECK(qlinq_wire_encode_frame(
+            frames + first_size, sizeof(frames) - first_size,
+            QLINQ_WIRE_KEYFRAME_REQUEST, kreq, kreq_size,
+            TRANSPORT_WIRE_MAX_STREAM_PAYLOAD, &second_size) == QLINQ_WIRE_OK);
   CHECK(receive_bytes(conn->stream, frames, 3));
   CHECK(t->stats.ep.stream_frames_received == 0 && delivered == 0);
   CHECK(receive_bytes(conn->stream, frames + 3, first_size + second_size - 3));
@@ -1162,22 +1181,23 @@ cleanup:
 static int control_error_accounting(void) {
   static const struct {
     uint8_t type;
-    bool hello, authenticated, valid_nack;
+    bool hello, authenticated, valid_nack, valid_sub;
     uint64_t error;
     const char *reason;
-  } cases[] = {{QLINQ_WIRE_UNICAST, false, false, false, 0x100,
-                "protocol error: HELLO must be first"},
-               {QLINQ_WIRE_NACK, true, false, false, 0x100,
-                "protocol error: invalid nack"},
-               {QLINQ_WIRE_NACK, true, false, true, 0x101, "unauthorized"},
-               {QLINQ_WIRE_TRACK_CHECKPOINT, true, false, false, 0x100,
-                "protocol error: invalid recovery checkpoint"},
-               {QLINQ_WIRE_AUTH_RESPONSE, true, true, false, 0x100,
-                "protocol error: invalid auth response"},
-               {QLINQ_WIRE_UNICAST, true, false, false, 0x102,
-                "protocol error: payload too large"},
-               {QLINQ_WIRE_TRACK_END, true, true, false, 0x100,
-                "protocol error: invalid track completion"}};
+  } cases[] = {
+      {QLINQ_WIRE_NACK, false, false, false, false, 0x03,
+       "protocol error: HELLO must be first"},
+      {QLINQ_WIRE_NACK, true, false, false, false, 0x03,
+       "protocol error: invalid nack"},
+      {QLINQ_WIRE_NACK, true, false, true, false, 0x02, "unauthorized"},
+      {QLINQ_WIRE_TRACK_CHECKPOINT, true, false, false, false, 0x03,
+       "protocol error: invalid recovery checkpoint"},
+      {QLINQ_WIRE_AUTH_RESPONSE, true, true, false, false, 0x03,
+       "protocol error: invalid auth response"},
+      {QLINQ_WIRE_SUBSCRIBE, true, true, false, true, 0x04,
+       "protocol error: too many tracks"},
+      {QLINQ_WIRE_TRACK_END, true, true, false, false, 0x03,
+       "protocol error: invalid track completion"}};
   int failed = 0;
   transport_t *t = NULL;
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -1187,14 +1207,19 @@ static int control_error_accounting(void) {
     conn->hello_received = cases[i].hello;
     conn->authenticated = cases[i].authenticated;
     conn->negotiated_limits = t->limits;
-    if (cases[i].error == 0x102)
-      conn->negotiated_limits.max_reliable_record_bytes = 0;
-    uint8_t payload[20] = {2}, frame[64];
+    uint8_t payload[QLINQ_WIRE_TRACK_MAX_SIZE] = {2}, frame[128];
     size_t payload_size = 1, frame_size = 0;
     if (cases[i].valid_nack)
       CHECK(qlinq_wire_encode_nack(payload, sizeof(payload), 1,
                                    QLINQ_WIRE_NACK_WHOLE_OBJECT, 0, 0, NULL, 0,
                                    &payload_size) == QLINQ_WIRE_OK);
+    if (cases[i].valid_sub) {
+      conn->send_subscriptions.capacity = 0;
+      qlinq_wire_track_t trk = {.sub_id = 1, .track_type = MOQ_TRACK_DATA};
+      strcpy(trk.name, "over");
+      CHECK(qlinq_wire_encode_track(payload, sizeof(payload), &trk,
+                                    &payload_size) == QLINQ_WIRE_OK);
+    }
     CHECK(qlinq_wire_encode_frame(
               frame, sizeof(frame), cases[i].type, payload, payload_size,
               TRANSPORT_WIRE_MAX_STREAM_PAYLOAD, &frame_size) == QLINQ_WIRE_OK);
@@ -1205,8 +1230,8 @@ static int control_error_accounting(void) {
     CHECK(quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING &&
           QUICLY_ERROR_GET_ERROR_CODE(error) == cases[i].error && reason &&
           strcmp(reason, cases[i].reason) == 0);
-    CHECK(t->stats.ep.protocol_errors == (cases[i].error == 0x100) &&
-          t->stats.ep.resource_limit_errors == (cases[i].error == 0x102));
+    CHECK(t->stats.ep.protocol_errors == (cases[i].error == 0x03) &&
+          t->stats.ep.resource_limit_errors == (cases[i].error == 0x04));
     bool released = dispose(t);
     t = NULL;
     CHECK(released);
@@ -1228,7 +1253,6 @@ static int checkpoint_retires_redundant_recovery(void) {
   conn->authenticated = conn->protocol_ready = true;
   conn->negotiated_limits = t->limits;
   conn->hello_received = true;
-  conn->peer_capabilities |= QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS;
   CHECK(transport_subscriptions_add(&conn->receive_subscriptions,
                                     MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS,
                                     "completion", 7));
@@ -1252,13 +1276,15 @@ static int checkpoint_retires_redundant_recovery(void) {
     transport_index_assembler(conn, a);
   }
   size_t memory = t->assembler_memory_bytes;
-  uint8_t payload[QLINQ_WIRE_TRACK_CHECKPOINT_SIZE];
+  uint8_t payload[QLINQ_WIRE_TRACK_CHECKPOINT_MAX_SIZE];
+  size_t payload_len = 0;
   qlinq_wire_track_checkpoint_t checkpoint = {
-      .alias = 7, .group_id = 3, .first_object_id = 10, .final_object_id = 11};
+      .sub_id = 7, .group_id = 3, .first_object_id = 10, .final_object_id = 11};
   CHECK(qlinq_wire_encode_track_checkpoint(payload, sizeof(payload),
-                                           &checkpoint) == QLINQ_WIRE_OK);
+                                           &checkpoint,
+                                           &payload_len) == QLINQ_WIRE_OK);
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT, payload,
-                        sizeof(payload)));
+                        payload_len));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 1 &&
         gslot->pending.mask == 4);
   CHECK(conn->receive->assemblers[0].total_symbols == 0 &&
@@ -1274,13 +1300,14 @@ static int checkpoint_retires_redundant_recovery(void) {
   conn->receive->assemblers[0].object_id = 11;
   conn->receive->assemblers[0].total_symbols = 2;
   transport_index_assembler(conn, &conn->receive->assemblers[0]);
-  uint8_t end_payload[QLINQ_WIRE_TRACK_END_SIZE];
+  uint8_t end_payload[QLINQ_WIRE_TRACK_END_MAX_SIZE];
+  size_t end_len = 0;
   qlinq_wire_track_end_t end = {
-      .alias = 7, .group_id = 3, .final_object_id = 11};
-  CHECK(qlinq_wire_encode_track_end(end_payload, sizeof(end_payload), &end) ==
-        QLINQ_WIRE_OK);
+      .sub_id = 7, .group_id = 3, .final_object_id = 11};
+  CHECK(qlinq_wire_encode_track_end(end_payload, sizeof(end_payload), &end,
+                                    &end_len) == QLINQ_WIRE_OK);
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_END, end_payload,
-                        sizeof(end_payload)));
+                        end_len));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 2 &&
         gslot->pending.mask == 4 &&
         conn->receive->assemblers[0].total_symbols == 0);
@@ -1288,25 +1315,27 @@ static int checkpoint_retires_redundant_recovery(void) {
    */
   checkpoint.first_object_id = checkpoint.final_object_id = 12;
   CHECK(qlinq_wire_encode_track_checkpoint(payload, sizeof(payload),
-                                           &checkpoint) == QLINQ_WIRE_OK);
+                                           &checkpoint,
+                                           &payload_len) == QLINQ_WIRE_OK);
   CHECK(receive_control(conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT, payload,
-                        sizeof(payload)));
+                        payload_len));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 2 &&
         gslot->pending.mask == 4);
   uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 5] = {0};
-  qlinq_wire_fec_header_t header = {.alias = 7,
+  qlinq_wire_fec_header_t header = {.sub_id = 7,
                                     .group_id = 3,
                                     .object_id = 12,
                                     .total_symbols = 1,
                                     .data_symbols = 1,
                                     .symbol_size = 5,
                                     .original_size = 5};
-  CHECK(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
-        QLINQ_WIRE_OK);
+  size_t dhdr = qlinq_wire_fec_header_size(&header);
+  CHECK(dhdr > 0 && qlinq_wire_encode_fec_header(datagram, sizeof(datagram),
+                                                 &header) == QLINQ_WIRE_OK);
   const uint8_t framed_abc[5] = {0, 3, 'a', 'b', 'c'};
-  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, framed_abc, sizeof(framed_abc));
+  memcpy(datagram + dhdr, framed_abc, sizeof(framed_abc));
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                         ptls_iovec_init(datagram, sizeof(datagram)));
+                         ptls_iovec_init(datagram, dhdr + sizeof(framed_abc)));
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 3 &&
         gslot->pending.mask == 0);
   CHECK(t->stats.ep.fec_objects_recovered == 1);
@@ -1332,7 +1361,6 @@ static int checkpoint_repair_batch(size_t peer_limit, size_t aggregate_limit) {
   transport_conn_t *conn = t->client_conn;
   conn->authenticated = conn->protocol_ready = true;
   conn->negotiated_limits = t->limits;
-  conn->peer_capabilities |= QLINQ_WIRE_CAP_RATELESS_REPAIR;
   t->limits.max_repair_requests_per_second = peer_limit;
   t->limits.max_aggregate_nack_requests_per_second = aggregate_limit;
   CHECK(transport_subscriptions_add(&conn->receive_subscriptions,
@@ -1384,7 +1412,6 @@ static int checkpoint_ack_pressure(void) {
   transport_conn_t *conn = t->client_conn;
   conn->authenticated = conn->protocol_ready = true;
   conn->negotiated_limits = t->limits;
-  conn->peer_capabilities |= QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS;
   CHECK(transport_subscriptions_add(&conn->receive_subscriptions,
                                     MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS,
                                     "ack-pressure", 7));
@@ -1399,8 +1426,13 @@ static int checkpoint_ack_pressure(void) {
     transport_gap_window_set_active(gap, 4 - i);
   }
   gap->recovery_windows[0].group_id = 4; /* Must never merge distinct groups. */
-  const size_t frame_size =
-      QLINQ_WIRE_FRAME_HEADER_SIZE + QLINQ_WIRE_TRACK_CHECKPOINT_SIZE;
+  uint8_t cp_probe[QLINQ_WIRE_TRACK_CHECKPOINT_MAX_SIZE];
+  size_t cp_len = 0;
+  qlinq_wire_track_checkpoint_t cp_hdr = {
+      .sub_id = 7, .group_id = 3, .first_object_id = 0, .final_object_id = 31};
+  CHECK(qlinq_wire_encode_track_checkpoint(cp_probe, sizeof(cp_probe), &cp_hdr,
+                                           &cp_len) == QLINQ_WIRE_OK);
+  const size_t frame_size = qlinq_wire_frame_header_size(cp_len) + cp_len;
   while (transport_stream_can_accept(conn->stream, frame_size, false))
     CHECK(transport_stream_write_track_checkpoint_frame(conn->stream, 7, 3, 0,
                                                         31, false));
@@ -1408,19 +1440,20 @@ static int checkpoint_ack_pressure(void) {
         t->stats.ep.stream_egress_frames <=
             TRANSPORT_STREAM_ENDPOINT_MAX_VECTORS);
   uint8_t datagram[QLINQ_WIRE_FEC_HEADER_SIZE + 5] = {0};
-  qlinq_wire_fec_header_t header = {.alias = 7,
+  qlinq_wire_fec_header_t header = {.sub_id = 7,
                                     .group_id = 3,
                                     .object_id = 0,
                                     .total_symbols = 1,
                                     .data_symbols = 1,
                                     .symbol_size = 5,
                                     .original_size = 5};
-  CHECK(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
-        QLINQ_WIRE_OK);
+  size_t dhdr = qlinq_wire_fec_header_size(&header);
+  CHECK(dhdr > 0 && qlinq_wire_encode_fec_header(datagram, sizeof(datagram),
+                                                 &header) == QLINQ_WIRE_OK);
   const uint8_t framed_abc[5] = {0, 3, 'a', 'b', 'c'};
-  memcpy(datagram + QLINQ_WIRE_FEC_HEADER_SIZE, framed_abc, sizeof(framed_abc));
+  memcpy(datagram + dhdr, framed_abc, sizeof(framed_abc));
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                         ptls_iovec_init(datagram, sizeof(datagram)));
+                         ptls_iovec_init(datagram, dhdr + sizeof(framed_abc)));
   CHECK(quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING);
   CHECK(t->stats.ep.stream_control_failures == 0 &&
         t->stats.ep.recovery_checkpoint_acks_sent == 0);
@@ -1441,21 +1474,24 @@ static int checkpoint_ack_pressure(void) {
   CHECK(gap->recovery_windows[1].active &&
         gap->recovery_windows[1].missing.mask == 1 &&
         gap->recovery_windows[0].active);
-  uint8_t payload[QLINQ_WIRE_TRACK_CHECKPOINT_ACK_SIZE];
+  uint8_t payload[QLINQ_WIRE_TRACK_CHECKPOINT_ACK_MAX_SIZE];
+  size_t ack_len = 0;
   qlinq_wire_track_checkpoint_ack_t ack = {
-      .alias = 7, .group_id = 3, .final_object_id = 95};
-  CHECK(qlinq_wire_encode_track_checkpoint_ack(payload, sizeof(payload),
-                                               &ack) == QLINQ_WIRE_OK);
+      .sub_id = 7, .group_id = 3, .final_object_id = 95};
+  CHECK(qlinq_wire_encode_track_checkpoint_ack(payload, sizeof(payload), &ack,
+                                               &ack_len) == QLINQ_WIRE_OK);
   CHECK(transport_stream_has_retained_frame(
-      conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT_ACK, payload, sizeof(payload)));
+      conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT_ACK, payload, ack_len));
   transport_recovery_flush_acks(conn);
   CHECK(t->stats.ep.recovery_checkpoint_acks_sent == 1);
   /* Once the gap closes, two groups require two separate cumulative ACKs. */
   header.object_id = 96;
-  CHECK(qlinq_wire_encode_fec_header(datagram, sizeof(datagram), &header) ==
-        QLINQ_WIRE_OK);
+  dhdr = qlinq_wire_fec_header_size(&header);
+  CHECK(dhdr > 0 && qlinq_wire_encode_fec_header(datagram, sizeof(datagram),
+                                                 &header) == QLINQ_WIRE_OK);
+  memcpy(datagram + dhdr, framed_abc, sizeof(framed_abc));
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                         ptls_iovec_init(datagram, sizeof(datagram)));
+                         ptls_iovec_init(datagram, dhdr + sizeof(framed_abc)));
   CHECK(quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING &&
         t->stats.ep.recovery_checkpoint_acks_sent == 1);
   CHECK(acknowledge(conn->stream, 2 * frame_size));
@@ -1465,11 +1501,10 @@ static int checkpoint_ack_pressure(void) {
   for (unsigned group = 3; group <= 4; group++) {
     ack.group_id = group;
     ack.final_object_id = group == 3 ? 127 : 159;
-    CHECK(qlinq_wire_encode_track_checkpoint_ack(payload, sizeof(payload),
-                                                 &ack) == QLINQ_WIRE_OK);
-    CHECK(transport_stream_has_retained_frame(conn->stream,
-                                              QLINQ_WIRE_TRACK_CHECKPOINT_ACK,
-                                              payload, sizeof(payload)));
+    CHECK(qlinq_wire_encode_track_checkpoint_ack(payload, sizeof(payload), &ack,
+                                                 &ack_len) == QLINQ_WIRE_OK);
+    CHECK(transport_stream_has_retained_frame(
+        conn->stream, QLINQ_WIRE_TRACK_CHECKPOINT_ACK, payload, ack_len));
   }
 cleanup:
   if (!dispose(t))
@@ -1485,7 +1520,6 @@ static int deferred_repair_bounds_and_prune(void) {
   transport_conn_t *conn = t->client_conn;
   conn->authenticated = conn->protocol_ready = conn->hello_received = true;
   conn->negotiated_limits = t->limits;
-  conn->peer_capabilities |= QLINQ_WIRE_CAP_RATELESS_REPAIR;
   moq_track_id_t track = {.type = MOQ_TRACK_DATA,
                           .flags = MOQ_TRACK_FLAG_FEC_RATELESS,
                           .name = "deferred-bounds"};

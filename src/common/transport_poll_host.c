@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "fd_cloexec.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -241,7 +242,7 @@ Fail:
 static int open_unicast_socket(int family, bool *pktinfo_ok) {
   if (pktinfo_ok)
     *pktinfo_ok = false;
-  int fd = socket(family, SOCK_DGRAM, 0);
+  int fd = qlinq_socket_cloexec(family, SOCK_DGRAM, 0);
   if (fd >= 0 && family == AF_INET6) {
     /* wildcard IPv6 path must not claim a separately configured IPv4 port */
     int v6_only = 1;
@@ -310,43 +311,40 @@ static void resolve_interface(transport_drive_path_t *path) {
   if (!transport_address_is_wildcard((const struct sockaddr *)&path->local) &&
       have_list) {
     const ifmon_iface_t *matched = NULL;
-    for (int i = 0; i < list.count && !matched; i++)
-      for (int a = 0; a < list.ifaces[i].addr_count; a++) {
+    const ifmon_iface_t *loopback = NULL;
+    for (int i = 0; i < list.count && !matched; i++) {
+      const ifmon_iface_t *iface = &list.ifaces[i];
+      if ((path->interface_index && path->interface_index != iface->index) ||
+          (path->interface_name[0] &&
+           strcmp(path->interface_name, iface->name)))
+        continue;
+      for (int a = 0; a < iface->addr_count; a++) {
         struct sockaddr_storage address;
-        ifmon_socket_address(&address, &list.ifaces[i].addrs[a],
-                             list.ifaces[i].index);
+        ifmon_socket_address(&address, &iface->addrs[a], iface->index);
         if (transport_address_equal((const struct sockaddr *)&address,
                                     (const struct sockaddr *)&path->local)) {
-          matched = &list.ifaces[i];
+          matched = iface;
           break;
         }
+        if (!loopback && iface->addrs[a].family == AF_INET &&
+            (ntohl(iface->addrs[a].ip.v4.s_addr) >> 24) == 127U)
+          loopback = iface;
       }
+    }
     if (!matched && path->local.ss_family == AF_INET) {
       uint32_t ip =
           ntohl(((const struct sockaddr_in *)&path->local)->sin_addr.s_addr);
-      if ((ip >> 24) == 127U) {
-        for (int i = 0; i < list.count && !matched; i++)
-          for (int a = 0; a < list.ifaces[i].addr_count; a++)
-            if (list.ifaces[i].addrs[a].family == AF_INET &&
-                (ntohl(list.ifaces[i].addrs[a].ip.v4.s_addr) >> 24) == 127U) {
-              matched = &list.ifaces[i];
-              break;
-            }
-      }
+      if ((ip >> 24) == 127U)
+        matched = loopback;
     }
     if (matched) {
-      if ((path->interface_index == 0 ||
-           path->interface_index == matched->index) &&
-          (!path->interface_name[0] ||
-           strcmp(path->interface_name, matched->name) == 0)) {
-        path->interface_index = matched->index;
-        copy_interface_name(path->interface_name, matched->name);
-      } else {
-        path->interface_index = 0;
-      }
-      ifmon_list_dispose(&list);
-      return;
+      path->interface_index = matched->index;
+      copy_interface_name(path->interface_name, matched->name);
+    } else {
+      path->interface_index = 0;
     }
+    ifmon_list_dispose(&list);
+    return;
   }
   if (path->interface_index == 0 && path->interface_name[0] != '\0' &&
       transport_address_is_wildcard((const struct sockaddr *)&path->local)) {
@@ -612,7 +610,7 @@ transport_t *transport_create(const transport_config_t *config) {
   host->socket_callback = config->socket_callback;
   host->socket_user_data = config->socket_user_data;
   /* capture interface changes during TLS and path construction */
-  if (pipe(host->ifmon_pipe) == 0) {
+  if (qlinq_pipe_cloexec(host->ifmon_pipe) == 0) {
     if (set_pipe_nonblocking(host->ifmon_pipe[0]) &&
         set_pipe_nonblocking(host->ifmon_pipe[1]))
       (void)ifmon_watch_start(&host->ifmon_w, on_ifmon_update, host);
@@ -677,10 +675,11 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
       uint8_t packet[2048];
       transport_conn_t *source = NULL;
       ptls_iovec_t payload = ptls_iovec_init(NULL, 0);
+      uint64_t flexicast_sub_id = 0;
       const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
       ssize_t received =
           fc ? fc->receive_native(t, slot, packet, sizeof(packet), &source,
-                                  &payload)
+                                  &payload, &flexicast_sub_id)
              : -1;
       if (received < 0) {
         if (errno == EINTR)
@@ -695,7 +694,8 @@ static void receive_packets(transport_t *t, const struct pollfd *fds,
         if (source->authenticated &&
             transport_simulated_loss(t, t->simulated_loss_rate))
           continue;
-        transport_protocol_receive_datagram(source, payload, false);
+        transport_protocol_receive_datagram(source, payload, false,
+                                            flexicast_sub_id);
       }
     }
   }
@@ -884,7 +884,7 @@ int transport_enable_qlog(const char *socket_path) {
   if (!socket_path || strlen(socket_path) >= sizeof(addr.sun_path))
     return -1;
 
-  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  int fd = qlinq_socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0)
     return -1;
 

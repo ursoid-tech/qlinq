@@ -244,6 +244,30 @@ static void missing_prefixes(void) {
 #endif
 
 #ifdef __linux__
+static void tentative_addresses(void) {
+  struct {
+    struct nlmsghdr header;
+    struct ifaddrmsg address;
+    struct rtattr attr;
+    struct in6_addr ip;
+  } msg = {.header.nlmsg_len = sizeof(msg),
+           .address = {.ifa_family = AF_INET6,
+                       .ifa_index = 7,
+                       .ifa_flags = IFA_F_TENTATIVE},
+           .attr = {.rta_type = IFA_ADDRESS, .rta_len = RTA_LENGTH(16)}};
+  ifmon_iface_t iface = {.index = 7};
+  ifmon_list_t list = {.ifaces = &iface, .count = 1};
+  inet_pton(AF_INET6, "2001:db8::7", &msg.ip);
+  assert(parse_netlink_address(&list, &msg.header) == 0);
+  assert(iface.addr_count == 0);
+  msg.address.ifa_flags = IFA_F_DADFAILED;
+  assert(parse_netlink_address(&list, &msg.header) == 0);
+  assert(iface.addr_count == 0);
+  msg.address.ifa_flags = 0;
+  assert(parse_netlink_address(&list, &msg.header) == 0);
+  assert(iface.addr_count == 1);
+}
+
 static void netlink_addresses(void) {
   struct {
     struct rtattr peer;
@@ -458,13 +482,30 @@ static void netlink_enumeration(void) {
 
 #endif
 
+static void descriptor_inheritance(void) {
+#ifndef _WIN32
+  int descriptors[2];
+  assert(qlinq_pipe_cloexec(descriptors) == 0);
+  for (size_t i = 0; i < 2; i++) {
+    assert(fcntl(descriptors[i], F_GETFD) & FD_CLOEXEC);
+    close(descriptors[i]);
+  }
+  int fd = qlinq_socket_cloexec(AF_INET, SOCK_DGRAM, 0);
+  assert(fd >= 0);
+  assert(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+  close(fd);
+#endif
+}
+
 int main(void) {
+  descriptor_inheritance();
   assert(!ifmon_is_default_iface("lo") && !ifmon_is_default_iface("lo:1"));
   assert(!ifmon_is_default_iface("lo0") && !ifmon_is_default_iface("lo1"));
   assert(!ifmon_is_default_iface("tun0") && !ifmon_is_default_iface("docker0"));
   assert(ifmon_is_default_iface("lon0") && ifmon_is_default_iface("local0"));
   snapshot_renames();
 #ifdef __linux__
+  tentative_addresses();
   netlink_addresses();
   netlink_enumeration();
 #endif

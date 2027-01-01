@@ -57,7 +57,7 @@ static bool pump(fixture_t *f) {
         valid = f->injecting;
         if (node == 0) {
           valid &= e.disconnect.remote && e.disconnect.application_error &&
-                   e.disconnect.error_code == 0x102;
+                   e.disconnect.error_code == 0x04;
           f->disconnected = true;
         }
         break;

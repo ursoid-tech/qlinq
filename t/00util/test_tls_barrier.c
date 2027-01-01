@@ -228,8 +228,19 @@ static void real_pair(unsigned cp, unsigned sp, const char *bad_server,
     assert(server.last.verify_peer && client.last.verify_peer);
     assert(server.last.handshake == QLINQ_TLS_HANDSHAKE_FULL &&
            client.last.handshake == QLINQ_TLS_HANDSHAKE_FULL);
-    assert(
-        transport_send_unicast(client.t, client.t->client_conn, "payload", 7));
+    moq_track_id_t xfer_track = {.type = MOQ_TRACK_DATA,
+                                 .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                 .name = "tls-xfer"};
+    assert(transport_subscribe_conn(server.t, server.t->conns[0], xfer_track));
+    for (unsigned i = 0; i < 1000 && !client.subscribed; i++)
+      tick_pair(&server, &client, 1);
+    assert(client.subscribed >= 1);
+    moq_object_t xfer_obj = {.track_id = xfer_track,
+                             .group_id = 0,
+                             .object_id = 0,
+                             .data = (const uint8_t *)"payload",
+                             .size = 7};
+    assert(transport_publish_ex(client.t, &xfer_obj) == QLINQ_SEND_SENT);
     for (unsigned i = 0; i < 1000 && !server.objects; i++)
       tick_pair(&server, &client, 1);
     assert(server.objects == 1);
@@ -278,35 +289,39 @@ static void real_pair(unsigned cp, unsigned sp, const char *bad_server,
 
 static size_t frame(uint8_t *out, uint8_t type, const void *payload,
                     size_t size) {
-  assert(qlinq_wire_encode_frame_header(out, 4096, type, size,
-                                        TRANSPORT_WIRE_MAX_STREAM_PAYLOAD) ==
-         QLINQ_WIRE_OK);
-  memcpy(out + QLINQ_WIRE_FRAME_HEADER_SIZE, payload, size);
-  return QLINQ_WIRE_FRAME_HEADER_SIZE + size;
+  size_t written = 0;
+  assert(qlinq_wire_encode_frame(out, 4096, type, payload, size,
+                                 TRANSPORT_WIRE_MAX_STREAM_PAYLOAD,
+                                 &written) == QLINQ_WIRE_OK);
+  return written;
 }
-static size_t controls(uint8_t *out, bool block_frontier) {
+static size_t controls(uint8_t *out, bool invalid_hello) {
   qlinq_wire_hello_t hello = {.role = QLINQ_WIRE_ROLE_CLIENT,
                               .max_paths = 1,
-                              .capabilities = QLINQ_WIRE_CAP_RELIABLE |
-                                              QLINQ_WIRE_CAP_DATAGRAM,
+                              .capabilities = QLINQ_WIRE_CAP_MULTIPATH |
+                                              QLINQ_WIRE_CAP_AUTHENTICATION,
                               .max_reliable_object_size = 1024,
                               .max_fec_object_size = 1024,
                               .max_subscriptions = 8,
                               .max_datagram_size = 1200};
-  if (block_frontier)
-    hello.capabilities |= QLINQ_WIRE_CAP_BLOCK_FRONTIER;
   uint8_t payload[256];
-  assert(qlinq_wire_encode_hello(payload, sizeof(payload), &hello) ==
-         QLINQ_WIRE_OK);
-  size_t n = frame(out, QLINQ_WIRE_HELLO, payload, QLINQ_WIRE_HELLO_SIZE);
+  size_t hello_len = 0;
+  assert(qlinq_wire_encode_hello(payload, sizeof(payload), &hello,
+                                 &hello_len) == QLINQ_WIRE_OK);
+  if (invalid_hello) {
+    /* append an unknown required (even) TLV key */
+    payload[1] = (uint8_t)(payload[1] + 1U);
+    payload[hello_len++] = 0x12;
+    payload[hello_len++] = 0x01;
+  }
+  size_t n = frame(out, QLINQ_WIRE_HELLO, payload, hello_len);
   n += frame(out + n, QLINQ_WIRE_AUTH_REQUEST, "test", 4);
-  qlinq_wire_track_t track = {.alias = 8, .track_type = MOQ_TRACK_DATA};
+  qlinq_wire_track_t track = {.sub_id = 8, .track_type = MOQ_TRACK_DATA};
   strcpy(track.name, "test");
   size_t len = 0;
   assert(qlinq_wire_encode_track(payload, sizeof(payload), &track, &len) ==
          QLINQ_WIRE_OK);
   n += frame(out + n, QLINQ_WIRE_SUBSCRIBE, payload, len);
-  n += frame(out + n, QLINQ_WIRE_UNICAST, "payload", 7);
   return n;
 }
 static void synthetic(unsigned failure, bool split) {
@@ -328,15 +343,24 @@ static void synthetic(unsigned failure, bool split) {
   assert(!transport_respond_auth(s.t, conn, true));
   assert(!conn->authenticated && auth_writes == before);
   conn->authenticated = true;
-  moq_track_id_t blocked_track = {.type = MOQ_TRACK_DATA, .name = "blocked"};
+  moq_track_id_t blocked_track = {.type = MOQ_TRACK_DATA,
+                                  .flags = MOQ_TRACK_FLAG_RELIABLE,
+                                  .name = "blocked"};
   assert(!transport_subscribe_conn(s.t, conn, blocked_track));
-  assert(!transport_send_unicast(s.t, conn, "payload", 7));
+  assert(transport_subscriptions_add(&conn->send_subscriptions,
+                                     blocked_track.type, blocked_track.flags,
+                                     blocked_track.name, 9));
+  moq_object_t blocked_obj = {
+      .track_id = blocked_track, .data = (const uint8_t *)"payload", .size = 7};
+  assert(transport_publish_ex(s.t, &blocked_obj) == QLINQ_SEND_NO_SUBSCRIBERS);
+  transport_subscriptions_remove(&conn->send_subscriptions, blocked_track.type,
+                                 blocked_track.name);
   assert(transport_subscriptions_count(&conn->receive_subscriptions) == 0);
   conn->authenticated = false;
   conn->protocol_ready = false;
   uint8_t bytes[4096];
-  const bool missing_block_frontier = failure == 5;
-  size_t size = controls(bytes, !missing_block_frontier);
+  const bool invalid_hello = failure == 5;
+  size_t size = controls(bytes, invalid_hello);
   inject_stream = conn->stream;
   inject_data = bytes;
   inject_size = split ? 3 : size;
@@ -349,13 +373,17 @@ static void synthetic(unsigned failure, bool split) {
   }
   quicly_stream_t *track = NULL;
   assert(quicly_get_or_open_stream(conn->quic, 3, &track) == 0);
-  uint8_t object[QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE + 7], wire[4096];
-  qlinq_wire_track_object_t header = {.alias = 8};
-  assert(qlinq_wire_encode_track_object(object, sizeof(object), &header) ==
-         QLINQ_WIRE_OK);
-  memcpy(object + QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE, "payload", 7);
-  size_t track_size =
-      frame(wire, QLINQ_WIRE_TRACK_OBJECT, object, sizeof(object));
+  uint8_t wire[4096];
+  size_t preface_len = 0, rec_hdr_len = 0;
+  assert(qlinq_wire_encode_stream_preface(wire, sizeof(wire),
+                                          QLINQ_WIRE_STREAM_TYPE_RELIABLE, 8,
+                                          &preface_len) == QLINQ_WIRE_OK);
+  qlinq_wire_reliable_record_t header = {0};
+  assert(qlinq_wire_encode_reliable_record_header(
+             wire + preface_len, sizeof(wire) - preface_len, &header, 7, 1024,
+             &rec_hdr_len) == QLINQ_WIRE_OK);
+  memcpy(wire + preface_len + rec_hdr_len, "payload", 7);
+  size_t track_size = preface_len + rec_hdr_len + 7;
   inject_stream = track;
   inject_data = wire;
   inject_size = track_size;
@@ -386,14 +414,14 @@ static void synthetic(unsigned failure, bool split) {
   transport_tls_observe(conn);
   transport_protocol_resume_deferred(conn);
   if (!failure) {
-    assert(s.connected == 1 && s.auth == 1 && s.ready == 1 && s.objects == 2 &&
+    assert(s.connected == 1 && s.auth == 1 && s.ready == 1 && s.objects == 1 &&
            s.subscribed == 1);
     assert(conn->tls_deferred_bytes == 0);
     assert(transport_stream_ingress_get(conn->stream).len == 0);
     assert(conn->tls.policy_accepted && conn->tls.selected_group == 4588);
     transport_protocol_resume_deferred(conn);
-    assert(s.auth == 1 && s.objects == 2 && s.subscribed == 1);
-  } else if (missing_block_frontier) {
+    assert(s.auth == 1 && s.objects == 1 && s.subscribed == 1);
+  } else if (invalid_hello) {
     assert(conn->tls.policy_accepted && !conn->hello_received);
     assert(!s.connected && !s.auth && !s.ready && !s.objects && !s.subscribed);
     assert(quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING);

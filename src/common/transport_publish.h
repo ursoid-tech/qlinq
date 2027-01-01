@@ -67,6 +67,11 @@ bool transport_publish_recipient_eligible(const transport_t *t,
 
 bool transport_publish_recovery_ready(transport_t *t,
                                       const moq_track_id_t *track_id);
+bool transport_track_has_checkpoint_subscribers(transport_t *t,
+                                                moq_track_id_t track_id);
+
+bool transport_publish_retire_frame(transport_t *t, const moq_track_id_t *track,
+                                    uint64_t group_id, uint64_t frame_id);
 
 bool transport_publish_flush_grouped(transport_t *t);
 int64_t transport_publish_idle_frontier_deadline(const transport_t *t);
@@ -84,11 +89,11 @@ bool transport_publish_finish_grouped(transport_t *t,
 void transport_publish_checkpoint_member_added(transport_t *t,
                                                transport_conn_t *conn,
                                                const moq_track_id_t *track_id,
-                                               uint8_t alias);
+                                               uint64_t sub_id);
 void transport_publish_checkpoint_member_removed(transport_t *t,
                                                  transport_conn_t *conn,
                                                  const moq_track_id_t *track_id,
-                                                 uint8_t alias);
+                                                 uint64_t sub_id);
 void transport_publish_checkpoint_connection_removed(transport_t *t,
                                                      transport_conn_t *conn);
 bool transport_publish_checkpoint_acked(

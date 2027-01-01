@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "fd_cloexec.h"
 #include <net/if.h>
 #include <poll.h>
 #include <pthread.h>
@@ -345,6 +346,15 @@ static int parse_netlink_address(ifmon_list_t *list, struct nlmsghdr *nlh) {
   if (!iface || iface->addr_count == IFMON_MAX_IPS_PER_IFACE ||
       (ifa->ifa_family != AF_INET && ifa->ifa_family != AF_INET6))
     return 0;
+  unsigned flags = ifa->ifa_flags;
+  int flags_len = nlh->nlmsg_len - NLMSG_LENGTH(sizeof(*ifa));
+  for (struct rtattr *rta = IFA_RTA(ifa); RTA_OK(rta, flags_len);
+       rta = RTA_NEXT(rta, flags_len)) {
+    if (rta->rta_type == IFA_FLAGS && RTA_PAYLOAD(rta) >= sizeof(flags))
+      memcpy(&flags, RTA_DATA(rta), sizeof(flags));
+  }
+  if (flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED))
+    return 0;
   ifmon_addr_t *addr = &iface->addrs[iface->addr_count];
   addr->family = ifa->ifa_family;
   addr->prefix_len = ifa->ifa_prefixlen;
@@ -417,7 +427,7 @@ static int list_get_into(ifmon_list_t *list, uint8_t *scratchpad,
                          size_t scratchpad_size) {
   if (!scratchpad || scratchpad_size < sizeof(struct nlmsghdr))
     return -1;
-  int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+  int fd = qlinq_socket_cloexec(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
   if (fd < 0)
     return -1;
   int result = -1;
@@ -667,6 +677,9 @@ static int list_get_into(ifmon_list_t *list, uint8_t *scratchpad,
           continue;
 
         if (iface->addr_count < IFMON_MAX_IPS_PER_IFACE) {
+          if (unicast->DadState == IpDadStateTentative ||
+              unicast->DadState == IpDadStateDuplicate)
+            continue;
           ifmon_addr_t *addr = &iface->addrs[iface->addr_count];
           addr->family = family;
           addr->prefix_len = unicast->OnLinkPrefixLength;
@@ -748,7 +761,7 @@ static void watcher_emit_initial(ifmon_watcher_t *w, ifmon_callback_t cb,
 static int open_event_socket(void) {
   int fd = -1;
 #if defined(__linux__)
-  fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+  fd = qlinq_socket_cloexec(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
   if (fd >= 0) {
     struct sockaddr_nl sa;
     memset(&sa, 0, sizeof(sa));
@@ -761,7 +774,7 @@ static int open_event_socket(void) {
   }
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) ||    \
     defined(__NetBSD__)
-  fd = socket(AF_ROUTE, SOCK_RAW, 0);
+  fd = qlinq_socket_cloexec(AF_ROUTE, SOCK_RAW, 0);
 #endif
 
   if (fd >= 0) {
@@ -817,9 +830,7 @@ int ifmon_watch_start(ifmon_watcher_t *w, ifmon_callback_t cb, void *userdata) {
   w->event_fd = -1;
   w->stop_pipe[0] = -1;
   w->stop_pipe[1] = -1;
-  watcher_emit_initial(w, cb, userdata);
-
-  if (pipe(w->stop_pipe) < 0)
+  if (qlinq_pipe_cloexec(w->stop_pipe) < 0)
     goto fail;
 
   w->event_fd = open_event_socket();
@@ -829,6 +840,8 @@ int ifmon_watch_start(ifmon_watcher_t *w, ifmon_callback_t cb, void *userdata) {
     goto fail;
   }
 
+  /* subscribe before the baseline so concurrent changes remain queued */
+  watcher_emit_initial(w, cb, userdata);
   atomic_store_explicit(&w->running, 1, memory_order_release);
   if (pthread_create(&w->thread, NULL, watcher_thread_func, w) != 0) {
     atomic_store_explicit(&w->running, 0, memory_order_release);
@@ -878,10 +891,12 @@ int ifmon_watch_start(ifmon_watcher_t *w, ifmon_callback_t cb, void *userdata) {
   w->notify_handle = INVALID_HANDLE_VALUE;
   InitializeCriticalSection(&w->lock);
   w->lock_initialized = 1;
-  watcher_emit_initial(w, cb, userdata);
-
+  EnterCriticalSection(&w->lock);
   DWORD res = NotifyUnicastIpAddressChange(AF_UNSPEC, windows_callback, w,
                                            FALSE, &w->notify_handle);
+  if (res == NO_ERROR)
+    watcher_emit_initial(w, cb, userdata);
+  LeaveCriticalSection(&w->lock);
   if (res != NO_ERROR)
     goto fail;
   return 0;

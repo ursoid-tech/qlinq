@@ -6,11 +6,11 @@
 
 static bool refill_limiter(transport_repair_limiter_t *limiter,
                            size_t requests_per_second, int64_t now_ms) {
-  if (!limiter || requests_per_second == 0 ||
-      requests_per_second > UINT64_MAX / 1000U)
+  uint64_t rps = (uint64_t)requests_per_second;
+  if (!limiter || rps == 0 || rps > UINT64_MAX / 1000U)
     return false;
 
-  uint64_t capacity = (uint64_t)requests_per_second * 1000U;
+  uint64_t capacity = rps * 1000U;
   if (!limiter->initialized) {
     limiter->initialized = true;
     if (limiter->last_refill_ms == 0) {

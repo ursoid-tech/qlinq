@@ -3,6 +3,7 @@
 #include "portable_sockets.h"
 #include "transport_group_cc.h"
 #include "transport_internal.h"
+#include "transport_math.h"
 #include "transport_publish.h"
 #include "transport_stream.h"
 
@@ -63,7 +64,8 @@ void transport_flexicast_close_socket(transport_t *t, int fd) {
 ssize_t transport_flexicast_receive_native(transport_t *t, size_t slot,
                                            uint8_t *packet, size_t capacity,
                                            transport_conn_t **source,
-                                           ptls_iovec_t *payload) {
+                                           ptls_iovec_t *payload,
+                                           uint64_t *sub_id) {
   if (!t || !t->drive_host.flexicast_io ||
       !t->drive_host.flexicast_io->receive) {
     errno = ENOTSUP;
@@ -72,7 +74,7 @@ ssize_t transport_flexicast_receive_native(transport_t *t, size_t slot,
   bool active = t->host_callback_active;
   t->host_callback_active = true;
   ssize_t received = t->drive_host.flexicast_io->receive(
-      t, slot, packet, capacity, source, payload);
+      t, slot, packet, capacity, source, payload, sub_id);
   t->host_callback_active = active;
   return received;
 }
@@ -899,15 +901,16 @@ static bool send_pending_bind(transport_flexicast_flow_t *flow,
                               transport_flexicast_member_t *member) {
   if (!flow || !member || !member->conn || !member->offer_bind_pending)
     return flow && member && !member->offer_bind_pending;
-  qlinq_wire_flexicast_bind_t bind = {.alias = member->alias,
+  qlinq_wire_flexicast_bind_t bind = {.sub_id = member->sub_id,
                                       .flow_id = flow->flow_id,
                                       .key_epoch = member->offer_epoch,
                                       .ack_path_id = member->ack_path_id};
-  uint8_t bind_buf[QLINQ_WIRE_FLEXICAST_BIND_SIZE];
-  if (qlinq_wire_encode_flexicast_bind(bind_buf, sizeof(bind_buf), &bind) !=
-          QLINQ_WIRE_OK ||
+  uint8_t bind_buf[QLINQ_WIRE_FLEXICAST_BIND_MAX_SIZE];
+  size_t bind_len = 0;
+  if (qlinq_wire_encode_flexicast_bind(bind_buf, sizeof(bind_buf), &bind,
+                                       &bind_len) != QLINQ_WIRE_OK ||
       !send_control(member->conn, QLINQ_WIRE_FLEXICAST_BIND, bind_buf,
-                    sizeof(bind_buf)))
+                    bind_len))
     return false;
   member->offer_bind_pending = false;
   return true;
@@ -975,12 +978,12 @@ static void on_source_member_state(quicly_flexicast_source_t *source,
     set_member_listening(flow, member, true);
     member->rejoining = false;
     if (member->recovery_baseline_pending) {
-      uint8_t alias = 0;
-      if (transport_subscriptions_find_alias(&conn->send_subscriptions,
-                                             &flow->track_id, &alias) == 0 &&
-          !transport_checkpoint_ack(conn, alias)->participating)
+      uint64_t sub_id = 0;
+      if (transport_subscriptions_find_id(&conn->send_subscriptions,
+                                          &flow->track_id, &sub_id) == 0 &&
+          !transport_checkpoint_ack(conn, sub_id)->participating)
         transport_publish_checkpoint_member_added(t, conn, &flow->track_id,
-                                                  alias);
+                                                  sub_id);
       member->recovery_baseline_pending = false;
     }
   }
@@ -1388,10 +1391,9 @@ find_source_cohort(transport_t *t, const moq_track_id_t *track) {
 }
 
 bool transport_flexicast_offer(transport_t *t, transport_conn_t *conn,
-                               const moq_track_id_t *track, uint8_t alias) {
+                               const moq_track_id_t *track, uint64_t sub_id) {
   if (!t || !conn || !track || !t->flexicast_enabled || !t->is_server ||
-      (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_REQUIRED) !=
-          QLINQ_WIRE_CAP_FLEXICAST_REQUIRED ||
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST) == 0 ||
       !quicly_flexicast_is_negotiated(conn->quic) ||
       (track->flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
     return false;
@@ -1440,14 +1442,14 @@ bool transport_flexicast_offer(transport_t *t, transport_conn_t *conn,
       release_flow(t, flow);
     return false;
   }
-  if ((member->joined || member->listening) && member->alias == alias)
+  if ((member->joined || member->listening) && member->sub_id == sub_id)
     return true;
   if (member->joined || member->listening) {
     member->rejoining = true;
     (void)quicly_flexicast_source_evict(flow->source_session, conn->quic,
                                         transport_now_ms(t));
   }
-  member->alias = alias;
+  member->sub_id = sub_id;
   if (!prepare_source_offer(t, flow, member)) {
     transport_flexicast_remove_member(t, conn, track);
     return false;
@@ -1591,16 +1593,16 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
       bind->key_epoch <= retired_epoch)
     return true;
   moq_track_id_t track;
-  if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
-                                            bind->alias, &track) != 0) {
-    if (transport_subscriptions_find_retired_by_alias(
-            &conn->receive_subscriptions, bind->alias, &track) != 0 ||
-        (track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
+  if (transport_subscriptions_find_by_id(&conn->receive_subscriptions,
+                                         bind->sub_id, &track) != 0) {
+    if (!transport_subscriptions_is_retired(&conn->receive_subscriptions,
+                                            bind->sub_id,
+                                            TRANSPORT_SUB_RETIRED_DATAGRAM))
       return false;
     transport_flexicast_flow_t *stale = find_flow(t, bind->flow_id);
     if (stale) {
       if (stale->source || stale->control_conn != conn ||
-          (stale->binding_received && stale->alias != bind->alias))
+          (stale->binding_received && stale->sub_id != bind->sub_id))
         return false;
       if (stale->join_sent && conn->fc_receiver) {
         quicly_flexicast_flow_id_t wire_id = flexicast_wire_id(stale->flow_id);
@@ -1618,8 +1620,6 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
   }
   if ((track.flags & MOQ_TRACK_FLAG_RELIABLE) != 0)
     return false;
-  transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
-                                            bind->alias);
   if (!ensure_receiver_session(t, conn))
     return false;
   transport_flexicast_flow_t *flow = find_flow(t, bind->flow_id);
@@ -1637,7 +1637,7 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
   if (flow->binding_received) {
     if (bind->key_epoch < flow->bind_generation)
       return true;
-    if (flow->alias != bind->alias)
+    if (flow->sub_id != bind->sub_id)
       return false;
     if (bind->key_epoch == flow->bind_generation &&
         flow->ack_path_id != bind->ack_path_id)
@@ -1650,7 +1650,7 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
     quicly_flexicast_flow_id_t wire_id = flexicast_wire_id(flow->flow_id);
     (void)quicly_flexicast_receiver_leave(conn->fc_receiver, &wire_id);
   }
-  flow->alias = bind->alias;
+  flow->sub_id = bind->sub_id;
   flow->ack_path_id = bind->ack_path_id;
   flow->bind_generation = bind->key_epoch;
   flow->track_id = track;
@@ -1804,10 +1804,13 @@ bool transport_flexicast_native_packet_valid(
 }
 
 /* accept replicated ciphertext only from validated control-connection paths */
-bool transport_flexicast_receive_unicast_ecn(
-    transport_t *t, uint8_t *packet, size_t size, const struct sockaddr *peer,
-    transport_conn_t **source, ptls_iovec_t *payload, uint8_t ecn) {
-  if (!t || !packet || size < 9 || !source || !payload ||
+bool transport_flexicast_receive_unicast_ecn(transport_t *t, uint8_t *packet,
+                                             size_t size,
+                                             const struct sockaddr *peer,
+                                             transport_conn_t **source,
+                                             ptls_iovec_t *payload,
+                                             uint64_t *sub_id, uint8_t ecn) {
+  if (!t || !packet || size < 9 || !source || !payload || !sub_id ||
       !t->flexicast_enabled || t->is_server || t->flexicast.active_count == 0 ||
       (packet[0] & 0xc0U) != 0x40U)
     return false;
@@ -1817,21 +1820,22 @@ bool transport_flexicast_receive_unicast_ecn(
     return false;
   *source = NULL;
   *payload = ptls_iovec_init(NULL, 0);
+  *sub_id = 0;
   if (!peer || !flow->join_sent || flow->multicast_unavailable ||
       !flow->control_conn || !flow->control_conn->quic ||
       !quicly_flexicast_is_validated_unicast_source(flow->control_conn->quic,
                                                     peer))
     return true;
   return transport_flexicast_receive_packet_ecn(t, packet, size, source,
-                                                payload, ecn);
+                                                payload, sub_id, ecn);
 }
 
 bool transport_flexicast_receive_packet_ecn(transport_t *t, uint8_t *packet,
                                             size_t packet_size,
                                             transport_conn_t **source_conn,
                                             ptls_iovec_t *payload,
-                                            uint8_t ecn) {
-  if (!t || !packet || !source_conn || !payload || packet_size < 9 ||
+                                            uint64_t *sub_id, uint8_t ecn) {
+  if (!t || !packet || !source_conn || !payload || !sub_id || packet_size < 9 ||
       !t->flexicast_enabled || t->is_server || t->flexicast.active_count == 0 ||
       (packet[0] & 0xc0U) != 0x40U)
     return false;
@@ -1842,24 +1846,14 @@ bool transport_flexicast_receive_packet_ecn(transport_t *t, uint8_t *packet,
     return false;
   *source_conn = flow->control_conn;
   *payload = ptls_iovec_init(NULL, 0);
+  *sub_id = 0;
   uint64_t packet_number = 0;
   int64_t now = transport_now_ms(t);
   int ret = quicly_flexicast_receive_datagram(
       flow->crypto, packet, packet_size, payload, &packet_number, ecn, now);
   if (ret == QUICLY_FLEXICAST_OK) {
-    /* The control connection's compact negotiation only covers unicast.
-     * Shared packets carry the full header and a flow-local alias. */
-    uint8_t type = 0;
-    if (qlinq_wire_decode_datagram_type(payload->base, payload->len, &type) ==
-        QLINQ_WIRE_OK) {
-      if (type == QLINQ_WIRE_DATAGRAM_FEC_COMPACT) {
-        *payload = ptls_iovec_init(NULL, 0);
-        t->stats.ep.malformed_datagrams++;
-      } else if (type == QLINQ_WIRE_DATAGRAM_FEC &&
-                 payload->len >= QLINQ_WIRE_FEC_HEADER_SIZE) {
-        payload->base[4] = flow->alias;
-      }
-    }
+    /* shared flexicast datagrams encode sub_id = 0; resolve via flow binding */
+    *sub_id = flow->sub_id;
     t->stats.ep.group_packets_received++;
     if (quicly_flexicast_ack_is_due(flow->crypto, now) &&
         !transport_simulated_loss(t, t->simulated_flexicast_feedback_loss_rate))
@@ -1973,7 +1967,7 @@ void tf_evaluate_slow_members(transport_t *t, transport_flexicast_flow_t *flow,
     bool below_floor = member_rate < floor;
     uint64_t reference = peer_median(rates, rate_count, member_rate);
     bool below_ratio =
-        (__uint128_t)member_rate * 100U < (__uint128_t)reference * ratio_pct;
+        !qlinq_mul_le_mul_u64(reference, ratio_pct, member_rate, 100U);
 
     if (below_floor || below_ratio) {
       /* a batch can hide either a healthy sample or a dip in peer rates;
@@ -1982,8 +1976,8 @@ void tf_evaluate_slow_members(transport_t *t, transport_flexicast_flow_t *flow,
           different_lows ? peer_median(lows, rate_count, info.delivery_low)
                          : reference;
       bool continuous = info.delivery_high < floor ||
-                        (__uint128_t)info.delivery_high * 100U <
-                            (__uint128_t)low_reference * ratio_pct;
+                        !qlinq_mul_le_mul_u64(low_reference, ratio_pct,
+                                              info.delivery_high, 100U);
       /* the comparison can first turn true on another receiver's ACK */
       if (!m->slow_since_ms || m->slow_since_ms < info.delivery_since ||
           !continuous)
@@ -2134,7 +2128,7 @@ void transport_flexicast_on_policy_updated(transport_t *t,
           find_source_cohort(t, &sub->track_id);
       if (existing && member_find(existing, conn))
         continue;
-      (void)transport_flexicast_offer(t, conn, &sub->track_id, sub->alias);
+      (void)transport_flexicast_offer(t, conn, &sub->track_id, sub->sub_id);
     }
   }
 }
@@ -2225,8 +2219,13 @@ static int32_t fc_member_loss_fp(const transport_flexicast_flow_t *flow,
   if (quicly_flexicast_get_member_stats(flow->crypto, member_id, &shared) ==
           QUICLY_FLEXICAST_OK &&
       (shared.delivered_packets || shared.lost_packets)) {
-    fp_wide_t total = (fp_wide_t)shared.delivered_packets + shared.lost_packets;
-    return (fp_t)((fp_wide_t)shared.lost_packets * FP_ONE / total);
+    uint64_t delivered = shared.delivered_packets;
+    uint64_t lost = shared.lost_packets;
+    if (UINT64_MAX - delivered < lost) {
+      delivered >>= 1;
+      lost >>= 1;
+    }
+    return (int32_t)qlinq_mul_div_u64(lost, (uint64_t)FP_ONE, delivered + lost);
   }
   return 0;
 }

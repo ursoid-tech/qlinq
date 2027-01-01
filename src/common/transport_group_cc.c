@@ -1,5 +1,6 @@
 /* unified BBRv3-inspired MCBBR multicast congestion controller */
 #include "transport_group_cc.h"
+#include "transport_math.h"
 #include <limits.h>
 #include <math.h>
 #include <stdbool.h>
@@ -871,8 +872,8 @@ static bool small_lossy_queue(const group_mcbbr_t *s, const mcbbr_peer_t *m,
   uint32_t min_rtt = m->win_min[0].rtt;
   return s->active > 2 && m->loss_baseline >= PPM / 50 && min_rtt &&
          rtt > min_rtt &&
-         (__uint128_t)(rtt - min_rtt) * bound(s, s->rate) <
-             4 * datagram_size(s) * 1000;
+         qlinq_mul_lt_u64((uint64_t)(rtt - min_rtt), bound(s, s->rate),
+                          4 * datagram_size(s) * 1000);
 }
 
 static uint64_t severe_bloat_slack(const group_mcbbr_t *s, uint32_t base_rtt) {
@@ -1009,22 +1010,22 @@ static uint64_t group_service_limit(group_mcbbr_t *s,
   bool recent = s->service_sample_at > 0 && f->now >= s->service_sample_at &&
                 (uint64_t)(f->now - s->service_sample_at) <= 6 * flight;
   uint64_t acked = ctx->sample_acked, lost = ctx->sample_lost;
-  if (ctx->measured && acked && (__uint128_t)acked + lost >= 4 &&
+  if (ctx->measured && acked && add_sat(acked, lost) >= 4 &&
       ctx->sample_sent_end > ctx->sample_sent_start) {
     uint64_t offered = ctx->sample_pacing_rate;
     uint32_t fanout = ctx->sample_fanout;
     uint64_t send_span =
         (uint64_t)(ctx->sample_sent_end - ctx->sample_sent_start);
     uint64_t ack_span = (uint64_t)(ctx->sample_ack_end - ctx->sample_ack_start);
-    __uint128_t delivered =
-        (__uint128_t)f->delivery_rate_bytes_per_second * fanout;
+    uint64_t delivered =
+        qlinq_mul_sat_u64(f->delivery_rate_bytes_per_second, fanout);
     /* use packet send timing when ACK spacing stretches the bucket */
     if (delivered < offered && ack_span > send_span)
-      delivered = delivered * ack_span / send_span;
+      delivered = qlinq_mul_div_u64(delivered, ack_span, send_span);
     /* copies sent separately can lose packets along independent paths */
     if (delivered < offered && fanout > 1)
-      delivered += delivered * lost / acked;
-    uint64_t target = delivered < offered ? (uint64_t)delivered : offered;
+      delivered = add_sat(delivered, qlinq_mul_div_u64(delivered, lost, acked));
+    uint64_t target = delivered < offered ? delivered : offered;
     uint32_t fraction = ratio(target, offered);
     if (!recent || f->now >= after(s->service_round, flight / 2)) {
       s->service_rate = recent ? s->service_peak : 0;
@@ -1100,10 +1101,11 @@ static void evaluate_delivery(group_mcbbr_t *s, mcbbr_peer_t *m,
   }
   uint32_t senders = active_senders(s);
   uint64_t med = s->hints.median_sender_rate_bytes_per_second;
-  bool cohort_over = !is_slotted_schedule(s, m, 8U) && senders >= 4 &&
-                     ((med > 0 && ctx->pacing_rate > (__uint128_t)med * 7 / 4 &&
-                       r < (PPM * 3) / 4) ||
-                      (ctx->pacing_rate > channel_share_rate(s) && r < 250000));
+  bool cohort_over =
+      !is_slotted_schedule(s, m, 8U) && senders >= 4 &&
+      ((med > 0 && qlinq_u64_cmp_mul_div(ctx->pacing_rate, med, 7U, 4U) > 0 &&
+        r < (PPM * 3) / 4) ||
+       (ctx->pacing_rate > channel_share_rate(s) && r < 250000));
   bool drop_ratio = m->clean_ratio
                         ? (uint64_t)r + m->clean_ratio / 10 < m->clean_ratio
                         : ((ctx->queued || cohort_over) && r < (PPM * 3) / 4);
@@ -1131,7 +1133,7 @@ static void evaluate_delivery(group_mcbbr_t *s, mcbbr_peer_t *m,
       s->startup_round_at = f->now;
     } else if (f->now >= after(s->startup_round_at, rf)) {
       s->startup_round_at = f->now;
-      if (s->bw_hi >= (__uint128_t)s->startup_bw_anchor * 5 / 4) {
+      if (qlinq_u64_cmp_mul_div(s->bw_hi, s->startup_bw_anchor, 5U, 4U) >= 0) {
         s->startup_bw_anchor = s->bw_hi;
         s->startup_flat_rounds = 0;
       } else if (++s->startup_flat_rounds >= 3) {
@@ -1359,7 +1361,7 @@ static void try_ack_growth(group_mcbbr_t *s, mcbbr_peer_t *m,
   if (s->hints.aggregate_rate_limit_bytes_per_second &&
       fair_startup > s->hints.aggregate_rate_limit_bytes_per_second)
     fair_startup = s->hints.aggregate_rate_limit_bytes_per_second;
-  if (multi_sender && (__uint128_t)fair_share * 2 < fair_startup)
+  if (multi_sender && qlinq_mul_lt_u64(fair_share, 2U, fair_startup))
     fair_startup = fair_share * 2;
   uint64_t app_cap = s->bw_hi ? scale(s->bw_hi, 85, 100) : 0;
   if (m->recent_delivery > app_cap)
@@ -1409,7 +1411,7 @@ static void try_ack_growth(group_mcbbr_t *s, mcbbr_peer_t *m,
       ((no_del_ok && !eff_loss &&
         ((ctx->rtt_calm && m->window_stable) ||
          (multi_sender && ctx->rtt_calm &&
-          pacing_rate < (__uint128_t)fair_startup * 2) ||
+          qlinq_u64_lt_mul(pacing_rate, fair_startup, 2U)) ||
          (cohort_med > pacing_rate && ctx->rtt_calm) ||
          (post_timeout_recover && ctx->fresh_rtt && !ctx->queued &&
           m->rising == 0 && (s->last_cut_was_timeout || ctx->post_cut)))) ||
@@ -1435,9 +1437,10 @@ static void try_ack_growth(group_mcbbr_t *s, mcbbr_peer_t *m,
   bool probe_queued = (ctx->queued || probe_rtt_guard) && ctx->fresh_rtt &&
                       ctx->sample_sent_at >= s->phase_at;
   if (s->bbr_phase == BBR_UP &&
-      (probe_queued || (!ctx->supports && s->bw_hi &&
-                        pacing_rate >= (__uint128_t)s->bw_hi * 5 / 4 &&
-                        f->now >= after(s->phase_at, 2 * ctx->group_flight)))) {
+      (probe_queued ||
+       (!ctx->supports && s->bw_hi &&
+        qlinq_u64_cmp_mul_div(pacing_rate, s->bw_hi, 5U, 4U) >= 0 &&
+        f->now >= after(s->phase_at, 2 * ctx->group_flight)))) {
     enter_cruise(s, f->now);
     if (probe_queued && !small_lossy_queue(s, m, m->rtt) &&
         s->congestion_seen && s->bw_hi && pacing_rate > s->bw_hi)
@@ -1459,7 +1462,7 @@ static void try_ack_growth(group_mcbbr_t *s, mcbbr_peer_t *m,
   if (s->growth_seen && s->congestion_seen && s->active > 2 && !proof &&
       ctx->fresh_rtt && ctx->sample_sent_at < s->last_growth &&
       ((!multi_sender &&
-        (__uint128_t)pacing_rate * ctx->latest_rtt >= 16 * mss * 1000) ||
+        !qlinq_mul_lt_u64(pacing_rate, ctx->latest_rtt, 16 * mss * 1000)) ||
        (pacing_rate < 4 * mss && near_cohort)))
     return;
   uint64_t headroom = s->bw_hi ? scale(s->bw_hi, 85, 100) : 0;
@@ -1718,7 +1721,8 @@ static void feedback_received(quicly_flexicast_cc_t *cc,
                      (m->loss_baseline > 0 || s->active > 2);
   ctx.cohort_saturated =
       !is_slotted_schedule(s, m, 8U) && multi_sender &&
-      ((cohort_med > 0 && ctx.pacing_rate > (__uint128_t)cohort_med * 7 / 4) ||
+      ((cohort_med > 0 &&
+        qlinq_u64_cmp_mul_div(ctx.pacing_rate, cohort_med, 7U, 4U) > 0) ||
        (ctx.pacing_rate > channel_share_rate(s) && ctx.usable &&
         m->recent_ratio < PPM / 4U));
   ctx.service_limit = group_service_limit(s, f, &ctx);

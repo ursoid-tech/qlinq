@@ -301,13 +301,16 @@ int main(void) {
   assert(f.server.conn->paths[0].measurement.quic_path == paths[0]);
   assert(f.server.conn->native_paths[paths[1]].measurement.quic_path ==
          paths[1]);
+  uint64_t owd_now = transport_now_ns(f.server.transport);
   f.server.conn->paths[0].owd_initialized = true;
   f.server.conn->paths[0].telemetry_path = paths[0];
   f.server.conn->paths[0].latest_owd_fp = FP_FROM_FLOAT(0.02f);
+  f.server.conn->paths[0].owd_at_ns = owd_now;
   f.server.conn->paths[0].budget.debt = 2 * FP_ONE;
   f.server.conn->native_paths[paths[1]].owd_initialized = true;
   f.server.conn->native_paths[paths[1]].telemetry_path = paths[1];
   f.server.conn->native_paths[paths[1]].latest_owd_fp = FP_FROM_FLOAT(0.07f);
+  f.server.conn->native_paths[paths[1]].owd_at_ns = owd_now;
   f.server.conn->native_paths[paths[1]].budget.debt = 4 * FP_ONE;
   transport_path_mask_t both_paths = {0}, only_first = {0}, only_second = {0};
   transport_path_mask_set(&both_paths, paths[0]);

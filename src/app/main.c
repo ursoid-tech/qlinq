@@ -9,8 +9,10 @@
 #include "qlinq.h"
 #include "qlinq_bridge.h"
 #include "xfer.h"
+#include "xfer_file.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
@@ -19,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -149,6 +152,8 @@ typedef struct {
   uint64_t transfer_disk_bytes;
   bool transfer_batch_ready;
   bool transfer_flush_pending;
+  int input_flags;
+  bool input_flags_changed;
   FILE *input;
   FILE *output;
   FILE *stats_output;
@@ -294,6 +299,10 @@ static bool on_record(void *user_data, const qlinq_event_t *event) {
     }
   }
 
+  if (!app->xfer && app->options->receive_limit != 0 &&
+      app->received_records >= app->options->receive_limit)
+    return true;
+
   const uint8_t *data = event->record.data;
   size_t size = event->record.size;
   if (app->xfer) {
@@ -351,12 +360,7 @@ static void handle_app_events(app_t *app) {
         app->failed = true;
       break;
     case QLINQ_EVENT_SUBSCRIBER_JOINED:
-      if (event.stream == app->pub_stream)
-        app->subscriptions++;
-      break;
     case QLINQ_EVENT_SUBSCRIBER_LEFT:
-      if (event.stream == app->pub_stream && app->subscriptions != 0)
-        app->subscriptions--;
       break;
     case QLINQ_EVENT_PEER_DISCONNECTED:
       if (app->xfer && event.peer_id == app->xfer_peer_id) {
@@ -398,6 +402,11 @@ static void handle_app_events(app_t *app) {
     }
     qlinq_event_release(&event);
   }
+  if (app->pub_stream) {
+    qlinq_stream_stats_t stats;
+    if (qlinq_stream_get_stats(app->pub_stream, &stats))
+      app->subscriptions = stats.subscribers;
+  }
 }
 
 static void on_log(void *user_data, const qlinq_log_event_t *event) {
@@ -415,20 +424,21 @@ static void on_log(void *user_data, const qlinq_log_event_t *event) {
   }
 }
 
+static uint64_t publish_target(const app_t *app, int64_t now) {
+  if (app->options->mbps <= 0)
+    return UINT64_MAX;
+  int64_t elapsed_ms = now > app->started_at ? now - app->started_at : 0;
+  double target = (double)elapsed_ms / 1000.0 * (app->options->mbps * 1e6) /
+                  (8.0 * app->options->message_size);
+  return target >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)target;
+}
+
 static void service_publish(app_t *app, int64_t now) {
   if (!app->input || app->input_eof ||
       app->subscriptions < app->options->required_subscriptions)
     return;
 
-  uint64_t target_records = UINT64_MAX;
-  if (app->options->mbps > 0) {
-    int64_t elapsed_ms = now - app->started_at;
-    if (elapsed_ms < 0)
-      elapsed_ms = 0;
-    target_records =
-        (uint64_t)((double)elapsed_ms / 1000.0 * (app->options->mbps * 1e6) /
-                   (8.0 * app->options->message_size));
-  }
+  uint64_t target_records = publish_target(app, now);
 
   size_t batch = app->options->send_batch ? app->options->send_batch : 32;
   for (size_t i = 0; i < batch; i++) {
@@ -466,7 +476,7 @@ static void service_publish(app_t *app, int64_t now) {
                              .size = app->pending_size,
                              .priority = 1};
     qlinq_send_result_t result = qlinq_stream_send(app->pub_stream, &record);
-    if (result == QLINQ_SEND_WOULD_BLOCK)
+    if (result == QLINQ_SEND_WOULD_BLOCK || result == QLINQ_SEND_NO_SUBSCRIBERS)
       break;
     if (result == QLINQ_SEND_INVALID || result == QLINQ_SEND_FAILED ||
         result == QLINQ_SEND_PARTIAL) {
@@ -739,9 +749,7 @@ static bool parse_bridge_leg_opt(bridge_leg_opts_t *leg, const char *suffix,
  */
 static int validate_bridge_options(options_t *options) {
   if (options->experimental_cuback ||
-      (options->eager_subscribe && options->wait_subscribers_set) ||
-      (options->count_limit != 0 && options->receive_limit != 0 &&
-       options->count_limit != options->receive_limit))
+      (options->eager_subscribe && options->wait_subscribers_set))
     return 0;
 
   bridge_leg_opts_t *up = &options->legs[LEG_UPSTREAM];
@@ -831,6 +839,7 @@ static bool parse_options(int argc, char **argv, options_t *options) {
                          .mbps = 0.0,
                          .repair_mode = QLINQ_REPAIR_AUTO,
                          .verify_peer = true};
+  options->auth_token = (const uint8_t *)getenv("QLINQ_AUTH_TOKEN");
   uint64_t parsed;
   bool mode_set = false, raw_options = false, transfer_timeout_set = false;
   bool track_set = false, bridge_only = false, bridge_incompatible = false;
@@ -1403,20 +1412,12 @@ static void service_app(app_t *app) {
     if (app->transfer_batch_ready)
       timeout = 0;
 
-    if (app->input && !app->input_eof && app->pending_size == 0 &&
-        app->subscriptions >= options->required_subscriptions) {
-      if (options->mbps <= 0) {
-        timeout = 0;
-      } else {
-        int64_t elapsed_ms = app_monotonic_ms() - app->started_at;
-        uint64_t target =
-            (uint64_t)((double)elapsed_ms / 1000.0 * (options->mbps * 1e6) /
-                       (8.0 * options->message_size));
-        if (app->sent_records < target)
-          timeout = 0;
-      }
-    }
     int xfer_fd = app->xfer ? app_xfer_get_fd(app->xfer) : -1;
+    if (!app->xfer && app->input && !app->input_eof && app->pending_size == 0 &&
+        app->subscriptions >= options->required_subscriptions &&
+        app_monotonic_ms() >= app->next_send_at &&
+        app->sent_records < publish_target(app, app_monotonic_ms()))
+      xfer_fd = fileno(app->input);
     qlinq_status_t st =
         qlinq_service_fd(app->context, timeout, xfer_fd, POLLIN, NULL);
     if (st < QLINQ_STATUS_OK && st != QLINQ_STATUS_AGAIN) {
@@ -1485,8 +1486,31 @@ static void populate_limits(qlinq_limits_t *limits, const options_t *options,
   limits->max_udp_payload_bytes = options->max_udp_payload_size;
 }
 
+static FILE *open_destination(const char *path, bool *created) {
+  *created = false;
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+  if (fd >= 0) {
+    *created = true;
+  } else if (errno == EEXIST) {
+    fd = open(path, O_WRONLY, 0666);
+  }
+  if (fd < 0)
+    return NULL;
+  FILE *file = fdopen(fd, "wb");
+  if (!file) {
+    int saved_errno = errno;
+    close(fd);
+    if (*created)
+      unlink(path);
+    *created = false;
+    errno = saved_errno;
+  }
+  return file;
+}
+
 static int run_app(const options_t *options) {
   app_t app = {.options = options};
+  bool created[3] = {false, false, false};
   if (options->input_path && !options->transfer) {
     app.input = strcmp(options->input_path, "-") == 0
                     ? stdin
@@ -1500,7 +1524,7 @@ static int run_app(const options_t *options) {
   if (options->output_path && !options->transfer) {
     app.output = strcmp(options->output_path, "-") == 0
                      ? stdout
-                     : fopen(options->output_path, "wb");
+                     : open_destination(options->output_path, &created[1]);
     if (!app.output) {
       fprintf(stderr, "qlinq-app: unable to open output: %s\n",
               strerror(errno));
@@ -1509,12 +1533,104 @@ static int run_app(const options_t *options) {
     }
   }
   if (options->stats_path) {
-    app.stats_output = fopen(options->stats_path, "w");
+    app.stats_output = open_destination(options->stats_path, &created[2]);
     if (!app.stats_output) {
       fprintf(stderr, "qlinq-app: unable to open stats: %s\n", strerror(errno));
       app.failed = true;
       goto cleanup;
     }
+  }
+
+  /* open destinations without truncation, then compare the opened identities;
+   * this also catches redirected standard streams and hard links */
+  struct stat identities[3];
+  bool present[3] = {false, false, false};
+  FILE *files[3] = {app.input, app.output, app.stats_output};
+  const char *paths[3] = {options->input_path, options->output_path,
+                          options->stats_path};
+  for (size_t i = 0; i < 3; i++) {
+    if (files[i]) {
+      if (fstat(fileno(files[i]), &identities[i]) != 0) {
+        fprintf(stderr, "qlinq-app: inspect file failed: %s\n",
+                strerror(errno));
+        app.failed = true;
+        goto cleanup;
+      }
+      present[i] = true;
+    } else if (options->transfer && paths[i] && strcmp(paths[i], "-") != 0) {
+      if (stat(paths[i], &identities[i]) == 0)
+        present[i] = true;
+      else if (errno != ENOENT) {
+        fprintf(stderr, "qlinq-app: inspect transfer path failed: %s\n",
+                strerror(errno));
+        app.failed = true;
+        goto cleanup;
+      }
+    }
+    for (size_t j = 0; j < i; j++) {
+      if (present[i] && present[j] &&
+          (S_ISREG(identities[i].st_mode) || S_ISREG(identities[j].st_mode)) &&
+          identities[i].st_dev == identities[j].st_dev &&
+          identities[i].st_ino == identities[j].st_ino) {
+        fprintf(stderr,
+                "qlinq-app: input, output and stats must be distinct files\n");
+        app.failed = true;
+        goto cleanup;
+      }
+    }
+  }
+  if (options->transfer && options->output_path && app.stats_output) {
+    for (unsigned sidecar = 0; sidecar < XFER_FILE_SIDECAR_COUNT; sidecar++) {
+      char *path = xfer_file_sidecar_path(options->output_path, sidecar);
+      struct stat st;
+      if (!path) {
+        fprintf(stderr,
+                "qlinq-app: allocate transfer sidecar path failed: %s\n",
+                strerror(errno));
+        app.failed = true;
+        goto cleanup;
+      }
+      int status = stat(path, &st);
+      int error = errno;
+      free(path);
+      if (status != 0 && error != ENOENT) {
+        fprintf(stderr, "qlinq-app: inspect transfer sidecar failed: %s\n",
+                strerror(error));
+        app.failed = true;
+        goto cleanup;
+      }
+      if (status == 0 && st.st_dev == identities[2].st_dev &&
+          st.st_ino == identities[2].st_ino) {
+        fprintf(
+            stderr,
+            "qlinq-app: stats and transfer sidecars must be distinct files\n");
+        app.failed = true;
+        goto cleanup;
+      }
+    }
+  }
+  for (size_t i = 1; i < 3; i++) {
+    if (files[i] && files[i] != stdout && S_ISREG(identities[i].st_mode) &&
+        ftruncate(fileno(files[i]), 0) != 0) {
+      fprintf(stderr, "qlinq-app: truncate destination failed: %s\n",
+              strerror(errno));
+      app.failed = true;
+      goto cleanup;
+    }
+  }
+  created[1] = created[2] = false;
+  if (app.input) {
+    app.input_flags = fcntl(fileno(app.input), F_GETFL);
+    if (app.input_flags < 0 ||
+        fcntl(fileno(app.input), F_SETFL, app.input_flags | O_NONBLOCK) < 0) {
+      fprintf(stderr, "qlinq-app: make input nonblocking failed: %s\n",
+              strerror(errno));
+      app.failed = true;
+      goto cleanup;
+    }
+    app.input_flags_changed = true;
+  }
+  if (app.stats_output) {
     fprintf(app.stats_output,
             "elapsed_ms\tnode\ttx_records\trx_records\trx_bytes\t"
             "track_ends_sent\ttrack_ends_received\tcheckpoints_sent\t"
@@ -1671,6 +1787,8 @@ cleanup:
     qlinq_context_destroy(app.context);
   app_xfer_destroy(app.xfer);
   free(app.message);
+  if (app.input_flags_changed)
+    (void)fcntl(fileno(app.input), F_SETFL, app.input_flags);
   if (app.input && app.input != stdin)
     fclose(app.input);
   if (app.output && app.output != stdout && fclose(app.output) != 0) {
@@ -1679,6 +1797,10 @@ cleanup:
   }
   if (app.stats_output)
     fclose(app.stats_output);
+  if (created[1] && options->output_path)
+    unlink(options->output_path);
+  if (created[2] && options->stats_path)
+    unlink(options->stats_path);
   return app.failed ? 1 : 0;
 }
 
@@ -1764,7 +1886,8 @@ static int run_bridge_app(const options_t *options) {
   uint64_t limit =
       options->count_limit != 0 ? options->count_limit : options->receive_limit;
   bopt.stop_on_limit = limit != 0;
-  bopt.bridge.record_limit = limit;
+  bopt.bridge.record_limit = options->count_limit;
+  bopt.bridge.receive_record_limit = options->receive_limit;
   bopt.bridge.eager_subscribe = options->eager_subscribe;
   bopt.bridge.min_downstream_subscribers =
       options->required_subscriptions ? options->required_subscriptions : 1U;

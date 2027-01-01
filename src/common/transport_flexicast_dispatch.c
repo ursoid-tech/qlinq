@@ -697,7 +697,7 @@ dispatch_payload(transport_t *t, transport_flexicast_flow_t *flow,
       return FLEXICAST_DISPATCH_FAILED;
     if (size > pacing_available(t, flow))
       return FLEXICAST_DISPATCH_WAIT_CREDIT;
-    if (queued->size >= QLINQ_WIRE_FEC_HEADER_SIZE) {
+    if (queued->size >= QLINQ_WIRE_FEC_HEADER_BASE_SIZE) {
       (void)qlinq_wire_stamp_fec_deadline(
           queued->data, queued->size, queued->deadline.origin_time_ns,
           queued->deadline.expires_at_ns, queued->deadline.explicit_unlimited,

@@ -4,7 +4,7 @@ use warnings;
 use Test::More;
 use t::Util;
 for my $mode ('--base', '--mcbbr', '--mcbbr-replicated', '--native', '--native6',
-              '--native6-fallback', '--mixed-retry', '--join-fallback',
+              '--native6-fallback', '--mixed-retry', '--mixed-deadline', '--join-fallback',
               '--ack-fallback', '--pacing', '--control-flood', '--policy',
               '--membership', '--membership6', '--unsubscribe', '--unsubscribe6') {
     subtest "Flexicast $mode" => sub {

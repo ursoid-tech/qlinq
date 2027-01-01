@@ -443,64 +443,74 @@ static int test_subscription_state_lifetime(void) {
   transport_subscription_state_t *state =
       transport_subscriptions_get_state(&table, 8);
   CHECK(state != NULL, "active state exists");
-  CHECK(transport_subscriptions_next_alias(&table, 8) == 9,
-        "active alias is unavailable");
   transport_gap_active_slot(&state->object_gap)->pending.mask = 3;
   CHECK(!transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "other", 8) &&
             transport_subscriptions_get_state(&table, 8) == state &&
             transport_gap_active_slot(&state->object_gap)->pending.mask == 3,
-        "alias collision preserves incumbent recovery state");
+        "sub_id collision preserves incumbent recovery state");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
                                     MOQ_TRACK_FLAG_FEC_RATELESS, "one", 9) &&
             !transport_subscriptions_get_state(&table, 8) &&
             !transport_gap_has_pending(
                 &transport_subscriptions_get_state(&table, 9)->object_gap),
-        "alias remap retires obsolete recovery state");
-  CHECK(transport_subscriptions_next_alias(&table, 8) == 8 &&
-            transport_subscriptions_next_alias(&table, 9) == 10,
-        "alias remap releases the old alias and reserves the new one");
-  moq_track_id_t by_alias;
-  CHECK(transport_subscriptions_find_by_alias(&table, 8, &by_alias) != 0 &&
-            transport_subscriptions_find_by_alias(&table, 9, &by_alias) == 0 &&
-            strcmp(by_alias.name, "one") == 0,
-        "alias index migrates with subscription");
+        "sub_id remap retires obsolete recovery state");
+  moq_track_id_t by_id;
+  CHECK(transport_subscriptions_find_by_id(&table, 8, &by_id) != 0 &&
+            transport_subscriptions_find_by_id(&table, 9, &by_id) == 0 &&
+            strcmp(by_id.name, "one") == 0,
+        "sub_id index migrates with subscription");
   transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "one");
-  CHECK(transport_subscriptions_find_by_alias(&table, 9, &by_alias) != 0,
-        "removed alias cannot resolve stale track");
-  CHECK(!transport_subscriptions_get_state(&table, 9) &&
-            transport_subscriptions_next_alias(&table, 9) == 9 &&
-            transport_subscriptions_allocate_alias(&table, 8) == 10,
+  CHECK(transport_subscriptions_find_by_id(&table, 9, &by_id) != 0,
+        "removed sub_id cannot resolve stale track");
+  CHECK(!transport_subscriptions_get_state(&table, 9),
         "unsubscribe releases recovery state");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "two", 9) &&
             !transport_gap_has_pending(
                 &transport_subscriptions_get_state(&table, 9)->object_gap),
-        "reused alias starts without obsolete gaps");
+        "re-registered sub_id starts without obsolete gaps");
   CHECK(transport_subscriptions_init(&table, 1) &&
             !transport_subscriptions_get_state(&table, 9),
         "reinitialization releases prior active state");
-  CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA, 0, "last",
-                                    UINT8_MAX) &&
-            transport_subscriptions_next_alias(&table, UINT8_MAX) == -1,
-        "last occupied alias has no successor");
-  transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "last");
-  CHECK(transport_subscriptions_next_alias(&table, UINT8_MAX) == UINT8_MAX,
-        "last alias can be reused");
-  CHECK(transport_subscriptions_init(&table, 2), "reset table for retirement");
+  CHECK(transport_subscriptions_init(&table, 2),
+        "reset table for monotonic ids");
+  uint64_t id1 = transport_subscriptions_allocate_id(&table);
+  uint64_t id2 = transport_subscriptions_allocate_id(&table);
+  CHECK(id1 == 1 && id2 == 2, "monotonic sub_ids start at 1 and increment");
   CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
-                                    MOQ_TRACK_FLAG_FEC_RATELESS, "a", 8),
-        "occupy dynamic alias 8");
-  transport_subscriptions_retire(&table, 8);
+                                    MOQ_TRACK_FLAG_FEC_RATELESS, "a", id1),
+        "occupy sub_id 1");
+  transport_subscriptions_retire(&table, id1);
   transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "a");
-  table.next_dynamic_alias = 8;
-  CHECK(transport_subscriptions_allocate_alias(&table, 8) == 9,
-        "retired alias is skipped on wraparound while unconfirmed");
-  CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
-                                    MOQ_TRACK_FLAG_FEC_RATELESS, "b", 9),
-        "occupy successor alias 9");
-  transport_subscriptions_confirm_peer_sync(&table, 9);
-  table.next_dynamic_alias = 8;
-  CHECK(transport_subscriptions_allocate_alias(&table, 8) == 8,
-        "retired alias is reclaimed after ordered peer control sync");
+  CHECK(transport_subscriptions_find_by_id(&table, id1, &by_id) != 0 &&
+            transport_subscriptions_find_retired_by_id(&table, id1, &by_id) ==
+                0 &&
+            by_id.type == MOQ_TRACK_DATA &&
+            by_id.flags == MOQ_TRACK_FLAG_FEC_RATELESS &&
+            transport_subscriptions_is_retired(
+                &table, id1, TRANSPORT_SUB_RETIRED_CHECKPOINT) &&
+            !transport_subscriptions_is_retired(&table, id1,
+                                                TRANSPORT_SUB_RETIRED_RELIABLE),
+        "retired ring resolves recently unsubscribed sub_id");
+  /* churn past the 64-entry ring with unrelated reliable tracks; id1 must
+   * remain recognized as a retired checkpoint subscription */
+  for (unsigned n = 0; n < TRANSPORT_SUBSCRIPTION_RETIRED_RING + 10U; n++) {
+    uint64_t next = transport_subscriptions_allocate_id(&table);
+    CHECK(transport_subscriptions_add(&table, MOQ_TRACK_DATA,
+                                      MOQ_TRACK_FLAG_RELIABLE, "churn", next),
+          "add churn reliable track");
+    transport_subscriptions_retire(&table, next);
+    transport_subscriptions_remove(&table, MOQ_TRACK_DATA, "churn");
+  }
+  CHECK(transport_subscriptions_is_retired(&table, id1,
+                                           TRANSPORT_SUB_RETIRED_CHECKPOINT) &&
+            !transport_subscriptions_is_retired(
+                &table, id1 + 200U, TRANSPORT_SUB_RETIRED_CHECKPOINT),
+        "evicted retired checkpoint sub_id stays ignored while unsolicited "
+        "ids remain rejected");
+  CHECK(QLINQ_CONTENT_TELEMETRY == 6 && MOQ_TRACK_TELEMETRY == 6,
+        "telemetry content enum value preserved for ABI compatibility");
+  uint64_t id3 = transport_subscriptions_allocate_id(&table);
+  CHECK(id3 > id2, "retired sub_id is never reused");
   transport_subscriptions_destroy(&table);
   return 0;
 }
@@ -761,8 +771,9 @@ static int test_path_pacing_inputs(void) {
   budget = (transport_path_budget_t){.rate = FP_ONE, .debt = FP_ONE};
   for (uint64_t ns = 1000; ns <= 2000000; ns += 1000)
     (void)transport_path_budget_update(&budget, FP_ONE, ns);
-  CHECK(budget.debt ==
-            FP_ONE - (fp_t)((fp_wide_t)FP_ONE * 2000000 / 1000000000),
+  CHECK(budget.debt == FP_ONE - (fp_t)qlinq_mul_div_u64((uint64_t)FP_ONE,
+                                                        UINT64_C(2000000),
+                                                        UINT64_C(1000000000)),
         "sub-unit drainage survives repeated short updates");
 
   budget = (transport_path_budget_t){
@@ -1171,7 +1182,213 @@ static int test_pktinfo_preservation(void) {
   return 0;
 }
 
+#if defined(__SIZEOF_INT128__)
+static uint64_t math_prng(uint64_t *state) {
+  uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
+  z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+  z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+  return z ^ (z >> 31);
+}
+#endif
+
+static int test_portable_math(void) {
+  /* saturation and edge checks independent of __int128 availability */
+  CHECK(qlinq_mul_sat_u64(UINT64_MAX, 2U) == UINT64_MAX &&
+            qlinq_mul_sat_u64(UINT64_MAX, 0U) == 0U &&
+            qlinq_mul_sat_u64(UINT64_C(1) << 32, UINT64_C(1) << 32) ==
+                UINT64_MAX,
+        "saturating u64 multiply bounds overflow");
+  uint64_t rem = 123;
+  CHECK(qlinq_mul_add_divmod_u64(UINT64_MAX, UINT64_MAX, UINT64_MAX, 0U,
+                                 &rem) == UINT64_MAX &&
+            rem == 0U,
+        "mul_add_divmod saturates on zero divisor");
+  CHECK(qlinq_mul_add_divmod_u64(UINT64_MAX, UINT64_MAX, UINT64_MAX, 2U,
+                                 &rem) == UINT64_MAX &&
+            rem == 0U,
+        "mul_add_divmod saturates on quotient overflow");
+  CHECK(qlinq_mul_sub_div_ceil_u64(10U, 10U, 100U, 3U) == 0U &&
+            qlinq_mul_sub_div_ceil_u64(10U, 10U, 99U, 3U) == 1U &&
+            qlinq_mul_sub_div_ceil_u64(10U, 10U, 97U, 3U) == 1U &&
+            qlinq_mul_sub_div_ceil_u64(10U, 10U, 96U, 3U) == 2U &&
+            qlinq_mul_sub_div_ceil_u64(UINT64_MAX, 2U, 0U, 1U) == UINT64_MAX,
+        "mul_sub_div_ceil rounds up and saturates cleanly");
+  CHECK(qlinq_mul_lt_u64(2U, 2U, 5U) && !qlinq_mul_lt_u64(2U, 3U, 6U) &&
+            !qlinq_mul_lt_u64(UINT64_MAX, 2U, UINT64_MAX) &&
+            qlinq_u64_lt_mul(UINT64_MAX, (uint64_t)INT64_MAX + 1U, 2U) &&
+            !qlinq_u64_lt_mul(6U, 2U, 3U) && qlinq_u64_lt_mul(5U, 2U, 3U),
+        "overflow-safe u64 product comparisons");
+  CHECK(qlinq_u64_cmp_mul_div(UINT64_MAX, UINT64_MAX, 7U, 4U) < 0 &&
+            qlinq_u64_cmp_mul_div(1U, 1U, 5U, 4U) == 0 &&
+            qlinq_u64_cmp_mul_div(2U, 1U, 5U, 4U) > 0,
+        "overflow-safe floor(y * num / den) comparisons");
+
+  CHECK(fp_add(INT64_MAX, 1) == INT64_MAX &&
+            fp_add(INT64_MIN, -1) == INT64_MIN &&
+            fp_add(INT64_MIN, INT64_MIN) == INT64_MIN &&
+            fp_sub(INT64_MAX, -1) == INT64_MAX &&
+            fp_sub(0, INT64_MIN) == INT64_MAX &&
+            fp_sub(-1, INT64_MIN) == INT64_MAX &&
+            fp_sub(INT64_MIN, INT64_MIN) == 0 &&
+            fp_sub(INT64_MIN, 1) == INT64_MIN &&
+            fp_sub(-2, INT64_MAX) == INT64_MIN,
+        "fp_add and fp_sub saturate across int64 bounds");
+  CHECK(fp_mul(INT64_MIN, FP_ONE) == INT64_MIN &&
+            fp_mul(INT64_MIN, -FP_ONE) == INT64_MAX &&
+            fp_mul(INT64_MAX, FP_ONE) == INT64_MAX &&
+            fp_mul(INT64_MAX, INT64_MAX) == INT64_MAX &&
+            fp_mul(INT64_MIN, INT64_MAX) == INT64_MIN && fp_mul(-1, 1) == 0 &&
+            fp_mul(-FP_ONE - 1, 1) == -1 &&
+            fp_div(INT64_MIN, FP_ONE) == INT64_MIN &&
+            fp_div(INT64_MIN, -FP_ONE) == INT64_MAX &&
+            fp_div(INT64_MIN, 1) == INT64_MIN &&
+            fp_div(INT64_MAX, 0) == INT64_MAX && fp_div(-1, 0) == INT64_MIN &&
+            fp_div(-1, 2) == -(FP_ONE / 2),
+        "fp_mul and fp_div saturate and truncate toward zero");
+  CHECK(fp_sqrt(0) == 0 && fp_sqrt(-FP_ONE) == 0 &&
+            fp_sqrt(FP_FROM_INT(4)) == FP_FROM_INT(2) &&
+            fp_sqrt(FP_FROM_INT(9)) == FP_FROM_INT(3) &&
+            fp_sqrt(FP_ONE) == FP_ONE &&
+            fp_sqrt(INT64_MAX) == INT64_C(1099511627775),
+        "fp_sqrt covers small, unit, and int64_max inputs");
+
+#if defined(__SIZEOF_INT128__)
+  static const uint64_t uvals[] = {0,
+                                   1,
+                                   2,
+                                   3,
+                                   4,
+                                   5,
+                                   7,
+                                   1000,
+                                   (uint64_t)FP_ONE,
+                                   UINT64_C(1000000),
+                                   UINT64_C(1000000000),
+                                   UINT32_MAX,
+                                   (uint64_t)UINT32_MAX + 1U,
+                                   UINT64_MAX >> FP_FRAC_BITS,
+                                   (UINT64_MAX >> FP_FRAC_BITS) + 1U,
+                                   (uint64_t)INT64_MAX,
+                                   (uint64_t)INT64_MAX + 1U,
+                                   UINT64_MAX - 1U,
+                                   UINT64_MAX};
+  static const int64_t ivals[] = {INT64_MIN,
+                                  INT64_MIN + 1,
+                                  -FP_FROM_INT(100000),
+                                  -FP_ONE - 1,
+                                  -FP_ONE,
+                                  -1,
+                                  0,
+                                  1,
+                                  FP_ONE,
+                                  FP_ONE + 1,
+                                  FP_FROM_INT(100000),
+                                  (int64_t)(UINT64_MAX >> FP_FRAC_BITS),
+                                  (int64_t)(UINT64_MAX >> FP_FRAC_BITS) + 1,
+                                  INT64_MAX - 1,
+                                  INT64_MAX};
+  size_t nu = sizeof(uvals) / sizeof(uvals[0]);
+  size_t ni = sizeof(ivals) / sizeof(ivals[0]);
+  /* cross-check portable 128-bit helpers against native __int128 */
+  uint64_t seed = UINT64_C(0x51a7f3c9d2e4b801);
+  for (size_t i = 0; i < nu; i++) {
+    for (size_t j = 0; j < nu; j++) {
+      uint64_t a = uvals[i], b = uvals[j];
+      qlinq_u128_t p = qlinq_u128_mul(a, b);
+      __extension__ unsigned __int128 ref =
+          (__extension__(unsigned __int128) a) * b;
+      CHECK(p.hi == (uint64_t)(ref >> 64) && p.lo == (uint64_t)ref,
+            "qlinq_u128_mul matches native 128-bit product");
+      uint64_t c = uvals[(i + j) % nu];
+      CHECK(qlinq_mul_lt_u64(a, b, c) == (ref < c) &&
+                qlinq_u64_lt_mul(c, a, b) == (c < ref),
+            "u64 mul compare matches native 128-bit");
+      uint64_t d = uvals[(i * 3 + j + 1) % nu];
+      __extension__ unsigned __int128 ref2 =
+          (__extension__(unsigned __int128) c) * d;
+      CHECK(qlinq_mul_le_mul_u64(a, b, c, d) == (ref <= ref2),
+            "mul_le_mul matches native 128-bit");
+      if (d != 0) {
+        uint64_t add = uvals[(i + 2 * j) % nu];
+        uint64_t pr = 0;
+        uint64_t pq = qlinq_u128_divmod_u64(qlinq_u128_add_u64(p, add), d, &pr);
+        __extension__ unsigned __int128 num = ref + add;
+        __extension__ unsigned __int128 rq = num / d;
+        uint64_t exp_q = rq > UINT64_MAX ? UINT64_MAX : (uint64_t)rq;
+        uint64_t exp_r = rq > UINT64_MAX ? 0U : (uint64_t)(num % d);
+        CHECK(pq == exp_q && pr == exp_r,
+              "qlinq_u128_divmod_u64 matches native 128-bit");
+        uint64_t cw = qlinq_mul_sub_div_ceil_u64(a, b, add, d);
+        uint64_t exp_cw = 0;
+        if (ref > add) {
+          __extension__ unsigned __int128 cq = (ref - add - 1U) / d;
+          exp_cw = cq >= UINT64_MAX ? UINT64_MAX : (uint64_t)cq + 1U;
+        }
+        CHECK(cw == exp_cw,
+              "qlinq_mul_sub_div_ceil_u64 matches native 128-bit");
+        __extension__ unsigned __int128 rdiv = ref / d;
+        int exp_cmp = c < rdiv ? -1 : (c > rdiv ? 1 : 0);
+        CHECK(qlinq_u64_cmp_mul_div(c, a, b, d) == exp_cmp,
+              "qlinq_u64_cmp_mul_div matches native 128-bit");
+      }
+    }
+  }
+  for (size_t iter = 0; iter < 4096; iter++) {
+    uint64_t a = math_prng(&seed);
+    uint64_t b = math_prng(&seed);
+    uint64_t add = math_prng(&seed);
+    uint64_t d = math_prng(&seed) | 1U;
+    if (iter & 1)
+      a >>= (iter % 48);
+    if (iter & 2)
+      d >>= (iter % 56);
+    if (d == 0)
+      d = 1U;
+    qlinq_u128_t p = qlinq_u128_mul(a, b);
+    uint64_t pr = 0, mr = 0;
+    uint64_t pq = qlinq_u128_divmod_u64(qlinq_u128_add_u64(p, add), d, &pr);
+    uint64_t mq = qlinq_mul_add_divmod_u64(a, b, add, d, &mr);
+    __extension__ unsigned __int128 num =
+        (__extension__(unsigned __int128) a) * b + add;
+    __extension__ unsigned __int128 rq = num / d;
+    uint64_t exp_q = rq > UINT64_MAX ? UINT64_MAX : (uint64_t)rq;
+    uint64_t exp_r = rq > UINT64_MAX ? 0U : (uint64_t)(num % d);
+    CHECK(pq == exp_q && pr == exp_r && mq == exp_q && mr == exp_r,
+          "random qlinq_u128_divmod_u64 matches native 128-bit");
+  }
+  for (size_t i = 0; i < ni; i++) {
+    for (size_t j = 0; j < ni; j++) {
+      fp_t a = ivals[i], b = ivals[j];
+      __extension__ __int128 rm = ((__extension__(__int128) a) * b) / FP_ONE;
+      fp_t exp_m =
+          rm > INT64_MAX ? INT64_MAX : (rm < INT64_MIN ? INT64_MIN : (fp_t)rm);
+      CHECK(fp_mul(a, b) == exp_m, "fp_mul matches native 128-bit");
+      if (b != 0) {
+        __extension__ __int128 rd = ((__extension__(__int128) a) * FP_ONE) / b;
+        fp_t exp_d = rd > INT64_MAX ? INT64_MAX
+                                    : (rd < INT64_MIN ? INT64_MIN : (fp_t)rd);
+        CHECK(fp_div(a, b) == exp_d, "fp_div matches native 128-bit");
+      }
+    }
+    if (ivals[i] > 0) {
+      fp_t r = fp_sqrt(ivals[i]);
+      __extension__ unsigned __int128 scaled =
+          (__extension__(unsigned __int128)(uint64_t) ivals[i]) << FP_FRAC_BITS;
+      __extension__ unsigned __int128 r2 =
+          (__extension__(unsigned __int128)(uint64_t) r) * (uint64_t)r;
+      __extension__ unsigned __int128 r1 =
+          (__extension__(unsigned __int128)((uint64_t)r + 1U)) *
+          ((uint64_t)r + 1U);
+      CHECK(r2 <= scaled && scaled < r1, "fp_sqrt satisfies floor(sqrt) bound");
+    }
+  }
+#endif
+  return 0;
+}
+
 int main(void) {
+  CHECK(test_portable_math() == 0,
+        "portable 64-bit and fixed-point math helpers");
   CHECK(test_address_identity() == 0, "scoped address and endpoint identity");
   CHECK(test_pktinfo_preservation() == 0,
         "IP_PKTINFO destination capture and egress preservation");
@@ -1263,14 +1480,12 @@ int main(void) {
   CHECK(transport_subscriptions_add(&subscriptions, track.type, track.flags,
                                     track.name, 8),
         "subscription add");
-  uint8_t alias = 0;
-  CHECK(transport_subscriptions_find_alias(&subscriptions, &track, &alias) ==
-                0 &&
-            alias == 8,
-        "subscription alias lookup");
+  uint64_t sub_id = 0;
+  CHECK(transport_subscriptions_find_id(&subscriptions, &track, &sub_id) == 0 &&
+            sub_id == 8,
+        "subscription id lookup");
   moq_track_id_t resolved;
-  CHECK(transport_subscriptions_find_by_alias(&subscriptions, 8, &resolved) ==
-                0 &&
+  CHECK(transport_subscriptions_find_by_id(&subscriptions, 8, &resolved) == 0 &&
             strcmp(resolved.name, track.name) == 0,
         "subscription track lookup");
   quicly_stream_t *fake_stream = (quicly_stream_t *)(uintptr_t)1;
@@ -1278,8 +1493,8 @@ int main(void) {
   transport_subscriptions_clear_stream(&subscriptions, fake_stream);
   CHECK(transport_subscriptions_find(&subscriptions, &track)->stream == NULL,
         "subscription stream clearing");
-  CHECK(transport_subscriptions_next_alias(&subscriptions, 8) == 9,
-        "subscription next alias");
+  CHECK(transport_subscriptions_allocate_id(&subscriptions) == 1,
+        "subscription monotonic id");
   transport_subscriptions_remove(&subscriptions, track.type, track.name);
   CHECK(!transport_subscriptions_contains(&subscriptions, &track),
         "subscription removal");
@@ -1461,21 +1676,15 @@ int main(void) {
   negotiation_transport.owner_thread = pthread_self();
   negotiation_transport.client_conn = &negotiation_conn;
   negotiation_transport.repair_mode = QLINQ_REPAIR_AUTO;
-  negotiation_conn.peer_capabilities = QLINQ_WIRE_CAP_FEC_RATELESS;
-  CHECK(transport_get_effective_repair_mode(
-            &negotiation_transport, &negotiation_conn, &rateless_track) ==
-            QLINQ_REPAIR_INDEXED,
-        "legacy rateless peer falls back to indexed repair");
-  negotiation_conn.peer_capabilities |= QLINQ_WIRE_CAP_RATELESS_REPAIR;
   CHECK(transport_get_effective_repair_mode(
             &negotiation_transport, &negotiation_conn, &rateless_track) ==
             QLINQ_REPAIR_RATELESS,
-        "rateless capability enables degree-of-freedom repair");
+        "rateless track enables degree-of-freedom repair by default");
   negotiation_transport.repair_mode = QLINQ_REPAIR_INDEXED;
   CHECK(transport_get_effective_repair_mode(
             &negotiation_transport, &negotiation_conn, &rateless_track) ==
             QLINQ_REPAIR_INDEXED,
-        "indexed preference overrides rateless capability");
+        "indexed preference overrides rateless default");
 
   transport_repair_limiter_t limiter = {0};
   CHECK(transport_repair_limiter_take(&limiter, 4, 100) &&

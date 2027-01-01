@@ -39,8 +39,9 @@ bool __wrap_transport_queue_datagram_on_quic_path_deadline(
         break;
       if ((row[0] == 'B' || row[0] == 'C') && row[1] >= 'A' && row[1] <= 'Z') {
         char hex[QUICLY_MAX_CID_LEN_V1 * 2 + 1];
-        fprintf(stderr, "pbr-expect %s %u %" PRIu64 " %" PRIu64 " %c %c\n",
-                connection_id(conn->quic, hex), fec.alias, fec.group_id,
+        fprintf(stderr,
+                "pbr-expect %s %" PRIu64 " %" PRIu64 " %" PRIu64 " %c %c\n",
+                connection_id(conn->quic, hex), fec.sub_id, fec.group_id,
                 fec.object_id, row[0], row[1]);
       }
     }
@@ -61,8 +62,8 @@ static void observe_row(quicly_receive_datagram_frame_t *self,
   if (qlinq_wire_decode_fec_header(data.base, data.len, &fec) ==
       QLINQ_WIRE_OK) {
     char hex[QUICLY_MAX_CID_LEN_V1 * 2 + 1];
-    fprintf(stderr, "pbr-row %s %u %" PRIu64 " %" PRIu64 " %s %u %u\n",
-            connection_id(conn, hex), fec.alias, fec.group_id, fec.object_id,
+    fprintf(stderr, "pbr-row %s %" PRIu64 " %" PRIu64 " %" PRIu64 " %s %u %u\n",
+            connection_id(conn, hex), fec.sub_id, fec.group_id, fec.object_id,
             observer->source, fec.symbol_index,
             !!(fec.flags & QLINQ_WIRE_FEC_FLAG_PARITY));
   }

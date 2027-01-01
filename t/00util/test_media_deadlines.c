@@ -121,8 +121,8 @@ static void dl_pub_sent(transport_t *tx, moq_track_id_t track, uint64_t gid,
 static void dl_send_rx_nack(media_sim_rig_t *rig, moq_track_id_t track,
                             uint64_t gid, uint64_t oid, const uint16_t *missing,
                             size_t count, bool full_object) {
-  uint8_t alias = 0;
-  assert(transport_subscriptions_find_alias(
+  uint64_t alias = 0;
+  assert(transport_subscriptions_find_id(
              &rig->ep[1].conn->receive_subscriptions, &track, &alias) == 0);
   assert(transport_recovery_send_nack(rig->ep[1].conn, alias, gid, oid, missing,
                                       count, full_object));
@@ -1028,9 +1028,9 @@ static void test_dmtp_staging_edf_and_public_api(void) {
 
   transport_t *tx = rig->ep[0].transport;
   transport_conn_t *conn = rig->ep[0].conn;
-  uint8_t alias = 0;
-  assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,
-                                            &alias) == 0);
+  uint64_t alias = 0;
+  assert(transport_subscriptions_find_id(&conn->send_subscriptions, &track,
+                                         &alias) == 0);
   size_t limit = transport_datagram_payload_limit(conn, 0);
   assert(limit > QLINQ_WIRE_FEC_HEADER_SIZE + 64U);
 
@@ -1812,11 +1812,12 @@ static void test_repro10_frontier_coalescing_preserves_finite_cutoff(void) {
   assert(transport_publish_flush(tx));
   /* the unlimited sibling's frontier can overtake its source; check the
    * exact request for the dropped finite object throughout its ACK window */
-  uint8_t alias = 0, expired_nack[20];
+  uint64_t alias = 0;
+  uint8_t expired_nack[QLINQ_WIRE_NACK_HEADER_MAX_SIZE];
   size_t size = 0;
   transport_conn_t *receiver = rig->ep[1].conn;
-  assert(transport_subscriptions_find_alias(&receiver->receive_subscriptions,
-                                            &track, &alias) == 0);
+  assert(transport_subscriptions_find_id(&receiver->receive_subscriptions,
+                                         &track, &alias) == 0);
   assert(qlinq_wire_encode_nack(expired_nack, sizeof(expired_nack), alias,
                                 QLINQ_WIRE_NACK_WHOLE_OBJECT, 0, 0, NULL, 0,
                                 &size) == QLINQ_WIRE_OK);
@@ -2404,7 +2405,7 @@ dl_find_receiver_group_checkpoint(transport_conn_t *conn, moq_track_id_t track,
       transport_subscriptions_find(&conn->receive_subscriptions, &track);
   assert(sub != NULL);
   const transport_object_gap_state_t *gap =
-      transport_object_gap(conn, sub->alias);
+      transport_object_gap(conn, sub->sub_id);
   assert(gap != NULL);
   for (size_t i = 0; i < QLINQ_CHECKPOINT_GROUP_HISTORY; i++) {
     if (gap->group_checkpoints[i].active &&
@@ -2506,7 +2507,7 @@ static void test_repro34_deferred_retire_across_two_group_rollovers(void) {
   media_rig_destroy(rig);
 }
 
-static void dl_seed_refill_gap(transport_conn_t *rx_conn, uint8_t alias,
+static void dl_seed_refill_gap(transport_conn_t *rx_conn, uint64_t alias,
                                transport_subscription_state_t *sub_st,
                                int64_t now_ms, uint64_t deadline_ns) {
   transport_object_gap_state_t *gap = &sub_st->object_gap;
@@ -2539,9 +2540,9 @@ static void test_review6_recovery_refill_frontier_and_unavailable_stage(void) {
     transport_t *rx = rig->ep[1].transport;
     transport_conn_t *rx_conn = rig->ep[1].conn;
 
-    uint8_t alias = 0;
-    assert(transport_subscriptions_find_alias(&rx_conn->receive_subscriptions,
-                                              &track, &alias) == 0);
+    uint64_t alias = 0;
+    assert(transport_subscriptions_find_id(&rx_conn->receive_subscriptions,
+                                           &track, &alias) == 0);
     transport_subscription_state_t *sub_st = transport_subscriptions_get_state(
         &rx_conn->receive_subscriptions, alias);
     assert(sub_st != NULL);
@@ -2611,9 +2612,9 @@ static void test_review6_recovery_refill_frontier_and_unavailable_stage(void) {
     transport_t *rx = rig->ep[1].transport;
     transport_conn_t *rx_conn = rig->ep[1].conn;
 
-    uint8_t alias = 0;
-    assert(transport_subscriptions_find_alias(&rx_conn->receive_subscriptions,
-                                              &track, &alias) == 0);
+    uint64_t alias = 0;
+    assert(transport_subscriptions_find_id(&rx_conn->receive_subscriptions,
+                                           &track, &alias) == 0);
     transport_subscription_state_t *sub_st = transport_subscriptions_get_state(
         &rx_conn->receive_subscriptions, alias);
     assert(sub_st != NULL);
@@ -2836,9 +2837,9 @@ static void test_retained_deadline_socket_incarnation(void) {
   socket->egress_confined = true;
   qlinq_route_policy_t route = {
       .enabled = true, .allowed_uplinks = 1, .tag = 38};
-  uint8_t alias;
-  assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,
-                                            &alias) == 0);
+  uint64_t alias;
+  assert(transport_subscriptions_find_id(&conn->send_subscriptions, &track,
+                                         &alias) == 0);
   uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 24U];
   uint64_t origin = transport_now_ns(tx);
   media_encode_fec_dgram(packet, sizeof(packet), alias, 9, 0, 0, 1, false, 0,
@@ -3075,9 +3076,9 @@ static void test_rateless_nack_and_rack_dedup(void) {
   transport_t *tx = rig->ep[0].transport;
   transport_conn_t *tx_conn = rig->ep[0].conn;
   transport_conn_t *rx_conn = rig->ep[1].conn;
-  uint8_t alias = 0;
-  assert(transport_subscriptions_find_alias(&tx_conn->send_subscriptions,
-                                            &track, &alias) == 0);
+  uint64_t alias = 0;
+  assert(transport_subscriptions_find_id(&tx_conn->send_subscriptions, &track,
+                                         &alias) == 0);
   const transport_subscription_state_t *sub =
       transport_subscriptions_get_state(&tx_conn->send_subscriptions, alias);
   assert(sub != NULL);

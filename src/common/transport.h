@@ -21,6 +21,10 @@
 
 /* opaque handles for transport state and connections */
 typedef struct transport_t transport_t;
+typedef struct {
+  uint64_t cutoff_ns;
+  bool terminal, retryable, recipient_terminal;
+} transport_publication_attempt_t;
 typedef struct transport_conn_t transport_conn_t;
 
 typedef enum {
@@ -169,14 +173,16 @@ typedef bool (*transport_socket_callback_t)(void *user_data,
 #define TRANSPORT_MAX_FEC_GROUP_SIZE (32U * 1024U)
 #define TRANSPORT_MAX_INITIAL_CWND_PACKETS 65535U
 
-#define TRANSPORT_APP_ERROR_PROTOCOL                                           \
-  QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x100U)
+/* protocol close codes stay in < 0x40 (aligned with moq-lite), leaving
+ * 0x40..2^62-1 for opaque application error codes */
 #define TRANSPORT_APP_ERROR_AUTHENTICATION                                     \
-  QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x101U)
-#define TRANSPORT_APP_ERROR_TLS_POLICY                                         \
-  QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x103U)
+  QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x02U)
+#define TRANSPORT_APP_ERROR_PROTOCOL                                           \
+  QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x03U)
 #define TRANSPORT_APP_ERROR_RESOURCE_LIMIT                                     \
-  QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x102U)
+  QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x04U)
+#define TRANSPORT_APP_ERROR_TLS_POLICY                                         \
+  QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE(0x31U)
 
 typedef struct {
   qlinq_endpoint_config_t ep;
@@ -244,10 +250,6 @@ bool transport_unsubscribe(transport_t *t, moq_track_id_t track_id);
 
 /* request a video keyframe from the publisher (client-side) */
 bool transport_request_keyframe(transport_t *t, moq_track_id_t track_id);
-
-/* send private unicast data (such as input events) to a specific connection */
-bool transport_send_unicast(transport_t *t, transport_conn_t *conn,
-                            const void *data, size_t size);
 
 /* initiate session authentication (client-side) */
 bool transport_send_auth(transport_t *t, transport_conn_t *conn,

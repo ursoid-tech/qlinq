@@ -50,6 +50,10 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
   if (!transport_resolve_group_policy(&merged, NULL, &resolved, NULL, 0))
     return false;
   for (size_t i = 0; i < ep->bind_address_count; i++) {
+    if (ep->bind_interface_names[i] &&
+        (!ep->bind_interface_names[i][0] ||
+         strlen(ep->bind_interface_names[i]) >= 64))
+      return false;
     if (!ep->bind_addresses[i])
       return false;
   }

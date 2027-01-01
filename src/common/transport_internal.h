@@ -294,6 +294,7 @@ typedef struct {
   uint64_t bytes_received;
   transport_egress_t egress;
   size_t remote_index;
+  size_t configured_slot; /* slot + 1, zero for discovered paths */
   bool open_pending;
   uint64_t open_retry_at_ms;
 } transport_local_path_t;
@@ -323,11 +324,14 @@ typedef struct {
   bool owd_initialized;
   size_t telemetry_path;
   fp_t latest_owd_fp;
+  uint64_t owd_at_ns;
   uint64_t owd_sample_seq;
   uint64_t last_telemetry_s_ns;
   uint64_t next_telemetry_pong_ns;
   uint64_t true_rtt_us;
   uint64_t true_rtt_at_ns;
+  uint64_t true_rtt_acked;
+  uint64_t true_rtt_base_srtt_us;
   bool state_overridden;
 } transport_conn_path_t;
 
@@ -336,7 +340,7 @@ typedef struct {
 typedef struct {
   bool active;
   bool is_parity;
-  uint8_t alias;
+  uint64_t sub_id;
   uint16_t symbol_index;
   uint64_t token;
   uint64_t sub_generation;
@@ -358,7 +362,7 @@ typedef struct {
   uint16_t assembler_buckets[QLINQ_ASSEMBLER_BUCKETS];
   struct {
     bool active;
-    uint8_t alias;
+    uint64_t sub_id;
     uint64_t generation;
     uint64_t group_id;
     uint64_t frame_id;
@@ -375,7 +379,7 @@ typedef struct {
   } subblock_frames[QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES];
   struct {
     bool active;
-    uint8_t alias;
+    uint64_t sub_id;
     uint64_t generation;
     uint64_t group_id;
     uint64_t frame_id;
@@ -384,6 +388,8 @@ typedef struct {
 } transport_receive_state_t;
 
 struct transport_t {
+  /* only internal bridge sends install an attempt for the duration of a call */
+  transport_publication_attempt_t *publication_attempt;
   transport_drive_host_t drive_host;
   bool host_callback_active, turn_active;
   void *host_context; /* optional owner of the public polling wrapper */
@@ -420,6 +426,7 @@ struct transport_t {
   uint16_t bind_port; /* Stable while all local interfaces are unavailable. */
   struct sockaddr_storage configured_bind_addrs[TRANSPORT_MAX_PATHS];
   size_t num_configured_bind_addrs;
+  char configured_bind_interface_names[TRANSPORT_MAX_PATHS][64];
   char path_interface_names[TRANSPORT_MAX_PATHS][64];
   size_t num_path_interface_names;
   uint64_t topology_generation;
@@ -582,7 +589,7 @@ typedef struct {
   bool whole_object;
   bool from_rack;
   bool exhausted_counted;
-  uint8_t alias;
+  uint64_t sub_id;
   uint64_t sub_generation;
   uint64_t group_id;
   uint64_t object_id;
@@ -691,7 +698,7 @@ struct transport_conn_t {
   transport_subscription_table_t send_subscriptions;
   transport_subscription_table_t receive_subscriptions;
   bool quic_ready;
-  bool path_probe_handshake_confirmed;
+  bool handshake_confirmed;
   bool hello_sent;
   bool hello_received;
   bool protocol_ready;
@@ -887,12 +894,33 @@ static inline bool transport_conn_resolve_quic_path(
   return true;
 }
 
+#define QLINQ_TELEMETRY_MIN_AGE_NS UINT64_C(250000000)
+#define QLINQ_TELEMETRY_MAX_AGE_NS UINT64_C(1000000000)
+
+static inline uint64_t
+transport_telemetry_max_age_ns(const quicly_path_stats_t *stats) {
+  uint64_t base_us = stats ? transport_path_min_rtt_us(stats) : 0U;
+  if (base_us == 0U && stats)
+    base_us = transport_path_smoothed_rtt_us(stats);
+  uint64_t scaled_ns = base_us > UINT64_MAX / UINT64_C(4000)
+                           ? QLINQ_TELEMETRY_MAX_AGE_NS
+                           : base_us * UINT64_C(4000);
+  if (scaled_ns < QLINQ_TELEMETRY_MIN_AGE_NS)
+    return QLINQ_TELEMETRY_MIN_AGE_NS;
+  if (scaled_ns > QLINQ_TELEMETRY_MAX_AGE_NS)
+    return QLINQ_TELEMETRY_MAX_AGE_NS;
+  return scaled_ns;
+}
+
 static inline fp_t
 transport_slot_relative_owd_fp(const transport_conn_path_t *slot,
-                               size_t quic_path) {
-  return (slot && slot->owd_initialized && slot->telemetry_path == quic_path)
-             ? slot->latest_owd_fp
-             : 0;
+                               size_t quic_path, uint64_t now_ns,
+                               const quicly_path_stats_t *stats) {
+  if (!slot || !slot->owd_initialized || slot->telemetry_path != quic_path ||
+      slot->owd_at_ns == 0 || now_ns < slot->owd_at_ns ||
+      now_ns - slot->owd_at_ns > transport_telemetry_max_age_ns(stats))
+    return 0;
+  return slot->latest_owd_fp;
 }
 
 static inline transport_conn_path_t *
@@ -989,31 +1017,27 @@ static inline void transport_connection_cache_forget(transport_t *t,
     t->connection_cache[slot] = NULL;
 }
 
-/* State exists only while its alias has a negotiated subscription. Callers
- * must resolve the alias before accessing it; unknown wire aliases are rejected
- * by the protocol parser and never cause an allocation. */
+/* state exists only while its subscription id is active */
 static inline transport_object_gap_state_t *
-transport_object_gap(const transport_conn_t *conn, uint8_t alias) {
+transport_object_gap(const transport_conn_t *conn, uint64_t sub_id) {
   transport_subscription_state_t *state =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   return state ? &state->object_gap : NULL;
 }
 
 static inline transport_checkpoint_ack_state_t *
-transport_checkpoint_ack(const transport_conn_t *conn, uint8_t alias) {
+transport_checkpoint_ack(const transport_conn_t *conn, uint64_t sub_id) {
   transport_subscription_state_t *state =
-      transport_subscriptions_get_state(&conn->send_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->send_subscriptions, sub_id);
   return state ? &state->checkpoint_ack : NULL;
 }
 
-#define QLINQ_TRUE_RTT_MAX_AGE_NS UINT64_C(250000000)
-
-static inline uint64_t transport_update_true_rtt_ewma(uint64_t prev_us,
-                                                      uint64_t prev_at_ns,
-                                                      uint64_t sample_us,
-                                                      uint64_t now_ns) {
+static inline uint64_t
+transport_update_true_rtt_ewma(uint64_t prev_us, uint64_t prev_at_ns,
+                               uint64_t sample_us, uint64_t now_ns,
+                               const quicly_path_stats_t *stats) {
   if (prev_us == 0 || prev_at_ns == 0 || now_ns < prev_at_ns ||
-      now_ns - prev_at_ns > QLINQ_TRUE_RTT_MAX_AGE_NS)
+      now_ns - prev_at_ns > transport_telemetry_max_age_ns(stats))
     return sample_us;
   if (sample_us * 4U <= prev_us * 3U)
     return sample_us;
@@ -1023,47 +1047,59 @@ static inline uint64_t transport_update_true_rtt_ewma(uint64_t prev_us,
 }
 
 static inline uint64_t
-transport_effective_rx_true_rtt_us(const transport_rx_path_telemetry_t *rx,
-                                   uint64_t now_ns,
-                                   const quicly_path_stats_t *stats) {
+transport_effective_true_rtt_us(uint64_t true_rtt_us, uint64_t true_rtt_at_ns,
+                                uint64_t true_rtt_acked,
+                                uint64_t true_rtt_base_srtt_us, uint64_t now_ns,
+                                const quicly_path_stats_t *stats) {
   uint64_t quic_srtt_us = stats ? transport_path_smoothed_rtt_us(stats) : 0U;
-  if (!rx || rx->true_rtt_us == 0 || rx->true_rtt_at_ns == 0 ||
-      now_ns < rx->true_rtt_at_ns ||
-      now_ns - rx->true_rtt_at_ns > QLINQ_TRUE_RTT_MAX_AGE_NS)
+  if (true_rtt_us == 0 || true_rtt_at_ns == 0 || now_ns < true_rtt_at_ns ||
+      now_ns - true_rtt_at_ns > transport_telemetry_max_age_ns(stats))
     return quic_srtt_us;
-  if (stats && stats->acked > rx->true_rtt_acked && quic_srtt_us > 0) {
-    if (quic_srtt_us < rx->true_rtt_us)
+  if (stats && stats->acked > true_rtt_acked && quic_srtt_us > 0) {
+    if (quic_srtt_us < true_rtt_us)
       return quic_srtt_us;
     uint64_t min_us = transport_path_min_rtt_us(stats);
     uint64_t latest_us =
         (isfinite(stats->rtt.latest) && stats->rtt.latest > 0.0f)
             ? (uint64_t)((double)stats->rtt.latest * 1000.0 + 0.5)
             : 0U;
-    if (rx->true_rtt_base_srtt_us > 0 &&
-        quic_srtt_us > rx->true_rtt_base_srtt_us) {
-      uint64_t adj_us =
-          rx->true_rtt_us + (quic_srtt_us - rx->true_rtt_base_srtt_us);
+    if (true_rtt_base_srtt_us > 0 && quic_srtt_us > true_rtt_base_srtt_us) {
+      uint64_t delta_us = quic_srtt_us - true_rtt_base_srtt_us;
+      uint64_t adj_us = delta_us > UINT64_MAX - true_rtt_us
+                            ? UINT64_MAX
+                            : true_rtt_us + delta_us;
       return (latest_us > min_us + UINT64_C(25000) && quic_srtt_us > adj_us)
                  ? quic_srtt_us
                  : adj_us;
     }
-    if (latest_us > min_us + UINT64_C(25000) && quic_srtt_us > rx->true_rtt_us)
+    if (latest_us > min_us + UINT64_C(25000) && quic_srtt_us > true_rtt_us)
       return quic_srtt_us;
+  } else if (quic_srtt_us > 0 && quic_srtt_us < true_rtt_us) {
+    return quic_srtt_us;
   }
-  return rx->true_rtt_us;
+  return true_rtt_us;
 }
 
 static inline uint64_t
-transport_effective_tx_true_rtt_us(uint64_t true_rtt_us, uint64_t sample_at_ns,
+transport_effective_rx_true_rtt_us(const transport_rx_path_telemetry_t *rx,
                                    uint64_t now_ns,
                                    const quicly_path_stats_t *stats) {
-  uint64_t quic_srtt_us = stats ? transport_path_smoothed_rtt_us(stats) : 0U;
-  if (true_rtt_us == 0 || sample_at_ns == 0 || now_ns < sample_at_ns ||
-      now_ns - sample_at_ns > QLINQ_TRUE_RTT_MAX_AGE_NS)
-    return quic_srtt_us;
-  if (quic_srtt_us > 0 && quic_srtt_us < true_rtt_us)
-    return quic_srtt_us;
-  return true_rtt_us;
+  if (!rx)
+    return stats ? transport_path_smoothed_rtt_us(stats) : 0U;
+  return transport_effective_true_rtt_us(
+      rx->true_rtt_us, rx->true_rtt_at_ns, rx->true_rtt_acked,
+      rx->true_rtt_base_srtt_us, now_ns, stats);
+}
+
+static inline uint64_t
+transport_effective_tx_true_rtt_us(const transport_conn_path_t *slot,
+                                   uint64_t now_ns,
+                                   const quicly_path_stats_t *stats) {
+  if (!slot)
+    return stats ? transport_path_smoothed_rtt_us(stats) : 0U;
+  return transport_effective_true_rtt_us(
+      slot->true_rtt_us, slot->true_rtt_at_ns, slot->true_rtt_acked,
+      slot->true_rtt_base_srtt_us, now_ns, stats);
 }
 
 static inline bool transport_simulated_loss(transport_t *t, uint8_t rate) {
@@ -1109,13 +1145,24 @@ static inline void transport_conn_path_latency_us(
     srtt_us = owd_us * 2U;
     rttvar_us = QLINQ_FEC_FAST_NACK_MIN_DELAY_US;
   } else if (stats) {
+    uint64_t now_ns = t ? transport_now_ns(t) : 0U;
     bool has_owd =
         slot && slot->owd_initialized && slot->telemetry_path == quic_path;
-    srtt_us = (has_owd && t) ? transport_effective_tx_true_rtt_us(
-                                   slot->true_rtt_us, slot->true_rtt_at_ns,
-                                   transport_now_ns(t), stats)
-                             : transport_path_smoothed_rtt_us(stats);
-    owd_us = srtt_us / 2U + (has_owd ? fp_to_us(slot->latest_owd_fp) : 0U);
+    srtt_us = (has_owd && t)
+                  ? transport_effective_tx_true_rtt_us(slot, now_ns, stats)
+                  : transport_path_smoothed_rtt_us(stats);
+    fp_t rel_owd_fp =
+        t ? transport_slot_relative_owd_fp(slot, quic_path, now_ns, stats) : 0;
+    uint64_t rel_owd_us = fp_to_us(rel_owd_fp);
+    uint64_t min_rtt_us = transport_path_min_rtt_us(stats);
+    uint64_t base_rtt_us =
+        (min_rtt_us > 0U && min_rtt_us < srtt_us) ? min_rtt_us : srtt_us;
+    uint64_t half_base_us = base_rtt_us / 2U;
+    uint64_t base_owd_us = rel_owd_us > UINT64_MAX - half_base_us
+                               ? UINT64_MAX
+                               : half_base_us + rel_owd_us;
+    uint64_t half_srtt_us = srtt_us / 2U;
+    owd_us = base_owd_us > half_srtt_us ? base_owd_us : half_srtt_us;
     rttvar_us = transport_path_rtt_var_us(stats);
   }
   if (out_owd_us)
@@ -1141,9 +1188,10 @@ void transport_log(transport_t *t, qlinq_log_level_t level,
                    const char *component, uint32_t connection_id,
                    size_t path_index, const char *format, ...);
 size_t transport_next_assembler(const transport_conn_t *conn, size_t first);
-size_t transport_receive_bucket(uint8_t alias, uint64_t group, uint64_t object);
+size_t transport_receive_bucket(uint64_t sub_id, uint64_t group,
+                                uint64_t object);
 frame_assembler_t *transport_find_assembler(transport_conn_t *conn,
-                                            uint8_t alias, uint64_t group_id,
+                                            uint64_t sub_id, uint64_t group_id,
                                             uint64_t object_id);
 void transport_index_assembler(transport_conn_t *conn, frame_assembler_t *a);
 void transport_unindex_assembler(frame_assembler_t *a);
@@ -1153,6 +1201,8 @@ void transport_assembler_observe_receive(transport_conn_t *conn,
                                          size_t payload_bytes);
 void transport_release_assembler(transport_t *t, frame_assembler_t *assembler);
 void transport_reset_assembler(transport_t *t, frame_assembler_t *assembler);
+bool transport_make_receive_room(transport_t *t, const frame_assembler_t *keep,
+                                 size_t bytes);
 bool transport_grow_assembler(transport_t *t, frame_assembler_t *assembler,
                               uint16_t symbols, uint16_t symbol_size);
 void transport_conn_observe_ecn(transport_t *t, transport_conn_t *conn,
@@ -1255,13 +1305,15 @@ bool transport_limits_resolve(const qlinq_limits_t *configured,
                               qlinq_limits_t *resolved, char *error,
                               size_t error_capacity);
 void transport_probe_tick(transport_conn_t *conn, int64_t now_ms);
+bool transport_handshake_confirmed(transport_conn_t *conn);
 int64_t transport_probe_deadline(transport_conn_t *conn, int64_t now_ms);
 void transport_protocol_resume_deferred(transport_conn_t *conn);
 void transport_protocol_drain_deferred_repairs(transport_conn_t *conn);
 void transport_protocol_receive_datagram(transport_conn_t *conn,
                                          ptls_iovec_t datagram,
-                                         bool received_via_flexicast);
-void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
+                                         bool received_via_flexicast,
+                                         uint64_t flexicast_sub_id);
+void transport_protocol_on_rack_loss(transport_conn_t *conn, uint64_t sub_id,
                                      uint64_t sub_generation, uint64_t group_id,
                                      uint64_t object_id, uint16_t symbol_index,
                                      bool is_parity);
@@ -1310,5 +1362,15 @@ static inline size_t transport_fec_track_scan_limit(const transport_t *t) {
     return t->fec_track_high_water;
   return t->fec_tracks[0].active ? TRANSPORT_HARD_MAX_SUBSCRIPTIONS : 0;
 }
+
+#define TRANSPORT_ALPN "qlinq-2"
+void transport_retry_pending_delivery(transport_t *, transport_conn_t *,
+                                      int64_t);
+void transport_unsubscribe_deferred(transport_t *, moq_track_id_t);
+void transport_retry_unsubscribes(transport_t *t);
+void transport_clear_subblock_frame(transport_t *, transport_conn_t *, size_t);
+int64_t transport_subblock_deadline(const transport_conn_t *);
+void transport_expire_subblock_frames(transport_t *, transport_conn_t *,
+                                      int64_t);
 
 #endif

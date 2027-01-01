@@ -9,52 +9,55 @@ static bool conn_control_stream_ready(transport_conn_t *conn,
          conn->stream && quicly_sendstate_is_open(&conn->stream->sendstate);
 }
 
+static bool unsubscribe_connection(transport_t *, transport_conn_t *,
+                                   const moq_track_id_t *);
+
 static bool subscribe_connection(transport_conn_t *conn,
                                  const moq_track_id_t *track_id) {
   if (!conn_control_stream_ready(conn, true))
     return false;
 
-  size_t subscribe_len = QLINQ_WIRE_FRAME_HEADER_SIZE + 4U +
-                         strnlen(track_id->name, QLINQ_WIRE_MAX_TRACK_NAME);
-  if (!transport_stream_can_accept(conn->stream, subscribe_len, false))
+  size_t name_len = strnlen(track_id->name, QLINQ_WIRE_MAX_TRACK_NAME);
+  size_t max_subscribe_len = QLINQ_WIRE_FRAME_HEADER_MAX_SIZE + 7U + name_len;
+  if (!transport_stream_can_accept(conn->stream, max_subscribe_len, false))
     return false;
 
   const track_subscription_t *existing = transport_subscriptions_find_const(
       &conn->receive_subscriptions, track_id);
+  if (existing && existing->pending_unsubscribe) {
+    moq_track_id_t old_track = existing->track_id;
+    if (!unsubscribe_connection(conn->transport, conn, &old_track))
+      return false;
+    if (!transport_stream_can_accept(conn->stream, max_subscribe_len, false))
+      return false;
+    existing = NULL;
+  }
   if (existing && existing->track_id.flags != track_id->flags)
     return false;
-  uint8_t alias = existing ? existing->alias : 0;
+  uint64_t sub_id = existing ? existing->sub_id : 0;
   if (!existing) {
     if (transport_subscriptions_count(&conn->receive_subscriptions) >=
         conn->negotiated_limits.max_subscriptions_per_peer)
       return false;
-    if (track_id->name[0] == '\0' &&
-        !conn->receive_subscriptions.retired_alias[(uint8_t)track_id->type] &&
-        !conn->receive_subscriptions.states[(uint8_t)track_id->type]) {
-      alias = (uint8_t)track_id->type;
-    } else {
-      int next_alias = transport_subscriptions_allocate_alias(
-          &conn->receive_subscriptions, 8);
-      if (next_alias < 0)
-        return false;
-      alias = (uint8_t)next_alias;
-    }
+    sub_id = transport_subscriptions_allocate_id(&conn->receive_subscriptions);
+    if (sub_id == 0)
+      return false;
     if (!transport_subscriptions_add(&conn->receive_subscriptions,
                                      track_id->type, track_id->flags,
-                                     track_id->name, alias))
+                                     track_id->name, sub_id))
       return false;
   }
 
   if (!transport_stream_write_track_frame(conn->stream, QLINQ_WIRE_SUBSCRIBE,
-                                          alias, track_id)) {
+                                          sub_id, track_id)) {
     if (!existing)
       transport_subscriptions_remove(&conn->receive_subscriptions,
                                      track_id->type, track_id->name);
     return false;
   }
-  if (!existing && transport_object_gap(conn, alias))
-    memset(transport_object_gap(conn, alias), 0,
-           sizeof(*transport_object_gap(conn, alias)));
+  if (!existing && transport_object_gap(conn, sub_id))
+    memset(transport_object_gap(conn, sub_id), 0,
+           sizeof(*transport_object_gap(conn, sub_id)));
   return true;
 }
 
@@ -87,61 +90,84 @@ bool transport_subscribe(transport_t *t, moq_track_id_t track_id) {
 
 static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
                                    const moq_track_id_t *track_id) {
-  if (!conn_control_stream_ready(conn, true))
+  if (!conn)
     return false;
-
-  const track_subscription_t *subscription = transport_subscriptions_find_const(
-      &conn->receive_subscriptions, track_id);
+  track_subscription_t *subscription =
+      transport_subscriptions_find(&conn->receive_subscriptions, track_id);
   if (!subscription)
     return false;
+  if (!conn_control_stream_ready(conn, true))
+    return false;
   moq_track_id_t subscribed_track = subscription->track_id;
-  uint8_t alias = subscription->alias;
+  uint64_t sub_id = subscription->sub_id;
+  size_t name_len = strnlen(subscribed_track.name, QLINQ_WIRE_MAX_TRACK_NAME);
+  size_t unsubscribe_payload = qlinq_wire_varint_size(sub_id) + 3U + name_len;
   size_t unsubscribe_len =
-      QLINQ_WIRE_FRAME_HEADER_SIZE + 4U +
-      strnlen(subscribed_track.name, QLINQ_WIRE_MAX_TRACK_NAME);
+      qlinq_wire_frame_header_size(unsubscribe_payload) + unsubscribe_payload;
   if (!transport_stream_can_accept(conn->stream, unsubscribe_len, false) ||
       !transport_stream_write_track_frame(conn->stream, QLINQ_WIRE_UNSUBSCRIBE,
-                                          alias, &subscribed_track))
+                                          sub_id, &subscribed_track))
     return false;
 
   const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
   if (fc)
     fc->unsubscribe(t, conn, &subscribed_track);
-  memset(transport_object_gap(conn, alias), 0,
-         sizeof(*transport_object_gap(conn, alias)));
+  memset(transport_object_gap(conn, sub_id), 0,
+         sizeof(*transport_object_gap(conn, sub_id)));
   for (size_t i = transport_next_assembler(conn, 0);
        i < t->limits.max_active_receive_objects_per_peer;
        i = transport_next_assembler(conn, i + 1))
     if (conn->receive->assemblers[i].total_symbols &&
-        conn->receive->assemblers[i].track_id == alias)
+        conn->receive->assemblers[i].track_id == sub_id)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
   if (conn->receive) {
     for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
       if (conn->receive->subblock_frames[i].active &&
-          conn->receive->subblock_frames[i].alias == alias) {
-        for (size_t j = 0; j < QLINQ_MAX_SUBBLOCKS_PER_FRAME; j++)
-          free(conn->receive->subblock_frames[i].slices[j]);
-        memset(&conn->receive->subblock_frames[i], 0,
-               sizeof(conn->receive->subblock_frames[i]));
+          conn->receive->subblock_frames[i].sub_id == sub_id) {
+        transport_clear_subblock_frame(t, conn, i);
       }
     }
   }
-  /* only subscriptions that can elicit peer control frames need alias
-   * retirement; ordinary reliable and non-flexicast media aliases can be
-   * reused immediately without exhausting the alias pool */
-  transport_track_profile_t rx_profile =
-      transport_get_receive_track_profile(t, &subscribed_track);
-  bool needs_control_retire =
-      rx_profile.checkpoint_recovery || rx_profile.grouped_records ||
-      (t->flexicast_enabled && !t->is_server &&
-       (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_REQUIRED) ==
-           QLINQ_WIRE_CAP_FLEXICAST_REQUIRED &&
-       (subscribed_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0);
-  if (needs_control_retire)
-    transport_subscriptions_retire(&conn->receive_subscriptions, alias);
+  transport_subscriptions_retire(&conn->receive_subscriptions, sub_id);
   transport_subscriptions_remove(&conn->receive_subscriptions,
                                  subscribed_track.type, subscribed_track.name);
   return true;
+}
+
+void transport_retry_unsubscribes(transport_t *t) {
+  for (size_t c = 0; c < transport_connection_count(t); c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    if (!conn || !conn->receive_subscriptions.pending_unsubscribe_count)
+      continue;
+    for (size_t i = 0; i < conn->receive_subscriptions.capacity; i++) {
+      track_subscription_t *sub = &conn->receive_subscriptions.entries[i];
+      if (sub->active && sub->pending_unsubscribe) {
+        moq_track_id_t track = sub->track_id;
+        (void)unsubscribe_connection(t, conn, &track);
+      }
+    }
+  }
+}
+
+/* public handles can close immediately; bridge callers retain synchronous try
+ * semantics */
+void transport_unsubscribe_deferred(transport_t *t, moq_track_id_t track) {
+  if (!transport_owner_ok(t) || !transport_track_id_valid(&track))
+    return;
+  for (size_t c = 0; c < transport_connection_count(t); c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    if (!conn)
+      continue;
+    track_subscription_t *sub =
+        transport_subscriptions_find(&conn->receive_subscriptions, &track);
+    if (!sub)
+      continue;
+    if (!sub->pending_unsubscribe) {
+      sub->pending_unsubscribe = true;
+      conn->receive_subscriptions.pending_unsubscribe_count++;
+    }
+    (void)unsubscribe_connection(t, conn, &track);
+  }
 }
 
 bool transport_unsubscribe(transport_t *t, moq_track_id_t track_id) {
@@ -166,16 +192,17 @@ bool transport_unsubscribe(transport_t *t, moq_track_id_t track_id) {
   return !found || succeeded;
 }
 
-static bool request_keyframe_conn(transport_conn_t *conn, uint8_t alias,
+static bool request_keyframe_conn(transport_conn_t *conn, uint64_t sub_id,
                                   const moq_track_id_t *track_id) {
   if (!conn_control_stream_ready(conn, true))
     return false;
-  size_t keyframe_len = QLINQ_WIRE_FRAME_HEADER_SIZE + 4U +
-                        strnlen(track_id->name, QLINQ_WIRE_MAX_TRACK_NAME);
+  size_t name_len = strnlen(track_id->name, QLINQ_WIRE_MAX_TRACK_NAME);
+  size_t payload_len = qlinq_wire_varint_size(sub_id) + 3U + name_len;
+  size_t keyframe_len = qlinq_wire_frame_header_size(payload_len) + payload_len;
   if (!transport_stream_can_accept(conn->stream, keyframe_len, true))
     return false;
   return transport_stream_write_track_frame(
-      conn->stream, QLINQ_WIRE_KEYFRAME_REQUEST, alias, track_id);
+      conn->stream, QLINQ_WIRE_KEYFRAME_REQUEST, sub_id, track_id);
 }
 
 bool transport_request_keyframe(transport_t *t, moq_track_id_t track_id) {
@@ -187,7 +214,7 @@ bool transport_request_keyframe(transport_t *t, moq_track_id_t track_id) {
       return false;
     const track_subscription_t *sub = transport_subscriptions_find_const(
         &t->client_conn->receive_subscriptions, &track_id);
-    return request_keyframe_conn(t->client_conn, sub ? sub->alias : 0,
+    return request_keyframe_conn(t->client_conn, sub ? sub->sub_id : 0,
                                  &track_id);
   }
 
@@ -200,22 +227,10 @@ bool transport_request_keyframe(transport_t *t, moq_track_id_t track_id) {
         &conn->receive_subscriptions, &track_id);
     if (!sub)
       continue;
-    if (request_keyframe_conn(conn, sub->alias, &track_id))
+    if (request_keyframe_conn(conn, sub->sub_id, &track_id))
       sent = true;
   }
   return sent;
-}
-
-bool transport_send_unicast(transport_t *t, transport_conn_t *conn,
-                            const void *data, size_t size) {
-  if (!transport_owner_ok(t) || size > t->limits.max_reliable_record_bytes ||
-      (size > 0 && !data))
-    return false;
-  if (!tq_has_connection(t, conn) || !conn_control_stream_ready(conn, false))
-    return false;
-
-  return transport_stream_write_frame(conn->stream, QLINQ_WIRE_UNICAST, data,
-                                      size);
 }
 
 void transport_close_conn(transport_t *t, transport_conn_t *conn) {
@@ -410,9 +425,8 @@ bool transport_get_stats(transport_t *t, transport_stats_t *stats) {
       const track_subscription_t *sub = &conn->send_subscriptions.entries[slot];
       if (!sub->active)
         continue;
-      uint8_t alias = sub->alias;
       const transport_checkpoint_ack_state_t *ack =
-          transport_checkpoint_ack(conn, alias);
+          transport_checkpoint_ack(conn, sub->sub_id);
       if (!ack || !ack->participating || !ack->sent_initialized ||
           (ack->acked_initialized &&
            ack->acked_group_id == ack->sent_group_id &&
@@ -528,8 +542,7 @@ transport_get_effective_repair_mode(transport_t *t, transport_conn_t *conn,
       !transport_track_id_valid(track_id))
     return QLINQ_REPAIR_INDEXED;
   return t->repair_mode != QLINQ_REPAIR_INDEXED &&
-                 (track_id->flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0 &&
-                 (conn->peer_capabilities & QLINQ_WIRE_CAP_RATELESS_REPAIR) != 0
+                 (track_id->flags & MOQ_TRACK_FLAG_FEC_RATELESS) != 0
              ? QLINQ_REPAIR_RATELESS
              : QLINQ_REPAIR_INDEXED;
 }
@@ -572,13 +585,16 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
                      : (target ? QLINQ_PATH_DISCOVERED
                                : (t->is_server ? QLINQ_PATH_DISCOVERED
                                                : QLINQ_PATH_FAILED));
+  size_t mapped_path_idx = SIZE_MAX;
+  quicly_path_stats_t path_stats = {0};
+  bool have_path_stats = false;
   if (target && target->quic) {
-    quicly_path_stats_t path_stats;
-    size_t mapped_path_idx = transport_path_get_stats_by_local(
+    mapped_path_idx = transport_path_get_stats_by_local(
         target->quic, &t->sockets[path_idx].local_addr, &path_stats);
+    have_path_stats = mapped_path_idx < TRANSPORT_MAX_QUIC_PATHS;
     if (quicly_get_state(target->quic) >= QUICLY_STATE_CLOSING) {
       stats->state = QLINQ_PATH_DRAINING;
-    } else if (mapped_path_idx >= TRANSPORT_MAX_QUIC_PATHS) {
+    } else if (!have_path_stats) {
       stats->state = t->sockets[path_idx].open_pending ? QLINQ_PATH_OPENING
                                                        : QLINQ_PATH_DISCOVERED;
     } else if (!quicly_is_path_available(target->quic, mapped_path_idx)) {
@@ -597,10 +613,25 @@ bool transport_get_path_stats(transport_t *t, size_t path_idx,
     }
   }
 
-  stats->relative_one_way_delay_ms =
-      target
-          ? (double)FP_TO_FLOAT(target->paths[path_idx].latest_owd_fp) * 1000.0
-          : 0.0;
+  fp_t rel_owd = 0;
+  if (target) {
+    const transport_conn_path_t *slot = &target->paths[path_idx];
+    if (mapped_path_idx < TRANSPORT_MAX_SEND_PATHS &&
+        (!slot->owd_initialized || slot->telemetry_path != mapped_path_idx)) {
+      const transport_conn_path_t *native_slot =
+          &target->native_paths[mapped_path_idx];
+      if (native_slot->owd_initialized &&
+          native_slot->telemetry_path == mapped_path_idx)
+        slot = native_slot;
+    }
+    size_t owd_path = mapped_path_idx < TRANSPORT_MAX_SEND_PATHS
+                          ? mapped_path_idx
+                          : slot->telemetry_path;
+    rel_owd =
+        transport_slot_relative_owd_fp(slot, owd_path, transport_now_ns(t),
+                                       have_path_stats ? &path_stats : NULL);
+  }
+  stats->relative_one_way_delay_ms = (double)FP_TO_FLOAT(rel_owd) * 1000.0;
   stats->ewma_latency_ms =
       target
           ? (double)FP_TO_FLOAT(target->paths[path_idx].state.l_ewma) * 1000.0
@@ -797,8 +828,8 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
           return false;
         if (!transport_stream_can_accept(
                 stream,
-                QLINQ_WIRE_FRAME_HEADER_SIZE +
-                    QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE,
+                QLINQ_WIRE_STREAM_PREFACE_MAX_SIZE +
+                    QLINQ_WIRE_RELIABLE_RECORD_HEADER_MAX_SIZE,
                 true))
           return false;
       }
@@ -1004,8 +1035,11 @@ int64_t transport_get_first_timeout(transport_t *t) {
     for (size_t i = 0; i < t->socket_count; i++) {
       if (t->sockets[i].open_pending &&
           t->sockets[i].open_retry_at_ms <= (uint64_t)INT64_MAX &&
-          (int64_t)t->sockets[i].open_retry_at_ms < first_timeout)
+          (int64_t)t->sockets[i].open_retry_at_ms < first_timeout) {
+        if (!transport_handshake_confirmed(t->client_conn))
+          break;
         first_timeout = (int64_t)t->sockets[i].open_retry_at_ms;
+      }
     }
   }
 

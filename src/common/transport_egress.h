@@ -15,7 +15,7 @@ typedef struct {
   uint64_t repair_group_id;
   uint64_t repair_object_id;
   uint64_t repair_sub_generation;
-  uint8_t repair_alias;
+  uint64_t repair_sub_id;
   bool has_finite_record;
   bool explicit_unlimited;
   bool is_repair;

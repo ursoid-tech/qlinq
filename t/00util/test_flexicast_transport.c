@@ -81,7 +81,7 @@ static void test_native_parity_credit(transport_t *server,
     payload[0] = (uint8_t)i;
     moq_object_t object = {.track_id = *track,
                            .group_id = 8,
-                           .object_id = i,
+                           .object_id = 64U + i,
                            .data = payload,
                            .size = sizeof(payload)};
     qlinq_send_result_t result = QLINQ_SEND_WOULD_BLOCK;
@@ -224,6 +224,59 @@ static void test_mixed_group_retry(transport_t *server,
          unicast->payload_size == sizeof(payload));
   assert(memcmp(shared->payload, payload, sizeof(payload)) == 0 &&
          memcmp(unicast->payload, payload, sizeof(payload)) == 0);
+}
+
+/* a cohort that cannot meet the cutoff must not consume the attempt's
+ * terminal state or block the independent fast unicast recipient */
+static void test_mixed_deadline(transport_t *server,
+                                flexicast_test_state_t *shared,
+                                flexicast_test_state_t *unicast,
+                                const moq_track_id_t *track) {
+  transport_flexicast_flow_t *flow = NULL;
+  for (size_t i = 0; i < server->flexicast.capacity; i++) {
+    transport_flexicast_flow_t *candidate = &server->flexicast.flows[i];
+    if (candidate->active && candidate->source &&
+        transport_track_id_equal(&candidate->track_id, track))
+      flow = candidate;
+  }
+  assert(flow && flow->listening_count == 1);
+  for (size_t i = 0; i < server->conn_count; i++) {
+    transport_conn_t *conn = server->conns[i];
+    bool listening = transport_flexicast_member_is_listening(flow, conn);
+    assert(transport_mock_native_path_state(server, conn, 0, 50000,
+                                            listening ? 250 : 1, 0));
+  }
+  static const uint8_t payload[] = "fast independent subscriber";
+  moq_object_t object = {.track_id = *track,
+                         .object_id = 1,
+                         .data = payload,
+                         .size = sizeof(payload)};
+  transport_publication_attempt_t attempt = {
+      .cutoff_ns = transport_now_ns(server) + UINT64_C(100000000)};
+  server->publication_attempt = &attempt;
+  qlinq_send_result_t result = transport_publish_ex(server, &object);
+  server->publication_attempt = NULL;
+  assert(result == QLINQ_SEND_PARTIAL && !attempt.terminal);
+  for (unsigned i = 0; i < 40; i++) {
+    drive(server, shared->transport, unicast->transport);
+    usleep(1000);
+  }
+  assert(shared->objects_received == 0);
+  assert(unicast->objects_received == 1);
+  assert(unicast->payload_size == sizeof(payload));
+  assert(memcmp(unicast->payload, payload, sizeof(payload)) == 0);
+
+  /* direct publication without publication_attempt must also reach unicast */
+  object.object_id = 2;
+  object.deadline_mode = QLINQ_DEADLINE_FINITE;
+  object.deadline_budget_us = QLINQ_DEADLINE_MS(100);
+  assert(transport_publish_ex(server, &object) == QLINQ_SEND_PARTIAL);
+  for (unsigned i = 0; i < 40; i++) {
+    drive(server, shared->transport, unicast->transport);
+    usleep(1000);
+  }
+  assert(shared->objects_received == 0);
+  assert(unicast->objects_received == 2);
 }
 
 static transport_config_t fc_config(bool server, bool ipv6, uint16_t port,
@@ -521,6 +574,13 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     goto Fail;
   }
 
+  uint64_t retired_sub_id = 0;
+  if (transport_subscriptions_find_id(
+          &client_a->client_conn->receive_subscriptions, &track,
+          &retired_sub_id) != 0) {
+    fprintf(stderr, "missing client_a subscription before final unsubscribe\n");
+    goto Fail;
+  }
   if (!transport_unsubscribe(client_a, track) ||
       !transport_unsubscribe(client_b, track)) {
     fprintf(stderr, "final unsubscribe failed\n");
@@ -573,7 +633,7 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
       fprintf(stderr, "unbound announce acquired SSM membership\n");
       goto Fail;
     }
-    qlinq_wire_flexicast_bind_t late_bind = {.alias = 9,
+    qlinq_wire_flexicast_bind_t late_bind = {.sub_id = retired_sub_id,
                                              .flow_id = UINT64_C(0xfeedbeef42),
                                              .key_epoch = 1,
                                              .ack_path_id = 1};
@@ -582,24 +642,24 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
         !transport_get_stats(client_a, &a_stats) ||
         a_stats.flexicast_active_memberships != 0 ||
         a_stats.ep.active_group_flows != 0) {
-      fprintf(stderr, "late BIND for retired alias leaked SSM membership\n");
+      fprintf(stderr, "late BIND for retired sub_id leaked SSM membership\n");
       goto Fail;
     }
 
     /* fresh offer must recover from an ACK-path credit timeout */
     moq_track_id_t credit_track = {.type = MOQ_TRACK_VIDEO,
                                    .name = "credit/recover"};
-    uint8_t credit_alias = 0;
+    uint64_t credit_sub_id = 0;
     if (!transport_subscribe(client_a, credit_track) ||
-        transport_subscriptions_find_alias(
+        transport_subscriptions_find_id(
             &client_a->client_conn->receive_subscriptions, &credit_track,
-            &credit_alias) != 0) {
+            &credit_sub_id) != 0) {
       fprintf(stderr, "failed to stage credit recovery subscription\n");
       goto Fail;
     }
     /* both message orders must retire a BIND whose ANNOUNCE was cancelled */
     for (int bind_first = 0; bind_first <= 1; bind_first++) {
-      qlinq_wire_flexicast_bind_t bind = {.alias = credit_alias,
+      qlinq_wire_flexicast_bind_t bind = {.sub_id = credit_sub_id,
                                           .flow_id = UINT64_C(0xfeedbeef50) +
                                                      bind_first,
                                           .key_epoch = 1,
@@ -639,7 +699,7 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     credit_ann.data.announce.ack_delay_msec = 25;
     uint64_t max_pid =
         quicly_get_remote_max_path_id(client_a->client_conn->quic);
-    qlinq_wire_flexicast_bind_t credit_bind = {.alias = credit_alias,
+    qlinq_wire_flexicast_bind_t credit_bind = {.sub_id = credit_sub_id,
                                                .flow_id = credit_flow_id,
                                                .key_epoch = 1,
                                                .ack_path_id =
@@ -1099,22 +1159,36 @@ static ssize_t fail_ipv6_multicast_send(
                                  max_gso_segments, datagrams, count);
 }
 
+static size_t flexicast_dgram_cost(const transport_flexicast_flow_t *flow,
+                                   const moq_object_t *object) {
+  qlinq_wire_fec_header_t hdr = {.sub_id = 0,
+                                 .group_id = object->group_id,
+                                 .object_id = object->object_id,
+                                 .symbol_index = 0,
+                                 .total_symbols = 1,
+                                 .data_symbols = 1,
+                                 .symbol_size = (uint16_t)object->size,
+                                 .original_size = (uint32_t)object->size,
+                                 .is_keyframe = object->is_keyframe,
+                                 .priority = object->priority};
+  size_t wire_len = qlinq_wire_fec_header_size(&hdr) + object->size;
+  return quicly_flexicast_datagram_size(flow->crypto, wire_len);
+}
+
 static bool check_replica_order(transport_t *server,
                                 transport_flexicast_flow_t *flow,
                                 moq_object_t object) {
-  size_t first = quicly_flexicast_datagram_size(
-      flow->crypto, QLINQ_WIRE_FEC_HEADER_SIZE + object.size);
-  size_t second = quicly_flexicast_datagram_size(
-      flow->crypto, QLINQ_WIRE_FEC_HEADER_SIZE + 1);
   flow->pacer.last_refill_at = INT64_MAX;
   flow->pacer.tokens = 0;
   server->flexicast.aggregate_pacer.tokens =
       server->flexicast.aggregate_pacer.burst_bytes;
   object.object_id += 500;
+  size_t first = flexicast_dgram_cost(flow, &object);
   if (!transport_publish(server, &object))
     return false;
   ++object.object_id;
   object.size = 1;
+  size_t second = flexicast_dgram_cost(flow, &object);
   if (!transport_publish(server, &object) || flow->data_queue.count != 2)
     return false;
 
@@ -1135,8 +1209,8 @@ static bool check_closing_recipient(transport_t *server,
   if (flow->data_queue.count || flow->listening_count != 2 ||
       server->socket_count != 1 || server->sockets[0].egress.count != 0)
     return false;
-  size_t cost = quicly_flexicast_datagram_size(
-      flow->crypto, QLINQ_WIRE_FEC_HEADER_SIZE + object.size);
+  object.object_id += 2000;
+  size_t cost = flexicast_dgram_cost(flow, &object);
   flow->pacer.tokens = cost;
   flow->pacer.last_refill_at = INT64_MAX;
   server->flexicast.aggregate_pacer.tokens =
@@ -1146,7 +1220,6 @@ static bool check_closing_recipient(transport_t *server,
    * plaintext; closing connection stays in LISTEN member table */
   server->sockets[0].egress.count = 1;
   bool ok = false;
-  object.object_id += 2000;
   if (!transport_publish(server, &object))
     goto Exit;
   object.object_id++;
@@ -1193,8 +1266,8 @@ static bool check_joiner_native_multicast(transport_t *server,
   if (!flow->native_multicast || flow->data_queue.count != 0 ||
       flow->listening_count != 2 || flow->member_count < 2)
     return false;
-  size_t cost = quicly_flexicast_datagram_size(
-      flow->crypto, QLINQ_WIRE_FEC_HEADER_SIZE + object.size);
+  object.object_id += 2100;
+  size_t cost = flexicast_dgram_cost(flow, &object);
   flow->pacer.tokens = cost * 4;
   flow->pacer.last_refill_at = INT64_MAX;
   server->flexicast.aggregate_pacer.tokens =
@@ -1206,7 +1279,6 @@ static bool check_joiner_native_multicast(transport_t *server,
   flow->members[1].key_sent = false;
   flow->listening_count = 1;
   uint64_t native_before = server->stats.ep.group_native_packets_sent;
-  object.object_id += 2100;
   bool ok = transport_publish(server, &object) &&
             server->stats.ep.group_native_packets_sent == native_before + 1;
 
@@ -1788,7 +1860,7 @@ static int run_group_policy_tests(void) {
   for (size_t i = 0; i < flow->member_count; i++) {
     if (!flow->members[i].listening && flow->members[i].conn) {
       if (!transport_flexicast_offer(server, flow->members[i].conn, &track,
-                                     flow->members[i].alias))
+                                     flow->members[i].sub_id))
         goto Fail;
     }
   }
@@ -1965,7 +2037,9 @@ int main(int argc, char **argv) {
   bool mcbbr = mcbbr_native || mcbbr_replicated;
   bool native6 = argc == 2 && strcmp(mode, "--native6") == 0;
   bool native6_fallback = argc == 2 && strcmp(mode, "--native6-fallback") == 0;
-  bool mixed_retry = argc == 2 && strcmp(mode, "--mixed-retry") == 0;
+  bool mixed_deadline = argc == 2 && strcmp(mode, "--mixed-deadline") == 0;
+  bool mixed_retry =
+      mixed_deadline || (argc == 2 && strcmp(mode, "--mixed-retry") == 0);
   bool native_multicast =
       argc == 2 &&
       (mcbbr_native || strcmp(mode, "--native") == 0 || native6 ||
@@ -1984,7 +2058,7 @@ int main(int argc, char **argv) {
             "[--base|--mcbbr|--mcbbr-replicated|--native|--native6|"
             "--native6-fallback|--join-fallback|--ack-fallback|--pacing|"
             "--control-flood|--membership|--membership6|--unsubscribe|"
-            "--unsubscribe6|--mixed-retry]\n",
+            "--unsubscribe6|--mixed-retry|--mixed-deadline]\n",
             argv[0]);
     return 1;
   }
@@ -2100,9 +2174,10 @@ int main(int argc, char **argv) {
   }
 
   moq_track_id_t track = {
-      .type = mixed_retry ? MOQ_TRACK_DATA : MOQ_TRACK_VIDEO,
-      .flags =
-          ((ack_fallback || pacing || mcbbr) ? 0 : MOQ_TRACK_FLAG_FEC_ENABLED)};
+      .type = mixed_retry && !mixed_deadline ? MOQ_TRACK_DATA : MOQ_TRACK_VIDEO,
+      .flags = ((mixed_deadline || ack_fallback || pacing || mcbbr)
+                    ? 0
+                    : MOQ_TRACK_FLAG_FEC_ENABLED)};
   strcpy(track.name, mixed_retry ? "mixed-retry" : "shared-video");
   if (!transport_subscribe(client_a, track) ||
       !transport_subscribe(client_b, track)) {
@@ -2129,8 +2204,12 @@ int main(int argc, char **argv) {
   }
 
   if (mixed_retry) {
-    test_mixed_group_retry(server, &client_a_state, &client_b_state, &track);
-    puts("===FLEXICAST MIXED GROUP RETRY OK===");
+    if (mixed_deadline)
+      test_mixed_deadline(server, &client_a_state, &client_b_state, &track);
+    else
+      test_mixed_group_retry(server, &client_a_state, &client_b_state, &track);
+    puts(mixed_deadline ? "===FLEXICAST MIXED DEADLINE OK==="
+                        : "===FLEXICAST MIXED GROUP RETRY OK===");
     goto Success;
   }
 
@@ -2257,7 +2336,18 @@ int main(int argc, char **argv) {
       goto Fail;
     }
     static const uint8_t holdoff_payload[] = "nonblocking holdoff check";
-    size_t wire_len = QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(holdoff_payload);
+    qlinq_wire_fec_header_t holdoff_hdr = {
+        .sub_id = 0,
+        .group_id = 7,
+        .object_id = object.object_id,
+        .symbol_index = 0,
+        .total_symbols = 1,
+        .data_symbols = 1,
+        .symbol_size = sizeof(holdoff_payload),
+        .original_size = sizeof(holdoff_payload),
+        .priority = 1};
+    size_t wire_len =
+        qlinq_wire_fec_header_size(&holdoff_hdr) + sizeof(holdoff_payload);
     size_t expected_cost =
         quicly_flexicast_datagram_size(flow->crypto, wire_len);
     /* Give the pacer one datagram and control the refill for the second copy.
@@ -2337,8 +2427,7 @@ int main(int argc, char **argv) {
           !tf_rotate_source_flow(server, flow))
         goto Fail;
       transport_t *first = client_a_state.received ? client_a : client_b;
-      size_t followup_cost = quicly_flexicast_datagram_size(
-          flow->crypto, QLINQ_WIRE_FEC_HEADER_SIZE + sizeof(followup_payload));
+      size_t followup_cost = flexicast_dgram_cost(flow, &holdoff_obj);
       flow->pacer.tokens = expected_cost + 2 * followup_cost;
       retries = 100;
       while (retries-- > 0 && !flow->listening_count) {
@@ -2614,7 +2703,7 @@ int main(int argc, char **argv) {
           goto Fail;
         }
         if (!transport_flexicast_offer(server, sflow->members[i].conn, &track,
-                                       sflow->members[i].alias)) {
+                                       sflow->members[i].sub_id)) {
           fprintf(stderr, "reoffer after demotion failed\n");
           goto Fail;
         }

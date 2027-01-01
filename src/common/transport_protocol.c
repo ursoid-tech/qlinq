@@ -22,14 +22,9 @@
 
 static uint32_t local_capabilities(const transport_t *t) {
   uint32_t capabilities =
-      QLINQ_WIRE_CAP_RELIABLE | QLINQ_WIRE_CAP_DATAGRAM |
-      QLINQ_WIRE_CAP_FEC_REED_SOLOMON | QLINQ_WIRE_CAP_FEC_RATELESS |
-      QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION |
-      QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS | QLINQ_WIRE_CAP_RATELESS_REPAIR |
-      QLINQ_WIRE_CAP_RECOVERY_RETIREMENT | QLINQ_WIRE_CAP_BLOCK_FRONTIER |
-      QLINQ_WIRE_CAP_TRIMMED_PARITY | QLINQ_WIRE_CAP_COMPACT_FEC;
+      QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION;
   if (t->flexicast_enabled)
-    capabilities |= QLINQ_WIRE_CAP_FLEXICAST_REQUIRED;
+    capabilities |= QLINQ_WIRE_CAP_FLEXICAST;
   return capabilities;
 }
 
@@ -51,11 +46,12 @@ bool transport_protocol_send_hello(transport_conn_t *conn) {
       .max_fec_object_size = (uint32_t)t->limits.max_fec_record_bytes,
       .max_subscriptions = (uint16_t)t->limits.max_subscriptions_per_peer,
       .max_datagram_size = (uint16_t)datagram_size};
-  uint8_t payload[QLINQ_WIRE_HELLO_SIZE];
-  if (qlinq_wire_encode_hello(payload, sizeof(payload), &hello) !=
+  uint8_t payload[QLINQ_WIRE_HELLO_MAX_SIZE];
+  size_t payload_len = 0;
+  if (qlinq_wire_encode_hello(payload, sizeof(payload), &hello, &payload_len) !=
           QLINQ_WIRE_OK ||
       !transport_stream_write_frame(conn->stream, QLINQ_WIRE_HELLO, payload,
-                                    sizeof(payload)))
+                                    payload_len))
     return false;
   conn->hello_sent = true;
   return true;
@@ -89,10 +85,7 @@ static bool receive_hello(transport_conn_t *conn, const uint8_t *payload,
   transport_t *t = conn->transport;
   uint8_t expected_role =
       t->is_server ? QLINQ_WIRE_ROLE_CLIENT : QLINQ_WIRE_ROLE_SERVER;
-  uint32_t required = QLINQ_WIRE_CAP_RELIABLE | QLINQ_WIRE_CAP_DATAGRAM |
-                      QLINQ_WIRE_CAP_BLOCK_FRONTIER;
-  if (hello.role != expected_role ||
-      (hello.capabilities & required) != required)
+  if (hello.role != expected_role)
     return false;
 
   conn->peer_capabilities = hello.capabilities;
@@ -166,10 +159,11 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
     return false;
   }
 
-  uint8_t alias = wire_track.alias;
+  uint64_t sub_id = wire_track.sub_id;
   uint8_t track_type = wire_track.track_type;
   uint8_t flags = wire_track.flags;
-  if (!transport_track_type_valid(track_type) ||
+  if ((type != QLINQ_WIRE_KEYFRAME_REQUEST && sub_id == 0) ||
+      !transport_track_type_valid(track_type) ||
       (flags & ~(MOQ_TRACK_FLAG_RELIABLE | MOQ_TRACK_FLAG_FEC_ENABLED |
                  MOQ_TRACK_FLAG_FEC_RATELESS)) != 0) {
     return transport_protocol_close_error(conn,
@@ -181,31 +175,31 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
   strcpy(parsed_track.name, wire_track.name);
 
   if (type == QLINQ_WIRE_SUBSCRIBE) {
-    moq_track_id_t aliased_track;
-    if (transport_subscriptions_find_by_alias(&conn->send_subscriptions, alias,
-                                              &aliased_track) == 0 &&
-        (aliased_track.type != parsed_track.type ||
-         strcmp(aliased_track.name, parsed_track.name) != 0)) {
+    moq_track_id_t existing_track;
+    if (transport_subscriptions_find_by_id(&conn->send_subscriptions, sub_id,
+                                           &existing_track) == 0 &&
+        (existing_track.type != parsed_track.type ||
+         strcmp(existing_track.name, parsed_track.name) != 0)) {
       return transport_protocol_close_error(
-          conn, "protocol error: track alias collision");
+          conn, "protocol error: subscription id collision");
     }
     const track_subscription_t *existing = transport_subscriptions_find_const(
         &conn->send_subscriptions, &parsed_track);
-    bool already_same_alias = existing && existing->active &&
-                              existing->track_id.flags == flags &&
-                              existing->alias == alias;
+    bool already_same_id = existing && existing->active &&
+                           existing->track_id.flags == flags &&
+                           existing->sub_id == sub_id;
     if (existing && existing->active && existing->track_id.flags == flags &&
-        existing->alias != alias) {
+        existing->sub_id != sub_id) {
       transport_publish_checkpoint_member_removed(t, conn, &parsed_track,
-                                                  existing->alias);
+                                                  existing->sub_id);
     }
     quicly_debug_printf(
         conn->quic,
-        "Subscription mapping: track '%s' (type %d) mapped to alias %d",
-        wire_track.name, track_type, alias);
+        "Subscription mapping: track '%s' (type %d) mapped to sub_id %" PRIu64,
+        wire_track.name, track_type, sub_id);
     if (!transport_subscriptions_add(&conn->send_subscriptions,
                                      (moq_track_type_t)track_type, flags,
-                                     wire_track.name, alias)) {
+                                     wire_track.name, sub_id)) {
       t->stats.ep.resource_limit_errors++;
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
                    "protocol error: too many tracks");
@@ -213,20 +207,20 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
     }
     const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
     if (fc)
-      (void)fc->offer(t, conn, &parsed_track, alias);
+      (void)fc->offer(t, conn, &parsed_track, sub_id);
     /* unicast may send while multicast offer is pending; capture baseline now
      */
-    if (!already_same_alias)
-      transport_publish_checkpoint_member_added(t, conn, &parsed_track, alias);
+    if (!already_same_id)
+      transport_publish_checkpoint_member_added(t, conn, &parsed_track, sub_id);
   } else if (type == QLINQ_WIRE_UNSUBSCRIBE) {
     const track_subscription_t *existing = transport_subscriptions_find_const(
         &conn->send_subscriptions, &parsed_track);
     if (!existing)
       return true;
-    if (existing->alias != alias)
+    if (existing->sub_id != sub_id)
       return transport_protocol_close_error(
-          conn, "protocol error: track alias mismatch");
-    uint8_t existing_alias = existing->alias;
+          conn, "protocol error: subscription id mismatch");
+    uint64_t existing_sub_id = existing->sub_id;
     const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
     if (fc)
       fc->remove_member(t, conn, &parsed_track);
@@ -234,7 +228,7 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
                                    (moq_track_type_t)track_type,
                                    wire_track.name);
     transport_publish_checkpoint_member_removed(t, conn, &parsed_track,
-                                                existing_alias);
+                                                existing_sub_id);
   }
 
   transport_event_type_t ev_type = TRANSPORT_EVENT_SUBSCRIBE;
@@ -288,20 +282,12 @@ static void collect_repair_paths(transport_conn_t *conn,
       quicly_path_stats_t qst;
       if (slot->owd_initialized && slot->telemetry_path == native->quic &&
           quicly_get_path_stats(conn->quic, native->quic, &qst) == 0) {
-        uint64_t trtt_us = 0;
+        uint64_t trtt_owd_us = 0, trtt_us = 0;
         transport_conn_path_latency_us(conn->transport, conn, native->physical,
-                                       native->quic, &qst, NULL, &trtt_us,
-                                       NULL);
+                                       native->quic, &qst, &trtt_owd_us,
+                                       &trtt_us, NULL);
         if (trtt_us > 0) {
-          uint64_t min_rtt_us = transport_path_min_rtt_us(&qst);
-          uint64_t base_rtt_us =
-              (min_rtt_us > 0U && min_rtt_us < trtt_us) ? min_rtt_us : trtt_us;
-          /* anchor relative OWD to min RTT so jitter or queueing already in
-           * trtt is not double-counted */
-          fp_t base_owd =
-              FP_ADD(fp_from_us(base_rtt_us / 2U), slot->latest_owd_fp);
-          fp_t half_trtt = fp_from_us(trtt_us / 2U);
-          fp_t trtt_owd = base_owd > half_trtt ? base_owd : half_trtt;
+          fp_t trtt_owd = fp_from_us(trtt_owd_us);
           if (trtt_owd < latency)
             latency = trtt_owd;
         }
@@ -364,7 +350,7 @@ static size_t select_repair_path(const repair_placement_t *plan, fp_t horizon) {
   return best == SIZE_MAX && horizon == FP_MAX ? fallback : best;
 }
 
-static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint8_t alias,
+static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint64_t sub_id,
                                       const sent_object_cache_t *cached,
                                       const transport_repair_batch_t *repair,
                                       repair_placement_t *plan, fp_t horizon,
@@ -375,8 +361,7 @@ static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint8_t alias,
   size_t path = plan->native[slot].quic;
   uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_FEC_MAX_SYMBOL_SIZE];
   qlinq_wire_fec_header_t header = {
-      .alias = alias,
-      .compact = (conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC) != 0,
+      .sub_id = sub_id,
       .path_id = (uint8_t)path,
       .flags = cached->symbol_framed ? QLINQ_WIRE_FEC_FLAG_SYMBOL_FRAMED : 0,
       .is_keyframe = cached->is_keyframe,
@@ -404,7 +389,7 @@ static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint8_t alias,
   qlinq_wire_set_fec_deadline(&header, cached->origin_time_ns, expires_ns,
                               cached->explicit_unlimited, transport_now_ns(t));
   const transport_subscription_state_t *sub =
-      transport_subscriptions_get_state(&conn->send_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->send_subscriptions, sub_id);
   transport_deadline_meta_t deadline = {
       .origin_time_ns = header.origin_time_ns,
       .expires_at_ns = expires_ns,
@@ -413,7 +398,7 @@ static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint8_t alias,
       .is_repair = true,
       .importance_class = TRANSPORT_DGRAM_URGENT_REPAIR,
       .is_parity = header.symbol_index >= cached->data_symbols,
-      .repair_alias = alias,
+      .repair_sub_id = sub_id,
       .repair_sub_generation = sub ? sub->generation : 0,
       .repair_group_id = cached->group_id,
       .repair_object_id = cached->object_id};
@@ -442,7 +427,7 @@ static bool enqueue_one_repair_symbol(transport_conn_t *conn, uint8_t alias,
   return true;
 }
 
-static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
+static size_t queue_repairs(transport_conn_t *conn, uint64_t sub_id,
                             const sent_object_cache_t *cached,
                             const transport_repair_batch_t *repair,
                             repair_placement_t *plan, fp_t horizon,
@@ -461,7 +446,7 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
     }
     if (slot >= plan->count)
       break;
-    if (!enqueue_one_repair_symbol(conn, alias, cached, repair, plan, horizon,
+    if (!enqueue_one_repair_symbol(conn, sub_id, cached, repair, plan, horizon,
                                    slot, i, work_id, &queued_bytes,
                                    &uplink_mask))
       break;
@@ -481,7 +466,7 @@ static size_t queue_repairs(transport_conn_t *conn, uint8_t alias,
   return queued;
 }
 
-static size_t queue_repairs_external(transport_conn_t *conn, uint8_t alias,
+static size_t queue_repairs_external(transport_conn_t *conn, uint64_t sub_id,
                                      const moq_track_id_t *track,
                                      const transport_track_profile_t *profile,
                                      bool rateless_repair,
@@ -532,7 +517,7 @@ static size_t queue_repairs_external(transport_conn_t *conn, uint8_t alias,
   qlinq_scheduler_result_t res =
       transport_scheduler_invoke_plan_datagram(t, &input, &out_plan);
   if (res == QLINQ_SCHEDULER_USE_DEFAULT)
-    return queue_repairs(conn, alias, cached, repair, plan, horizon, work_id,
+    return queue_repairs(conn, sub_id, cached, repair, plan, horizon, work_id,
                          NULL);
   if (res == QLINQ_SCHEDULER_DEFER) {
     t->stats.ep.scheduler_defers++;
@@ -563,7 +548,7 @@ static size_t queue_repairs_external(transport_conn_t *conn, uint8_t alias,
   }
 
   t->stats.ep.scheduler_commits++;
-  return queue_repairs(conn, alias, cached, repair, plan, horizon, work_id,
+  return queue_repairs(conn, sub_id, cached, repair, plan, horizon, work_id,
                        out_plan.repair_symbols_by_path);
 }
 
@@ -592,7 +577,7 @@ static uint64_t conn_repair_dedup_window_ns(const transport_conn_t *conn) {
   return ns;
 }
 
-static size_t dispatch_repair_batch(transport_conn_t *conn, uint8_t alias,
+static size_t dispatch_repair_batch(transport_conn_t *conn, uint64_t sub_id,
                                     const moq_track_id_t *track,
                                     const transport_track_profile_t *profile,
                                     bool rateless, sent_object_cache_t *cached,
@@ -604,9 +589,9 @@ static size_t dispatch_repair_batch(transport_conn_t *conn, uint8_t alias,
       (t->scheduler_ops.capabilities & QLINQ_SCHEDULER_CAP_REPAIR);
   size_t queued =
       external_sched
-          ? queue_repairs_external(conn, alias, track, profile, rateless,
+          ? queue_repairs_external(conn, sub_id, track, profile, rateless,
                                    cached, repair, plan, horizon)
-          : queue_repairs(conn, alias, cached, repair, plan, horizon,
+          : queue_repairs(conn, sub_id, cached, repair, plan, horizon,
                           t->has_scheduler_ops ? transport_next_work_id(t) : 0,
                           NULL);
   if (cached->remaining_repair_symbols != UINT32_MAX) {
@@ -670,7 +655,7 @@ static bool grow_deferred_repairs(transport_conn_t *conn) {
   return true;
 }
 
-static bool enqueue_deferred_repair(transport_conn_t *conn, uint8_t alias,
+static bool enqueue_deferred_repair(transport_conn_t *conn, uint64_t sub_id,
                                     uint64_t sub_generation, uint64_t group_id,
                                     uint64_t object_id, bool rateless,
                                     bool whole_object, bool from_rack,
@@ -684,7 +669,7 @@ static bool enqueue_deferred_repair(transport_conn_t *conn, uint8_t alias,
   /* coalesce repeated requests for the same object and mode */
   for (size_t i = 0; i < conn->deferred_repair_count; i++) {
     transport_deferred_repair_t *e = deferred_repair_at(conn, i);
-    if (e->alias != alias || e->sub_generation != sub_generation ||
+    if (e->sub_id != sub_id || e->sub_generation != sub_generation ||
         e->group_id != group_id || e->object_id != object_id ||
         e->rateless != rateless)
       continue;
@@ -723,7 +708,7 @@ static bool enqueue_deferred_repair(transport_conn_t *conn, uint8_t alias,
                                     .whole_object = whole_object,
                                     .from_rack = from_rack,
                                     .exhausted_counted = exhausted_counted,
-                                    .alias = alias,
+                                    .sub_id = sub_id,
                                     .sub_generation = sub_generation,
                                     .group_id = group_id,
                                     .object_id = object_id,
@@ -749,7 +734,7 @@ static void erase_deferred_repair(transport_conn_t *conn, size_t offset) {
 }
 
 static bool dispatch_nack_repair(
-    transport_t *t, transport_conn_t *conn, uint8_t alias,
+    transport_t *t, transport_conn_t *conn, uint64_t sub_id,
     const moq_track_id_t *track, const transport_track_profile_t *profile,
     bool rateless, bool whole_object, bool from_rack, bool allow_defer,
     bool exhausted_counted, sent_object_cache_t *cached,
@@ -818,7 +803,7 @@ static bool dispatch_nack_repair(
     }
     if (viable) {
       if (allow_defer) {
-        if (enqueue_deferred_repair(conn, alias, sub_generation,
+        if (enqueue_deferred_repair(conn, sub_id, sub_generation,
                                     cached->group_id, cached->object_id,
                                     rateless, whole_object, from_rack,
                                     exhausted_counted, missing, missing_count))
@@ -879,7 +864,7 @@ static bool dispatch_nack_repair(
   if (repair.count > cached->remaining_repair_symbols)
     repair.count = cached->remaining_repair_symbols;
 
-  size_t queued = dispatch_repair_batch(conn, alias, track, profile, rateless,
+  size_t queued = dispatch_repair_batch(conn, sub_id, track, profile, rateless,
                                         cached, &repair, &plan, horizon);
   bool external_sched =
       t->has_scheduler_ops && t->scheduler_ops.plan_datagram &&
@@ -892,7 +877,7 @@ static bool dispatch_nack_repair(
     size_t rem = repair.count - queued;
     if (allow_defer && !external_sched) {
       bool deferred = enqueue_deferred_repair(
-          conn, alias, sub_generation, cached->group_id, cached->object_id,
+          conn, sub_id, sub_generation, cached->group_id, cached->object_id,
           rateless, false, from_rack, exhausted_counted,
           rateless ? NULL : repair.indices + queued, rem);
       if (!deferred && !from_rack)
@@ -968,14 +953,14 @@ void transport_protocol_drain_deferred_repairs(transport_conn_t *conn) {
   while (i < conn->deferred_repair_count) {
     transport_deferred_repair_t entry = *deferred_repair_at(conn, i);
     moq_track_id_t track;
-    if (transport_subscriptions_find_by_alias(&conn->send_subscriptions,
-                                              entry.alias, &track) != 0) {
+    if (transport_subscriptions_find_by_id(&conn->send_subscriptions,
+                                           entry.sub_id, &track) != 0) {
       erase_deferred_repair(conn, i);
       continue;
     }
     const transport_subscription_state_t *sub =
         transport_subscriptions_get_state(&conn->send_subscriptions,
-                                          entry.alias);
+                                          entry.sub_id);
     if (!sub || sub->generation != entry.sub_generation) {
       erase_deferred_repair(conn, i);
       continue;
@@ -1018,7 +1003,7 @@ void transport_protocol_drain_deferred_repairs(transport_conn_t *conn) {
     size_t queued = 0, built = 0, rem_count = 0;
     uint16_t rem_indices[TRANSPORT_REPAIR_MAX_SYMBOLS];
     bool done = dispatch_nack_repair(
-        t, conn, entry.alias, &track, &profile, entry.rateless,
+        t, conn, entry.sub_id, &track, &profile, entry.rateless,
         entry.whole_object, entry.from_rack, false, entry.exhausted_counted,
         cached, rec, entry.missing, missing_count, true, now_ns, dedup_ns,
         entry.sub_generation, &still_full, &queued, &built, rem_indices,
@@ -1059,14 +1044,12 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   if (!repair_request_allowed(conn))
     return true;
   moq_track_id_t track;
-  if (transport_subscriptions_find_by_alias(&conn->send_subscriptions,
-                                            nack.alias, &track) != 0)
+  if (transport_subscriptions_find_by_id(&conn->send_subscriptions, nack.sub_id,
+                                         &track) != 0)
     return true;
   transport_track_profile_t profile = transport_get_track_profile(t, &track);
   bool rateless = (nack.flags & QLINQ_WIRE_NACK_RATELESS) != 0;
-  if (rateless &&
-      (!profile.fec_rateless ||
-       (conn->peer_capabilities & QLINQ_WIRE_CAP_RATELESS_REPAIR) == 0))
+  if (rateless && !profile.fec_rateless)
     return transport_protocol_close_error(
         conn, "protocol error: repair mode mismatch");
   if (rateless)
@@ -1076,7 +1059,7 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   if (!profile.reactive_repair) {
     t->stats.ep.repair_cache_misses++;
     if (profile.checkpoint_recovery)
-      (void)transport_recovery_send_retire(conn, nack.alias, nack.group_id,
+      (void)transport_recovery_send_retire(conn, nack.sub_id, nack.group_id,
                                            nack.object_id);
     return true;
   }
@@ -1091,7 +1074,7 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
       t->stats.ep.repairs_suppressed_by_deadline++;
     t->stats.ep.repair_cache_misses++;
     const transport_checkpoint_ack_state_t *ack =
-        transport_checkpoint_ack(conn, nack.alias);
+        transport_checkpoint_ack(conn, nack.sub_id);
     /* An expired group may be checkpointed without ever allocating source
      * storage. Repeat its terminal response after receiver control pressure,
      * but never retire arbitrary future objects or records predating a join. */
@@ -1102,7 +1085,7 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
         (!ack->acked_initialized || ack->acked_group_id != nack.group_id ||
          nack.object_id > ack->acked_object_id);
     if (profile.checkpoint_recovery && (cached || outstanding))
-      (void)transport_recovery_send_retire(conn, nack.alias, nack.group_id,
+      (void)transport_recovery_send_retire(conn, nack.sub_id, nack.group_id,
                                            nack.object_id);
     return true;
   }
@@ -1186,16 +1169,16 @@ static bool receive_nack(transport_t *t, transport_conn_t *conn,
   }
   /* charge the request, but avoid encoding when no eligible path can deliver */
   const transport_subscription_state_t *sub =
-      transport_subscriptions_get_state(&conn->send_subscriptions, nack.alias);
+      transport_subscriptions_get_state(&conn->send_subscriptions, nack.sub_id);
   uint64_t sub_generation = sub ? sub->generation : 0;
   (void)dispatch_nack_repair(
-      t, conn, nack.alias, &track, &profile, rateless, whole_object, false,
+      t, conn, nack.sub_id, &track, &profile, rateless, whole_object, false,
       true, false, cached, rec, missing, missing_count, indices_valid, now_ns,
       dedup_ns, sub_generation, NULL, NULL, NULL, NULL, NULL);
   return true;
 }
 
-void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
+void transport_protocol_on_rack_loss(transport_conn_t *conn, uint64_t sub_id,
                                      uint64_t sub_generation, uint64_t group_id,
                                      uint64_t object_id, uint16_t symbol_index,
                                      bool is_parity) {
@@ -1204,11 +1187,11 @@ void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
     return;
   transport_t *t = conn->transport;
   moq_track_id_t track;
-  if (transport_subscriptions_find_by_alias(&conn->send_subscriptions, alias,
-                                            &track) != 0)
+  if (transport_subscriptions_find_by_id(&conn->send_subscriptions, sub_id,
+                                         &track) != 0)
     return;
   const transport_subscription_state_t *sub =
-      transport_subscriptions_get_state(&conn->send_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->send_subscriptions, sub_id);
   if (!sub || sub->generation != sub_generation)
     return;
   transport_track_profile_t profile = transport_get_track_profile(t, &track);
@@ -1306,14 +1289,14 @@ void transport_protocol_on_rack_loss(transport_conn_t *conn, uint8_t alias,
   collect_repair_paths(conn, &cached->route_policy, packet_len, horizon, &plan);
   if (select_repair_path(&plan, horizon) == SIZE_MAX) {
     if (repair_has_viable_path(conn, &cached->route_policy, packet_len))
-      (void)enqueue_deferred_repair(conn, alias, sub->generation, group_id,
+      (void)enqueue_deferred_repair(conn, sub_id, sub->generation, group_id,
                                     object_id, false, false, true, false,
                                     &symbol_index, 1U);
     transport_repair_batch_destroy(&repair);
     return;
   }
   plan.parity_len = parity_len;
-  size_t queued = dispatch_repair_batch(conn, alias, &track, &profile, false,
+  size_t queued = dispatch_repair_batch(conn, sub_id, &track, &profile, false,
                                         cached, &repair, &plan, horizon);
   if (queued != 0) {
     if (rec->last_rack_repair_ns != 0 && now_ns >= rec->last_rack_repair_ns &&
@@ -1341,33 +1324,6 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
       return transport_protocol_close_error(conn,
                                             "protocol error: invalid HELLO");
     }
-    return true;
-  }
-  case QLINQ_WIRE_UNICAST: {
-    size_t payload_size = input.len;
-    if (payload_size > conn->negotiated_limits.max_reliable_record_bytes) {
-      t->stats.ep.resource_limit_errors++;
-      quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
-                   "protocol error: payload too large");
-      return false;
-    }
-
-    if (!conn->authenticated) {
-      quicly_close(conn->quic, TRANSPORT_APP_ERROR_AUTHENTICATION,
-                   "unauthorized");
-      return false;
-    }
-
-    transport_event_t ev = {.type = TRANSPORT_EVENT_OBJECT,
-                            .conn = conn,
-                            .track_id = {.type = MOQ_TRACK_INPUT},
-                            .object = {.track_id = {.type = MOQ_TRACK_INPUT},
-                                       .group_id = 0,
-                                       .object_id = 0,
-                                       .data = input.base,
-                                       .size = payload_size,
-                                       .is_keyframe = false}};
-    transport_emit_event(t, &ev);
     return true;
   }
   case QLINQ_WIRE_AUTH_REQUEST: {
@@ -1414,35 +1370,28 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     transport_emit_event(t, &ev);
     return true;
   }
-  case QLINQ_WIRE_TRACK_OBJECT: {
-    return transport_protocol_close_error(
-        conn, "protocol error: track object on control stream");
-  }
   case QLINQ_WIRE_TRACK_CHECKPOINT: {
     qlinq_wire_track_checkpoint_t checkpoint;
     moq_track_id_t resolved_track;
     if (!conn->authenticated ||
-        (conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_CHECKPOINTS) == 0 ||
         qlinq_wire_decode_track_checkpoint(input.base, input.len,
                                            &checkpoint) != QLINQ_WIRE_OK) {
       return transport_protocol_close_error(
           conn, "protocol error: invalid recovery checkpoint");
     }
-    if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
-                                              checkpoint.alias,
-                                              &resolved_track) != 0) {
-      /* ignore in-flight checkpoints for a recently unsubscribed alias */
+    if (transport_subscriptions_find_by_id(&conn->receive_subscriptions,
+                                           checkpoint.sub_id,
+                                           &resolved_track) != 0) {
+      /* ignore in-flight checkpoints for a recently unsubscribed id */
       bool valid_shape =
           checkpoint.first_object_id <= checkpoint.final_object_id &&
           ((checkpoint.flags & QLINQ_WIRE_CHECKPOINT_BASELINE)
                ? checkpoint.first_object_id == checkpoint.final_object_id
                : checkpoint.final_object_id - checkpoint.first_object_id <
                      QLINQ_RECOVERY_WINDOW_OBJECTS);
-      if (valid_shape &&
-          transport_subscriptions_find_retired_by_alias(
-              &conn->receive_subscriptions, checkpoint.alias,
-              &resolved_track) == 0 &&
-          transport_track_profile(&resolved_track).checkpoint_recovery) {
+      if (valid_shape && transport_subscriptions_is_retired(
+                             &conn->receive_subscriptions, checkpoint.sub_id,
+                             TRANSPORT_SUB_RETIRED_CHECKPOINT)) {
         t->stats.ep.recovery_checkpoints_received++;
         return true;
       }
@@ -1454,8 +1403,6 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
       return transport_protocol_close_error(
           conn, "protocol error: invalid recovery checkpoint");
     }
-    transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
-                                              checkpoint.alias);
     const char *reason = transport_recovery_checkpoint(conn, &checkpoint);
     if (reason) {
       return transport_protocol_close_error(conn, reason);
@@ -1469,8 +1416,8 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     if (!conn->authenticated ||
         qlinq_wire_decode_track_checkpoint_ack(input.base, input.len, &ack) !=
             QLINQ_WIRE_OK ||
-        transport_subscriptions_find_by_alias(
-            &conn->send_subscriptions, ack.alias, &resolved_track) != 0 ||
+        transport_subscriptions_find_by_id(&conn->send_subscriptions,
+                                           ack.sub_id, &resolved_track) != 0 ||
         !transport_get_track_profile(t, &resolved_track).checkpoint_recovery ||
         !transport_publish_checkpoint_acked(t, conn, &ack, &resolved_track)) {
       return transport_protocol_close_error(
@@ -1485,19 +1432,17 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     moq_track_id_t track;
     bool from_sender = frame->type == QLINQ_WIRE_OBJECT_RETIRE;
     if (!conn->authenticated ||
-        !(conn->peer_capabilities & QLINQ_WIRE_CAP_RECOVERY_RETIREMENT) ||
         qlinq_wire_decode_object_retire(input.base, input.len, &retire) !=
             QLINQ_WIRE_OK)
       return transport_protocol_close_error(
           conn, "protocol error: invalid retirement");
-    if (transport_subscriptions_find_by_alias(from_sender
-                                                  ? &conn->receive_subscriptions
-                                                  : &conn->send_subscriptions,
-                                              retire.alias, &track) != 0) {
-      if (from_sender &&
-          transport_subscriptions_find_retired_by_alias(
-              &conn->receive_subscriptions, retire.alias, &track) == 0 &&
-          transport_track_profile(&track).checkpoint_recovery)
+    if (transport_subscriptions_find_by_id(from_sender
+                                               ? &conn->receive_subscriptions
+                                               : &conn->send_subscriptions,
+                                           retire.sub_id, &track) != 0) {
+      if (from_sender && transport_subscriptions_is_retired(
+                             &conn->receive_subscriptions, retire.sub_id,
+                             TRANSPORT_SUB_RETIRED_CHECKPOINT))
         return true;
       return transport_protocol_close_error(
           conn, "protocol error: invalid retirement");
@@ -1509,9 +1454,7 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
       return transport_protocol_close_error(
           conn, "protocol error: invalid retirement track");
     if (from_sender) {
-      transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
-                                                retire.alias);
-      (void)transport_rx_history_retire(conn, retire.alias, retire.group_id,
+      (void)transport_rx_history_retire(conn, retire.sub_id, retire.group_id,
                                         retire.object_id, true);
     }
     /* RETIRE_ACK explicitly reports failed delivery. Its following cumulative
@@ -1528,11 +1471,11 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
       return transport_protocol_close_error(
           conn, "protocol error: invalid track completion");
     }
-    if (transport_subscriptions_find_by_alias(
-            &conn->receive_subscriptions, end.alias, &resolved_track) != 0) {
-      if (transport_subscriptions_find_retired_by_alias(
-              &conn->receive_subscriptions, end.alias, &resolved_track) == 0 &&
-          transport_track_profile(&resolved_track).checkpoint_recovery) {
+    if (transport_subscriptions_find_by_id(&conn->receive_subscriptions,
+                                           end.sub_id, &resolved_track) != 0) {
+      if (transport_subscriptions_is_retired(
+              &conn->receive_subscriptions, end.sub_id,
+              TRANSPORT_SUB_RETIRED_CHECKPOINT)) {
         t->stats.ep.track_ends_received++;
         return true;
       }
@@ -1544,8 +1487,6 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
       return transport_protocol_close_error(
           conn, "protocol error: invalid track completion");
     }
-    transport_subscriptions_confirm_peer_sync(&conn->receive_subscriptions,
-                                              end.alias);
 
     const char *reason = transport_recovery_finish(conn, &end);
     if (reason) {
@@ -1573,8 +1514,7 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     qlinq_wire_flexicast_bind_t bind;
     const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
     if (!conn->authenticated || !fc ||
-        (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST_REQUIRED) !=
-            QLINQ_WIRE_CAP_FLEXICAST_REQUIRED ||
+        (conn->peer_capabilities & QLINQ_WIRE_CAP_FLEXICAST) == 0 ||
         qlinq_wire_decode_flexicast_bind(input.base, input.len, &bind) !=
             QLINQ_WIRE_OK ||
         !fc->receive_bind(t, conn, &bind)) {
@@ -1657,63 +1597,82 @@ static void parse_track_stream_messages(transport_t *t, transport_conn_t *conn,
   transport_stream_ctx_t *ctx = (transport_stream_ctx_t *)stream->data;
   ptls_iovec_t input = transport_stream_ingress_get(stream);
   size_t consumed = 0;
-  while (consumed < input.len &&
+
+  if (!ctx->preface_received && consumed < input.len &&
+      quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING) {
+    uint8_t stream_type = 0;
+    uint64_t sub_id = 0;
+    size_t preface_consumed = 0;
+    qlinq_wire_result_t preface_result = qlinq_wire_decode_stream_preface(
+        input.base + consumed, input.len - consumed, &stream_type, &sub_id,
+        &preface_consumed);
+    if (preface_result == QLINQ_WIRE_NEED_MORE)
+      return;
+    if (preface_result != QLINQ_WIRE_OK) {
+      close_wire_error(conn, preface_result);
+      return;
+    }
+    if (!conn->authenticated) {
+      quicly_close(conn->quic, TRANSPORT_APP_ERROR_AUTHENTICATION,
+                   "unauthorized");
+      return;
+    }
+    const track_subscription_t *preface_entry =
+        transport_subscriptions_find_entry_by_id(&conn->receive_subscriptions,
+                                                 sub_id);
+    if (preface_entry) {
+      if ((preface_entry->track_id.flags & MOQ_TRACK_FLAG_RELIABLE) == 0) {
+        (void)transport_protocol_close_error(
+            conn, "protocol error: stream on datagram track");
+        return;
+      }
+    } else if (!transport_subscriptions_is_retired(
+                   &conn->receive_subscriptions, sub_id,
+                   TRANSPORT_SUB_RETIRED_RELIABLE)) {
+      (void)transport_protocol_close_error(
+          conn, "protocol error: unknown reliable subscription");
+      return;
+    }
+    ctx->sub_id = sub_id;
+    ctx->preface_received = true;
+    consumed += preface_consumed;
+  }
+
+  while (ctx->preface_received && consumed < input.len &&
          quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING) {
-    qlinq_wire_frame_t frame;
-    qlinq_wire_result_t result =
-        qlinq_wire_decode_frame(input.base + consumed, input.len - consumed,
-                                TRANSPORT_WIRE_MAX_STREAM_PAYLOAD, &frame);
+    qlinq_wire_reliable_record_t wire_object;
+    const uint8_t *object_payload = NULL;
+    size_t payload_size = 0;
+    size_t record_consumed = 0;
+    qlinq_wire_result_t result = qlinq_wire_decode_reliable_record(
+        input.base + consumed, input.len - consumed,
+        conn->negotiated_limits.max_reliable_record_bytes, &wire_object,
+        &object_payload, &payload_size, &record_consumed);
     if (result == QLINQ_WIRE_NEED_MORE)
       break;
+    if (result == QLINQ_WIRE_TOO_LARGE) {
+      t->stats.ep.resource_limit_errors++;
+      quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
+                   "protocol error: reliable object too large");
+      break;
+    }
     if (result != QLINQ_WIRE_OK) {
       close_wire_error(conn, result);
       break;
     }
     t->stats.ep.stream_frames_received++;
     conn->stream_frames_received++;
-    if (frame.type != QLINQ_WIRE_TRACK_OBJECT ||
-        frame.payload_len < QLINQ_WIRE_TRACK_OBJECT_HEADER_SIZE) {
-      (void)transport_protocol_close_error(
-          conn, "protocol error: unexpected track frame");
-      break;
-    }
-
     if (!conn->authenticated) {
       quicly_close(conn->quic, TRANSPORT_APP_ERROR_AUTHENTICATION,
                    "unauthorized");
       break;
     }
 
-    qlinq_wire_track_object_t wire_object;
-    const uint8_t *object_payload = NULL;
-    size_t payload_size = 0;
-    if (qlinq_wire_decode_track_object(frame.payload, frame.payload_len,
-                                       &wire_object, &object_payload,
-                                       &payload_size) != QLINQ_WIRE_OK) {
-      (void)transport_protocol_close_error(
-          conn, "protocol error: invalid track object");
-      break;
-    }
-    if (payload_size > conn->negotiated_limits.max_reliable_record_bytes) {
-      t->stats.ep.resource_limit_errors++;
-      quicly_close(conn->quic, TRANSPORT_APP_ERROR_RESOURCE_LIMIT,
-                   "protocol error: reliable object too large");
-      break;
-    }
-    uint8_t alias = wire_object.alias;
-    if (ctx->alias_bound && ctx->alias != alias) {
-      (void)transport_protocol_close_error(
-          conn, "protocol error: track alias changed");
-      break;
-    }
-    if (!ctx->alias_bound) {
-      ctx->alias = alias;
-      ctx->alias_bound = true;
-    }
-
-    moq_track_id_t resolved_track = {0};
-    if (transport_subscriptions_find_by_alias(&conn->receive_subscriptions,
-                                              alias, &resolved_track) == 0) {
+    const track_subscription_t *entry =
+        transport_subscriptions_find_entry_by_id(&conn->receive_subscriptions,
+                                                 ctx->sub_id);
+    if (entry && !entry->pending_unsubscribe) {
+      moq_track_id_t resolved_track = entry->track_id;
       if ((resolved_track.flags & MOQ_TRACK_FLAG_RELIABLE) == 0) {
         (void)transport_protocol_close_error(
             conn, "protocol error: stream on datagram track");
@@ -1732,7 +1691,7 @@ static void parse_track_stream_messages(transport_t *t, transport_conn_t *conn,
       transport_emit_event(t, &ev);
     }
 
-    consumed += frame.consumed;
+    consumed += record_consumed;
   }
   /* A repaired gap can release many objects at once. Keep callback payloads
    * borrowed until dispatch returns, then compact the unconsumed tail once. */
@@ -1857,7 +1816,9 @@ static quicly_error_t on_stream_open(quicly_stream_open_t *self,
   ctx->tls_deferred_next = NULL;
   ctx->tls_deferred_extent = 0;
   ctx->is_control = (stream->stream_id == 0);
-  ctx->alias_bound = false;
+  ctx->preface_sent = false;
+  ctx->preface_received = false;
+  ctx->sub_id = 0;
 
   transport_conn_t *conn = *quicly_get_data(stream->conn);
   if (stream->stream_id != 0 &&
@@ -1883,7 +1844,7 @@ static void on_receive_datagram_frame(quicly_receive_datagram_frame_t *self,
                                       quicly_conn_t *conn,
                                       ptls_iovec_t payload) {
   (void)self;
-  transport_protocol_receive_datagram(*quicly_get_data(conn), payload, true);
+  transport_protocol_receive_datagram(*quicly_get_data(conn), payload, true, 0);
 }
 
 #if QUICLY_HAVE_FLEXICAST

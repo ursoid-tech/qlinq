@@ -1,4 +1,5 @@
 #include "transport_egress.h"
+#include "transport_math.h"
 
 #include <netinet/in.h>
 #include <stdlib.h>
@@ -28,10 +29,10 @@ static void bucket_refill(transport_rate_bucket_t *rb, uint64_t now_ns) {
     return;
   uint64_t dt = now_ns - rb->last_ns;
   rb->last_ns = now_ns;
-  __uint128_t num = (__uint128_t)dt * (__uint128_t)rb->rate_limit_bps +
-                    (__uint128_t)rb->tokens_rem_ns;
-  uint64_t add = (uint64_t)(num / UINT64_C(1000000000));
-  rb->tokens_rem_ns = (uint64_t)(num % UINT64_C(1000000000));
+  uint64_t rem = 0;
+  uint64_t add = qlinq_mul_add_divmod_u64(
+      dt, rb->rate_limit_bps, rb->tokens_rem_ns, UINT64_C(1000000000), &rem);
+  rb->tokens_rem_ns = rem;
   if (add >= rb->burst_bytes - rb->tokens_bytes) {
     rb->tokens_bytes = rb->burst_bytes;
     rb->tokens_rem_ns = 0;
@@ -161,13 +162,8 @@ static uint64_t bucket_wait_ns(transport_rate_bucket_t *rb, uint64_t now_ns,
   if (rb->tokens_bytes >= need)
     return now_ns;
   uint64_t deficit = need - rb->tokens_bytes;
-  __uint128_t num = (__uint128_t)deficit * UINT64_C(1000000000);
-  if (num > rb->tokens_rem_ns)
-    num -= rb->tokens_rem_ns;
-  else
-    num = 0;
-  uint64_t wait_ns =
-      (uint64_t)((num + rb->rate_limit_bps - 1U) / rb->rate_limit_bps);
+  uint64_t wait_ns = qlinq_mul_sub_div_ceil_u64(
+      deficit, UINT64_C(1000000000), rb->tokens_rem_ns, rb->rate_limit_bps);
   if (wait_ns == 0)
     wait_ns = 1;
   return now_ns > UINT64_MAX - wait_ns ? UINT64_MAX : now_ns + wait_ns;

@@ -482,30 +482,30 @@ void transport_rx_history_mark_terminal(
   transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
 }
 
-void transport_rx_history_complete(transport_conn_t *conn, uint8_t alias,
+void transport_rx_history_complete(transport_conn_t *conn, uint64_t sub_id,
                                    bool checkpoint_recovery, uint64_t group_id,
                                    uint64_t object_id) {
   if (!conn)
     return;
   transport_subscription_state_t *sub_state =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   if (sub_state)
     transport_dedup_mark_terminal(&sub_state->dedup, group_id, object_id);
   if (checkpoint_recovery)
-    transport_recovery_delivered(conn, alias, group_id, object_id);
+    transport_recovery_delivered(conn, sub_id, group_id, object_id);
 }
 
-bool transport_rx_history_retire(transport_conn_t *conn, uint8_t alias,
+bool transport_rx_history_retire(transport_conn_t *conn, uint64_t sub_id,
                                  uint64_t group_id, uint64_t object_id,
                                  bool note_control_group) {
   if (!conn)
     return false;
   transport_subscription_state_t *sub_state =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   if (sub_state && note_control_group)
     transport_dedup_note_control_group(&sub_state->dedup, group_id, object_id,
                                        false);
-  return transport_recovery_retire(conn, alias, group_id, object_id);
+  return transport_recovery_retire(conn, sub_id, group_id, object_id);
 }
 
 static const track_subscription_t *
@@ -521,7 +521,7 @@ rx_history_find_sub(const transport_conn_t *conn, const moq_track_id_t *track,
     return NULL;
   if (out_state)
     *out_state = transport_subscriptions_get_state(&conn->receive_subscriptions,
-                                                   sub->alias);
+                                                   sub->sub_id);
   return sub;
 }
 
@@ -531,7 +531,7 @@ bool transport_rx_history_has_assembler(transport_conn_t *conn,
   const track_subscription_t *sub = rx_history_find_sub(conn, track, NULL);
   if (!sub)
     return false;
-  return transport_find_assembler(conn, sub->alias, group_id, object_id) !=
+  return transport_find_assembler(conn, sub->sub_id, group_id, object_id) !=
          NULL;
 }
 
@@ -543,7 +543,7 @@ bool transport_rx_history_object_is_terminal(transport_conn_t *conn,
   const track_subscription_t *sub = rx_history_find_sub(conn, track, &st);
   if (!sub || !st)
     return false;
-  if (transport_find_assembler(conn, sub->alias, group_id, object_id) != NULL)
+  if (transport_find_assembler(conn, sub->sub_id, group_id, object_id) != NULL)
     return false;
   return transport_dedup_should_drop(&st->dedup, group_id, object_id);
 }
@@ -568,7 +568,7 @@ bool transport_rx_history_earliest_group(const transport_t *t,
   if (!sub)
     return false;
   const transport_subscription_state_t *st = transport_subscriptions_get_state(
-      &conn->receive_subscriptions, sub->alias);
+      &conn->receive_subscriptions, sub->sub_id);
   uint64_t floor_gid = 0;
   bool found = false;
   uint64_t best = ceiling;
@@ -582,7 +582,7 @@ bool transport_rx_history_earliest_group(const transport_t *t,
          i < t->limits.max_active_receive_objects_per_peer;
          i = transport_next_assembler(conn, i + 1U)) {
       const frame_assembler_t *a = &conn->receive->assemblers[i];
-      if (a->total_symbols != 0 && a->track_id == sub->alias)
+      if (a->total_symbols != 0 && a->track_id == sub->sub_id)
         note_earliest_group(a->group_id, floor_gid, &best, &found);
     }
   }
@@ -632,7 +632,7 @@ bool transport_rx_history_earliest_object(const transport_t *t,
        i < t->limits.max_active_receive_objects_per_peer;
        i = transport_next_assembler(conn, i + 1U)) {
     const frame_assembler_t *a = &conn->receive->assemblers[i];
-    if (a->total_symbols != 0 && a->track_id == sub->alias &&
+    if (a->total_symbols != 0 && a->track_id == sub->sub_id &&
         a->group_id == group_id && a->object_id >= floor_id &&
         (!found || a->object_id < best)) {
       best = a->object_id;
@@ -664,14 +664,14 @@ rx_history_group_has_pending(const transport_subscription_state_t *sub_state,
 
 static bool rx_history_has_group_assembler(const transport_t *t,
                                            const transport_conn_t *conn,
-                                           uint8_t alias, uint64_t group_id) {
+                                           uint64_t sub_id, uint64_t group_id) {
   if (!t || !conn || !conn->receive)
     return false;
   for (size_t i = transport_next_assembler(conn, 0);
        i < t->limits.max_active_receive_objects_per_peer;
        i = transport_next_assembler(conn, i + 1U)) {
     const frame_assembler_t *a = &conn->receive->assemblers[i];
-    if (a->total_symbols != 0 && a->track_id == alias &&
+    if (a->total_symbols != 0 && a->track_id == sub_id &&
         a->group_id == group_id)
       return true;
   }
@@ -704,7 +704,7 @@ bool transport_rx_history_group_settled(const transport_t *t,
   const track_subscription_t *sub = rx_history_find_sub(conn, track, &st);
   if (!sub || !st)
     return true;
-  if (rx_history_has_group_assembler(t, conn, sub->alias, group_id))
+  if (rx_history_has_group_assembler(t, conn, sub->sub_id, group_id))
     return false;
 
   bool has_max_obj = false;
@@ -785,7 +785,7 @@ static bool rx_history_settled_range(const transport_t *t,
   if (!sub)
     return bounded;
   const transport_subscription_state_t *st = transport_subscriptions_get_state(
-      &conn->receive_subscriptions, sub->alias);
+      &conn->receive_subscriptions, sub->sub_id);
   if (!st)
     return bounded;
   for (size_t i = 0; i < QLINQ_GAP_GROUP_SLOTS; i++) {
@@ -821,7 +821,7 @@ static bool rx_history_settled_range(const transport_t *t,
          a < t->limits.max_active_receive_objects_per_peer;
          a = transport_next_assembler(conn, a + 1U)) {
       const frame_assembler_t *slot = &conn->receive->assemblers[a];
-      if (slot->total_symbols != 0 && slot->track_id == sub->alias &&
+      if (slot->total_symbols != 0 && slot->track_id == sub->sub_id &&
           (!bounded || slot->group_id > after) &&
           (slot->group_id < group_id ||
            (slot->group_id == group_id && slot->object_id <= object_id)))

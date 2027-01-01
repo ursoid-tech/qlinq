@@ -76,7 +76,7 @@ static void assert_rejected_row(transport_conn_t *rx,
   size_t memory = rx->transport->assembler_memory_bytes;
   uint64_t malformed = rx->transport->stats.ep.malformed_datagrams;
   transport_protocol_receive_datagram(
-      rx, ptls_iovec_init(packet->bytes, packet->len), false);
+      rx, ptls_iovec_init(packet->bytes, packet->len), false, 0);
   assert(rx->transport->stats.ep.malformed_datagrams == malformed + 1U);
   assert(rx->receive->assembler_count == assemblers);
   assert(rx->transport->assembler_memory_bytes == memory);
@@ -88,64 +88,52 @@ static void test_per_peer_audio_headers(void) {
   moq_track_id_t track = transport_test_track(
       MOQ_TRACK_AUDIO, MOQ_TRACK_FLAG_FEC_ENABLED, "audio");
   media_rig_subscribe_ex(rig, track, 20U);
-  assert(!ptls_get_negotiated_protocol(quicly_get_tls(rig->ep[1].conn->quic)));
-  assert(tx->conns[0]->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC);
-  assert(rig->ep[1].conn->peer_capabilities & QLINQ_WIRE_CAP_COMPACT_FEC);
 
   fixture_endpoint_t *second =
       media_rig_add_client(rig, "127.0.0.3", 1472U, &track);
   assert(transport_subscribe(second->transport, track));
   media_rig_step_ms(rig, 20U);
   assert(tx->conn_count == 2U && rig->ep[0].subscriptions == 2U);
-  /* Simulate HELLOs without the compact bit on the second connection. */
-  tx->conns[1]->peer_capabilities &= ~QLINQ_WIRE_CAP_COMPACT_FEC;
-  second->conn->peer_capabilities &= ~QLINQ_WIRE_CAP_COMPACT_FEC;
 
-  rs_capture_t capable = {0}, full = {0};
-  observe(&rig->ep[1], &capable);
-  observe(second, &full);
+  rs_capture_t cap1 = {0}, cap2 = {0};
+  observe(&rig->ep[1], &cap1);
+  observe(second, &cap2);
   const struct {
     uint64_t group, object;
     size_t size, header;
   } cases[] = {
-      {0, 1, 80, 23},
-      {0, 63, 20, 23}, /* Entire datagram shorter than the full header. */
-      {0, 64, 80, 24},
-      {0, 16383, 80, 24},
-      {0, 16384, 80, 26},
-      {0, (UINT64_C(1) << 30) - 1, 80, 26},
-      {0, UINT64_C(1) << 30, 80, 58},
-      {UINT64_C(0x100000001), 1, 80, 58},
+      {0, 1, 80, 21},
+      {0, 63, 20, 21},
+      {0, 64, 80, 22},
+      {0, 16383, 80, 22},
+      {0, 16384, 80, 24},
+      {0, (UINT64_C(1) << 30) - 1, 80, 24},
+      {0, UINT64_C(1) << 30, 80, 28},
+      {UINT64_C(0x100000001), 1, 80, 29},
   };
   uint8_t audio[80];
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
     size_t size = cases[i].size;
     size_t header = cases[i].header;
-    bool compact = header < QLINQ_WIRE_FEC_HEADER_SIZE;
     uint64_t framing = tx->stats.ep.datagram_framing_bytes_sent;
     media_fill_pattern(audio, size, (uint32_t)i);
     assert(media_pub_ex(tx, track, cases[i].group, cases[i].object, audio,
                         size) == QLINQ_SEND_SENT);
     media_rig_step_ms(rig, 20U);
-    assert(capable.sources == i + 1 && full.sources == i + 1);
-    assert(capable.max_n == 1 && full.max_n == 1);
-    assert(!capable.parity && !full.parity);
-    assert(capable.source_packet.len == header + size);
-    assert(full.source_packet.len == QLINQ_WIRE_FEC_HEADER_SIZE + size);
-    assert(
-        capable.source_packet.bytes[3] ==
-        (compact ? QLINQ_WIRE_DATAGRAM_FEC_COMPACT : QLINQ_WIRE_DATAGRAM_FEC));
-    assert(full.source_packet.bytes[3] == QLINQ_WIRE_DATAGRAM_FEC);
-    assert(tx->stats.ep.datagram_framing_bytes_sent - framing ==
-           header + QLINQ_WIRE_FEC_HEADER_SIZE);
+    assert(cap1.sources == i + 1 && cap2.sources == i + 1);
+    assert(cap1.max_n == 1 && cap2.max_n == 1);
+    assert(!cap1.parity && !cap2.parity);
+    assert(cap1.source_packet.len == header + size);
+    assert(cap2.source_packet.len == header + size);
+    assert(cap1.source_packet.bytes[0] == QLINQ_WIRE_DATAGRAM_FEC);
+    assert(cap2.source_packet.bytes[0] == QLINQ_WIRE_DATAGRAM_FEC);
+    assert(tx->stats.ep.datagram_framing_bytes_sent - framing == 2U * header);
     assert(rig->delivered_count == i + 1 && second->objects == i + 1);
     assert(rig->delivered_gids[i] == cases[i].group);
     assert(rig->delivered_oids[i] == cases[i].object);
     media_assert_delivered(rig, i, audio, size);
     assert(rig->client2_last_size == size &&
            memcmp(rig->client2_last_copy, audio, size) == 0);
-    if (compact)
-      assert_rejected_row(second->conn, &capable.source_packet);
   }
   media_rig_destroy(rig);
 }
@@ -156,8 +144,6 @@ static void test_open_block_and_trimmed_recovery(void) {
       subscribe_rs(rig, MOQ_TRACK_DATA, "rs/open", &one_parity);
   transport_t *tx = rig->ep[0].transport;
   transport_conn_t *rx = rig->ep[1].conn;
-  assert(tx->conns[0]->peer_capabilities & QLINQ_WIRE_CAP_TRIMMED_PARITY);
-  assert(rx->peer_capabilities & QLINQ_WIRE_CAP_TRIMMED_PARITY);
   rs_capture_t cap = {0};
   observe(&rig->ep[1], &cap);
   media_drop_sym_filter_t loss = {.target_sym = 1U,
@@ -191,7 +177,7 @@ static void test_open_block_and_trimmed_recovery(void) {
   assert(cap.last_parity.wire_payload_size == row &&
          row < cap.last_parity.symbol_size);
   size_t width = qlinq_wire_fec_header_size(&cap.last_parity);
-  assert(cap.last_parity.compact && cap.parity_packet.len == width + row);
+  assert(cap.parity_packet.len == width + row);
   assert(rig->delivered_count == 2U);
   media_assert_delivered(rig, 1, large, sizeof(large));
 
@@ -203,32 +189,15 @@ static void test_open_block_and_trimmed_recovery(void) {
       qlinq_wire_write_fec_symbol(packet.bytes, sizeof(packet.bytes), header,
                                   cap.parity_packet.bytes + width);
   assert(packet.len == cap.parity_packet.len + 1);
-  rx->peer_capabilities &= ~QLINQ_WIRE_CAP_TRIMMED_PARITY;
-  assert_rejected_row(rx, &packet);
-  rx->peer_capabilities |= QLINQ_WIRE_CAP_TRIMMED_PARITY;
 
   moq_track_id_t rateless = transport_test_track(
       MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_RATELESS, "rs/rateless");
   media_rig_subscribe_ex(rig, rateless, 5U);
-  assert(transport_subscriptions_find_alias(&rx->receive_subscriptions,
-                                            &rateless, &header.alias) == 0);
+  assert(transport_subscriptions_find_id(&rx->receive_subscriptions, &rateless,
+                                         &header.sub_id) == 0);
   assert(qlinq_wire_encode_fec_header(packet.bytes, packet.len, &header) ==
          QLINQ_WIRE_OK);
   assert_rejected_row(rx, &packet);
-
-  tx->conns[0]->peer_capabilities &= ~QLINQ_WIRE_CAP_TRIMMED_PARITY;
-  rx->peer_capabilities &= ~QLINQ_WIRE_CAP_TRIMMED_PARITY;
-  loss.target_sym = 0;
-  loss.dropped = false;
-  assert(media_pub_ex(tx, track, 1, 0, small, sizeof(small)) ==
-         QLINQ_SEND_BUFFERED);
-  sim_advance(&rig->net, 0);
-  media_rig_step_ms(rig, 10U);
-  assert(loss.dropped && cap.parity == 2U);
-  width = qlinq_wire_fec_header_size(&cap.last_parity);
-  assert(cap.parity_packet.len == width + cap.last_parity.symbol_size);
-  assert(rig->delivered_count == 3U);
-  media_assert_delivered(rig, 2, small, sizeof(small));
   media_rig_destroy(rig);
 }
 
@@ -243,11 +212,9 @@ static void test_per_peer_credit_under_backpressure(void) {
   transport_t *tx = rig->ep[0].transport;
   assert(tx->conn_count == 2U);
   transport_conn_t *blocked = tx->conns[1];
-  blocked->peer_capabilities &= ~QLINQ_WIRE_CAP_TRIMMED_PARITY;
-  second->conn->peer_capabilities &= ~QLINQ_WIRE_CAP_TRIMMED_PARITY;
-  rs_capture_t trimmed = {0}, full = {0};
+  rs_capture_t trimmed = {0}, peer2 = {0};
   observe(&rig->ep[1], &trimmed);
-  observe(second, &full);
+  observe(second, &peer2);
 
   uint8_t pad[QLINQ_WIRE_TELEMETRY_SIZE], rec[60];
   qlinq_wire_telemetry_t telemetry = {.send_time_ns = 1, .recv_time_ns = 2};
@@ -258,8 +225,6 @@ static void test_per_peer_credit_under_backpressure(void) {
     assert(media_pub_ex(tx, track, 0, i, rec, sizeof(rec)) ==
            QLINQ_SEND_BUFFERED);
     if (i < 4U || i == 115U) {
-      /* Block the full-size peer during early accrual, then the trimmed
-       * peer at a later close, when its eleventh parity row is due. */
       transport_conn_t *stalled = i < 4U ? blocked : tx->conns[0];
       if (i == 115U)
         sim_advance(&rig->net, 0);
@@ -284,24 +249,24 @@ static void test_per_peer_credit_under_backpressure(void) {
   }
   media_rig_step_ms(rig, 20U);
   assert(rig->delivered_count == 120U && second->objects == 120U);
-  assert(trimmed.sources == 120U && full.sources == 120U);
+  assert(trimmed.sources == 120U && peer2.sources == 120U);
   double pct_trimmed = 100.0 * trimmed.parity_bytes / trimmed.source_bytes;
-  double pct_full = 100.0 * full.parity_bytes / full.source_bytes;
+  double pct_peer2 = 100.0 * peer2.parity_bytes / peer2.source_bytes;
   printf("120 records per subscriber, application DATAGRAM bytes including "
-         "the FEC header: trimmed %zu/%zu parity/source (%.2f%%), "
-         "full %zu/%zu (%.2f%%), %zu and %zu parity rows\n",
+         "the FEC header: peer1 %zu/%zu parity/source (%.2f%%), "
+         "peer2 %zu/%zu (%.2f%%), %zu and %zu parity rows\n",
          trimmed.parity_bytes, trimmed.source_bytes, pct_trimmed,
-         full.parity_bytes, full.source_bytes, pct_full, trimmed.parity,
-         full.parity);
+         peer2.parity_bytes, peer2.source_bytes, pct_peer2, trimmed.parity,
+         peer2.parity);
   /* A trimmed parity row carries six more bytes of geometry than the
    * first open source. Charge that difference against the 10% balance. */
   size_t quic = QLINQ_DATAGRAM_QUIC_OVERHEAD_BYTES;
   size_t credit = (trimmed.source_bytes + trimmed.sources * quic) / 10;
   size_t spent = trimmed.parity_bytes + trimmed.parity * quic;
-  assert(trimmed.parity == 11U && full.parity == 1U);
+  assert(trimmed.parity == 11U && peer2.parity == 11U);
   assert(spent <= credit && credit - spent < trimmed.parity_packet.len + quic);
   assert(pct_trimmed >= 7.5 && pct_trimmed <= 12.5);
-  assert(pct_full >= 6.5 && pct_full <= 12.0);
+  assert(pct_peer2 >= 7.5 && pct_peer2 <= 12.5);
   assert(rig->ep[1].transport->stats.ep.malformed_datagrams == 0U);
   assert(second->transport->stats.ep.malformed_datagrams == 0U);
   media_rig_destroy(rig);
@@ -394,10 +359,6 @@ static void test_indexed_parity_repairs(void) {
   uint8_t record[80];
   media_fill_pattern(record, sizeof(record), 1U);
   for (uint64_t group = 0; group < 2; group++) {
-    if (group == 1) {
-      tx->conns[0]->peer_capabilities &= ~QLINQ_WIRE_CAP_TRIMMED_PARITY;
-      rx->peer_capabilities &= ~QLINQ_WIRE_CAP_TRIMMED_PARITY;
-    }
     size_t parity_before = cap.parity;
     assert(media_pub_ex(tx, track, group, 0, record, sizeof(record)) ==
            QLINQ_SEND_BUFFERED);
@@ -413,10 +374,10 @@ static void test_indexed_parity_repairs(void) {
     assert(cap.parity == parity_before + 1U);
     qlinq_wire_fec_header_t h = cap.last_parity;
     size_t source_len = sizeof(record) + QLINQ_WIRE_SYMBOL_FRAME_SIZE;
-    size_t parity_len = group == 0 ? source_len : h.symbol_size;
+    size_t parity_len = source_len;
     assert(source_len < h.symbol_size && h.group_id == group);
     size_t initial_width = qlinq_wire_fec_header_size(&h);
-    assert(h.compact && cap.parity_packet.len == initial_width + parity_len);
+    assert(cap.parity_packet.len == initial_width + parity_len);
     media_saved_dgram_t original = cap.parity_packet;
     uint16_t missing[] = {0, h.symbol_index};
     uint64_t bytes_before = tx->stats.ep.reactive_repair_bytes_sent;
@@ -428,7 +389,7 @@ static void test_indexed_parity_repairs(void) {
     probe.wire_size = parity_len;
     probe.symbol_size = h.symbol_size;
     size_t sources_before = cap.sources;
-    assert(transport_recovery_send_nack(rx, h.alias, h.group_id, h.object_id,
+    assert(transport_recovery_send_nack(rx, h.sub_id, h.group_id, h.object_id,
                                         missing, 2, false));
     media_rig_step_ms(rig, 20U);
     assert(probe.calls == group * 2 + 1 &&
@@ -436,11 +397,10 @@ static void test_indexed_parity_repairs(void) {
     assert(cap.sources == sources_before + 1 &&
            cap.parity == parity_before + 1U);
     size_t source_width = qlinq_wire_fec_header_size(&cap.last_source);
-    assert(cap.last_source.compact &&
-           cap.source_packet.len == source_width + source_len);
+    assert(cap.source_packet.len == source_width + source_len);
     assert_repair_outcome(&probe, cap.source_packet.len);
     probe.requested = 1;
-    assert(transport_recovery_send_nack(rx, h.alias, h.group_id, h.object_id,
+    assert(transport_recovery_send_nack(rx, h.sub_id, h.group_id, h.object_id,
                                         missing + 1, 1, false));
     media_rig_step_ms(rig, 20U);
     assert(probe.calls == group * 2 + 2 &&
@@ -449,7 +409,6 @@ static void test_indexed_parity_repairs(void) {
     assert_repair_outcome(&probe, cap.parity_packet.len);
     assert(cap.parity == parity_before + 2U &&
            cap.last_parity.total_symbols == h.total_symbols &&
-           cap.last_parity.compact &&
            cap.parity_packet.len == repair_width + parity_len);
     assert(memcmp(cap.parity_packet.bytes + repair_width,
                   original.bytes + initial_width, parity_len) == 0);
@@ -485,19 +444,17 @@ static void test_partial_rateless_repairs(void) {
   cached->remaining_repair_symbols = 3;
   probe.wire_size = probe.symbol_size = cached->symbol_size;
   uint16_t first_index = cached->next_repair_symbol;
-  uint8_t alias;
-  assert(transport_subscriptions_find_alias(&rx->receive_subscriptions, &track,
-                                            &alias) == 0);
+  uint64_t sub_id;
+  assert(transport_subscriptions_find_id(&rx->receive_subscriptions, &track,
+                                         &sub_id) == 0);
   for (size_t i = 0; i < 2; i++) {
     size_t previous_parity = cap.parity;
-    assert(transport_recovery_send_nack(rx, alias, 1, 0, NULL, 2, false));
+    assert(transport_recovery_send_nack(rx, sub_id, 1, 0, NULL, 2, false));
     media_rig_step_ms(rig, 100);
     assert(probe.calls == i + 1 && cap.parity == previous_parity + 1);
     assert(cap.last_parity.symbol_index == first_index + i);
-    assert(cap.last_parity.compact &&
-           cap.parity_packet.len ==
-               qlinq_wire_fec_header_size(&cap.last_parity) +
-                   cached->symbol_size);
+    assert(cap.parity_packet.len ==
+           qlinq_wire_fec_header_size(&cap.last_parity) + cached->symbol_size);
     assert(cached->next_repair_symbol == first_index + i + 1 &&
            cached->remaining_repair_symbols == 2 - i);
     assert_repair_outcome(&probe, cap.parity_packet.len);

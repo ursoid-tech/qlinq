@@ -43,7 +43,7 @@ typedef struct {
    */
   struct transport_conn_t *owner;
   uint16_t hash_next; /* Slot index + 1; zero terminates the bucket chain. */
-  uint8_t track_id;
+  uint64_t track_id;
   uint64_t group_id;
   uint64_t object_id;
   uint16_t total_symbols;
@@ -81,6 +81,9 @@ typedef struct {
   uint64_t gap_opened_at_ns;
   uint64_t gap_opened_send_ns;
   int64_t last_activity_time_ms;
+  int64_t delivery_retry_at_ms;
+  bool completion_dispatching;
+  bool fec_decoded;
   int64_t last_nack_time_ms;
   uint64_t last_nack_time_ns;
   uint64_t playout_expires_ns;

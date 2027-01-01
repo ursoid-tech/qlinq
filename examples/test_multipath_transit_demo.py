@@ -222,6 +222,14 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn('requires', result.stderr)
 
+    def test_raw_udp_rejects_fault_scenarios_without_latency_samples(self):
+        for scenario in ('capacity', 'delay', 'loss', 'outage'):
+            result = subprocess.run([str(ROOT / 'examples/multipath_transit_demo'),
+                                     '--output-dir', '/unused', '--mode', 'raw-udp',
+                                     '--scenario', scenario], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('calibration and healthy', result.stderr)
+
     def test_heterogeneous_profiles_and_fault_restoration(self):
         self.args.path_rates_mbps = [1000, 250]
         self.args.path_rtts_ms = [20, 80]

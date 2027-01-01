@@ -33,7 +33,7 @@ typedef struct {
 } ms_bottleneck_t;
 
 typedef struct {
-  uint8_t alias;
+  uint64_t alias;
   uint8_t path;
   bool open;
   bool is_parity;
@@ -140,7 +140,7 @@ static void ms_observe_commit(quicly_datagram_scheduler_t *self,
         rig->path_fec_syms[path]++;
         if (rig->wire_log_count < MS_WIRE_LOG_CAP)
           rig->wire_log[rig->wire_log_count++] = (ms_wire_ev_t){
-              .alias = hdr.alias,
+              .alias = hdr.sub_id,
               .path = (uint8_t)path,
               .open = (hdr.flags & QLINQ_WIRE_FEC_FLAG_OPEN_BLOCK) != 0,
               .is_parity = media_fec_is_parity(&hdr),
@@ -391,14 +391,14 @@ static void ms_warm_multipath_probes(ms_rig_t *rig, size_t path_count,
 static moq_track_id_t ms_sub_track(ms_rig_t *rig, moq_track_type_t type,
                                    uint8_t flags, const char *name,
                                    const qlinq_repair_policy_t *pol,
-                                   uint8_t *out_alias) {
+                                   uint64_t *out_alias) {
   moq_track_id_t trk = transport_test_track(type, flags, name);
   if (pol)
     assert(transport_set_track_repair_policy(rig->ep[0].transport, &trk, pol));
   ms_subscribe(rig, trk);
   if (out_alias) {
-    assert(transport_subscriptions_find_alias(
-               &rig->ep[0].conn->send_subscriptions, &trk, out_alias) == 0);
+    assert(transport_subscriptions_find_id(&rig->ep[0].conn->send_subscriptions,
+                                           &trk, out_alias) == 0);
   }
   return trk;
 }
@@ -412,7 +412,7 @@ static void ms_set_link(ms_rig_t *rig, size_t idx, uint64_t fwd_ms,
 
 static bool ms_push_synth_one(ms_rig_t *rig, transport_conn_t *conn,
                               size_t qpath, size_t lim, size_t dgram_len,
-                              uint8_t alias, uint64_t gid, uint64_t oid,
+                              uint64_t alias, uint64_t gid, uint64_t oid,
                               bool is_kf, uint8_t prio,
                               transport_dgram_class_t cls, bool evictable,
                               uint64_t budget_us) {
@@ -435,7 +435,7 @@ static bool ms_push_synth_one(ms_rig_t *rig, transport_conn_t *conn,
 
 static void ms_queue_synth_burst(ms_rig_t *rig, transport_conn_t *conn,
                                  size_t qpath, size_t lim, uint16_t count,
-                                 size_t dgram_len, uint8_t alias, uint64_t gid,
+                                 size_t dgram_len, uint64_t alias, uint64_t gid,
                                  uint64_t base_oid, bool is_kf, uint8_t prio,
                                  transport_dgram_class_t cls, bool evictable,
                                  uint64_t budget_us) {
@@ -494,7 +494,7 @@ static void test_section1_cross_track_importance(void) {
                                         .proactive_confidence = 0,
                                         .reactive_repair = true,
                                         .max_extra_percent = 100};
-  uint8_t delta_alias = 0, kf_alias = 0, aud_alias = 0;
+  uint64_t delta_alias = 0, kf_alias = 0, aud_alias = 0;
   moq_track_id_t delta_trk =
       ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
                    "ms-vid-delta", &uncoded_pol, &delta_alias);
@@ -699,7 +699,7 @@ static void test_section2_pinning_vs_striping(void) {
   ms_set_link(rig, 0U, 7U, 7U, UINT64_C(10000000));
   ms_set_link(rig, 1U, 12U, 7U, UINT64_C(10000000));
   ms_warm_multipath_probes(rig, 2U, 6U, 60U);
-  uint8_t group_alias;
+  uint64_t group_alias;
   moq_track_id_t grp_trk =
       ms_sub_track(rig, MOQ_TRACK_DATA, MOQ_TRACK_FLAG_FEC_ENABLED,
                    "ms-open-grp", NULL, &group_alias);
@@ -830,7 +830,7 @@ typedef struct {
 } ms_sbd_result_t;
 
 typedef struct {
-  bool disable_sbd, shared_subnet, compact;
+  bool disable_sbd, shared_subnet;
   uint16_t port;
   uint64_t rate_bps;
   ms_sbd_result_t result;
@@ -849,10 +849,6 @@ static void *run_sbd_trial(void *arg) {
   ms_set_link(rig, 0U, 10U, 10U, trial->rate_bps);
   rig->bottlenecks[0].max_queue_ns = 46U * MEDIA_MS;
   rig->ep[0].transport->sbd_disabled = trial->disable_sbd;
-  if (!trial->compact) {
-    for (size_t i = 0; i < 2; ++i)
-      rig->ep[i].conn->peer_capabilities &= ~QLINQ_WIRE_CAP_COMPACT_FEC;
-  }
 
   qlinq_repair_policy_t pol = {.present = QLINQ_REPAIR_CONFIDENCE |
                                           QLINQ_REPAIR_MAX_EXTRA |
@@ -895,11 +891,9 @@ static void *run_sbd_trial(void *arg) {
 static ms_sbd_result_t run_shared_bottleneck_experiment(bool disable_sbd,
                                                         bool shared_subnet,
                                                         uint16_t port,
-                                                        uint64_t rate_bps,
-                                                        bool compact) {
+                                                        uint64_t rate_bps) {
   ms_sbd_trial_t trial = {.disable_sbd = disable_sbd,
                           .shared_subnet = shared_subnet,
-                          .compact = compact,
                           .port = port,
                           .rate_bps = rate_bps};
   pthread_t worker;
@@ -957,32 +951,28 @@ static void test_sbd_pair_cooldowns(void) {
   ms_destroy_rig(rig);
 }
 
-static void run_sbd_suite(uint64_t rate_bps, uint16_t base_port, bool compact,
+static void run_sbd_suite(uint64_t rate_bps, uint16_t base_port,
                           const char *header, ms_sbd_result_t *uncoupled,
                           ms_sbd_result_t *sbd_topo,
                           ms_sbd_result_t *sbd_tunnel) {
-  *uncoupled = run_shared_bottleneck_experiment(true, true, base_port, rate_bps,
-                                                compact);
+  *uncoupled =
+      run_shared_bottleneck_experiment(true, true, base_port, rate_bps);
   *sbd_topo = run_shared_bottleneck_experiment(
-      false, true, (uint16_t)(base_port + 1U), rate_bps, compact);
+      false, true, (uint16_t)(base_port + 1U), rate_bps);
   *sbd_tunnel = run_shared_bottleneck_experiment(
-      false, false, (uint16_t)(base_port + 2U), rate_bps, compact);
-  printf("  %s %.1f Mbps uplink (%s FEC, 90 base frames, 52ms budget)\n",
-         header, (double)rate_bps / 1e6, compact ? "compact" : "full");
+      false, false, (uint16_t)(base_port + 2U), rate_bps);
+  printf("  %s %.1f Mbps uplink (FEC, 90 base frames, 52ms budget)\n", header,
+         (double)rate_bps / 1e6);
   ms_print_sbd_row("uncoupled 2-path", uncoupled);
   ms_print_sbd_row("SBD (/24 hint)", sbd_topo);
   ms_print_sbd_row("SBD (2 tunnels)", sbd_tunnel);
   assert(sbd_topo->sbd_demotions >= 1U && sbd_tunnel->sbd_demotions >= 1U);
 }
 
-static void test_sbd_wire_load(bool compact) {
+static void test_sbd_wire_load(void) {
   ms_sbd_result_t uncoupled, sbd_topo, sbd_tunnel;
-  /* Keep the full-header calibration. The two tracks offer 12 source
-   * packets every 20 ms. Saving 25-26 bytes each removes 0.123 Mbps,
-   * or 0.1 Mbps at the resolution of these link profiles. */
-  uint64_t savings = compact ? 100000 : 0;
-  run_sbd_suite(4600000 - savings, 20503, compact, "3a. overloaded", &uncoupled,
-                &sbd_topo, &sbd_tunnel);
+  run_sbd_suite(4450000, 20503, "3a. overloaded", &uncoupled, &sbd_topo,
+                &sbd_tunnel);
   assert(sbd_topo.on_time > uncoupled.on_time &&
          sbd_tunnel.on_time > uncoupled.on_time);
   assert(sbd_topo.p95_ns < uncoupled.p95_ns &&
@@ -991,8 +981,8 @@ static void test_sbd_wire_load(bool compact) {
          sbd_tunnel.offered_p95_ns < uncoupled.offered_p95_ns);
   /* payload alone offers 5.08 Mbps before framing and repair; exercise offered
    * p99 deadline separately with room for that overhead, counting every miss */
-  run_sbd_suite(5600000 - savings, 20523, compact, "3b. shared", &uncoupled,
-                &sbd_topo, &sbd_tunnel);
+  run_sbd_suite(5500000, 20523, "3b. shared", &uncoupled, &sbd_topo,
+                &sbd_tunnel);
   assert(uncoupled.sbd_demotions == 0);
   assert(sbd_topo.offered_p99_ns <= 52U * MEDIA_MS &&
          sbd_tunnel.offered_p99_ns <= 52U * MEDIA_MS);
@@ -1001,8 +991,7 @@ static void test_sbd_wire_load(bool compact) {
 }
 
 static void test_section3_shared_bottleneck_detection(void) {
-  test_sbd_wire_load(false);
-  test_sbd_wire_load(true);
+  test_sbd_wire_load();
 
   /* 3c. disjoint bottlenecks negative test + 3d. instant failover from SBD */
   const char *disjoint_ips[2] = {"127.73.1.2", "127.74.2.2"};
@@ -1234,7 +1223,7 @@ static void test_queue_regressions(void) {
 
   transport_t *tx = rig->ep[0].transport;
   transport_conn_t *sconn = rig->ep[0].conn;
-  uint8_t delta_alias = 0, aud_alias = 0;
+  uint64_t delta_alias = 0, aud_alias = 0;
   (void)ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
                      "ms-r-delta", NULL, &delta_alias);
   moq_track_id_t aud_grp_trk =
@@ -1306,7 +1295,7 @@ static void test_queue_regressions(void) {
   transport_deadline_meta_t repair = {.origin_time_ns = now,
                                       .expires_at_ns = now + 200 * MEDIA_MS,
                                       .is_repair = true,
-                                      .repair_alias = delta_alias,
+                                      .repair_sub_id = delta_alias,
                                       .repair_sub_generation = sub->generation,
                                       .repair_group_id = 134,
                                       .repair_object_id = 1};
@@ -1377,7 +1366,7 @@ static void test_standby_regressions(void) {
                                   .min_initial_parity_symbols = 6,
                                   .max_initial_extra_percent = 30,
                                   .max_extra_percent = 30};
-  uint8_t sb_alias = 0;
+  uint64_t sb_alias = 0;
   moq_track_id_t sb_trk =
       ms_sub_track(rig3, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
                    "ms-r-subblock", &sb_pol, &sb_alias);
@@ -1447,7 +1436,7 @@ static void test_repair_and_fairness(void) {
   transport_t *tx5 = rig5->ep[0].transport;
   transport_conn_t *sc5 = rig5->ep[0].conn;
 
-  uint8_t reused_alias = 0;
+  uint64_t reused_alias = 0;
   moq_track_id_t trk_a =
       ms_sub_track(rig5, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
                    "ms-r-alias-a", NULL, &reused_alias);
@@ -1469,7 +1458,7 @@ static void test_repair_and_fairness(void) {
                                   .importance_class =
                                       TRANSPORT_DGRAM_URGENT_REPAIR,
                                   .is_repair = true,
-                                  .repair_alias = reused_alias,
+                                  .repair_sub_id = reused_alias,
                                   .repair_sub_generation = gen_a,
                                   .repair_group_id = 0U,
                                   .repair_object_id = 0U}));
@@ -1705,7 +1694,7 @@ static void test_failover_regressions(void) {
   transport_t *tx7 = rig7->ep[0].transport;
   transport_conn_t *sc7 = rig7->ep[0].conn;
   ms_warm_multipath_probes(rig7, 3U, 6U, 70U);
-  uint8_t fo_alias = 0;
+  uint64_t fo_alias = 0;
   moq_track_id_t fo_trk =
       ms_sub_track(rig7, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
                    "ms-r-failover", NULL, &fo_alias);
@@ -1804,7 +1793,7 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
   pol.present = QLINQ_REPAIR_CONFIDENCE | QLINQ_REPAIR_REACTIVE;
   pol.proactive_confidence = 0.0;
   pol.reactive_repair = true;
-  uint8_t vid_alias = 0, aud_alias = 0;
+  uint64_t vid_alias = 0, aud_alias = 0;
   moq_track_id_t vid_trk =
       ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_RATELESS,
                    "ms-asym-gap", &pol, &vid_alias);
@@ -1883,7 +1872,7 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
   memset(raw_fec, 0x42, sizeof(raw_fec));
   uint16_t pay_len = (uint16_t)(sizeof(raw_fec) - QLINQ_WIRE_FEC_HEADER_SIZE);
   for (size_t p = 0; p < 2U; p++) {
-    qlinq_wire_fec_header_t h = {.alias = vid_alias,
+    qlinq_wire_fec_header_t h = {.sub_id = vid_alias,
                                  .flags = 0U,
                                  .group_id = 3U,
                                  .object_id = p,
@@ -1897,11 +1886,12 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
                                  .send_time_ns = rig->net.now_ns,
                                  .origin_time_ns = rig->net.now_ns,
                                  .remaining_budget_us = 250000U};
-    assert(qlinq_wire_encode_fec_header(raw_fec, sizeof(raw_fec), &h) ==
-           QLINQ_WIRE_OK);
+    size_t hlen = qlinq_wire_fec_header_size(&h);
+    assert(hlen > 0 && qlinq_wire_encode_fec_header(raw_fec, sizeof(raw_fec),
+                                                    &h) == QLINQ_WIRE_OK);
     assert(transport_queue_datagram_on_quic_path_deadline(
         tx_conn, p, p == 0U ? lim0 : lim1,
-        ptls_iovec_init(raw_fec, sizeof(raw_fec)), 0,
+        ptls_iovec_init(raw_fec, hlen + pay_len), 0,
         QLINQ_SCHEDULER_REASON_INITIAL, NULL,
         (transport_deadline_meta_t){
             .origin_time_ns = rig->net.now_ns,
@@ -1927,7 +1917,7 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
          sizeof(rx_conn->rx_telemetry[1].owd_filter));
   memset(rig->path_fec_syms, 0, sizeof(rig->path_fec_syms));
   for (size_t p = 0; p < 2U; p++) {
-    qlinq_wire_fec_header_t h = {.alias = vid_alias,
+    qlinq_wire_fec_header_t h = {.sub_id = vid_alias,
                                  .flags = 0U,
                                  .group_id = 4U,
                                  .object_id = p,
@@ -1941,11 +1931,12 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
                                  .send_time_ns = rig->net.now_ns,
                                  .origin_time_ns = rig->net.now_ns,
                                  .remaining_budget_us = 250000U};
-    assert(qlinq_wire_encode_fec_header(raw_fec, sizeof(raw_fec), &h) ==
-           QLINQ_WIRE_OK);
+    size_t hlen = qlinq_wire_fec_header_size(&h);
+    assert(hlen > 0 && qlinq_wire_encode_fec_header(raw_fec, sizeof(raw_fec),
+                                                    &h) == QLINQ_WIRE_OK);
     assert(transport_queue_datagram_on_quic_path_deadline(
         tx_conn, p, p == 0U ? lim0 : lim1,
-        ptls_iovec_init(raw_fec, sizeof(raw_fec)), 0,
+        ptls_iovec_init(raw_fec, hlen + pay_len), 0,
         QLINQ_SCHEDULER_REASON_INITIAL, NULL,
         (transport_deadline_meta_t){
             .origin_time_ns = rig->net.now_ns,
@@ -1970,7 +1961,7 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
   memset(&rx_conn->rx_telemetry[1].owd_filter, 0,
          sizeof(rx_conn->rx_telemetry[1].owd_filter));
   for (size_t p = 0; p < 2U; p++) {
-    qlinq_wire_fec_header_t h = {.alias = vid_alias,
+    qlinq_wire_fec_header_t h = {.sub_id = vid_alias,
                                  .flags = 0U,
                                  .group_id = 5U,
                                  .object_id = p,
@@ -1984,11 +1975,12 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
                                  .send_time_ns = rig->net.now_ns,
                                  .origin_time_ns = rig->net.now_ns,
                                  .remaining_budget_us = 250000U};
-    assert(qlinq_wire_encode_fec_header(raw_fec, sizeof(raw_fec), &h) ==
-           QLINQ_WIRE_OK);
+    size_t hlen = qlinq_wire_fec_header_size(&h);
+    assert(hlen > 0 && qlinq_wire_encode_fec_header(raw_fec, sizeof(raw_fec),
+                                                    &h) == QLINQ_WIRE_OK);
     assert(transport_queue_datagram_on_quic_path_deadline(
         tx_conn, p, p == 0U ? lim0 : lim1,
-        ptls_iovec_init(raw_fec, sizeof(raw_fec)), 0,
+        ptls_iovec_init(raw_fec, hlen + pay_len), 0,
         QLINQ_SCHEDULER_REASON_INITIAL, NULL,
         (transport_deadline_meta_t){
             .origin_time_ns = rig->net.now_ns,
@@ -2002,7 +1994,7 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
   ms_set_link(rig, 1U, 31U, 6U, UINT64_C(40000000));
   memset(rig->path_fec_syms, 0, sizeof(rig->path_fec_syms));
   for (size_t p = 0; p < 2U; p++) {
-    qlinq_wire_fec_header_t h = {.alias = vid_alias,
+    qlinq_wire_fec_header_t h = {.sub_id = vid_alias,
                                  .flags = 0U,
                                  .group_id = 6U,
                                  .object_id = p,
@@ -2016,11 +2008,12 @@ static void test_asymmetric_multipath_gap_nack_timing(void) {
                                  .send_time_ns = rig->net.now_ns,
                                  .origin_time_ns = rig->net.now_ns,
                                  .remaining_budget_us = 250000U};
-    assert(qlinq_wire_encode_fec_header(raw_fec, sizeof(raw_fec), &h) ==
-           QLINQ_WIRE_OK);
+    size_t hlen = qlinq_wire_fec_header_size(&h);
+    assert(hlen > 0 && qlinq_wire_encode_fec_header(raw_fec, sizeof(raw_fec),
+                                                    &h) == QLINQ_WIRE_OK);
     assert(transport_queue_datagram_on_quic_path_deadline(
         tx_conn, p, p == 0U ? lim0 : lim1,
-        ptls_iovec_init(raw_fec, sizeof(raw_fec)), 0,
+        ptls_iovec_init(raw_fec, hlen + pay_len), 0,
         QLINQ_SCHEDULER_REASON_INITIAL, NULL,
         (transport_deadline_meta_t){
             .origin_time_ns = rig->net.now_ns,
@@ -2060,7 +2053,7 @@ static void test_multipath_ecn_and_parity_row_congestion(void) {
   pol.reactive_repair = false;
   pol.max_initial_extra_percent = 50U;
   pol.max_extra_percent = 50U;
-  uint8_t vid_alias = 0;
+  uint64_t vid_alias = 0;
   moq_track_id_t vid_trk =
       ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
                    "ms-ecn-parity", &pol, &vid_alias);
@@ -2232,12 +2225,14 @@ static void test_multipath_ecn_and_parity_row_congestion(void) {
   slot0->min_owd_ns = 6 * MEDIA_MS;
   slot0->latest_owd_delta_ns = 6 * MEDIA_MS;
   slot0->latest_owd_fp = 0;
+  slot0->owd_at_ns = rig->net.now_ns;
   slot0->last_telemetry_s_ns = rig->net.now_ns;
   slot1->owd_initialized = true;
   slot1->telemetry_path = 1U;
   slot1->min_owd_ns = 30 * MEDIA_MS;
   slot1->latest_owd_delta_ns = 30 * MEDIA_MS;
   slot1->latest_owd_fp = 0;
+  slot1->owd_at_ns = rig->net.now_ns;
   slot1->last_telemetry_s_ns = rig->net.now_ns;
   slot0->measurement.recent_loss = FP_FROM_FLOAT(0.10f);
   slot1->measurement.recent_loss = FP_FROM_FLOAT(0.10f);
@@ -2257,12 +2252,14 @@ static void test_multipath_ecn_and_parity_row_congestion(void) {
   slot0->min_owd_ns = 6 * MEDIA_MS;
   slot0->latest_owd_delta_ns = 6 * MEDIA_MS;
   slot0->latest_owd_fp = 0;
+  slot0->owd_at_ns = rig->net.now_ns;
   slot0->last_telemetry_s_ns = rig->net.now_ns;
   slot1->owd_initialized = true;
   slot1->telemetry_path = 1U;
   slot1->min_owd_ns = 6 * MEDIA_MS;
   slot1->latest_owd_delta_ns = 6 * MEDIA_MS;
   slot1->latest_owd_fp = 0;
+  slot1->owd_at_ns = rig->net.now_ns;
   slot1->last_telemetry_s_ns = rig->net.now_ns;
   slot0->measurement.recent_loss = FP_FROM_FLOAT(0.10f);
   slot1->measurement.recent_loss = FP_FROM_FLOAT(0.10f);
@@ -2852,6 +2849,57 @@ static void test_elapsed_admission_retry_preserves_subblock_resume(void) {
   ms_destroy_rig(rig);
 }
 
+/* a full fast path is transient pressure even when the idle alternate is
+ * too slow. the active-path cap must also leave usable alternates available */
+static void test_full_fast_path_deadline(bool usable_alternate) {
+  const char *ips[] = {"127.96.1.2", "127.96.2.2"};
+  ms_rig_t *rig = ms_create_rig(23501, "127.96.0.1", ips, 2U,
+                                usable_alternate ? 1U : 0U, 64U, 0U);
+  ms_set_link(rig, 0U, 2U, 2U, UINT64_C(12000000));
+  ms_set_link(rig, 1U, usable_alternate ? 8U : 45U, usable_alternate ? 8U : 45U,
+              UINT64_C(12000000));
+  moq_track_id_t track =
+      ms_sub_track(rig, MOQ_TRACK_VIDEO, MOQ_TRACK_FLAG_FEC_ENABLED,
+                   "full-fast-path", NULL, NULL);
+  ms_warm_multipath_probes(rig, 2U, 6U, 100U);
+  transport_t *t = rig->ep[0].transport;
+  transport_conn_t *conn = rig->ep[0].conn;
+  size_t capacity = quicly_get_max_datagram_frames_path(conn->quic, 0);
+  uint8_t filler = 0xff;
+  ptls_iovec_t frame = ptls_iovec_init(&filler, 1);
+  for (size_t i = quicly_get_num_datagram_frames_path(conn->quic, 0);
+       i < capacity; i++) {
+    quicly_send_datagram_frames_path(conn->quic, 0, &frame, 1);
+    assert(quicly_get_num_datagram_frames_path(conn->quic, 0) == i + 1);
+  }
+  ms_rec_hdr_t payload = {
+      .magic = MS_MAGIC, .pub_ns = rig->net.now_ns, .budget_ns = 30 * MEDIA_MS};
+  moq_object_t object = {.track_id = track,
+                         .data = (uint8_t *)&payload,
+                         .size = sizeof(payload),
+                         .priority = 1};
+  transport_publication_attempt_t attempt = {.cutoff_ns = transport_now_ns(t) +
+                                                          30 * MEDIA_MS};
+  t->publication_attempt = &attempt;
+  qlinq_send_result_t result = transport_publish_ex(t, &object);
+  t->publication_attempt = NULL;
+  if (usable_alternate) {
+    assert(result == QLINQ_SEND_SENT);
+    assert(quicly_get_num_datagram_frames_path(conn->quic, 1) > 0);
+  } else {
+    assert(result == QLINQ_SEND_WOULD_BLOCK && !attempt.terminal);
+    ms_advance_ms(rig, 4);
+    t->publication_attempt = &attempt;
+    result = transport_publish_ex(t, &object);
+    t->publication_attempt = NULL;
+    assert(result == QLINQ_SEND_SENT);
+  }
+  ms_advance_ms(rig, 20);
+  assert(rig->rx_tracks[0].on_time == 1);
+  assert(rig->rx_tracks[0].lat_count == 1);
+  ms_destroy_rig(rig);
+}
+
 int main(int argc, char **argv) {
   const char *group = argc == 2 ? argv[1] : NULL;
   bool importance = !group || !strcmp(group, "importance");
@@ -2867,6 +2915,8 @@ int main(int argc, char **argv) {
     test_repair_and_fairness();
   }
   if (publication) {
+    test_full_fast_path_deadline(false);
+    test_full_fast_path_deadline(true);
     test_scheduler_consumes_deadline(false, false);
     test_scheduler_consumes_deadline(true, false);
     test_scheduler_consumes_deadline(false, true);

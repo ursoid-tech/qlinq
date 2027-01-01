@@ -9,10 +9,10 @@
 
 #include <stdio.h>
 
-static void inject_nack(quicly_stream_t *stream, uint8_t alias,
+static void inject_nack(quicly_stream_t *stream, uint64_t sub_id,
                         uint64_t group_id, uint64_t object_id,
                         const uint16_t *missing, uint16_t count) {
-  fixture_inject_nack(stream, alias, 0, group_id, object_id, missing, count);
+  fixture_inject_nack(stream, sub_id, 0, group_id, object_id, missing, count);
 }
 
 static uint64_t record_clock_ns;
@@ -210,9 +210,9 @@ static void check_constrained_multipath(void) {
 
   /* repair responses must avoid a degraded path when a healthy path exists */
   assert(transport_sent_cache_find(&t->sent_cache, &track, 1, 0));
-  uint8_t alias = 0;
-  assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,
-                                            &alias) == 0);
+  uint64_t alias = 0;
+  assert(transport_subscriptions_find_id(&conn->send_subscriptions, &track,
+                                         &alias) == 0);
   assert(transport_mock_path_state(t, 0, 100000, 10, 0.95f));
   assert(transport_mock_path_state(t, 1, 100000, 10, 0.0f));
   size_t p0_before =
@@ -478,9 +478,9 @@ static void check_shared_socket_repair_deadline(void) {
   assert(cached && transport_sent_recipient_store(cached, conn->id, 2));
   cached->expires_at_ns = transport_now_ns(t) + UINT64_C(1000000000);
   cached->remaining_repair_symbols = 3;
-  uint8_t alias;
-  assert(transport_subscriptions_find_alias(&conn->send_subscriptions, &track,
-                                            &alias) == 0);
+  uint64_t alias;
+  assert(transport_subscriptions_find_id(&conn->send_subscriptions, &track,
+                                         &alias) == 0);
   uint8_t ignored = 0xff;
   while (quicly_get_num_datagram_frames_path(conn->quic, paths[0]) <
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY - 1U)
@@ -510,6 +510,7 @@ static void check_shared_socket_repair_deadline(void) {
   physical->owd_initialized = true;
   physical->telemetry_path = paths[0];
   physical->latest_owd_fp = FP_FROM_INT(2);
+  physical->owd_at_ns = transport_now_ns(t);
   assert(physical->measurement.quic_path == paths[0]);
   inject_nack(conn->stream, alias, 1, 0, missing, 2);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0]) ==
@@ -528,6 +529,7 @@ static void check_shared_socket_repair_deadline(void) {
   conn->native_paths[paths[1]].owd_initialized = true;
   conn->native_paths[paths[1]].telemetry_path = paths[1];
   conn->native_paths[paths[1]].latest_owd_fp = FP_FROM_INT(2);
+  conn->native_paths[paths[1]].owd_at_ns = transport_now_ns(t);
   inject_nack(conn->stream, alias, 1, 0, missing, 1);
   assert(quicly_get_num_datagram_frames_path(conn->quic, paths[0]) ==
          QLINQ_PATH_DATAGRAM_QUEUE_CAPACITY);
@@ -546,9 +548,9 @@ static void check_feedback(transport_fixture_t *f,
                            const moq_track_id_t *track) {
   transport_conn_t *conn = f->client.conn;
   transport_t *t = conn->transport;
-  uint8_t alias;
-  assert(transport_subscriptions_find_alias(&conn->receive_subscriptions, track,
-                                            &alias) == 0);
+  uint64_t sub_id;
+  assert(transport_subscriptions_find_id(&conn->receive_subscriptions, track,
+                                         &sub_id) == 0);
   size_t wire_limit = TRANSPORT_MAX_QUIC_PATHS <= (size_t)UINT8_MAX + 1U
                           ? TRANSPORT_MAX_QUIC_PATHS
                           : (size_t)UINT8_MAX + 1U;
@@ -559,7 +561,7 @@ static void check_feedback(transport_fixture_t *f,
   assert(path != SIZE_MAX && path != last_id);
   size_t before = quicly_get_num_datagram_frames_path(conn->quic, path);
   uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + 3] = {0};
-  qlinq_wire_fec_header_t header = {.alias = alias,
+  qlinq_wire_fec_header_t header = {.sub_id = sub_id,
                                     .path_id = last_id,
                                     .group_id = 999,
                                     .object_id = 999,
@@ -567,45 +569,46 @@ static void check_feedback(transport_fixture_t *f,
                                     .data_symbols = 2,
                                     .symbol_size = 3,
                                     .original_size = 6};
-  assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
-         QLINQ_WIRE_OK);
+  size_t hlen = qlinq_wire_fec_header_size(&header);
+  assert(hlen > 0 && qlinq_wire_encode_fec_header(packet, sizeof(packet),
+                                                  &header) == QLINQ_WIRE_OK);
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                         ptls_iovec_init(packet, sizeof(packet)));
+                         ptls_iovec_init(packet, hlen + 3));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
   assert(quicly_get_num_datagram_frames_path(conn->quic, last_id) == 0);
   conn->rx_telemetry[last_id].reply_at_ns =
       transport_get_monotonic_ns() + 1000000000U;
   for (size_t i = 0; i < 100; i++)
     t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                           ptls_iovec_init(packet, sizeof(packet)));
+                           ptls_iovec_init(packet, hlen + 3));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
   if (TRANSPORT_MAX_QUIC_PATHS <= UINT8_MAX) {
     header.path_id = (uint8_t)TRANSPORT_MAX_QUIC_PATHS;
     assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
            QLINQ_WIRE_OK);
     t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                           ptls_iovec_init(packet, sizeof(packet)));
+                           ptls_iovec_init(packet, hlen + 3));
     assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
   }
   header.path_id = UINT8_MAX;
   assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
          QLINQ_WIRE_OK);
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                         ptls_iovec_init(packet, sizeof(packet)));
+                         ptls_iovec_init(packet, hlen + 3));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
+  /* malformed datagram (truncated payload) must not emit telemetry */
   header.path_id = prev_id;
-  header.original_size = 0;
   assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
          QLINQ_WIRE_OK);
   t->receive_datagram.cb(&t->receive_datagram, conn->quic,
-                         ptls_iovec_init(packet, sizeof(packet)));
+                         ptls_iovec_init(packet, hlen + 2));
   assert(quicly_get_num_datagram_frames_path(conn->quic, path) == before + 1);
   /* Clear the incomplete synthetic object without affecting delivery counts. */
   for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
     if (conn->receive->assemblers[i].total_symbols)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
   transport_subscription_state_t *sub_st =
-      transport_subscriptions_get_state(&conn->receive_subscriptions, alias);
+      transport_subscriptions_get_state(&conn->receive_subscriptions, sub_id);
   if (sub_st)
     memset(&sub_st->dedup, 0, sizeof(sub_st->dedup));
 }
@@ -674,12 +677,12 @@ static void check_striped_local_sockets(const char *client_bind,
   fixture_destroy(&f);
 }
 
-static void receive_fixed_symbol(transport_conn_t *conn, uint8_t alias,
+static void receive_fixed_symbol(transport_conn_t *conn, uint64_t sub_id,
                                  uint16_t index, uint16_t total,
                                  const sent_object_cache_t *object,
                                  const uint8_t *payload) {
   uint8_t packet[QLINQ_WIRE_FEC_HEADER_SIZE + QLINQ_FEC_MAX_SYMBOL_SIZE];
-  qlinq_wire_fec_header_t header = {.alias = alias,
+  qlinq_wire_fec_header_t header = {.sub_id = sub_id,
                                     .group_id = object->group_id,
                                     .object_id = object->object_id,
                                     .symbol_index = index,
@@ -687,13 +690,13 @@ static void receive_fixed_symbol(transport_conn_t *conn, uint8_t alias,
                                     .data_symbols = object->data_symbols,
                                     .symbol_size = object->symbol_size,
                                     .original_size = (uint32_t)object->size};
+  size_t hlen = qlinq_wire_fec_header_size(&header);
   size_t payload_size = qlinq_wire_fec_payload_size(&header);
-  assert(qlinq_wire_encode_fec_header(packet, sizeof(packet), &header) ==
-         QLINQ_WIRE_OK);
-  memcpy(packet + QLINQ_WIRE_FEC_HEADER_SIZE, payload, payload_size);
+  assert(hlen > 0 && qlinq_wire_encode_fec_header(packet, sizeof(packet),
+                                                  &header) == QLINQ_WIRE_OK);
+  memcpy(packet + hlen, payload, payload_size);
   transport_protocol_receive_datagram(
-      conn, ptls_iovec_init(packet, QLINQ_WIRE_FEC_HEADER_SIZE + payload_size),
-      false);
+      conn, ptls_iovec_init(packet, hlen + payload_size), false, 0);
 }
 
 /* A shared source cache must reproduce each recipient's fixed codeword,
@@ -763,9 +766,9 @@ static void check_fixed_recipient_geometry(void) {
            2U * totals[i]);
     assert(transport_sent_recipient_total(cached, conn->id) == totals[i]);
     transport_conn_t *receiver = endpoints[i + 1].conn;
-    uint8_t alias;
-    assert(transport_subscriptions_find_alias(&receiver->receive_subscriptions,
-                                              &track, &alias) == 0);
+    uint64_t alias;
+    assert(transport_subscriptions_find_id(&receiver->receive_subscriptions,
+                                           &track, &alias) == 0);
     /* Deliver two systematic symbols, then repair with parity: this also
      * verifies the encoder uses the recipient's geometry, not just its header.
      */
@@ -850,6 +853,7 @@ int main(void) {
   physical->owd_initialized = true;
   physical->telemetry_path = paths[1];
   physical->latest_owd_fp = FP_FROM_INT(2);
+  physical->owd_at_ns = transport_now_ns(f.server.transport);
   update_measurements(&f);
   assert(physical->measurement.quic_path == paths[0]);
   assert(physical->state.l_ewma < FP_ONE);
@@ -882,6 +886,7 @@ int main(void) {
   physical->owd_initialized = true;
   physical->telemetry_path = paths[0];
   physical->latest_owd_fp = FP_FROM_INT(2);
+  physical->owd_at_ns = transport_now_ns(f.server.transport);
   uint8_t stale_dgram[16] = {0xa5};
   assert(transport_queue_datagram(
       f.server.conn, paths[0],
@@ -991,9 +996,9 @@ int main(void) {
            memcmp(sf.client.payload, spayload, sizeof(spayload)) == 0);
 
     /* equal sibling native paths also stripe multi-symbol reactive repairs */
-    uint8_t salias;
-    assert(transport_subscriptions_find_alias(&sconn->send_subscriptions,
-                                              &strack, &salias) == 0);
+    uint64_t salias;
+    assert(transport_subscriptions_find_id(&sconn->send_subscriptions, &strack,
+                                           &salias) == 0);
     size_t r0_before =
         quicly_get_num_datagram_frames_path(sconn->quic, spaths[0]);
     size_t r1_before =
@@ -1016,6 +1021,7 @@ int main(void) {
     sconn->native_paths[spaths[1]].owd_initialized = true;
     sconn->native_paths[spaths[1]].telemetry_path = spaths[1];
     sconn->native_paths[spaths[1]].latest_owd_fp = FP_FROM_FLOAT(0.05f);
+    sconn->native_paths[spaths[1]].owd_at_ns = transport_now_ns(st);
     sconn->native_paths[spaths[1]].budget =
         (transport_path_budget_t){.debt = 3 * FP_ONE,
                                   .rate = FP_FROM_INT(1000),
