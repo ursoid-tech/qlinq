@@ -287,7 +287,7 @@ void tf_drain_paced_payloads(transport_t *t, transport_flexicast_flow_t *flow);
 bool tf_receiver_subscription_closing(const transport_flexicast_flow_t *flow);
 void tf_refresh_aggregate_pacer(transport_t *t, int64_t now);
 void tf_refresh_pacer(transport_t *t, transport_flexicast_flow_t *flow,
-                      int64_t now, bool pacing_changed, bool aggregate_changed);
+                      int64_t now, bool aggregate_changed);
 
 #else /* !QUICLY_HAVE_FLEXICAST */
 

@@ -1574,6 +1574,8 @@ void transport_flexicast_remove_connection(transport_t *t,
       release_flow(t, flow);
     }
   }
+  if (!t->is_server && t->flexicast.retired)
+    memset(t->flexicast.retired, 0, sizeof(*t->flexicast.retired));
   if (conn->fc_receiver) {
     quicly_flexicast_receiver_free(conn->fc_receiver);
     conn->fc_receiver = NULL;
@@ -2164,13 +2166,6 @@ void transport_flexicast_on_policy_updated(transport_t *t,
             flow->policy.slow_member_ratio_percent ||
         pol.enabled != flow->policy.enabled)
       reset_flow_slow_timers(flow);
-    bool pacing_changed = aggregate_changed ||
-                          pol.startup_rate_bytes_per_second !=
-                              flow->policy.startup_rate_bytes_per_second ||
-                          pol.minimum_rate_bytes_per_second !=
-                              flow->policy.minimum_rate_bytes_per_second ||
-                          pol.maximum_rate_bytes_per_second !=
-                              flow->policy.maximum_rate_bytes_per_second;
     flow->policy = pol;
     flow->cc_config.startup_rate_bytes_per_second =
         pol.startup_rate_bytes_per_second;
@@ -2181,7 +2176,7 @@ void transport_flexicast_on_policy_updated(transport_t *t,
     flow->cc_config.feedback_timeout_msec = pol.feedback_timeout_ms;
     transport_group_cc_mcbbr_update_config(flow->cc, &flow->cc_config, now);
     t->flexicast.cohort_count = 0;
-    tf_refresh_pacer(t, flow, now, pacing_changed, aggregate_changed);
+    tf_refresh_pacer(t, flow, now, aggregate_changed);
     maybe_withdraw_source_flow(t, flow, now);
   }
 

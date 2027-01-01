@@ -407,10 +407,10 @@ static void record_mcbbr_idle(const transport_t *t,
       pacing_ready_at(t, flow, t->limits.max_udp_payload_bytes, now);
 }
 
-/* retain an elapsed credit opportunity if it remains available */
+/* keep an elapsed credit opportunity, including unlimited shared credit (0) */
 static int64_t revised_credit_deadline(int64_t previous, int64_t ready,
                                        int64_t now) {
-  return previous > 0 && previous <= now && ready <= now ? previous : ready;
+  return previous <= now && ready <= now ? previous : ready;
 }
 
 void tf_refresh_aggregate_pacer(transport_t *t, int64_t now) {
@@ -432,15 +432,13 @@ void tf_refresh_aggregate_pacer(transport_t *t, int64_t now) {
  * keep historical idle intervals intact when the effective pacing is unchanged
  */
 void tf_refresh_pacer(transport_t *t, transport_flexicast_flow_t *flow,
-                      int64_t now, bool pacing_changed,
-                      bool aggregate_changed) {
+                      int64_t now, bool aggregate_changed) {
   quicly_flexicast_pacer_t previous = flow->pacer;
   refresh_pacer_at(t, flow, now);
   bool rate_changed = previous.rate_numerator != flow->pacer.rate_numerator ||
                       previous.rate_divisor != flow->pacer.rate_divisor ||
                       previous.burst_bytes != flow->pacer.burst_bytes;
-  if (pacing_changed && (rate_changed || aggregate_changed) &&
-      flow->cc_idle_ready_at_ms != 0) {
+  if ((rate_changed || aggregate_changed) && flow->cc_idle_ready_at_ms != 0) {
     int64_t ready =
         pacing_ready_at(t, flow, t->limits.max_udp_payload_bytes, now);
     flow->cc_idle_ready_at_ms =
@@ -1018,6 +1016,9 @@ int64_t transport_flexicast_get_first_timeout(transport_t *t) {
         !flow->multicast_unavailable && !flow->join_credit_expired &&
         !tf_receiver_subscription_closing(flow) && flow->policy.enabled) {
       int64_t retry = now > INT64_MAX - 10 ? INT64_MAX : now + 10;
+      if (flow->ack_path_wait_started && flow->ack_path_wait_deadline_ms != 0 &&
+          flow->ack_path_wait_deadline_ms < retry)
+        retry = flow->ack_path_wait_deadline_ms;
       if (retry < first_timeout)
         first_timeout = retry;
     }

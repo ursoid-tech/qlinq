@@ -803,6 +803,9 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
       fprintf(stderr, "receiver did not enter ACK-path credit wait\n");
       goto Fail;
     }
+    cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) + 3;
+    assert(transport_flexicast_get_first_timeout(client_a) ==
+           cflow->ack_path_wait_deadline_ms);
     cflow->ack_path_wait_deadline_ms = transport_now_ms(client_a) - 1;
     cflow->ack_path_wait_start_ms =
         cflow->ack_path_wait_deadline_ms - cflow->policy.receiver_join_wait_ms;
@@ -926,6 +929,32 @@ static int run_unsubscribe_lifecycle(bool ipv6) {
     transport_retry_unsubscribes(client_a);
     assert(!client_a->client_conn->receive_subscriptions
                 .pending_unsubscribe_count);
+  }
+
+  /* connection teardown also retires the old connection's sequence space */
+  assert(client_a->flexicast.retired->count != 0);
+  transport_flexicast_remove_connection(client_a, client_a->client_conn);
+  assert(client_a->flexicast.retired->count == 0);
+  {
+    moq_track_id_t track = {.type = MOQ_TRACK_VIDEO, .name = "reset/reoffer"};
+    uint64_t sub_id = 0;
+    assert(transport_subscribe(client_a, track));
+    assert(transport_subscriptions_find_id(
+               &client_a->client_conn->receive_subscriptions, &track,
+               &sub_id) == 0);
+    qlinq_wire_flexicast_bind_t bind = {.sub_id = sub_id,
+                                        .flow_id = UINT64_C(0xfeedbeef50),
+                                        .key_epoch = 1,
+                                        .ack_path_id = 1};
+    assert(transport_flexicast_receive_bind(client_a, client_a->client_conn,
+                                            &bind));
+    assert(client_a->flexicast.active_count == 1);
+    transport_flexicast_flow_t *flow = NULL;
+    for (size_t i = 0; i < client_a->flexicast.capacity; i++)
+      if (client_a->flexicast.flows[i].active)
+        flow = &client_a->flexicast.flows[i];
+    assert(flow && flow->binding_received && flow->bind_generation == 1);
+    transport_flexicast_unsubscribe(client_a, client_a->client_conn, &track);
   }
 
   printf(ipv6 ? "===FLEXICAST IPV6 UNSUBSCRIBE OK===\n"
@@ -1436,6 +1465,100 @@ static bool check_joiner_native_multicast(transport_t *server,
   return ok;
 }
 
+/* freeze the transport turn so policy refresh and enqueue share a millisecond
+ */
+static bool check_policy_pacing_changes(transport_t *server,
+                                        transport_flexicast_flow_t *flow,
+                                        moq_object_t object) {
+  transport_flexicast_flow_t *other = NULL;
+  for (size_t i = 0; i < server->flexicast.capacity; ++i) {
+    transport_flexicast_flow_t *candidate = &server->flexicast.flows[i];
+    if (candidate != flow && candidate->active && candidate->source &&
+        candidate->listening_count != 0)
+      other = candidate;
+  }
+  if (!other)
+    return false;
+  uint64_t cap = server->flexicast_cc_aggregate_rate_limit;
+  qlinq_group_policy_t restore = {
+      .present = QLINQ_GROUP_AGGREGATE_RATE | QLINQ_GROUP_FEEDBACK_TIMEOUT |
+                 QLINQ_GROUP_MIN_RATE | QLINQ_GROUP_MAX_RATE,
+      .aggregate_rate_bytes_per_second = cap,
+      .feedback_timeout_ms = flow->policy.feedback_timeout_ms,
+      .minimum_rate_bytes_per_second =
+          flow->policy.minimum_rate_bytes_per_second,
+      .maximum_rate_bytes_per_second =
+          flow->policy.maximum_rate_bytes_per_second};
+  bool turn = server->turn_active;
+  uint64_t clock = server->drive_now_ns;
+  int64_t now = transport_now_ms(server);
+  server->drive_now_ns = (uint64_t)now * 1000000U;
+  server->turn_active = true;
+  int64_t last = flow->last_payload_sent_ms;
+  int64_t other_last = other->last_payload_sent_ms;
+  flow->last_payload_sent_ms = now;
+  other->last_payload_sent_ms = now - 500;
+  qlinq_group_policy_t setup = {.present = restore.present,
+                                .aggregate_rate_bytes_per_second = 32000,
+                                .feedback_timeout_ms = 100,
+                                .minimum_rate_bytes_per_second = 65536,
+                                .maximum_rate_bytes_per_second = 65536};
+  bool ok = transport_set_group_policy(server, &setup);
+  flow->pacer.tokens = 0;
+  flow->pacer.last_refill_at = now;
+  flow->cc_idle_ready_at_ms = quicly_flexicast_pacer_ready_at(
+      &flow->pacer, NULL, server->limits.max_udp_payload_bytes, now);
+  int64_t old_ready = flow->cc_idle_ready_at_ms;
+  qlinq_group_policy_t timeout = {.present = QLINQ_GROUP_FEEDBACK_TIMEOUT,
+                                  .feedback_timeout_ms = 1000};
+  ok = ok && transport_set_group_policy(server, &timeout);
+  int64_t expected = quicly_flexicast_pacer_ready_at(
+      &flow->pacer, &server->flexicast.aggregate_pacer,
+      server->limits.max_udp_payload_bytes, now);
+  ok = ok && flow->pacer.rate_numerator / flow->pacer.rate_divisor == 16000 &&
+       expected > old_ready && flow->cc_idle_ready_at_ms == expected;
+
+  /* a changed effective share keeps an already elapsed opportunity when
+   * both buckets still have a full datagram available */
+  flow->pacer.tokens = flow->pacer.burst_bytes;
+  server->flexicast.aggregate_pacer.tokens =
+      server->flexicast.aggregate_pacer.burst_bytes;
+  flow->cc_idle_ready_at_ms = now - 1;
+  timeout.feedback_timeout_ms = 100;
+  ok = ok && transport_set_group_policy(server, &timeout) &&
+       flow->cc_idle_ready_at_ms == now - 1;
+
+  /* a newly enabled, full bucket preserves unlimited shared idle credit */
+  setup.present = QLINQ_GROUP_AGGREGATE_RATE;
+  setup.aggregate_rate_bytes_per_second = 0;
+  ok = ok && transport_set_group_policy(server, &setup);
+  flow->pacer.tokens = flow->pacer.burst_bytes;
+  flow->cc_idle_ready_at_ms = now - 1;
+  setup.aggregate_rate_bytes_per_second = 32000;
+  ok = ok && transport_set_group_policy(server, &setup) &&
+       server->flexicast.shared_credit_ready_at_ms == 0 &&
+       quicly_flexicast_pacer_ready_at(&server->flexicast.aggregate_pacer, NULL,
+                                       server->limits.max_udp_payload_bytes,
+                                       now) == now;
+  /* hold dispatch after enqueue to inspect the actual classification */
+  flow->dispatch_retry_at_ms = INT64_MAX;
+  object.object_id += 10000;
+  ok = ok && transport_publish(server, &object) && flow->data_queue.count == 1;
+  if (ok) {
+    const transport_flexicast_queued_payload_t *queued =
+        &flow->data_queue.entries[flow->data_queue.head];
+    ok = (queued->cc_sample_flags & QUICLY_FLEXICAST_SAMPLE_APP_LIMITED) != 0;
+  }
+  flow->dispatch_retry_at_ms = 0;
+  flow->last_payload_sent_ms = last;
+  other->last_payload_sent_ms = other_last;
+  bool restored = transport_set_group_policy(server, &restore);
+  server->turn_active = turn;
+  server->drive_now_ns = clock;
+  transport_flexicast_tick(server);
+  return ok && restored;
+}
+
 static bool check_live_pacing_credit(transport_t *server,
                                      transport_flexicast_flow_t *flow) {
   uint64_t saved = server->flexicast_cc_aggregate_rate_limit;
@@ -1568,7 +1691,8 @@ static bool check_shared_credit(transport_t *server, transport_t *a,
     transport_flexicast_tick(server);
     ++object.object_id;
   }
-  return check_live_pacing_credit(server, flow);
+  return check_policy_pacing_changes(server, flow, object) &&
+         check_live_pacing_credit(server, flow);
 }
 
 static transport_flexicast_flow_t *
