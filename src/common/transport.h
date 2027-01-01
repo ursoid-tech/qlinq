@@ -44,6 +44,8 @@ typedef struct {
   moq_track_type_t type;
   uint8_t flags;
   char name[64];
+  /* Local Lite publication metadata, outside the native track descriptor. */
+  uint64_t moq_timescale;
 } moq_track_id_t;
 
 /* represents an object (e.g. video frame or audio chunk) */
@@ -61,6 +63,7 @@ typedef struct {
   uint64_t deadline_budget_us; /* relative lifetime for FINITE */
   uint8_t fec_bucket_class;
   bool flush_fec_block;
+  uint64_t moq_timestamp;
 } moq_object_t;
 
 typedef enum {
@@ -75,7 +78,8 @@ typedef enum {
   TRANSPORT_EVENT_OBJECT_LOST,      /* packet group failed FEC recovery and was
                                        evicted */
   TRANSPORT_EVENT_TRACK_END,        /* publisher announced final track object */
-  TRANSPORT_EVENT_OBJECT_EXPIRED
+  TRANSPORT_EVENT_OBJECT_EXPIRED,
+  TRANSPORT_EVENT_SUBSCRIBE_FAILED /* peer rejected local subscription */
 } transport_event_type_t;
 
 typedef struct {

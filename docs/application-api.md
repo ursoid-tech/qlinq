@@ -333,3 +333,37 @@ This interface covers unicast, multipath, and optional `group_delivery`
 Flexicast endpoints, plus finite-transfer completion via `qlinq_stream_finish`
 and `qlinq_endpoint_flush`. It does not expose listener-initiated mesh
 connections. The separate Quicly keepalive patches remain separate work.
+
+### Timed bridge output
+
+Set `downstream.stream.moq_timescale` to the destination clock frequency.
+On a native source, provide `qlinq_bridge_config_t.timing_callback` and
+`timing_user_data`. The callback receives the unchanged input record on the
+owner thread and fills in its MoQ frame timestamp and group start. For
+reliable delivery, the group ID equals the first frame's timestamp. Subsequent
+frames can share that group. Keep group starts increasing and timestamps
+nondecreasing. Continue using the source timeline after reconnection.
+`subscription_start` identifies the first callback after opening a new
+upstream subscription or switching peers.
+
+Return `QLINQ_STATUS_OK` to queue the record, `QLINQ_STATUS_AGAIN` to skip
+it, and an error to stop the bridge. Payload and borrowed event storage expire
+when the callback returns. The bridge retains the selected timing through
+queueing and send retries. A timed Lite-to-Lite bridge without a callback
+copies the incoming timing when the input and output scales match. A scale of
+zero selects the default opaque bridge.
+
+To publish several tracks through one connection, set
+`qlinq_bridge_config_t.additional_tracks` to an array of
+`qlinq_bridge_track_config_t` and provide its length in
+`additional_track_count`. Each entry supplies an upstream stream, a downstream
+stream, and its own optional timing callback and user data. The entries share
+the primary track's endpoints and credentials. Each track has its own
+forwarding queue and record counters. The configured subscriber threshold and
+limits apply to each track individually. For A/V on MoQ Lite, give
+the two downstream stream names the same broadcast path and distinct track
+names. Use a separate timing state for each track and keep both on the
+source clock.
+
+Rebuild C clients against the updated headers and library. The timing fields
+extend the public stream, record, and bridge configuration structures.

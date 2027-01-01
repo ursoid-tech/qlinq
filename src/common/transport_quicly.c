@@ -630,10 +630,8 @@ static bool start_client_connection(transport_t *t) {
     return false;
   }
 
-  static const ptls_iovec_t offered_protocol = {(uint8_t *)TRANSPORT_ALPN,
-                                                sizeof(TRANSPORT_ALPN) - 1};
   ptls_handshake_properties_t handshake = {0};
-  handshake.client.negotiated_protocols.list = &offered_protocol;
+  handshake.client.negotiated_protocols.list = &t->offered_alpn;
   handshake.client.negotiated_protocols.count = 1;
   int ret =
       quicly_connect(&conn->quic, &t->quic_ctx, t->server_name,
@@ -650,7 +648,8 @@ static bool start_client_connection(transport_t *t) {
    * restart. */
   t->next_cid.master_id++;
   *quicly_get_data(conn->quic) = conn;
-  if (quicly_open_stream(conn->quic, &conn->stream, 0) != 0 || !conn->stream) {
+  if (t->protocol_ops && t->protocol_ops->on_connection_open &&
+      !t->protocol_ops->on_connection_open(t, conn, true)) {
     quicly_free(conn->quic);
     destroy_connection_subscriptions(conn);
     free(conn);
@@ -731,26 +730,39 @@ static bool validate_drive_config(const transport_config_t *config,
 
 static int select_alpn(ptls_on_client_hello_t *self, ptls_t *tls,
                        ptls_on_client_hello_parameters_t *params) {
-  (void)self;
+  transport_t *t =
+      (transport_t *)((char *)self - offsetof(transport_t, alpn_client_hello));
+  const char *expected =
+      (t && t->protocol_ops) ? t->protocol_ops->alpn : TRANSPORT_ALPN;
+  size_t expected_len = (t && t->protocol_ops) ? t->protocol_ops->alpn_len
+                                               : sizeof(TRANSPORT_ALPN) - 1U;
   for (size_t i = 0; i < params->negotiated_protocols.count; i++) {
     ptls_iovec_t protocol = params->negotiated_protocols.list[i];
-    if (protocol.len == strlen(TRANSPORT_ALPN) &&
-        memcmp(protocol.base, TRANSPORT_ALPN, protocol.len) == 0)
-      return ptls_set_negotiated_protocol(tls, TRANSPORT_ALPN, protocol.len);
+    if (protocol.len == expected_len &&
+        memcmp(protocol.base, expected, expected_len) == 0)
+      return ptls_set_negotiated_protocol(tls, expected, expected_len);
   }
   return PTLS_ALERT_NO_APPLICATION_PROTOCOL;
 }
-static ptls_on_client_hello_t alpn_client_hello = {select_alpn};
 
 static bool init_drive_quic_context(transport_t *t,
                                     const transport_config_t *config) {
   const qlinq_endpoint_config_t *ep = &config->ep;
   const qlinq_security_config_t *sec = &ep->security;
 
+  t->protocol_ops = transport_protocol_ops_for(ep->protocol);
+  if (!t->protocol_ops)
+    return false;
+  if (ep->moq_session_path && ep->moq_session_path[0])
+    snprintf(t->moq_session_path, sizeof(t->moq_session_path), "%s",
+             ep->moq_session_path);
+  t->offered_alpn =
+      ptls_iovec_init(t->protocol_ops->alpn, t->protocol_ops->alpn_len);
   /* setup cryptographic context */
   t->tls_ctx.random_bytes = ptls_openssl_random_bytes;
   t->tls_ctx.get_time = &ptls_get_time;
-  t->tls_ctx.on_client_hello = &alpn_client_hello;
+  t->alpn_client_hello.cb = select_alpn;
+  t->tls_ctx.on_client_hello = &t->alpn_client_hello;
   if (!transport_tls_configure_groups(t, sec->tls_group_policy))
     return false;
   if (!transport_tls_configure_crypto_backend(t))
@@ -866,7 +878,10 @@ static bool init_drive_quic_context(transport_t *t,
         t->limits.max_total_stream_egress_bytes;
   t->quic_ctx.transport_params.max_streams_uni =
       TRANSPORT_HARD_MAX_SUBSCRIPTIONS;
-  t->quic_ctx.transport_params.max_streams_bidi = 1;
+  t->quic_ctx.transport_params.max_streams_bidi =
+      (t->protocol_ops && t->protocol_ops->max_streams_bidi)
+          ? t->protocol_ops->max_streams_bidi(t)
+          : 1U;
 
   t->quic_ctx.transport_params.active_connection_id_limit =
       QUICLY_LOCAL_ACTIVE_CONNECTION_ID_LIMIT;
@@ -1229,6 +1244,9 @@ Fail:
 static void destroy_connection(transport_conn_t *conn) {
   transport_t *t = conn->transport;
   quicly_free(conn->quic);
+  conn->quic = NULL;
+  if (t && t->protocol_ops && t->protocol_ops->on_connection_close)
+    t->protocol_ops->on_connection_close(t, conn);
   if (conn->receive) {
     for (size_t i = 0; i < t->limits.max_active_receive_objects_per_peer; i++)
       transport_release_assembler(t, &conn->receive->assemblers[i]);
@@ -1722,6 +1740,15 @@ void transport_drive_dispatch(transport_t *t, size_t fd_idx, uint8_t *buf,
             continue;
           }
           *quicly_get_data(new_quic) = target;
+          if (t->protocol_ops && t->protocol_ops->on_connection_open &&
+              !t->protocol_ops->on_connection_open(t, target, false)) {
+            quicly_free(new_quic);
+            destroy_connection_subscriptions(target);
+            free(target);
+            target = NULL;
+            t->stats.ep.connections_rejected++;
+            continue;
+          }
           t->conns[t->conn_count++] = target;
           t->topology_generation++;
           tq_wake_deferred_schedulers_on_state_change(t);
@@ -1822,9 +1849,13 @@ static void service_connections(transport_t *t, uint64_t now) {
       conn->abandoned_interface_generation = t->interface_generation;
     }
     try_open_pending_paths(t, conn, now);
-    if (conn->quic_ready)
-      (void)transport_protocol_send_hello(conn);
-    transport_protocol_maybe_emit_connected(conn);
+    if (t->protocol_ops && t->protocol_ops->on_connection_service) {
+      t->protocol_ops->on_connection_service(t, conn);
+    } else {
+      if (conn->quic_ready)
+        (void)transport_protocol_send_hello(conn);
+      transport_protocol_maybe_emit_connected(conn);
+    }
     tq_refresh_scheduler_paths(conn);
     transport_sched_refresh_paths(t, conn, now, false);
     transport_probe_tick(conn, (int64_t)now);

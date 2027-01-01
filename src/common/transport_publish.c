@@ -394,8 +394,7 @@ static bool subblock_deadline_terminally_unsendable(
     transport_conn_t *conn = transport_connection_at(t, c);
     if (!tp_recipient_eligible_for_meta(t, conn, &track_obj->track_id, &cmeta))
       continue;
-    if (transport_stream_control_pending(conn->stream) ||
-        conn->dgram_stage_count != 0)
+    if (transport_conn_control_pending(conn) || conn->dgram_stage_count != 0)
       return false;
     if (t->has_scheduler_ops) {
       const track_subscription_t *sub = transport_subscriptions_find_const(
@@ -1167,6 +1166,13 @@ publish_record(transport_t *t, const moq_object_t *obj, bool independent) {
   moq_object_t effective_obj = *obj;
   qlinq_route_policy_resolve(&profile.route_policy, &obj->route_policy,
                              &effective_obj.route_policy);
+  if (t->protocol_ops && t->protocol_ops->publish) {
+    if ((obj->size > 0 && !obj->data) ||
+        (effective_obj.route_policy.enabled &&
+         !t->drive_host.supports_egress_confinement))
+      return QLINQ_SEND_INVALID;
+    return t->protocol_ops->publish(t, &effective_obj, independent);
+  }
   if (!profile.grouped_records &&
       (profile.fec_enabled || profile.fec_rateless)) {
     const transport_fec_track_state_t *state =
@@ -1269,8 +1275,11 @@ bool transport_track_has_checkpoint_subscribers(transport_t *t,
 }
 
 bool transport_finish_track(transport_t *t, moq_track_id_t track_id) {
-  if (!transport_owner_ok(t) || !transport_track_id_valid(&track_id) ||
-      !transport_get_track_profile(t, &track_id).checkpoint_recovery)
+  if (!transport_owner_ok(t) || !transport_track_id_valid(&track_id))
+    return false;
+  if (t->protocol_ops && t->protocol_ops->finish_track)
+    return t->protocol_ops->finish_track(t, &track_id);
+  if (!transport_get_track_profile(t, &track_id).checkpoint_recovery)
     return false;
 
   uint64_t final_object_id = 0;

@@ -1,3 +1,4 @@
+#include "moq_lite_wire.h"
 #include "transport_internal.h"
 #include "transport_stream.h"
 #include "transport_scheduler.h"
@@ -42,8 +43,23 @@ bool transport_endpoint_config_valid(const qlinq_endpoint_config_t *ep,
        ep->pacing == QLINQ_PACING_DISABLED) ||
       (ep->repair_mode != QLINQ_REPAIR_AUTO &&
        ep->repair_mode != QLINQ_REPAIR_INDEXED &&
-       ep->repair_mode != QLINQ_REPAIR_RATELESS))
+       ep->repair_mode != QLINQ_REPAIR_RATELESS) ||
+      (ep->protocol != QLINQ_PROTOCOL_V2 &&
+       ep->protocol != QLINQ_PROTOCOL_MOQ_LITE_07))
     return false;
+  if (ep->protocol == QLINQ_PROTOCOL_MOQ_LITE_07 &&
+      (ep->group_delivery.enabled || ep->repair_policy.present != 0 ||
+       ep->repair_mode != QLINQ_REPAIR_AUTO ||
+       ep->security.shared_secret_size > MOQ_LITE_MAX_AUTH_TOKEN_BYTES))
+    return false;
+  if (ep->moq_session_path && ep->moq_session_path[0]) {
+    size_t plen = strlen(ep->moq_session_path);
+    if (ep->protocol != QLINQ_PROTOCOL_MOQ_LITE_07 ||
+        ep->remote_address_count == 0 || plen >= 256U ||
+        ep->moq_session_path[0] != '/' ||
+        !moq_lite_utf8_valid((const uint8_t *)ep->moq_session_path, plen))
+      return false;
+  }
   for (size_t i = 0; i < ep->bind_address_count; i++) {
     if (ep->bind_interface_names[i] &&
         (!ep->bind_interface_names[i][0] ||

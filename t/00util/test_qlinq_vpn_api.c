@@ -836,6 +836,36 @@ static int test_pump_tx_and_event_callback(void) {
   return 0;
 }
 
+static int test_protocol_selector_validation(void) {
+  static const char secret[] = "proto-sel";
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  CHECK(ctx != NULL, "create context for protocol selector test");
+
+  qlinq_endpoint_config_t lcfg =
+      qlinq_test_endpoint_config(true, 19146, secret);
+  CHECK(lcfg.protocol == QLINQ_PROTOCOL_V2,
+        "zero-initialized endpoint config defaults to QLINQ_PROTOCOL_V2");
+
+  lcfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  lcfg.group_delivery.enabled = true;
+  CHECK(qlinq_listen(ctx, &lcfg) == NULL,
+        "Flexicast on QLINQ_PROTOCOL_MOQ_LITE_07 listener fails fast");
+  lcfg.group_delivery.enabled = false;
+
+  lcfg.protocol = (qlinq_protocol_t)99;
+  CHECK(qlinq_listen(ctx, &lcfg) == NULL,
+        "invalid protocol enum fails fast on listen");
+
+  qlinq_endpoint_config_t ccfg =
+      qlinq_test_endpoint_config(false, 19146, secret);
+  ccfg.protocol = (qlinq_protocol_t)99;
+  CHECK(qlinq_connect(ctx, &ccfg) == NULL,
+        "invalid protocol enum fails fast on connect");
+
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
 int main(void) {
   if (portable_socket_init() != 0)
     return 1;
@@ -844,7 +874,8 @@ int main(void) {
            test_client_close_pre_ready_tls() ||
            run_playout_deadline_case(false, 19144) ||
            run_playout_deadline_case(true, 19145) ||
-           test_pump_tx_and_event_callback();
+           test_pump_tx_and_event_callback() ||
+           test_protocol_selector_validation();
   portable_socket_cleanup();
   if (!rc)
     printf("===QLINQ VPN API OK===\n");
