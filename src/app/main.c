@@ -1176,6 +1176,13 @@ static bool parse_options(int argc, char **argv, options_t *options) {
   }
 
   if (options->group_policy.present != 0) {
+    if (options->network_mode != NETWORK_BRIDGE &&
+        options->network_mode != NETWORK_MULTICAST &&
+        !options->enable_flexicast) {
+      fprintf(stderr, "qlinq-app: --group-* options require --flexicast or "
+                      "multicast mode\n");
+      goto invalid;
+    }
     qlinq_effective_group_policy_t effective_group;
     char policy_error[128];
     if (!qlinq_group_policy_resolve(&options->group_policy, NULL,

@@ -2460,6 +2460,12 @@ qlinq_endpoint_set_group_policy(qlinq_endpoint_t *endpoint,
     return QLINQ_STATUS_INVALID;
   }
   endpoint->group_policy = *policy;
+  endpoint->context->writable_pending = true;
+  for (qlinq_stream_t *s = endpoint->streams; s; s = s->next) {
+    if (s->state == QLINQ_STREAM_OPEN && s->direction == QLINQ_STREAM_PUBLISH &&
+        !transport_is_track_ready(endpoint->transport, &s->track))
+      s->writable_announced = false;
+  }
   endpoint->service_pending = true;
   set_status(endpoint->context, QLINQ_STATUS_OK);
   return QLINQ_STATUS_OK;
@@ -2478,6 +2484,10 @@ qlinq_stream_set_group_policy(qlinq_stream_t *stream,
     return QLINQ_STATUS_INVALID;
   }
   stream->group_policy = *policy;
+  stream->endpoint->context->writable_pending = true;
+  if (stream->direction == QLINQ_STREAM_PUBLISH &&
+      !transport_is_track_ready(stream->endpoint->transport, &stream->track))
+    stream->writable_announced = false;
   stream->endpoint->service_pending = true;
   set_status(stream->endpoint->context, QLINQ_STATUS_OK);
   return QLINQ_STATUS_OK;

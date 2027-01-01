@@ -1203,6 +1203,7 @@ on_receiver_announce(quicly_flexicast_receiver_t *receiver,
   flow->multicast_unavailable = false;
   if (flow->binding_received && !flow->join_sent &&
       !maybe_join_receiver_flow(t, flow)) {
+    release_membership(t, flow);
     flow->multicast_unavailable = true;
     t->stats.ep.group_fallbacks++;
   }
@@ -1242,8 +1243,12 @@ static void on_receiver_leave(quicly_flexicast_receiver_t *receiver,
   flow->crypto = NULL;
   flow->join_sent = false;
   if (reason != QUICLY_FLEXICAST_LEAVE_LOCAL) {
-    if (reason == QUICLY_FLEXICAST_LEAVE_UNSUPPORTED_SUITE)
+    if (reason == QUICLY_FLEXICAST_LEAVE_UNSUPPORTED_SUITE) {
       t->stats.ep.group_fallbacks++;
+      retire_flow_id(t, flow->flow_id, UINT32_MAX);
+      release_flow(t, flow);
+      return;
+    }
     flow->remote_leave = true;
     release_membership(t, flow);
   }
@@ -1374,6 +1379,7 @@ void transport_flexicast_interface_added(transport_t *t, uint8_t ip_version,
         maybe_join_receiver_flow(t, flow)) {
       t->stats.flexicast_interface_rejoins++;
     } else {
+      release_membership(t, flow);
       flow->multicast_unavailable = true;
     }
   }
@@ -1673,6 +1679,7 @@ bool transport_flexicast_receive_bind(transport_t *t, transport_conn_t *conn,
   if (!flow->announcement_received || flow->join_sent)
     return true;
   if (!maybe_join_receiver_flow(t, flow)) {
+    release_membership(t, flow);
     flow->multicast_unavailable = true;
     t->stats.ep.group_fallbacks++;
   }
@@ -2069,6 +2076,7 @@ void transport_flexicast_on_policy_updated(transport_t *t,
         }
         if (flow->binding_received && flow->announcement_received &&
             !flow->join_sent && !maybe_join_receiver_flow(t, flow)) {
+          release_membership(t, flow);
           flow->multicast_unavailable = true;
           t->stats.ep.group_fallbacks++;
         }
@@ -2145,6 +2153,7 @@ void transport_flexicast_tick(transport_t *t) {
     if (flow->binding_received && flow->announcement_received &&
         !flow->join_sent && !flow->multicast_unavailable &&
         !maybe_join_receiver_flow(t, flow)) {
+      release_membership(t, flow);
       flow->multicast_unavailable = true;
       t->stats.ep.group_fallbacks++;
     }

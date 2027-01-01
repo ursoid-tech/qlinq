@@ -1993,6 +1993,7 @@ static int run_group_policy_tests(void) {
     }
   }
   assert(rflow && rflow->binding_received && rflow->announcement_received);
+  uint64_t saved_ack_path_id = rflow->ack_path_id;
   rflow->remote_leave = false;
   rflow->join_sent = false;
   rflow->multicast_unavailable = true;
@@ -2003,6 +2004,37 @@ static int run_group_policy_tests(void) {
   assert(transport_set_group_policy(client_a, &unrelated));
   assert(rflow->multicast_unavailable &&
          client_a->stats.ep.group_fallbacks == client_fb);
+
+  /* unsupported cipher suite must retire and release the receiver flow slot */
+  qlinq_group_policy_t toggle_uni = {.present = QLINQ_GROUP_MODE,
+                                     .mode = QLINQ_GROUP_MODE_UNICAST_ONLY};
+  qlinq_group_policy_t toggle_allow = {.present = QLINQ_GROUP_MODE,
+                                       .mode = QLINQ_GROUP_MODE_ALLOW};
+  uint64_t unsup_flow_id = rflow->flow_id;
+  rflow->remote_leave = false;
+  rflow->multicast_unavailable = false;
+  rflow->join_sent = true;
+  rflow->ack_path_id = saved_ack_path_id;
+  uint64_t fb_before_unsup = client_a->stats.ep.group_fallbacks;
+  uint8_t dummy_secret[48] = {1};
+  quicly_flexicast_frame_t unsup_key = {.type = QUICLY_FRAME_TYPE_FC_KEY};
+  unsup_key.data.key.flow_id.len = TRANSPORT_FLEXICAST_FLOW_ID_SIZE;
+  quicly_encode64(unsup_key.data.key.flow_id.bytes, unsup_flow_id);
+  unsup_key.data.key.sequence = 100;
+  unsup_key.data.key.algorithm = 0x1302;
+  unsup_key.data.key.first_packet_number = 0;
+  unsup_key.data.key.key = ptls_iovec_init(dummy_secret, sizeof(dummy_secret));
+  assert(quicly_flexicast_receiver_join(client_a->client_conn->fc_receiver,
+                                        &unsup_key.data.key.flow_id,
+                                        saved_ack_path_id, 1) == 0);
+  assert(transport_flexicast_receive_quic_frame(client_a, client_a->client_conn,
+                                                &unsup_key));
+  assert(client_a->stats.ep.group_fallbacks == fb_before_unsup + 1);
+  assert(client_a->flexicast.active_count == 0);
+  assert(transport_set_group_policy(client_a, &toggle_uni));
+  assert(transport_set_group_policy(client_a, &toggle_allow));
+  assert(client_a->stats.ep.group_fallbacks == fb_before_unsup + 1);
+  assert(client_a->flexicast.active_count == 0);
 
   printf("===FLEXICAST GROUP POLICY OK===\n");
   transport_destroy(client_b);

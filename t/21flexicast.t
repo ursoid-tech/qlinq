@@ -39,8 +39,14 @@ subtest 'qlinq-app group policy CLI validation' => sub {
         isnt($?, 0, "rejects invalid group policy CLI: $bad");
     }
 
-    my $listen = './qlinq-app --listen 4444 --input /dev/null --auth-token t '
-               . '--insecure-no-verify --flexicast';
+    my $listen_nofc = './qlinq-app --listen 4444 --input /dev/null --auth-token t '
+                    . '--insecure-no-verify';
+    my $nofc = `$listen_nofc --group-max-rate 20000 2>&1`;
+    isnt($?, 0, 'rejects group policy flags without flexicast or multicast mode');
+    like($nofc, qr/require --flexicast or multicast mode/,
+         'reports missing flexicast/multicast mode for group policy flags');
+
+    my $listen = "$listen_nofc --flexicast";
     my $invalid = `$listen --group-min-rate 20000 --group-max-rate 10000 2>&1`;
     isnt($?, 0, 'rejects inverted rate bounds');
     like($invalid, qr/minimum rate exceeds maximum rate/,

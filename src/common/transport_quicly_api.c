@@ -1461,17 +1461,14 @@ bool transport_set_group_policy(transport_t *t,
   qlinq_effective_group_policy_t resolved;
   if (!transport_resolve_group_policy(&merged, NULL, &resolved, NULL, 0))
     return false;
-  qlinq_effective_group_policy_t
-      track_resolved[TRANSPORT_TRACK_DIRECTIONS]
-                    [TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
   for (size_t direction = 0; direction < TRANSPORT_TRACK_DIRECTIONS;
        direction++) {
     for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
       const transport_track_policy_t *entry = &t->track_policies[direction][i];
+      qlinq_effective_group_policy_t check;
       if (entry->active && entry->group_active &&
-          !transport_resolve_group_policy(&merged, &entry->group_config,
-                                          &track_resolved[direction][i], NULL,
-                                          0))
+          !transport_resolve_group_policy(&merged, &entry->group_config, &check,
+                                          NULL, 0))
         return false;
     }
   }
@@ -1484,7 +1481,8 @@ bool transport_set_group_policy(transport_t *t,
     for (size_t i = 0; i < TRANSPORT_HARD_MAX_SUBSCRIPTIONS; i++) {
       transport_track_policy_t *entry = &t->track_policies[direction][i];
       if (entry->active && entry->group_active) {
-        entry->group_effective = track_resolved[direction][i];
+        (void)transport_resolve_group_policy(&merged, &entry->group_config,
+                                             &entry->group_effective, NULL, 0);
         entry->group_effective.enabled =
             t->flexicast_enabled &&
             entry->group_effective.mode == QLINQ_GROUP_MODE_ALLOW;
