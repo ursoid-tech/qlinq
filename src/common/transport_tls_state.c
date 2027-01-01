@@ -44,7 +44,10 @@ void transport_tls_observe(transport_conn_t *conn) {
     return;
   if (!conn->transport->is_server) {
     const char *alpn = ptls_get_negotiated_protocol(tls);
-    if (!alpn || strcmp(alpn, TRANSPORT_ALPN) != 0) {
+    const char *expected = conn->transport->protocol_ops
+                               ? conn->transport->protocol_ops->alpn
+                               : TRANSPORT_ALPN;
+    if (!alpn || strcmp(alpn, expected) != 0) {
       s->complete = true;
       s->exchange = QLINQ_TLS_EXCHANGE_REJECTED;
       snprintf(s->rejection_reason, sizeof(s->rejection_reason),

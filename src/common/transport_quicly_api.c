@@ -14,6 +14,10 @@ static bool unsubscribe_connection(transport_t *, transport_conn_t *,
 
 static bool subscribe_connection(transport_conn_t *conn,
                                  const moq_track_id_t *track_id) {
+  if (conn && conn->transport && conn->transport->protocol_ops &&
+      conn->transport->protocol_ops->subscribe)
+    return conn->transport->protocol_ops->subscribe(conn->transport, conn,
+                                                    track_id);
   if (!conn_control_stream_ready(conn, true))
     return false;
 
@@ -92,6 +96,8 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
                                    const moq_track_id_t *track_id) {
   if (!conn)
     return false;
+  if (t && t->protocol_ops && t->protocol_ops->unsubscribe)
+    return t->protocol_ops->unsubscribe(t, conn, track_id);
   track_subscription_t *subscription =
       transport_subscriptions_find(&conn->receive_subscriptions, track_id);
   if (!subscription)
@@ -158,6 +164,10 @@ void transport_unsubscribe_deferred(transport_t *t, moq_track_id_t track) {
     transport_conn_t *conn = transport_connection_at(t, c);
     if (!conn)
       continue;
+    if (t->protocol_ops && t->protocol_ops->unsubscribe) {
+      (void)t->protocol_ops->unsubscribe(t, conn, &track);
+      continue;
+    }
     track_subscription_t *sub =
         transport_subscriptions_find(&conn->receive_subscriptions, &track);
     if (!sub)
@@ -182,8 +192,15 @@ bool transport_unsubscribe(transport_t *t, moq_track_id_t track_id) {
   bool succeeded = true;
   for (size_t i = 0; i < t->conn_count; i++) {
     transport_conn_t *conn = t->conns[i];
-    if (!conn || !transport_subscriptions_contains(&conn->receive_subscriptions,
-                                                   &track_id))
+    if (!conn)
+      continue;
+    if (t->protocol_ops && t->protocol_ops->unsubscribe) {
+      if (t->protocol_ops->unsubscribe(t, conn, &track_id))
+        found = true;
+      continue;
+    }
+    if (!transport_subscriptions_contains(&conn->receive_subscriptions,
+                                          &track_id))
       continue;
     found = true;
     if (!unsubscribe_connection(t, conn, &track_id))
@@ -261,8 +278,12 @@ void transport_shutdown(transport_t *t, const char *reason) {
   for (size_t i = 0; i < count; i++) {
     transport_conn_t *conn = transport_connection_at(t, i);
     if (conn && conn->quic &&
-        quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING)
+        quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING) {
+      if (t->protocol_ops && t->protocol_ops->on_shutdown &&
+          t->protocol_ops->on_shutdown(t, conn, phrase))
+        continue;
       (void)quicly_close(conn->quic, 0, phrase);
+    }
   }
 }
 
@@ -338,8 +359,11 @@ bool transport_reload_credentials(transport_t *t, const char *cert_file,
 
 bool transport_send_auth(transport_t *t, transport_conn_t *conn,
                          const uint8_t *token, size_t token_len) {
-  if (!transport_owner_ok(t) || !tq_has_connection(t, conn) ||
-      !conn_control_stream_ready(conn, false))
+  if (!transport_owner_ok(t) || !tq_has_connection(t, conn))
+    return false;
+  if (t->protocol_ops && t->protocol_ops->send_auth)
+    return t->protocol_ops->send_auth(t, conn, token, token_len);
+  if (!conn_control_stream_ready(conn, false))
     return false;
   if (token_len > 65535 || (token_len > 0 && !token))
     return false;
@@ -350,8 +374,11 @@ bool transport_send_auth(transport_t *t, transport_conn_t *conn,
 
 bool transport_respond_auth(transport_t *t, transport_conn_t *conn,
                             bool success) {
-  if (!transport_owner_ok(t) || !tq_has_connection(t, conn) ||
-      !conn_control_stream_ready(conn, false))
+  if (!transport_owner_ok(t) || !tq_has_connection(t, conn))
+    return false;
+  if (t->protocol_ops && t->protocol_ops->respond_auth)
+    return t->protocol_ops->respond_auth(t, conn, success);
+  if (!conn_control_stream_ready(conn, false))
     return false;
 
   uint8_t status = success ? 1 : 0;
@@ -694,10 +721,9 @@ bool transport_mock_native_path_state(transport_t *t, transport_conn_t *conn,
 size_t transport_connection_datagram_symbol_size(transport_conn_t *conn) {
   size_t symbol_size = 0;
   for (size_t path = 0; path < TRANSPORT_MAX_QUIC_PATHS; path++) {
-    size_t limit = transport_datagram_payload_limit(conn, path);
-    if (limit <= QLINQ_WIRE_FEC_HEADER_SIZE)
+    size_t size = transport_protocol_usable_datagram_payload(conn, path);
+    if (size == 0)
       continue;
-    size_t size = limit - QLINQ_WIRE_FEC_HEADER_SIZE;
     if (size > QLINQ_FEC_MAX_SYMBOL_SIZE)
       size = QLINQ_FEC_MAX_SYMBOL_SIZE;
     if (symbol_size == 0 || size < symbol_size)
@@ -725,6 +751,8 @@ size_t transport_get_datagram_symbol_size(const transport_t *t) {
 bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
   if (!transport_owner_ok(t) || !transport_track_id_valid(track_id))
     return false;
+  if (t->protocol_ops && t->protocol_ops->is_track_ready)
+    return t->protocol_ops->is_track_ready(t, track_id);
 
   if (!transport_publish_recovery_ready(t, track_id))
     return false;
@@ -834,7 +862,7 @@ bool transport_is_track_ready(transport_t *t, const moq_track_id_t *track_id) {
           return false;
       }
     } else {
-      if (transport_stream_control_pending(conn->stream))
+      if (transport_conn_control_pending(conn))
         return false;
       uint8_t importance = transport_classify_object_importance(
           track_id, false, 0, profile.checkpoint_recovery, 0, NULL);
@@ -948,6 +976,11 @@ int64_t transport_get_first_timeout(transport_t *t) {
       first_timeout = quic_deadline;
     if (quicly_get_state(conn->quic) >= QUICLY_STATE_CLOSING)
       continue;
+    if (t->protocol_ops && t->protocol_ops->connection_deadline) {
+      int64_t due = t->protocol_ops->connection_deadline(conn);
+      if (due < first_timeout)
+        first_timeout = due;
+    }
     if (!conn->quic_ready || conn->admission_retry_at_ns != 0 ||
         conn->deferred_repair_count != 0 ||
         quicly_has_datagram_frames(conn->quic))
@@ -1063,10 +1096,15 @@ bool transport_get_track_stats(transport_t *t, const moq_track_id_t *track,
     transport_conn_t *conn = transport_connection_at(t, i);
     if (conn && conn->authenticated && conn->quic &&
         quicly_get_state(conn->quic) < QUICLY_STATE_CLOSING) {
-      const track_subscription_t *sub =
-          transport_subscriptions_find_const(&conn->send_subscriptions, track);
-      if (sub && sub->track_id.flags == track->flags)
-        stats->subscribers++;
+      if (t->protocol_ops && t->protocol_ops->count_track_subscribers) {
+        stats->subscribers +=
+            t->protocol_ops->count_track_subscribers(t, conn, track);
+      } else {
+        const track_subscription_t *sub = transport_subscriptions_find_const(
+            &conn->send_subscriptions, track);
+        if (sub && sub->track_id.flags == track->flags)
+          stats->subscribers++;
+      }
     }
   }
   return true;

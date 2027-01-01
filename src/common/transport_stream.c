@@ -15,12 +15,93 @@ typedef struct {
   uint8_t bytes[];
 } retained_frame_t;
 
+static void unlink_control_stream(transport_conn_t *conn,
+                                  quicly_stream_t *stream) {
+  if (!conn || !stream || !stream->data)
+    return;
+  transport_stream_ctx_t *ctx = stream->data;
+  if (!ctx->control_linked)
+    return;
+  quicly_stream_t **cursor = &conn->control_streams;
+  while (*cursor) {
+    if (*cursor == stream) {
+      *cursor = ctx->control_next;
+      break;
+    }
+    transport_stream_ctx_t *cur_ctx = (*cursor)->data;
+    if (!cur_ctx)
+      break;
+    cursor = &cur_ctx->control_next;
+  }
+  ctx->control_next = NULL;
+  ctx->control_linked = false;
+}
+
+void transport_stream_set_role(quicly_stream_t *stream,
+                               transport_stream_role_t role) {
+  if (!stream || !stream->data)
+    return;
+  transport_stream_ctx_t *ctx = stream->data;
+  transport_conn_t *conn = stream->conn ? *quicly_get_data(stream->conn) : NULL;
+  ctx->role = role;
+  if (role == TRANSPORT_STREAM_ROLE_CONTROL) {
+    if (conn && !ctx->control_linked) {
+      ctx->control_next = conn->control_streams;
+      conn->control_streams = stream;
+      ctx->control_linked = true;
+    }
+  } else {
+    unlink_control_stream(conn, stream);
+  }
+}
+
+bool transport_stream_is_control(const quicly_stream_t *stream) {
+  if (!stream || !stream->data)
+    return false;
+  const transport_stream_ctx_t *ctx = stream->data;
+  return ctx->role == TRANSPORT_STREAM_ROLE_CONTROL;
+}
+
+bool transport_stream_is_data(const quicly_stream_t *stream) {
+  if (!stream || !stream->data)
+    return false;
+  const transport_stream_ctx_t *ctx = stream->data;
+  return ctx->role == TRANSPORT_STREAM_ROLE_DATA;
+}
+
 bool transport_stream_control_pending(const quicly_stream_t *stream) {
   if (!stream || !stream->data)
     return false;
   const transport_stream_ctx_t *ctx = stream->data;
   return stream->sendstate.pending.num_ranges != 0 &&
          stream->sendstate.pending.ranges[0].start < ctx->control_end;
+}
+
+bool transport_conn_control_pending(const transport_conn_t *conn) {
+  if (!conn)
+    return false;
+  for (const quicly_stream_t *s = conn->control_streams; s;) {
+    if (transport_stream_control_pending(s))
+      return true;
+    const transport_stream_ctx_t *ctx = s->data;
+    s = ctx ? ctx->control_next : NULL;
+  }
+  return conn->stream && transport_stream_control_pending(conn->stream);
+}
+
+bool transport_conn_control_can_send(transport_conn_t *conn) {
+  if (!conn || !conn->quic)
+    return false;
+  int conn_unblocked = !quicly_is_blocked(conn->quic);
+  for (quicly_stream_t *s = conn->control_streams; s;) {
+    if (transport_stream_control_pending(s) &&
+        quicly_stream_can_send(s, conn_unblocked))
+      return true;
+    transport_stream_ctx_t *ctx = s->data;
+    s = ctx ? ctx->control_next : NULL;
+  }
+  return conn->stream && transport_stream_control_pending(conn->stream) &&
+         quicly_stream_can_send(conn->stream, conn_unblocked);
 }
 
 static transport_t *stream_owner(quicly_stream_t *stream) {
@@ -39,15 +120,20 @@ static bool stream_can_accept_reserved(quicly_stream_t *stream,
                                        bool preserve_control_reserve,
                                        size_t *reserved_bytes,
                                        size_t *reserved_vectors) {
-  if (!stream || !stream->conn || !stream->data ||
-      !quicly_sendstate_is_open(&stream->sendstate) ||
-      quicly_get_state(stream->conn) >= QUICLY_STATE_CLOSING ||
-      frame_len > TRANSPORT_WIRE_MAX_STREAM_PAYLOAD +
-                      QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
-                      QLINQ_WIRE_STREAM_PREFACE_MAX_SIZE)
+  if (!stream || !stream->conn || !stream->data)
     return false;
   transport_t *t = stream_owner(stream);
   if (!t)
+    return false;
+  size_t max_frame =
+      (t->protocol_ops && t->protocol_ops->max_stream_frame_bytes)
+          ? t->protocol_ops->max_stream_frame_bytes(t)
+          : (TRANSPORT_WIRE_MAX_STREAM_PAYLOAD +
+             QLINQ_WIRE_FRAME_HEADER_MAX_SIZE +
+             QLINQ_WIRE_STREAM_PREFACE_MAX_SIZE);
+  if (!quicly_sendstate_is_open(&stream->sendstate) ||
+      quicly_get_state(stream->conn) >= QUICLY_STATE_CLOSING ||
+      frame_len > max_frame)
     return false;
   transport_stream_ctx_t *ctx = stream->data;
   quicly_sendbuf_t *sb = &ctx->streambuf.egress;
@@ -69,7 +155,7 @@ static bool stream_can_accept_reserved(quicly_stream_t *stream,
       return false;
     endpoint_limit -= TRANSPORT_STREAM_ENDPOINT_CONTROL_BYTE_RESERVE;
     vector_limit -= TRANSPORT_STREAM_ENDPOINT_CONTROL_VECTOR_RESERVE;
-    if (ctx->is_control) {
+    if (transport_stream_is_control(stream)) {
       if (stream_limit <= TRANSPORT_STREAM_CONTROL_BYTE_RESERVE ||
           frame_limit <= TRANSPORT_STREAM_CONTROL_FRAME_RESERVE)
         return false;
@@ -81,7 +167,7 @@ static bool stream_can_accept_reserved(quicly_stream_t *stream,
     return false;
   size_t frame_bytes = sizeof(retained_frame_t) + frame_len;
   /* check the backlog before adding the next whole frame */
-  if (!ctx->is_control && t->limits.max_stream_unsent_bytes &&
+  if (transport_stream_is_data(stream) && t->limits.max_stream_unsent_bytes &&
       sb->bytes_written > stream->sendstate.size_inflight &&
       sb->bytes_written - stream->sendstate.size_inflight >=
           t->limits.max_stream_unsent_bytes)
@@ -130,6 +216,18 @@ bool transport_stream_can_accept_batch(quicly_stream_t *stream,
                                        size_t frame_len, size_t *bytes,
                                        size_t *vectors) {
   return stream_can_accept_reserved(stream, frame_len, true, bytes, vectors);
+}
+
+bool transport_stream_can_accept_new_batch(quicly_conn_t *conn,
+                                           size_t frame_len, size_t *bytes,
+                                           size_t *vectors) {
+  transport_stream_ctx_t ctx = {.role = TRANSPORT_STREAM_ROLE_DATA};
+  quicly_stream_t stream = {.conn = conn, .data = &ctx};
+  quicly_sendstate_init(&stream.sendstate);
+  bool ok =
+      stream_can_accept_reserved(&stream, frame_len, true, bytes, vectors);
+  quicly_sendstate_dispose(&stream.sendstate);
+  return ok;
 }
 
 static quicly_error_t flatten_frame(quicly_sendbuf_vec_t *vec, void *dst,
@@ -305,6 +403,8 @@ void transport_stream_ingress_shift(quicly_stream_t *stream, size_t delta) {
 
 void transport_stream_destroy(quicly_stream_t *stream, quicly_error_t err) {
   transport_stream_ctx_t *ctx = stream->data;
+  if (stream->conn)
+    unlink_control_stream(*quicly_get_data(stream->conn), stream);
   release_vector_capacity(ctx, ctx->streambuf.egress.vecs.capacity);
   quicly_streambuf_destroy(stream, err);
 }
@@ -390,14 +490,27 @@ static bool write_retained_bytes(quicly_stream_t *stream, bool application_data,
   return ret == 0 ? true : write_failed(stream, application_data && !appended);
 }
 
+bool transport_stream_write_retained(quicly_stream_t *stream,
+                                     bool application_data, const void *part0,
+                                     size_t len0, const void *part1,
+                                     size_t len1, const void *part2,
+                                     size_t len2) {
+  if (!stream || !stream->conn || !stream->data || (len0 > 0 && !part0) ||
+      (len1 > 0 && !part1) || (len2 > 0 && !part2) || len0 > SIZE_MAX - len1 ||
+      len0 + len1 > SIZE_MAX - len2)
+    return false;
+  if (!transport_tls_application_allowed(*quicly_get_data(stream->conn)))
+    return false;
+  return write_retained_bytes(stream, application_data, part0, len0, part1,
+                              len1, part2, len2);
+}
+
 bool transport_stream_write_parts(quicly_stream_t *stream, uint8_t type,
                                   const void *prefix, size_t prefix_len,
                                   const void *payload, size_t payload_len) {
   if (!stream || !stream->conn || !stream->data ||
       prefix_len > SIZE_MAX - payload_len || (prefix_len > 0 && !prefix) ||
       (payload_len > 0 && !payload))
-    return false;
-  if (!transport_tls_application_allowed(*quicly_get_data(stream->conn)))
     return false;
   size_t wire_payload_len = prefix_len + payload_len;
   uint8_t header[QLINQ_WIRE_FRAME_HEADER_MAX_SIZE];
@@ -406,8 +519,8 @@ bool transport_stream_write_parts(quicly_stream_t *stream, uint8_t type,
           header, sizeof(header), type, wire_payload_len,
           TRANSPORT_WIRE_MAX_STREAM_PAYLOAD, &hdr_len) != QLINQ_WIRE_OK)
     return false;
-  return write_retained_bytes(stream, false, header, hdr_len, prefix,
-                              prefix_len, payload, payload_len);
+  return transport_stream_write_retained(stream, false, header, hdr_len, prefix,
+                                         prefix_len, payload, payload_len);
 }
 
 bool transport_stream_write_frame(quicly_stream_t *stream, uint8_t type,
@@ -488,8 +601,9 @@ bool transport_stream_write_object_frame(quicly_stream_t *stream,
           rec_hdr, sizeof(rec_hdr), &rec, object->size,
           TRANSPORT_MAX_RELIABLE_OBJECT_SIZE, &rec_hdr_len) != QLINQ_WIRE_OK)
     return false;
-  if (!write_retained_bytes(stream, true, preface, preface_len, rec_hdr,
-                            rec_hdr_len, object->data, object->size))
+  if (!transport_stream_write_retained(stream, true, preface, preface_len,
+                                       rec_hdr, rec_hdr_len, object->data,
+                                       object->size))
     return false;
   if (!ctx->preface_sent) {
     ctx->preface_sent = true;

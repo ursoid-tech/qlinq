@@ -71,6 +71,11 @@ typedef enum {
 } qlinq_delivery_t;
 
 typedef enum {
+  QLINQ_PROTOCOL_V2 = 0,
+  QLINQ_PROTOCOL_MOQ_LITE_07 = 1
+} qlinq_protocol_t;
+
+typedef enum {
   QLINQ_STREAM_OPEN = 0,
   QLINQ_STREAM_CLOSED
 } qlinq_stream_state_t;
@@ -349,6 +354,8 @@ typedef struct {
   bool experimental_cuback;
   /* default route policy for streams on this endpoint */
   qlinq_route_policy_t route_policy;
+  /* MoQ Lite datagram publishers do not support plan_datagram. Opening
+   * such a publisher with the hook configured returns QLINQ_STATUS_INVALID. */
   const qlinq_scheduler_ops_t *scheduler_ops;
   void *scheduler_user_data;
   /* Maximum concurrently scheduled native paths. Zero selects four. */
@@ -356,6 +363,11 @@ typedef struct {
   /* optional interface for each explicit bind address; when set, initial
    * binding and subsequent restoration both require the specified interface */
   const char *bind_interface_names[QLINQ_MAX_PATHS];
+  /* wire protocol selection; zero selects QLINQ_PROTOCOL_V2 */
+  qlinq_protocol_t protocol;
+  /* optional RFC 3986 path-abempty (with optional ?query) sent in client
+   * moq-lite-07 SETUP parameter 0x2 (Path); NULL or empty uses default path */
+  const char *moq_session_path;
   /* default group delivery policy for Flexicast streams on this endpoint */
   qlinq_group_policy_t group_policy;
 } qlinq_endpoint_config_t;
@@ -388,6 +400,8 @@ typedef struct {
   bool single_publisher;
   /* optional per-stream route policy override */
   qlinq_route_policy_t route_policy;
+  /* Lite publications only: timestamp ticks per second. Zero is scale-less. */
+  uint64_t moq_timescale;
   /* optional per-stream group policy override */
   qlinq_group_policy_t group_policy;
 } qlinq_stream_config_t;
@@ -411,6 +425,13 @@ typedef struct {
   /* populated on received QLINQ_EVENT_RECORD when a playout deadline exists */
   bool has_playout_deadline;
   uint64_t playout_expires_ns; /* CLOCK_MONOTONIC nanoseconds */
+  /* Timed MoQ Lite publication: group_id is the first frame's timestamp.
+   * Subsequent frame timestamps are nondecreasing and precede the next group.
+   * Datagram timestamps are independent of sequence. Zero is a valid tick. */
+  uint64_t moq_timestamp;
+  /* Receive only: decoded track timescale; zero for native/scale-less tracks.
+   */
+  uint64_t moq_timescale;
 } qlinq_record_t;
 
 typedef enum {

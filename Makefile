@@ -125,6 +125,8 @@ ENGINE_CORE_OBJS = src/common/transport_scheduler.o \
                    src/common/transport_memory.o \
                    src/common/transport_paths.o \
                    src/common/transport_probe.o \
+                   src/common/moq_lite_wire.o \
+                   src/common/transport_moq_lite.o \
                    src/common/transport_protocol.o \
                    src/common/transport_protocol_rx.o \
                    src/common/transport_publish.o \
@@ -175,7 +177,7 @@ TRANSPORT_OBJS = src/common/qlinq.o src/common/qlinq_bridge.o src/common/qlinq_r
 
 COMMON_OBJS = $(TRANSPORT_OBJS)
 
-APP_OBJS = src/app/bridge.o src/app/main.o src/app/xfer.o src/app/xfer_file.o
+APP_OBJS = src/app/bridge.o src/app/vultitap.o src/app/main.o src/app/xfer.o src/app/xfer_file.o
 
 FEC_OBJS = src/common/fec.o \
            deps/nanors/rs.o \
@@ -426,7 +428,12 @@ API_TESTS = t/00util/test_qlinq_policy \
 	t/00util/test_qlinq_reconnect \
 	t/00util/test_qlinq_delivery \
 	t/00util/test_qlinq_event_ownership \
-	t/00util/test_qlinq_vpn_api
+	t/00util/test_qlinq_vpn_api \
+	t/00util/test_moq_lite_announce \
+	t/00util/test_moq_lite_bridge \
+	t/00util/test_moq_lite_receive \
+	t/00util/test_moq_lite_session \
+	t/00util/test_moq_lite_endpoint
 
 ifeq ($(UNAME_S),Linux)
 t/00util/test_qlinq_bridge: private override LDFLAGS += -Wl,--wrap=transport_stream_write_track_frame,--wrap=poll,--wrap=calloc,--wrap=qlinq_subscribe,--wrap=qlinq_service,--wrap=qlinq_stream_send_cutoff,--wrap=transport_stream_can_accept_batch
@@ -437,6 +444,12 @@ $(API_TESTS): %: %.o libqlinq.a
 
 t/00util/test_transport_wire: t/00util/test_transport_wire.o src/common/transport_wire.o
 	$(CC) -o $@ t/00util/test_transport_wire.o src/common/transport_wire.o $(LDFLAGS)
+
+t/00util/test_vultitap_timing: t/00util/test_vultitap_timing.o src/app/vultitap.o
+	$(CC) -o $@ $^ $(LDFLAGS)
+
+t/00util/test_moq_lite_wire: t/00util/test_moq_lite_wire.o src/common/moq_lite_wire.o
+	$(CC) -o $@ t/00util/test_moq_lite_wire.o src/common/moq_lite_wire.o $(LDFLAGS)
 
 t/00util/test_udp_gso_prefix: t/00util/test_udp_gso_prefix.o
 	$(CC) -o $@ $< $(LDFLAGS)
@@ -457,8 +470,13 @@ t/00util/fuzz_transport_wire: t/00util/fuzz_transport_wire.c src/common/transpor
 	clang $(CFLAGS_COMMON) $(INCLUDES) -fsanitize=fuzzer,address,undefined \
 		-o $@ t/00util/fuzz_transport_wire.c src/common/transport_wire.c
 
-fuzz-wire: t/00util/fuzz_transport_wire
+t/00util/fuzz_moq_lite_wire: t/00util/fuzz_moq_lite_wire.c src/common/moq_lite_wire.c
+	clang $(CFLAGS_COMMON) $(INCLUDES) -fsanitize=fuzzer,address,undefined \
+		-o $@ t/00util/fuzz_moq_lite_wire.c src/common/moq_lite_wire.c
+
+fuzz-wire: t/00util/fuzz_transport_wire t/00util/fuzz_moq_lite_wire
 	ASAN_OPTIONS=detect_leaks=0 ./t/00util/fuzz_transport_wire -runs=10000
+	ASAN_OPTIONS=detect_leaks=0 ./t/00util/fuzz_moq_lite_wire -runs=10000
 
 check-submodules:
 	./scripts/check_submodules.sh
@@ -522,6 +540,8 @@ CHECK_BINARIES = $(TRANSPORT_TESTS) $(API_TESTS) $(TUN_UNIT_TESTS) \
 	t/00util/test_xfer_protocol t/00util/test_fec \
 	t/00util/test_publication_deadlines t/00util/test_egress_errors \
 	t/00util/test_transport_ifmon t/00util/test_transport_wire \
+	t/00util/test_vultitap_timing \
+	t/00util/test_moq_lite_wire \
 	t/00util/test_udp_gso_prefix t/00util/test_udp_receive \
 	t/00util/test_udp_gro t/00util/test_ifmon
 
@@ -577,7 +597,7 @@ check: all $(CHECK_BINARIES) gencerts check-reports
 clean:
 	rm -f qlinq-app qlinq-tun libqlinq.a libqlinq.a.tmp libqlinq_unicast.a libqlinq_unicast.a.tmp .build-config .build-config.tmp
 	rm -f $(CHECK_BINARIES) t/00util/test_flexicast_transport
-	rm -f t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel t/00util/fuzz_transport_wire
+	rm -f t/00util/test_tun_tx_kernel t/00util/test_tun_rx_kernel t/00util/fuzz_transport_wire t/00util/fuzz_moq_lite_wire
 	rm -f t/00util/test_transport_engine.map t/00util/test_recovery_latency.map
 	rm -f examples/transit_benchmark examples/transit_udp_calibration
 	find src deps t examples -name "*.o" -delete

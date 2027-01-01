@@ -8,6 +8,7 @@
 #include "transport_flexicast.h"
 #include "transport_memory.h"
 #include "transport_paths.h"
+#include "transport_protocol_ops.h"
 #include "transport_repair.h"
 #include "transport_repair_policy.h"
 #include "transport_subscriptions.h"
@@ -450,6 +451,20 @@ struct transport_t {
   size_t num_remote_addrs;
   quicly_context_t quic_ctx;
   ptls_context_t tls_ctx;
+  const transport_protocol_ops_t *protocol_ops;
+  char moq_session_path[256];
+  moq_track_id_t pub_tracks[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
+  size_t pub_track_count;
+  bool lite_pending_track_info;
+  struct {
+    bool active;
+    char name[64];
+    uint64_t group_id;
+    uint64_t next_frame_index;
+    uint64_t last_timestamp;
+  } lite_track_pos[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
+  ptls_on_client_hello_t alpn_client_hello;
+  ptls_iovec_t offered_alpn;
   qlinq_tls_group_policy_t tls_group_policy;
   bool tls_hybrid_available;
   const char *tls_hybrid_reason; /* static, never a secret */
@@ -736,6 +751,8 @@ struct transport_conn_t {
   const struct sockaddr *active_rx_remote;
 
   quicly_stream_t *stream;
+  quicly_stream_t *control_streams;
+  void *proto_state;
   transport_receive_state_t *receive;
   transport_conn_path_t paths[TRANSPORT_MAX_PATHS];
   transport_conn_path_t native_paths[TRANSPORT_MAX_SEND_PATHS];
@@ -1319,6 +1336,7 @@ void transport_protocol_on_rack_loss(transport_conn_t *conn, uint64_t sub_id,
                                      bool is_parity);
 void transport_protocol_setup(transport_t *t);
 bool transport_protocol_send_hello(transport_conn_t *conn);
+void transport_protocol_emit_connected(transport_conn_t *conn);
 void transport_protocol_maybe_emit_connected(transport_conn_t *conn);
 bool transport_protocol_close_error(transport_conn_t *conn, const char *reason);
 bool transport_protocol_receive_block_frontier(transport_t *t,

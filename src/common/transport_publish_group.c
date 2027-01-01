@@ -465,7 +465,7 @@ static void emit_open_systematic_symbols(transport_t *t,
     if (transport_subscriptions_find_id(&conn->send_subscriptions,
                                         &group->track_id, &sub_id) != 0)
       continue;
-    if (transport_stream_control_pending(conn->stream))
+    if (transport_conn_control_pending(conn))
       continue;
     uint16_t max_open_row = 0;
     for (uint16_t s = conn->fec_blocks_symbols_sent[group - t->pending_groups];
