@@ -252,7 +252,8 @@ A subscriber waits for the stream binding before joining the multicast group.
 Switching to unicast releases that stream's membership reference. Other
 streams sharing the membership can keep using it. After a throttled JOIN or
 remote eviction, the subscriber waits for a new offer or an explicit switch
-from unicast back to `QLINQ_GROUP_MODE_ALLOW` before retrying. If the configured
+from unicast back to `QLINQ_GROUP_MODE_ALLOW` before retrying; an unsupported
+cipher suite retires the flow instead. If the configured
 interface disappears, membership waits for the interface to return. Extending
 `receiver_join_wait_ms` measures the new wait from the original attempt.
 
@@ -264,7 +265,12 @@ wait. The session settings `rekey_holdoff_ms`, `ready_timeout_ms`, and
 Slow-member fallback requires fresh delivery samples spanning
 `slow_member_sustain_ms`. The absolute floor applies even to a sole receiver.
 The ratio compares each receiver's rate with the median rate of the other
-measured receivers, including when the publisher replicates packets. A
+measured receivers, including when the publisher replicates packets. Because
+MCBBR adapts the shared sending rate down to the slowest receiver's bottleneck,
+the ratio catches sustained relative delivery shortfalls (such as persistent
+loss or when `minimum_rate_bytes_per_second` holds the group rate above a slow
+receiver's capacity); use `slow_member_min_rate_bytes_per_second` to enforce a
+delivery floor once the group rate has adapted. A
 receiver must still measure below the threshold after the sustain period.
 Delayed ACKs and idle time alone cannot trigger this fallback. A recovery
 within a batch of ACKs restarts the interval. Missing feedback for outstanding
