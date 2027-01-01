@@ -353,5 +353,17 @@ queueing and send retries. A timed Lite-to-Lite bridge without a callback
 copies the incoming timing when the input and output scales match. A scale of
 zero selects the default opaque bridge.
 
+To publish several tracks through one connection, set
+`qlinq_bridge_config_t.additional_tracks` to an array of
+`qlinq_bridge_track_config_t` and provide its length in
+`additional_track_count`. Each entry supplies an upstream stream, a downstream
+stream, and its own optional timing callback and user data. The entries share
+the primary track's endpoints and credentials. Each track has its own
+forwarding queue and record counters. The configured subscriber threshold and
+limits apply to each track individually. For A/V on MoQ Lite, give
+the two downstream stream names the same broadcast path and distinct track
+names. Use a separate timing state for each track and keep both on the
+source clock.
+
 Rebuild C clients against the updated headers and library. The timing fields
 extend the public stream, record, and bridge configuration structures.

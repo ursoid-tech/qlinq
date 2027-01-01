@@ -31,6 +31,14 @@ typedef qlinq_status_t (*qlinq_bridge_timing_callback_t)(
     void *user_data, const qlinq_event_t *event, bool subscription_start,
     qlinq_bridge_timing_t *timing);
 
+/* Another track pair carried by the same two endpoint connections. */
+typedef struct {
+  qlinq_stream_config_t upstream;
+  qlinq_stream_config_t downstream;
+  qlinq_bridge_timing_callback_t timing_callback;
+  void *timing_user_data;
+} qlinq_bridge_track_config_t;
+
 typedef struct {
   qlinq_bridge_leg_config_t upstream;
   qlinq_bridge_leg_config_t downstream;
@@ -52,6 +60,11 @@ typedef struct {
   uint64_t receive_record_limit;
   qlinq_bridge_timing_callback_t timing_callback;
   void *timing_user_data;
+  /* Track pairs share endpoint settings. Limits and demand are per track.
+   * The array is read only during open; timing_user_data must outlive the
+   * bridge. */
+  const qlinq_bridge_track_config_t *additional_tracks;
+  size_t additional_track_count;
 } qlinq_bridge_config_t;
 
 typedef struct {

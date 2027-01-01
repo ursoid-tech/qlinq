@@ -76,15 +76,15 @@ Each tool keeps its existing default mode.
 
 ## Export Vultitap presentation timestamps to MoQ Lite
 
-Run a bridge for each Vultitap track you want to export. The host supplies a
-watch credential and TLS trust information. The upstream credential file
-contains the binary authentication bytes for that connection. For a Vultitap
-watch invite, the normal client sends the 32-byte invite credential followed
-by a fresh 32-byte reconnect credential. Supply those 64 bytes in a private
-file and use a separate watch invite for each bridge.
+A single bridge can publish video and Opus audio as two tracks in one MoQ
+broadcast. It opens one watch session to Vultitap and one publisher connection
+to the relay. The host supplies a watch credential and TLS trust information.
+The upstream credential file contains the 32-byte Vultitap invite credential
+followed by a fresh 32-byte reconnect credential. Supply those 64 bytes in a
+private file. The same watch invitation authorizes both tracks.
 
-For example, these arguments subscribe to a native H.264 track and publish it
-to a relay using system TLS trust.
+This example exports native H.264 and Opus to the tracks `video` and `audio`
+within `$BROADCAST`. It uses system TLS trust for the relay.
 
 ```bash
 ./qlinq-app --network-mode bridge --vultitap-export h264 \
@@ -95,14 +95,15 @@ to a relay using system TLS trust.
   --upstream-track video/h264 --upstream-mode fixedrate \
   --downstream-protocol moq-lite-07 --downstream-peer "$RELAY_ADDRESS" \
   --downstream-moq-path "$RELAY_PATH" --downstream-auth-token "$RELAY_TOKEN" \
-  --downstream-track "$BROADCAST/video" --downstream-mode reliable
+  --downstream-track "$BROADCAST/video" --downstream-mode reliable \
+  --vultitap-audio-track "$BROADCAST/audio"
 ```
 
-Select `hevc` with `video/hevc` for HEVC. Select `opus` with `audio/opus`
-and `datagram`, or `audio/opus-fec` and `fixedrate`, for Opus. Use a
-distinct downstream track for each bridge. On relays that bind a broadcast
-name to one publisher connection, give the two bridge processes distinct
-broadcast names. Both tracks retain the same native timeline.
+The companion audio subscription reads native `audio/opus` using datagrams.
+Both downstream tracks use reliable MoQ groups. Select `hevc` with `video/hevc`
+for HEVC. For a video-only export, omit `--vultitap-audio-track`. For an
+audio-only export, select `opus` with `audio/opus` and `datagram`, or
+`audio/opus-fec` and `fixedrate`.
 
 Each MoQ frame carries the complete original VTS1 payload. Its track has a
 timescale of 1,000,000 ticks per second. Its timestamp is the unsigned VTS1

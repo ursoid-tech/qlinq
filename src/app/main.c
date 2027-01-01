@@ -87,6 +87,7 @@ typedef struct {
   /* bridge per-leg options */
   bridge_leg_opts_t legs[2];
   app_vultitap_codec_t vultitap_export;
+  const char *vultitap_audio_track;
   qlinq_delivery_t default_delivery;
   bool mode_set;
   bool eager_subscribe;
@@ -230,6 +231,8 @@ static void show_help(FILE *out, const char *program) {
       "  --upstream-insecure-no-verify / --downstream-insecure-no-verify\n"
       "  --vultitap-export h264|hevc|opus  export unchanged VTS1 records on a "
       "timed MoQ Lite track\n"
+      "  --vultitap-audio-track NAME  also publish audio/opus in the same "
+      "broadcast as the video track\n"
       "  --upstream-auth-token-file FILE  exact binary credential for upstream "
       "qlinq-2\n"
       "  --eager-subscribe           subscribe upstream without waiting\n"
@@ -929,6 +932,25 @@ static int validate_bridge_options(options_t *options) {
        down->protocol != QLINQ_PROTOCOL_MOQ_LITE_07 ||
        down->delivery != QLINQ_DELIVERY_RELIABLE))
     return 0;
+  if (options->vultitap_audio_track) {
+    const char *video =
+        down->track_name ? down->track_name : options->track_name;
+    const char *audio = options->vultitap_audio_track;
+    moq_lite_bytes_t video_broadcast, audio_broadcast;
+    if ((options->vultitap_export != APP_VULTITAP_H264 &&
+         options->vultitap_export != APP_VULTITAP_HEVC) ||
+        !moq_lite_split_stream_name(video, &video_broadcast, NULL) ||
+        !moq_lite_split_stream_name(audio, &audio_broadcast, NULL) ||
+        video_broadcast.len != audio_broadcast.len ||
+        memcmp(video_broadcast.data, audio_broadcast.data,
+               video_broadcast.len) ||
+        !strcmp(video, audio)) {
+      fputs("qlinq-app: --vultitap-audio-track requires a video export and "
+            "distinct tracks in the same broadcast\n",
+            stderr);
+      return -1;
+    }
+  }
   if (up->auth_token_file &&
       (up->auth_token || up->protocol != QLINQ_PROTOCOL_V2))
     return 0;
@@ -1102,6 +1124,11 @@ static bool parse_options(int argc, char **argv, options_t *options) {
         options->vultitap_export = APP_VULTITAP_OPUS;
       else
         goto invalid;
+    } else if (strcmp(arg, "--vultitap-audio-track") == 0) {
+      bridge_only = true;
+      if (!value[0] || strlen(value) >= QLINQ_STREAM_NAME_CAPACITY)
+        goto invalid;
+      options->vultitap_audio_track = value;
     } else if (strcmp(arg, "--upstream-auth-token-file") == 0) {
       options->legs[LEG_UPSTREAM].auth_token_file = value;
     } else if (strncmp(arg, "--upstream-", 11) == 0) {
@@ -2118,6 +2145,21 @@ static int run_bridge_app(const options_t *options) {
     bopt.bridge.timing_callback = app_vultitap_timing;
     bopt.bridge.timing_user_data = &timing;
   }
+  app_vultitap_export_t audio_timing = {.codec = APP_VULTITAP_OPUS};
+  qlinq_bridge_track_config_t audio;
+  if (options->vultitap_audio_track) {
+    audio = (qlinq_bridge_track_config_t){
+        .upstream = {.name = "audio/opus",
+                     .content_type = QLINQ_CONTENT_AUDIO,
+                     .delivery = QLINQ_DELIVERY_DATAGRAM},
+        .downstream = bopt.bridge.downstream.stream,
+        .timing_callback = app_vultitap_timing,
+        .timing_user_data = &audio_timing};
+    audio.downstream.name = options->vultitap_audio_track;
+    bopt.bridge.additional_tracks = &audio;
+    bopt.bridge.additional_track_count = 1;
+  }
+
   uint8_t *credential = NULL;
   size_t credential_size = 0;
   if (options->legs[LEG_UPSTREAM].auth_token_file) {

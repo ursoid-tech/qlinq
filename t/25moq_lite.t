@@ -31,6 +31,17 @@ subtest 'qlinq-app CLI moq-lite-07 protocol validation' => sub {
     $out = `./qlinq-app --network-mode bridge --upstream-protocol moq-lite-07 --upstream-mode rateless --upstream-peer 127.0.0.1:1 --downstream-listen 2 --upstream-insecure-no-verify --downstream-insecure-no-verify --downstream-cert t/assets/cert.pem --downstream-key t/assets/key.pem --auth-token tok 2>&1`;
     ok($? != 0, 'qlinq-app bridge rejects moq-lite-07 with rateless mode');
     like($out, qr/invalid command line/, 'bridge moq-lite-07 + rateless rejected by CLI validation');
+
+    my $video_bridge = './qlinq-app --network-mode bridge --vultitap-export h264'
+                     . ' --upstream-peer 127.0.0.1:1 --upstream-protocol qlinq-2'
+                     . ' --upstream-track video/h264 --upstream-mode fixedrate'
+                     . ' --downstream-peer 127.0.0.1:2 --downstream-protocol moq-lite-07'
+                     . ' --downstream-track room/video --insecure-no-verify --auth-token tok';
+    for my $audio ('another-room/audio', 'room/video') {
+        $out = `$video_bridge --vultitap-audio-track $audio 2>&1`;
+        ok($? != 0, "rejects companion track $audio for video track room/video");
+        like($out, qr/distinct tracks in the same broadcast/, 'explains the track naming requirement');
+    }
 };
 
 subtest 'Lite CLI rejects invalid configuration before touching output' => sub {
@@ -52,10 +63,10 @@ subtest 'Lite CLI rejects invalid configuration before touching output' => sub {
     like($out, qr/invalid command line/, 'global mode validated before opening bridge');
 };
 
-subtest 'Lite reordered mixed bridges' => sub {
+subtest 'Lite mixed bridges and shared publishing' => sub {
     my $out = run_prog('./t/00util/test_moq_lite_bridge');
     like($out, qr/===MOQ LITE BRIDGE OK===/,
-         'reordered groups forward through rateless and fixedrate outputs');
+         'reordered groups forward through rateless and fixedrate outputs, and two timed tracks share a publisher connection');
 };
 
 for my $case (qw(announce receive session)) {
