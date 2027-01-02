@@ -65,6 +65,9 @@ typedef struct transport_protocol_ops {
                                     const moq_track_id_t *track_id);
   void (*on_publish_track)(transport_t *t, const moq_track_id_t *track_id,
                            bool active);
+  bool (*revoke_subscriber)(transport_t *t, transport_conn_t *conn,
+                            const moq_track_id_t *track_id);
+  bool (*watch_announces)(transport_t *t, const char *prefix, bool watch);
   /* returns true if the protocol scheduled a deferred graceful close */
   bool (*on_shutdown)(transport_t *t, transport_conn_t *conn,
                       const char *reason);

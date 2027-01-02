@@ -79,7 +79,8 @@ typedef enum {
                                        evicted */
   TRANSPORT_EVENT_TRACK_END,        /* publisher announced final track object */
   TRANSPORT_EVENT_OBJECT_EXPIRED,
-  TRANSPORT_EVENT_SUBSCRIBE_FAILED /* peer rejected local subscription */
+  TRANSPORT_EVENT_SUBSCRIBE_FAILED, /* peer rejected local subscription */
+  TRANSPORT_EVENT_ANNOUNCE /* peer broadcast announce start/update/end */
 } transport_event_type_t;
 
 typedef struct {
@@ -103,7 +104,18 @@ typedef struct {
     const uint8_t *token;
     size_t token_len;
     bool success;
-  } auth;                            /* valid for auth events */
+  } auth; /* valid for auth events */
+  struct {
+    bool active;
+    bool updated;
+    bool lost;
+    uint64_t announce_id;
+    uint64_t epoch;
+    uint64_t cost;
+    uint8_t priority;
+    const char *broadcast_path;
+    const char *identity;
+  } announce;                        /* valid for announce events */
   transport_disconnect_t disconnect; /* valid for disconnected events */
 } transport_event_t;
 
@@ -135,6 +147,8 @@ typedef bool (*transport_interface_callback_t)(
 typedef bool (*transport_socket_callback_t)(void *user_data,
                                             const qlinq_socket_info_t *sock,
                                             bool *egress_confined_out);
+typedef bool (*transport_track_admission_callback_t)(
+    void *user_data, transport_conn_t *conn, const moq_track_id_t *track_id);
 
 #define TRANSPORT_MAX_PATHS QLINQ_MAX_PATHS
 #define TRANSPORT_MAX_POLL_FDS (TRANSPORT_MAX_PATHS + 3U)
@@ -203,6 +217,9 @@ typedef struct {
   /* optional hook invoked after socket() and before bind() on each UDP path */
   transport_socket_callback_t socket_callback;
   void *socket_user_data;
+  /* optional veto invoked before installing an incoming peer subscription */
+  transport_track_admission_callback_t track_admission_callback;
+  void *track_admission_user_data;
   /* optional scheduler extension callbacks */
   qlinq_endpoint_t *scheduler_endpoint;
   bool *scheduler_external_active;
@@ -251,6 +268,13 @@ bool transport_subscribe_conn(transport_t *t, transport_conn_t *conn,
 
 /* Queue an unsubscribe frame and release the matching local subscription. */
 bool transport_unsubscribe(transport_t *t, moq_track_id_t track_id);
+
+/* Revoke one peer's incoming subscription on this transport. */
+bool transport_revoke_subscriber(transport_t *t, transport_conn_t *conn,
+                                 const moq_track_id_t *track_id);
+
+/* moq-lite-07 only: watch or unwatch peer broadcast announcement prefixes. */
+bool transport_watch_announces(transport_t *t, const char *prefix, bool watch);
 
 /* request a video keyframe from the publisher (client-side) */
 bool transport_request_keyframe(transport_t *t, moq_track_id_t track_id);
@@ -385,6 +409,10 @@ bool transport_get_track_stats(transport_t *t, const moq_track_id_t *track,
  * Returns false when path_idx is not currently active. */
 bool transport_get_path_stats(transport_t *t, size_t path_idx,
                               transport_path_stats_t *stats);
+/* Snapshot the physical interface paired with a specific peer connection. */
+bool transport_get_conn_path_stats(transport_t *t, transport_conn_t *conn,
+                                   size_t path_idx,
+                                   transport_path_stats_t *stats);
 
 /* mock a local IP interface addition for testing multipath */
 void transport_mock_iface_add(transport_t *t, const char *ip_addr);

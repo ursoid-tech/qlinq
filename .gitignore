@@ -39,6 +39,7 @@ t/assets/
 /t/00util/test_multipath_publication
 /t/00util/test_operational
 /t/00util/test_path_probe
+/t/00util/test_protocol_fixes
 /t/00util/test_systematic_delivery
 /t/00util/test_rs_baseline
 /t/00util/test_publication_deadlines

@@ -405,6 +405,8 @@ struct transport_t {
   void *log_user_data;
   transport_interface_callback_t interface_callback;
   void *interface_user_data;
+  transport_track_admission_callback_t track_admission_callback;
+  void *track_admission_user_data;
   bool has_scheduler_ops;
   qlinq_scheduler_ops_t scheduler_ops;
   char scheduler_name[64];
@@ -444,6 +446,7 @@ struct transport_t {
   bool tick_active;
   bool log_callback_active;
   bool interface_callback_active;
+  bool track_admission_callback_active;
   bool send_backlog;
   size_t callback_depth;
 
@@ -463,6 +466,12 @@ struct transport_t {
     uint64_t next_frame_index;
     uint64_t last_timestamp;
   } lite_track_pos[TRANSPORT_HARD_MAX_SUBSCRIPTIONS];
+  struct {
+    bool active;
+    char *prefix;
+    size_t prefix_len;
+  } lite_watch_prefixes[32];
+  size_t lite_watch_prefix_count;
   ptls_on_client_hello_t alpn_client_hello;
   ptls_iovec_t offered_alpn;
   qlinq_tls_group_policy_t tls_group_policy;
@@ -1200,6 +1209,9 @@ size_t transport_effective_repair_limit(const transport_t *t,
 void transport_drive_setup_clocks(transport_t *t);
 uint64_t transport_get_monotonic_ns(void);
 bool transport_owner_ok(transport_t *t);
+bool transport_authorize_track_subscription(transport_t *t,
+                                            transport_conn_t *conn,
+                                            const moq_track_id_t *track_id);
 void transport_emit_event(transport_t *t, const transport_event_t *event);
 void transport_log(transport_t *t, qlinq_log_level_t level,
                    const char *component, uint32_t connection_id,
