@@ -133,6 +133,8 @@ typedef struct {
 
 typedef struct {
   bool active;
+  bool removing;
+  bool pending_add;
   uint64_t prefix_id;
   char *prefix;
   size_t prefix_len;
@@ -140,8 +142,10 @@ typedef struct {
 
 typedef struct {
   bool active;
+  bool overflowed;
+  bool unavailable;
+  bool emitted_active;
   uint64_t announce_id;
-  uint64_t retired_at_req_seq;
   char *broadcast_path;
   size_t path_len;
   size_t segments;
@@ -182,8 +186,7 @@ typedef struct {
   size_t local_announce_count;
   size_t local_announce_cap;
   uint64_t local_next_watch_prefix_id;
-  uint64_t local_announce_req_seq;
-  uint64_t peer_announce_ok_seq;
+  bool watch_edit_in_flight;
   moq_lite_local_watch_t local_watches[MOQ_LITE_MAX_PREFIXES];
   uint64_t peer_next_announce_id;
   moq_lite_peer_announce_t *peer_announces;
@@ -1694,13 +1697,23 @@ static void sync_local_announces(transport_t *t, transport_conn_t *conn,
   }
 }
 
-static bool path_matches_local_watches(const moq_lite_conn_t *lite,
-                                       const uint8_t *path, size_t len) {
+static bool path_matches_retained_watches(const moq_lite_conn_t *lite,
+                                          const uint8_t *path, size_t len) {
   for (size_t i = 0; i < MOQ_LITE_MAX_PREFIXES; i++) {
-    if (lite->local_watches[i].active &&
+    if (lite->local_watches[i].active && !lite->local_watches[i].removing &&
+        !lite->local_watches[i].pending_add &&
         moq_lite_path_has_prefix(path, len,
                                  (const uint8_t *)lite->local_watches[i].prefix,
                                  lite->local_watches[i].prefix_len))
+      return true;
+  }
+  return false;
+}
+
+static bool has_any_retained_watch(const moq_lite_conn_t *lite) {
+  for (size_t i = 0; i < MOQ_LITE_MAX_PREFIXES; i++) {
+    if (lite->local_watches[i].active && !lite->local_watches[i].removing &&
+        !lite->local_watches[i].pending_add)
       return true;
   }
   return false;
@@ -1729,8 +1742,10 @@ static void emit_peer_announce_event(transport_t *t, transport_conn_t *conn,
 
 static void sync_local_watch_prefixes(transport_t *t, transport_conn_t *conn,
                                       moq_lite_conn_t *lite) {
+  /* section 6.1: only one ANNOUNCE_REQUEST edit may be in flight until
+   * ANNOUNCE_OK acknowledges it */
   if (!t || !conn || !lite || !conn->authenticated || !conn->protocol_ready ||
-      t->shutting_down)
+      t->shutting_down || lite->watch_edit_in_flight)
     return;
 
   /* collect removals first */
@@ -1738,7 +1753,7 @@ static void sync_local_watch_prefixes(transport_t *t, transport_conn_t *conn,
   size_t remove_slots[MOQ_LITE_MAX_PREFIXES];
   size_t remove_count = 0;
   for (size_t i = 0; i < MOQ_LITE_MAX_PREFIXES; i++) {
-    if (!lite->local_watches[i].active)
+    if (!lite->local_watches[i].active || lite->local_watches[i].removing)
       continue;
     bool still_wanted = false;
     for (size_t j = 0; j < MOQ_LITE_MAX_PREFIXES; j++) {
@@ -1768,7 +1783,7 @@ static void sync_local_watch_prefixes(transport_t *t, transport_conn_t *conn,
       continue;
     bool already = false;
     for (size_t i = 0; i < MOQ_LITE_MAX_PREFIXES; i++) {
-      if (lite->local_watches[i].active &&
+      if (lite->local_watches[i].active && !lite->local_watches[i].removing &&
           lite->local_watches[i].prefix_len ==
               t->lite_watch_prefixes[j].prefix_len &&
           (lite->local_watches[i].prefix_len == 0 ||
@@ -1800,34 +1815,13 @@ static void sync_local_watch_prefixes(transport_t *t, transport_conn_t *conn,
         !transport_stream_write_retained(lite->local_announce_stream, false,
                                          rbuf, rlen, NULL, 0, NULL, 0))
       return;
-    uint64_t retire_seq = lite->local_announce_req_seq + 1U;
-    if (add_count == 0)
-      lite->local_announce_req_seq = retire_seq;
-    for (size_t i = 0; i < remove_count; i++) {
-      moq_lite_local_watch_t *w = &lite->local_watches[remove_slots[i]];
-      free(w->prefix);
-      w->prefix = NULL;
-      w->prefix_len = 0;
-      w->active = false;
-    }
-    /* section 8.5: prefix removal retires uncovered peer claims silently, but
-     * in-flight END/UPDATE frames may still arrive before the peer's
-     * ANNOUNCE_OK
-     */
-    for (size_t k = 0; k < lite->peer_announce_count; k++) {
-      moq_lite_peer_announce_t *pa = &lite->peer_announces[k];
-      if (!pa->active)
-        continue;
-      if (!path_matches_local_watches(lite, (const uint8_t *)pa->broadcast_path,
-                                      pa->path_len)) {
-        pa->active = false;
-        pa->retired_at_req_seq = retire_seq;
-        emit_peer_announce_event(t, conn, pa, false, false, false);
-        free(pa->broadcast_path);
-        free(pa->identity);
-        pa->broadcast_path = NULL;
-        pa->identity = NULL;
-      }
+    /* retain wire watch and peer claim state until ANNOUNCE_OK commits the
+     * removal, so in-flight compressed STARTs and literal STARTs stay valid */
+    for (size_t i = 0; i < remove_count; i++)
+      lite->local_watches[remove_slots[i]].removing = true;
+    if (add_count == 0) {
+      lite->watch_edit_in_flight = true;
+      return;
     }
   }
 
@@ -1839,8 +1833,21 @@ static void sync_local_watch_prefixes(transport_t *t, transport_conn_t *conn,
         break;
       }
     }
-    if (slot == MOQ_LITE_MAX_PREFIXES)
+    if (slot == MOQ_LITE_MAX_PREFIXES) {
+      /* if removing slots occupy all entries, complete the removal edit first
+       * and add on the ANNOUNCE_OK follow-up */
+      if (remove_count > 0) {
+        moq_lite_announce_request_t fin = {.more = 0};
+        uint8_t fbuf[16];
+        size_t flen = 0;
+        if (moq_lite_encode_announce_request(fbuf, sizeof(fbuf), &fin, &flen) ==
+                MOQ_LITE_OK &&
+            transport_stream_write_retained(lite->local_announce_stream, false,
+                                            fbuf, flen, NULL, 0, NULL, 0))
+          lite->watch_edit_in_flight = true;
+      }
       return;
+    }
     size_t src_idx = add_indices[a];
     const char *pfx = t->lite_watch_prefixes[src_idx].prefix;
     size_t pfx_len = t->lite_watch_prefixes[src_idx].prefix_len;
@@ -1862,8 +1869,6 @@ static void sync_local_watch_prefixes(transport_t *t, transport_conn_t *conn,
     free(abuf);
     if (!ok)
       return;
-    if (is_last)
-      lite->local_announce_req_seq++;
     char *copy = malloc(pfx_len + 1U);
     if (!copy)
       return;
@@ -1871,20 +1876,37 @@ static void sync_local_watch_prefixes(transport_t *t, transport_conn_t *conn,
       memcpy(copy, pfx, pfx_len);
     copy[pfx_len] = '\0';
     lite->local_watches[slot].active = true;
+    lite->local_watches[slot].removing = false;
+    lite->local_watches[slot].pending_add = true;
     lite->local_watches[slot].prefix_id = lite->local_next_watch_prefix_id++;
     lite->local_watches[slot].prefix = copy;
     lite->local_watches[slot].prefix_len = pfx_len;
+    if (is_last)
+      lite->watch_edit_in_flight = true;
   }
 }
 
-static bool build_announce_path(const moq_lite_conn_t *lite,
-                                const moq_lite_announce_start_t *start,
-                                char **path_out, size_t *len_out,
-                                size_t *segs_out) {
+typedef enum {
+  ANNOUNCE_PATH_OK = 0,
+  ANNOUNCE_PATH_OVERFLOW = 1,
+  ANNOUNCE_PATH_PROTOCOL_ERROR = 2,
+  ANNOUNCE_PATH_OOM = 3
+} announce_path_result_t;
+
+static announce_path_result_t
+build_announce_path(const moq_lite_conn_t *lite,
+                    const moq_lite_announce_start_t *start, char **path_out,
+                    size_t *len_out, size_t *segs_out) {
   const char *base_str = "";
   size_t base_keep_len = 0;
+  size_t suffix_segs = 0;
+  if (!moq_lite_path_valid(start->suffix.data, start->suffix.len, &suffix_segs))
+    return ANNOUNCE_PATH_PROTOCOL_ERROR;
   if (start->path_base > 0) {
-    uint64_t base_id = start->path_base - 1U;
+    /* section 6.2: Path Base is a relative offset backward from next ID */
+    if (start->path_base > lite->peer_next_announce_id)
+      return ANNOUNCE_PATH_PROTOCOL_ERROR;
+    uint64_t base_id = lite->peer_next_announce_id - start->path_base;
     const moq_lite_peer_announce_t *base = NULL;
     for (size_t i = 0; i < lite->peer_announce_count; i++) {
       if (lite->peer_announces[i].active &&
@@ -1893,13 +1915,17 @@ static bool build_announce_path(const moq_lite_conn_t *lite,
         break;
       }
     }
-    if (!base || start->path_keep > base->segments)
-      return false;
+    if (!base || base->overflowed || start->path_keep > base->segments)
+      return ANNOUNCE_PATH_PROTOCOL_ERROR;
     base_str = base->broadcast_path;
     if (start->path_keep > 0) {
       size_t kept = 0;
       size_t pos = 0;
       while (pos < base->path_len) {
+        if (base_str[pos] == '\\' && pos + 1U < base->path_len) {
+          pos += 2U;
+          continue;
+        }
         if (base_str[pos] == '/') {
           kept++;
           if (kept == start->path_keep)
@@ -1910,13 +1936,23 @@ static bool build_announce_path(const moq_lite_conn_t *lite,
       base_keep_len = pos;
     }
   }
+  size_t total_segs = (size_t)start->path_keep + suffix_segs;
+  if (start->claim.above > total_segs)
+    return ANNOUNCE_PATH_PROTOCOL_ERROR;
   bool need_sep = base_keep_len > 0 && start->suffix.len > 0;
   size_t total_len = base_keep_len + (need_sep ? 1U : 0U) + start->suffix.len;
-  if (total_len > MOQ_LITE_MAX_PATH_BYTES)
-    return false;
+  /* sections 6.1-6.2: valid compressed path exceeding size or segment limits
+   * drops the claim on a non-routing endpoint while retaining its ID */
+  if (total_len > MOQ_LITE_MAX_PATH_BYTES ||
+      total_segs > MOQ_LITE_MAX_PATH_SEGMENTS) {
+    *path_out = NULL;
+    *len_out = 0;
+    *segs_out = total_segs;
+    return ANNOUNCE_PATH_OVERFLOW;
+  }
   char *full = malloc(total_len + 1U);
   if (!full)
-    return false;
+    return ANNOUNCE_PATH_OOM;
   size_t off = 0;
   if (base_keep_len > 0) {
     memcpy(full, base_str, base_keep_len);
@@ -1933,12 +1969,12 @@ static bool build_announce_path(const moq_lite_conn_t *lite,
   if (!moq_lite_path_valid((const uint8_t *)full, off, &segs) ||
       start->claim.above > segs) {
     free(full);
-    return false;
+    return ANNOUNCE_PATH_PROTOCOL_ERROR;
   }
   *path_out = full;
   *len_out = off;
   *segs_out = segs;
-  return true;
+  return ANNOUNCE_PATH_OK;
 }
 
 static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
@@ -2063,22 +2099,56 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
       }
       break;
     }
-    case MOQ_LITE_ANNOUNCE_OK:
+    case MOQ_LITE_ANNOUNCE_OK: {
       if (st->announce_in_edit || body.len != 0) {
         lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
                            "invalid ANNOUNCE_OK");
         return;
       }
-      lite->peer_announce_ok_seq++;
-      for (size_t i = 0; i < lite->peer_announce_count; i++) {
-        if (!lite->peer_announces[i].active &&
-            lite->peer_announces[i].retired_at_req_seq != 0 &&
-            lite->peer_announces[i].retired_at_req_seq <=
-                lite->peer_announce_ok_seq)
-          lite->peer_announces[i].retired_at_req_seq = 0;
-      }
       transport_stream_ingress_shift(stream, consumed);
+      bool had_removal = false;
+      for (size_t i = 0; i < MOQ_LITE_MAX_PREFIXES; i++) {
+        if (lite->local_watches[i].active && lite->local_watches[i].removing) {
+          free(lite->local_watches[i].prefix);
+          lite->local_watches[i].prefix = NULL;
+          lite->local_watches[i].prefix_len = 0;
+          lite->local_watches[i].active = false;
+          lite->local_watches[i].removing = false;
+          had_removal = true;
+        }
+      }
+      if (had_removal) {
+        bool any_watch = has_any_retained_watch(lite);
+        for (size_t i = 0; i < lite->peer_announce_count; i++) {
+          moq_lite_peer_announce_t *pa = &lite->peer_announces[i];
+          if (!pa->active)
+            continue;
+          bool retire = pa->overflowed
+                            ? !any_watch
+                            : !path_matches_retained_watches(
+                                  lite, (const uint8_t *)pa->broadcast_path,
+                                  pa->path_len);
+          if (!retire)
+            continue;
+          bool emit_end = pa->emitted_active && !pa->overflowed;
+          pa->active = false;
+          pa->overflowed = false;
+          pa->unavailable = false;
+          pa->emitted_active = false;
+          if (emit_end)
+            emit_peer_announce_event(t, conn, pa, false, false, false);
+          free(pa->broadcast_path);
+          free(pa->identity);
+          pa->broadcast_path = NULL;
+          pa->identity = NULL;
+        }
+      }
+      for (size_t i = 0; i < MOQ_LITE_MAX_PREFIXES; i++)
+        lite->local_watches[i].pending_add = false;
+      lite->watch_edit_in_flight = false;
+      sync_local_watch_prefixes(t, conn, lite);
       break;
+    }
     case MOQ_LITE_ANNOUNCE_SYNCED: {
       if (st->announce_in_edit) {
         lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
@@ -2109,17 +2179,23 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
       char *full_path = NULL;
       size_t full_len = 0;
       size_t full_segs = 0;
-      if (!build_announce_path(lite, &start, &full_path, &full_len,
-                               &full_segs)) {
+      announce_path_result_t pr =
+          build_announce_path(lite, &start, &full_path, &full_len, &full_segs);
+      if (pr == ANNOUNCE_PATH_PROTOCOL_ERROR) {
         lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
                            "invalid ANNOUNCE_START path");
         return;
       }
+      if (pr == ANNOUNCE_PATH_OOM) {
+        lite_close_session(conn, MOQ_LITE_SESSION_INTERNAL_ERROR,
+                           "out of memory");
+        return;
+      }
+      bool overflowed = (pr == ANNOUNCE_PATH_OVERFLOW);
       size_t active_count = 0;
       size_t slot = lite->peer_announce_count;
       for (size_t i = 0; i < lite->peer_announce_count; i++) {
-        if (lite->peer_announces[i].active ||
-            lite->peer_announces[i].retired_at_req_seq != 0)
+        if (lite->peer_announces[i].active)
           active_count++;
         else if (slot == lite->peer_announce_count)
           slot = i;
@@ -2149,20 +2225,27 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
         lite->peer_announces = grown;
         lite->peer_announce_cap = new_cap;
       }
-      char *ident_copy = malloc(start.identity.len + 1U);
-      if (!ident_copy) {
-        free(full_path);
-        lite_close_session(conn, MOQ_LITE_SESSION_INTERNAL_ERROR,
-                           "out of memory");
-        return;
+      char *ident_copy = NULL;
+      if (!overflowed) {
+        ident_copy = malloc(start.identity.len + 1U);
+        if (!ident_copy) {
+          free(full_path);
+          lite_close_session(conn, MOQ_LITE_SESSION_INTERNAL_ERROR,
+                             "out of memory");
+          return;
+        }
+        memcpy(ident_copy, start.identity.data, start.identity.len);
+        ident_copy[start.identity.len] = '\0';
       }
-      memcpy(ident_copy, start.identity.data, start.identity.len);
-      ident_copy[start.identity.len] = '\0';
       if (slot == lite->peer_announce_count)
         lite->peer_announce_count++;
       moq_lite_peer_announce_t *pa = &lite->peer_announces[slot];
+      bool unavailable =
+          (start.claim.flags & MOQ_LITE_CLAIM_FLAG_UNAVAILABLE) != 0;
       pa->active = true;
-      pa->retired_at_req_seq = 0;
+      pa->overflowed = overflowed;
+      pa->unavailable = unavailable;
+      pa->emitted_active = !overflowed && !unavailable;
       pa->announce_id = lite->peer_next_announce_id++;
       pa->broadcast_path = full_path;
       pa->path_len = full_len;
@@ -2172,7 +2255,8 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
       pa->cost = start.claim.cost;
       pa->priority = start.claim.priority;
       transport_stream_ingress_shift(stream, consumed);
-      emit_peer_announce_event(t, conn, pa, true, false, false);
+      if (pa->emitted_active)
+        emit_peer_announce_event(t, conn, pa, true, false, false);
       break;
     }
     case MOQ_LITE_ANNOUNCE_END: {
@@ -2185,33 +2269,26 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
         return;
       }
       moq_lite_peer_announce_t *pa = NULL;
-      moq_lite_peer_announce_t *retiring = NULL;
       for (size_t i = 0; i < lite->peer_announce_count; i++) {
-        if (lite->peer_announces[i].announce_id != end.announce_id)
-          continue;
-        if (lite->peer_announces[i].active) {
+        if (lite->peer_announces[i].active &&
+            lite->peer_announces[i].announce_id == end.announce_id) {
           pa = &lite->peer_announces[i];
           break;
         }
-        if (lite->peer_announces[i].retired_at_req_seq >
-            lite->peer_announce_ok_seq) {
-          retiring = &lite->peer_announces[i];
-          break;
-        }
       }
-      if (!pa && !retiring) {
+      if (!pa) {
         lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
                            "unknown announce ID in ANNOUNCE_END");
         return;
       }
       transport_stream_ingress_shift(stream, consumed);
-      if (retiring) {
-        retiring->retired_at_req_seq = 0;
-        break;
-      }
+      bool emit_end = pa->emitted_active && !pa->overflowed;
       pa->active = false;
-      pa->retired_at_req_seq = 0;
-      emit_peer_announce_event(t, conn, pa, false, false, end.lost != 0);
+      pa->overflowed = false;
+      pa->unavailable = false;
+      pa->emitted_active = false;
+      if (emit_end)
+        emit_peer_announce_event(t, conn, pa, false, false, end.lost != 0);
       free(pa->broadcast_path);
       free(pa->identity);
       pa->broadcast_path = NULL;
@@ -2228,34 +2305,36 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
         return;
       }
       moq_lite_peer_announce_t *pa = NULL;
-      bool retiring = false;
       for (size_t i = 0; i < lite->peer_announce_count; i++) {
-        if (lite->peer_announces[i].announce_id != upd.announce_id)
-          continue;
-        if (lite->peer_announces[i].active) {
+        if (lite->peer_announces[i].active &&
+            lite->peer_announces[i].announce_id == upd.announce_id) {
           pa = &lite->peer_announces[i];
           break;
         }
-        if (lite->peer_announces[i].retired_at_req_seq >
-            lite->peer_announce_ok_seq) {
-          retiring = true;
-          break;
-        }
-      }
-      if (retiring) {
-        transport_stream_ingress_shift(stream, consumed);
-        break;
       }
       if (!pa || upd.claim.above > pa->segments) {
         lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
                            "invalid announce ID in ANNOUNCE_UPDATE");
         return;
       }
+      transport_stream_ingress_shift(stream, consumed);
+      if (pa->overflowed)
+        break;
       pa->epoch = upd.epoch;
       pa->cost = upd.claim.cost;
       pa->priority = upd.claim.priority;
-      transport_stream_ingress_shift(stream, consumed);
-      emit_peer_announce_event(t, conn, pa, true, true, false);
+      bool now_unavail =
+          (upd.claim.flags & MOQ_LITE_CLAIM_FLAG_UNAVAILABLE) != 0;
+      pa->unavailable = now_unavail;
+      if (!now_unavail && !pa->emitted_active) {
+        pa->emitted_active = true;
+        emit_peer_announce_event(t, conn, pa, true, false, false);
+      } else if (!now_unavail && pa->emitted_active) {
+        emit_peer_announce_event(t, conn, pa, true, true, false);
+      } else if (now_unavail && pa->emitted_active) {
+        pa->emitted_active = false;
+        emit_peer_announce_event(t, conn, pa, false, false, true);
+      }
       break;
     }
     case MOQ_LITE_ANNOUNCE_ROUTE:
@@ -2662,8 +2741,11 @@ static void handle_subscribe_rx(transport_t *t, transport_conn_t *conn,
           lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_FOUND);
           return;
         }
-        moq_track_id_t candidate = {.type = MOQ_TRACK_DATA,
-                                    .flags = MOQ_TRACK_FLAG_RELIABLE};
+        const moq_track_id_t *pub = lite_published_track(t, full_name, false);
+        moq_track_id_t candidate = {
+            .type = pub ? pub->type : MOQ_TRACK_DATA,
+            .flags = MOQ_TRACK_FLAG_RELIABLE,
+        };
         snprintf(candidate.name, sizeof(candidate.name), "%s", full_name);
         if (!transport_authorize_track_subscription(t, conn, &candidate)) {
           transport_stream_ingress_shift(stream, consumed);
@@ -2677,7 +2759,7 @@ static void handle_subscribe_rx(transport_t *t, transport_conn_t *conn,
           return;
         }
         ps->sub_id = sub.subscribe_id;
-        ps->track_id.type = MOQ_TRACK_DATA;
+        ps->track_id.type = candidate.type;
         ps->track_id.flags = MOQ_TRACK_FLAG_RELIABLE;
         snprintf(ps->track_id.name, sizeof(ps->track_id.name), "%s", full_name);
         ps->is_datagram = false;
@@ -3052,7 +3134,11 @@ static void handle_datagrams_rx(transport_t *t, transport_conn_t *conn,
           lite_reset_stream(stream, MOQ_LITE_STREAM_NOT_FOUND);
           return;
         }
-        moq_track_id_t candidate = {.type = MOQ_TRACK_DATA, .flags = 0};
+        const moq_track_id_t *pub = lite_published_track(t, full_name, true);
+        moq_track_id_t candidate = {
+            .type = pub ? pub->type : MOQ_TRACK_DATA,
+            .flags = 0,
+        };
         snprintf(candidate.name, sizeof(candidate.name), "%s", full_name);
         if (!transport_authorize_track_subscription(t, conn, &candidate)) {
           transport_stream_ingress_shift(stream, consumed);
@@ -3066,7 +3152,7 @@ static void handle_datagrams_rx(transport_t *t, transport_conn_t *conn,
           return;
         }
         ps->sub_id = req.subscribe_id;
-        ps->track_id.type = MOQ_TRACK_DATA;
+        ps->track_id.type = candidate.type;
         ps->track_id.flags = 0; /* QLINQ_DELIVERY_DATAGRAM */
         snprintf(ps->track_id.name, sizeof(ps->track_id.name), "%s", full_name);
         ps->is_datagram = true;
@@ -4662,6 +4748,36 @@ static void lite_update_track_listing(transport_t *t,
 static void lite_on_publish_track(transport_t *t,
                                   const moq_track_id_t *track_id, bool active) {
   lite_update_track_listing(t, track_id, active, false);
+  if (!active || !t || !track_id)
+    return;
+  bool is_dgram =
+      transport_track_delivery(track_id->flags) == QLINQ_DELIVERY_DATAGRAM;
+  size_t conn_count = transport_connection_count(t);
+  for (size_t c = 0; c < conn_count; c++) {
+    transport_conn_t *conn = transport_connection_at(t, c);
+    moq_lite_conn_t *lite = conn ? conn->proto_state : NULL;
+    if (!conn || !lite)
+      continue;
+    for (moq_lite_pub_sub_t *ps = lite->pub_subs; ps;) {
+      moq_lite_pub_sub_t *next = ps->next;
+      if (ps->is_datagram == is_dgram &&
+          strcmp(ps->track_id.name, track_id->name) == 0) {
+        ps->track_id.type = track_id->type;
+        if (!transport_authorize_track_subscription(t, conn, &ps->track_id)) {
+          quicly_stream_t *ctrl = ps->ctrl_stream;
+          quicly_stream_t *grp = ps->group_stream;
+          ps->group_stream = NULL;
+          ps->ctrl_stream = NULL;
+          if (grp)
+            lite_reset_stream(grp, MOQ_LITE_STREAM_UNAUTHORIZED);
+          if (ctrl)
+            lite_reset_stream(ctrl, MOQ_LITE_STREAM_UNAUTHORIZED);
+          remove_pub_sub(t, conn, lite, ps, true);
+        }
+      }
+      ps = next;
+    }
+  }
 }
 
 static void lite_notify_track_finished(transport_t *t,

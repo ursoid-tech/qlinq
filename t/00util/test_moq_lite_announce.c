@@ -12,12 +12,35 @@
     }                                                                          \
   } while (0)
 
+typedef struct {
+  transport_t *t;
+  size_t announce_events;
+  bool last_active;
+  bool last_updated;
+  bool last_lost;
+  uint64_t last_id;
+  char last_path[128];
+  size_t end_events;
+} announce_capture_t;
+
 static void auth_event(void *data, const transport_event_t *ev) {
-  transport_t *t = *(transport_t **)data;
+  announce_capture_t *cap = data;
+  transport_t *t = cap->t;
   if (ev->type == TRANSPORT_EVENT_CONNECTED && !t->is_server)
     (void)transport_send_auth(t, ev->conn, (const uint8_t *)"test", 4);
   else if (ev->type == TRANSPORT_EVENT_AUTH)
     (void)transport_respond_auth(t, ev->conn, true);
+  else if (ev->type == TRANSPORT_EVENT_ANNOUNCE) {
+    cap->announce_events++;
+    cap->last_active = ev->announce.active;
+    cap->last_updated = ev->announce.updated;
+    cap->last_lost = ev->announce.lost;
+    cap->last_id = ev->announce.announce_id;
+    snprintf(cap->last_path, sizeof(cap->last_path), "%s",
+             ev->announce.broadcast_path ? ev->announce.broadcast_path : "");
+    if (!ev->announce.active)
+      cap->end_events++;
+  }
 }
 
 static bool receive_bytes(quicly_stream_t *s, const uint8_t *p, size_t n) {
@@ -101,14 +124,17 @@ static bool inspect_tracks(quicly_stream_t *s, unsigned adds, unsigned removes,
 
 int main(void) {
   int failed = 0;
+  announce_capture_t srv_cap = {0}, cli_cap = {0};
   transport_t *server = NULL, *client = NULL;
   transport_config_t sc =
-      transport_test_loopback_config(true, 29512, auth_event, &server);
+      transport_test_loopback_config(true, 29512, auth_event, &srv_cap);
   transport_config_t cc =
-      transport_test_loopback_config(false, 29512, auth_event, &client);
+      transport_test_loopback_config(false, 29512, auth_event, &cli_cap);
   sc.ep.protocol = cc.ep.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
   server = transport_create(&sc);
   client = transport_create(&cc);
+  srv_cap.t = server;
+  cli_cap.t = client;
   CHECK(server && client);
   for (unsigned i = 0; i < 1000; i++) {
     transport_test_tick_pair(client, server, 0);
@@ -227,6 +253,173 @@ int main(void) {
     server->protocol_ops->on_publish_track(server, &bt, true);
   }
   CHECK(inspect(c, 37, 2, 5, 5));
+
+  /* client-side announce path compression (relative Path Base), escaped '/',
+   * Unavailable suppression/transitions, in-flight unwatch, and overflow */
+  {
+    transport_conn_t *cconn = client->client_conn;
+    CHECK(cconn != NULL);
+    CHECK(transport_watch_announces(client, "a", true));
+    quicly_stream_t *in_s = NULL;
+    CHECK(quicly_get_or_open_stream(cconn->quic, 35, &in_s) == 0 && in_s);
+    uint8_t msg[5120];
+    size_t hdr = 0, mlen = 0;
+    CHECK(moq_lite_encode_varint(msg, sizeof(msg), MOQ_LITE_STREAM_UNI_ANNOUNCE,
+                                 &hdr) == MOQ_LITE_OK);
+    CHECK(moq_lite_encode_announce_ok(msg + hdr, sizeof(msg) - hdr, &mlen) ==
+          MOQ_LITE_OK);
+    CHECK(receive_bytes(in_s, msg, hdr + mlen));
+
+    static const uint8_t id_bytes[] = "0123456789abcdef0123456789abcdef";
+    /* ID 0: literal "a/b" */
+    moq_lite_announce_start_t st0 = {
+        .path_base = 0,
+        .path_keep = 0,
+        .suffix = {(const uint8_t *)"a/b", 3},
+        .identity = {id_bytes, 32},
+        .epoch = 1,
+        .claim = {.priority = 128},
+    };
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st0, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(cli_cap.announce_events == 1 && cli_cap.last_active &&
+          strcmp(cli_cap.last_path, "a/b") == 0);
+
+    /* ID 1: literal "x/y" */
+    moq_lite_announce_start_t st1 = st0;
+    st1.suffix = (moq_lite_bytes_t){(const uint8_t *)"x/y", 3};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st1, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(cli_cap.announce_events == 2 &&
+          strcmp(cli_cap.last_path, "x/y") == 0);
+
+    /* ID 2: relative Path Base=1 refers to ID 1 ("x/y"), keep=1 -> "x/z" */
+    moq_lite_announce_start_t st2 = st0;
+    st2.path_base = 1;
+    st2.path_keep = 1;
+    st2.suffix = (moq_lite_bytes_t){(const uint8_t *)"z", 1};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st2, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(cli_cap.announce_events == 3 &&
+          strcmp(cli_cap.last_path, "x/z") == 0);
+
+    /* ID 3: literal with escaped separator "hall\/west/cam" (2 segments) */
+    moq_lite_announce_start_t st3 = st0;
+    st3.suffix = (moq_lite_bytes_t){(const uint8_t *)"hall\\/west/cam", 14};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st3, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(cli_cap.announce_events == 4 &&
+          strcmp(cli_cap.last_path, "hall\\/west/cam") == 0);
+
+    /* ID 4: Path Base=1, Path Keep=1 preserves escaped separator */
+    moq_lite_announce_start_t st4 = st0;
+    st4.path_base = 1;
+    st4.path_keep = 1;
+    st4.suffix = (moq_lite_bytes_t){(const uint8_t *)"mic", 3};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st4, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(cli_cap.announce_events == 5 &&
+          strcmp(cli_cap.last_path, "hall\\/west/mic") == 0);
+
+    /* ID 5: Unavailable flag suppresses initial active event until UPDATE
+     * clears it, then UPDATE setting Unavailable emits inactive, and END is
+     * silent */
+    moq_lite_announce_start_t st5 = st0;
+    st5.suffix = (moq_lite_bytes_t){(const uint8_t *)"u/cam", 5};
+    st5.claim.flags = MOQ_LITE_CLAIM_FLAG_UNAVAILABLE;
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st5, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(cli_cap.announce_events == 5);
+    moq_lite_announce_update_t upd5 = {
+        .announce_id = 5, .epoch = 2, .claim = {.priority = 128, .flags = 0}};
+    CHECK(moq_lite_encode_announce_update(msg, sizeof(msg), &upd5, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(cli_cap.announce_events == 6 && cli_cap.last_active &&
+          !cli_cap.last_updated && strcmp(cli_cap.last_path, "u/cam") == 0);
+    upd5.claim.flags = MOQ_LITE_CLAIM_FLAG_UNAVAILABLE;
+    CHECK(moq_lite_encode_announce_update(msg, sizeof(msg), &upd5, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(cli_cap.announce_events == 7 && !cli_cap.last_active &&
+          cli_cap.last_lost);
+    moq_lite_announce_end_t end5 = {.announce_id = 5, .lost = 1};
+    CHECK(moq_lite_encode_announce_end(msg, sizeof(msg), &end5, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(cli_cap.announce_events == 7);
+
+    /* ID 6 & 7: compressed path exceeding 4096 bytes drops claim while keeping
+     * ID (session stays open; UPDATE and END accepted silently) */
+    char long_seg[2500];
+    memset(long_seg, 'p', sizeof(long_seg));
+    moq_lite_announce_start_t st6 = st0;
+    st6.suffix =
+        (moq_lite_bytes_t){(const uint8_t *)long_seg, sizeof(long_seg)};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st6, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(cli_cap.announce_events == 8);
+    moq_lite_announce_start_t st7 = st0;
+    st7.path_base = 1;
+    st7.path_keep = 1;
+    st7.suffix =
+        (moq_lite_bytes_t){(const uint8_t *)long_seg, sizeof(long_seg)};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st7, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(quicly_get_state(cconn->quic) < QUICLY_STATE_CLOSING &&
+          cli_cap.announce_events == 8);
+    moq_lite_announce_update_t upd7 = {
+        .announce_id = 7, .epoch = 2, .claim = {.priority = 100}};
+    CHECK(moq_lite_encode_announce_update(msg, sizeof(msg), &upd7, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(quicly_get_state(cconn->quic) < QUICLY_STATE_CLOSING &&
+          cli_cap.announce_events == 8);
+
+    /* Unwatch "a": keep ID 0 ("a/b") usable as Path Base for in-flight START
+     * (ID 8) and retire both on ANNOUNCE_OK (also retires in-flight literal
+     * ID 9 under "a/d") */
+    size_t ends_before = cli_cap.end_events;
+    CHECK(transport_watch_announces(client, "a", false));
+    CHECK(cli_cap.end_events == ends_before);
+    moq_lite_announce_start_t st8 = st0;
+    st8.path_base = 8; /* 8 - 8 = ID 0 ("a/b") */
+    st8.path_keep = 1;
+    st8.suffix = (moq_lite_bytes_t){(const uint8_t *)"c", 1};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st8, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(quicly_get_state(cconn->quic) < QUICLY_STATE_CLOSING &&
+          strcmp(cli_cap.last_path, "a/c") == 0);
+    moq_lite_announce_start_t st9 = st0;
+    st9.suffix = (moq_lite_bytes_t){(const uint8_t *)"a/d", 3};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st9, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(moq_lite_encode_announce_ok(msg, sizeof(msg), &mlen) == MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(quicly_get_state(cconn->quic) < QUICLY_STATE_CLOSING &&
+          cli_cap.end_events > ends_before);
+
+    /* Referencing an overflowed claim (ID 7) as Path Base triggers
+     * PROTOCOL_VIOLATION */
+    moq_lite_announce_start_t st10 = st0;
+    st10.path_base = 3; /* 10 - 3 = ID 7 (overflowed, still active) */
+    st10.path_keep = 1;
+    st10.suffix = (moq_lite_bytes_t){(const uint8_t *)"bad", 3};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st10, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(quicly_get_state(cconn->quic) >= QUICLY_STATE_CLOSING);
+  }
 cleanup:
   transport_destroy(client);
   transport_destroy(server);

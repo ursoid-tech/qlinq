@@ -361,10 +361,6 @@ typedef struct {
   /* optional hook invoked after socket() and before bind() on each UDP path */
   qlinq_socket_callback_t socket_callback;
   void *socket_user_data;
-  /* optional veto invoked before installing an incoming peer subscription or
-   * offering Flexicast membership */
-  qlinq_track_admission_callback_t track_admission_callback;
-  void *track_admission_user_data;
   /* default repair policy for FEC streams on this endpoint */
   qlinq_repair_policy_t repair_policy;
   /* test-only packet loss simulation percentage (0..100; 0 disables) */
@@ -389,6 +385,10 @@ typedef struct {
   const char *moq_session_path;
   /* default group delivery policy for Flexicast streams on this endpoint */
   qlinq_group_policy_t group_policy;
+  /* optional veto invoked before installing an incoming peer subscription or
+   * offering Flexicast membership */
+  qlinq_track_admission_callback_t track_admission_callback;
+  void *track_admission_user_data;
 } qlinq_endpoint_config_t;
 
 typedef struct {

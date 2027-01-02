@@ -1212,6 +1212,9 @@ bool transport_owner_ok(transport_t *t);
 bool transport_authorize_track_subscription(transport_t *t,
                                             transport_conn_t *conn,
                                             const moq_track_id_t *track_id);
+void transport_receive_subscription_cleanup(
+    transport_t *t, transport_conn_t *conn, uint64_t sub_id,
+    const moq_track_id_t *subscribed_track);
 void transport_emit_event(transport_t *t, const transport_event_t *event);
 void transport_log(transport_t *t, qlinq_log_level_t level,
                    const char *component, uint32_t connection_id,

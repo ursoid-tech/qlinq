@@ -555,6 +555,26 @@ int main(void) {
   CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
                                 &frame) == QLINQ_WIRE_INVALID,
         "removed type 17 rejection");
+
+  qlinq_wire_subscribe_reject_t srej = {.sub_id = 42,
+                                        .reason = QLINQ_WIRE_REJECT_REVOKED};
+  qlinq_wire_subscribe_reject_t srej_out = {0};
+  size_t srej_len = 0;
+  CHECK(qlinq_wire_encode_subscribe_reject(payload, sizeof(payload), &srej,
+                                           &srej_len) == QLINQ_WIRE_OK &&
+            qlinq_wire_decode_subscribe_reject(payload, srej_len, &srej_out) ==
+                QLINQ_WIRE_OK &&
+            srej_out.sub_id == 42 &&
+            srej_out.reason == QLINQ_WIRE_REJECT_REVOKED,
+        "subscribe reject roundtrip");
+  payload[srej_len - 1] = 2;
+  CHECK(qlinq_wire_decode_subscribe_reject(payload, srej_len, &srej_out) ==
+            QLINQ_WIRE_INVALID,
+        "subscribe reject invalid reason");
+  srej.sub_id = 0;
+  CHECK(qlinq_wire_encode_subscribe_reject(payload, sizeof(payload), &srej,
+                                           &srej_len) == QLINQ_WIRE_INVALID,
+        "subscribe reject sub_id 0 rejected");
   memcpy(corrupted, frame_buf, frame_len);
   corrupted[0] = 0xff;
   CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),

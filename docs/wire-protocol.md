@@ -58,7 +58,8 @@ payloads above the configured limit.
 | 14 | Object retire | `varint sub_id`, `varint group_id`, `varint object_id` |
 | 15 | Object retire ACK | `varint sub_id`, `varint group_id`, `varint object_id` |
 | 16 | Block frontier | `varint sub_id`, `varint group_id`, `varint object_id`, `u16 final_k_and_flags`, `u64 send_time_ns`, `u48 remaining_budget_us` |
-| 0, 3, 7, 17–255 | Reserved | Rejected by `qlinq-2` |
+| 18 | Subscribe reject | `varint sub_id`, `u8 reason` (`0` unauthorized, `1` revoked) |
+| 0, 3, 7, 17, 19–255 | Reserved | Rejected by `qlinq-2` |
 
 After a Flexicast withdrawal, a publisher can re-offer the same flow ID with
 a newer ANNOUNCE and a higher BIND `key_epoch`. If the withdrawal reaches the

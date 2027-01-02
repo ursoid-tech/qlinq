@@ -1,9 +1,15 @@
 #include "qlinq_fixture.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+/* preserve existing field offsets / positional initializers */
+_Static_assert(offsetof(qlinq_endpoint_config_t, track_admission_callback) >
+                   offsetof(qlinq_endpoint_config_t, group_policy),
+               "track_admission_callback must be appended after group_policy");
 
 #define CHECK(cond, msg)                                                       \
   do {                                                                         \
@@ -347,9 +353,13 @@ static int test_v2_admission_revocation_and_peer_paths(void) {
   CHECK(a_priv && b_priv && a_rate && b_rate, "subscribe private tracks");
 
   bool a_joined_priv = false, a_joined_rate = false, b_joined_priv = false;
-  for (int i = 0;
-       i < 300 && (!a_joined_priv || !a_joined_rate || adm.denied < 2); i++) {
-    CHECK(qlinq_service(ctx, 5) == QLINQ_STATUS_OK, "service private subs");
+  size_t b_reject_errors = 0;
+  for (int i = 0; i < 300 && (!a_joined_priv || !a_joined_rate ||
+                              adm.denied < 2 || b_reject_errors < 2);
+       i++) {
+    qlinq_status_t svc = qlinq_service(ctx, 5);
+    CHECK(svc == QLINQ_STATUS_OK || svc == QLINQ_STATUS_STATE,
+          "service private subs");
     qlinq_event_t ev;
     while (qlinq_next_event(ctx, &ev)) {
       if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED && ev.endpoint == srv) {
@@ -360,14 +370,18 @@ static int test_v2_admission_revocation_and_peer_paths(void) {
         if ((ev.stream == srv_priv || ev.stream == srv_rate) &&
             ev.peer_id == peer_b)
           b_joined_priv = true;
+      } else if (ev.type == QLINQ_EVENT_ERROR && ev.endpoint == ep_b &&
+                 (ev.stream == b_priv || ev.stream == b_rate)) {
+        b_reject_errors++;
       }
       qlinq_event_release(&ev);
     }
   }
   CHECK(adm.reentry_blocked, "re-entrancy inside track admission blocked");
   CHECK(adm.denied >= 2U, "peer_b denied on both private tracks");
-  CHECK(a_joined_priv && a_joined_rate && !b_joined_priv,
-        "only peer_a admitted on private tracks");
+  CHECK(a_joined_priv && a_joined_rate && !b_joined_priv &&
+            b_reject_errors == 2U,
+        "only peer_a admitted and peer_b notified of rejection on v2");
 
   qlinq_stream_stats_t pst = {0};
   CHECK(qlinq_stream_get_stats(srv_priv, &pst) && pst.subscribers == 1U,
@@ -442,22 +456,139 @@ static int test_v2_admission_revocation_and_peer_paths(void) {
   CHECK(qlinq_stream_send_peer(srv_pub, peer_a, &pub_rec2) == QLINQ_SEND_SENT,
         "public/data still works after private revocation");
   bool a_got_pub2 = false, disconnected = false;
-  for (int i = 0; i < 300 && !a_got_pub2; i++) {
-    CHECK(qlinq_service(ctx, 5) == QLINQ_STATUS_OK, "service post-revoke");
+  size_t a_revoke_errors = 0;
+  for (int i = 0; i < 300 && (!a_got_pub2 || a_revoke_errors < 2); i++) {
+    qlinq_status_t svc = qlinq_service(ctx, 5);
+    CHECK(svc == QLINQ_STATUS_OK || svc == QLINQ_STATUS_STATE,
+          "service post-revoke");
     while (qlinq_next_event(ctx, &ev)) {
       if (ev.type == QLINQ_EVENT_RECORD && ev.stream == ep_a_pub &&
           ev.record.sequence == 20)
         a_got_pub2 = true;
+      if (ev.type == QLINQ_EVENT_ERROR && ev.endpoint == ep_a)
+        a_revoke_errors++;
       if (ev.type == QLINQ_EVENT_PEER_DISCONNECTED)
         disconnected = true;
       qlinq_event_release(&ev);
     }
   }
-  CHECK(a_got_pub2 && !disconnected,
-        "peer_a stayed connected and received public/data after revocation");
+  CHECK(a_got_pub2 && !disconnected && a_revoke_errors == 2U,
+        "peer_a stayed connected, received revocation notices and public/data");
 
   qlinq_context_destroy(ctx);
   return 0;
+}
+
+static bool deny_all_cb(void *user_data, qlinq_endpoint_t *endpoint,
+                        const qlinq_track_admission_info_t *info) {
+  (void)endpoint;
+  (void)info;
+  size_t *denied = user_data;
+  (*denied)++;
+  return false;
+}
+
+/* 3b. qlinq-2 admission veto triggers single_publisher failover to healthy peer
+ */
+static int test_v2_single_publisher_failover_on_veto(void) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  CHECK(ctx != NULL, "create context");
+
+  qlinq_endpoint_config_t lcfg = qlinq_test_endpoint_config(true, 29415, "tok");
+  qlinq_endpoint_t *sub_ep = qlinq_listen(ctx, &lcfg);
+  CHECK(sub_ep != NULL, "create listener subscriber");
+
+  size_t denied = 0;
+  qlinq_endpoint_config_t p1cfg =
+      qlinq_test_endpoint_config(false, 29415, "tok");
+  p1cfg.track_admission_callback = deny_all_cb;
+  p1cfg.track_admission_user_data = &denied;
+  qlinq_endpoint_t *pub1 = qlinq_connect(ctx, &p1cfg);
+
+  qlinq_endpoint_config_t p2cfg =
+      qlinq_test_endpoint_config(false, 29415, "tok");
+  qlinq_endpoint_t *pub2 = qlinq_connect(ctx, &p2cfg);
+  CHECK(pub1 && pub2, "connect two publishers");
+
+  size_t ready_peers = 0;
+  bool p1_ready = false, p2_ready = false;
+  for (int i = 0; i < 400 && (ready_peers < 2 || !p1_ready || !p2_ready); i++) {
+    CHECK(qlinq_service(ctx, 5) == QLINQ_STATUS_OK, "service failover auth");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_PEER_READY) {
+        if (ev.endpoint == sub_ep)
+          ready_peers++;
+        else if (ev.endpoint == pub1)
+          p1_ready = true;
+        else if (ev.endpoint == pub2)
+          p2_ready = true;
+      }
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(ready_peers == 2U && p1_ready && p2_ready, "both publishers ready");
+
+  qlinq_stream_config_t scfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_VIDEO, QLINQ_DELIVERY_FIXEDRATE, "failover/video");
+  qlinq_stream_t *s1 = qlinq_publish(pub1, &scfg);
+  qlinq_stream_t *s2 = qlinq_publish(pub2, &scfg);
+  scfg.single_publisher = true;
+  qlinq_stream_t *sub = qlinq_subscribe(sub_ep, &scfg);
+  CHECK(s1 && s2 && sub, "open failover streams");
+
+  /* wait until pub2 gets the subscriber (whether chosen first or after pub1
+   * rejects) */
+  bool pub2_joined = false;
+  for (int i = 0; i < 400 && !pub2_joined; i++) {
+    qlinq_status_t svc = qlinq_service(ctx, 5);
+    CHECK(svc == QLINQ_STATUS_OK || svc == QLINQ_STATUS_STATE,
+          "service failover join");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED && ev.stream == s2)
+        pub2_joined = true;
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(pub2_joined, "single_publisher failed over to allowing publisher");
+
+  uint8_t frame[32] = "failover-ok";
+  qlinq_record_t rec = {.group_id = 1,
+                        .sequence = 1,
+                        .data = frame,
+                        .size = sizeof(frame),
+                        .keyframe = true};
+  CHECK(qlinq_test_send_ok(qlinq_stream_send(s2, &rec)), "publish from pub2");
+  bool received = false;
+  for (int i = 0; i < 300 && !received; i++) {
+    qlinq_status_t svc = qlinq_service(ctx, 5);
+    CHECK(svc == QLINQ_STATUS_OK || svc == QLINQ_STATUS_STATE,
+          "service failover record");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_RECORD && ev.stream == sub &&
+          ev.record.size == sizeof(frame))
+        received = true;
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(received, "single_publisher received media after veto failover");
+
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
+static bool deny_video_allow_data_cb(void *user_data,
+                                     qlinq_endpoint_t *endpoint,
+                                     const qlinq_track_admission_info_t *info) {
+  (void)endpoint;
+  size_t *video_denied = user_data;
+  if (info && info->content_type == QLINQ_CONTENT_VIDEO) {
+    (*video_denied)++;
+    return false;
+  }
+  return true;
 }
 
 /* 4. moq-lite-07 per-track admission/revocation and public ANNOUNCE events */
@@ -601,15 +732,52 @@ static int test_moq_lite_admission_and_announces(void) {
         "unwatch live");
   bool saw_cam2_retired = false;
   qlinq_event_t ev;
-  while (qlinq_next_event(ctx, &ev)) {
-    if (ev.type == QLINQ_EVENT_ANNOUNCE && ev.endpoint == cli_a &&
-        !ev.announce.active && ev.announce.broadcast_path &&
-        strcmp(ev.announce.broadcast_path, "live/cam2") == 0)
-      saw_cam2_retired = true;
-    qlinq_event_release(&ev);
+  for (int i = 0; i < 300 && !saw_cam2_retired; i++) {
+    CHECK(qlinq_service(ctx, 5) == QLINQ_STATUS_OK,
+          "service unwatch ANNOUNCE_OK");
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_ANNOUNCE && ev.endpoint == cli_a &&
+          !ev.announce.active && ev.announce.broadcast_path &&
+          strcmp(ev.announce.broadcast_path, "live/cam2") == 0)
+        saw_cam2_retired = true;
+      qlinq_event_release(&ev);
+    }
   }
   CHECK(saw_cam2_retired, "unwatching prefix retired active announcement");
   qlinq_stream_close(cam2_pub);
+
+  /* back-to-back watch calls on authenticated connection must serialize edits
+   * via ANNOUNCE_OK rather than closing the session */
+  CHECK(qlinq_endpoint_watch_announces(cli_a, "alpha") == QLINQ_STATUS_OK &&
+            qlinq_endpoint_watch_announces(cli_a, "beta") == QLINQ_STATUS_OK,
+        "back-to-back watch calls accepted");
+  qlinq_stream_config_t alpha_cfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "alpha/s1/t");
+  qlinq_stream_config_t beta_cfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "beta/s2/t");
+  qlinq_stream_t *alpha_pub = qlinq_publish(srv, &alpha_cfg);
+  qlinq_stream_t *beta_pub = qlinq_publish(srv, &beta_cfg);
+  CHECK(alpha_pub && beta_pub, "publish alpha and beta tracks");
+  bool saw_alpha = false, saw_beta = false, watch_disc = false;
+  for (int i = 0; i < 400 && (!saw_alpha || !saw_beta); i++) {
+    CHECK(qlinq_service(ctx, 5) == QLINQ_STATUS_OK, "service queued watches");
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_ANNOUNCE && ev.endpoint == cli_a &&
+          ev.announce.active && ev.announce.broadcast_path) {
+        if (strcmp(ev.announce.broadcast_path, "alpha/s1") == 0)
+          saw_alpha = true;
+        if (strcmp(ev.announce.broadcast_path, "beta/s2") == 0)
+          saw_beta = true;
+      } else if (ev.type == QLINQ_EVENT_PEER_DISCONNECTED) {
+        watch_disc = true;
+      }
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(saw_alpha && saw_beta && !watch_disc,
+        "queued back-to-back watches both delivered without closing session");
+  qlinq_stream_close(alpha_pub);
+  qlinq_stream_close(beta_pub);
 
   /* moq-lite-07 per-track admission veto + revocation (reliable + datagram) */
   adm.allowed_peer_id = peer_a;
@@ -697,6 +865,105 @@ static int test_moq_lite_admission_and_announces(void) {
   return 0;
 }
 
+/* 5. moq-lite-07 admission uses publisher content_type (including pending subs)
+ */
+static int test_moq_lite_content_type_admission(void) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  CHECK(ctx != NULL, "create context");
+
+  size_t video_denied = 0;
+  qlinq_endpoint_config_t scfg = qlinq_test_endpoint_config(true, 29416, "tok");
+  scfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  scfg.track_admission_callback = deny_video_allow_data_cb;
+  scfg.track_admission_user_data = &video_denied;
+  qlinq_endpoint_t *srv = qlinq_listen(ctx, &scfg);
+
+  qlinq_endpoint_config_t ccfg =
+      qlinq_test_endpoint_config(false, 29416, "tok");
+  ccfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+  qlinq_endpoint_t *cli = qlinq_connect(ctx, &ccfg);
+  CHECK(srv && cli, "create moq-lite endpoints");
+
+  bool srv_ready = false, cli_ready = false;
+  for (int i = 0; i < 400 && (!srv_ready || !cli_ready); i++) {
+    CHECK(qlinq_service(ctx, 5) == QLINQ_STATUS_OK, "service auth");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_PEER_READY) {
+        if (ev.endpoint == srv)
+          srv_ready = true;
+        if (ev.endpoint == cli)
+          cli_ready = true;
+      }
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(srv_ready && cli_ready, "peers ready");
+
+  /* Case A: video publisher already open -> subscribe denied immediately */
+  qlinq_stream_config_t v1_cfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_VIDEO, QLINQ_DELIVERY_RELIABLE, "media/v1");
+  qlinq_stream_config_t d1_cfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_DATA, QLINQ_DELIVERY_RELIABLE, "media/d1");
+  qlinq_stream_t *srv_v1 = qlinq_publish(srv, &v1_cfg);
+  qlinq_stream_t *srv_d1 = qlinq_publish(srv, &d1_cfg);
+  qlinq_stream_t *cli_v1 = qlinq_subscribe(cli, &v1_cfg);
+  qlinq_stream_t *cli_d1 = qlinq_subscribe(cli, &d1_cfg);
+  CHECK(srv_v1 && srv_d1 && cli_v1 && cli_d1, "open media streams");
+
+  /* Case B: subscribe arrives BEFORE video publisher opens -> rechecked when
+   * publisher opens */
+  qlinq_stream_config_t v2_cfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_VIDEO, QLINQ_DELIVERY_DATAGRAM, "media/v2");
+  qlinq_stream_t *cli_v2 = qlinq_subscribe(cli, &v2_cfg);
+  CHECK(cli_v2 != NULL, "subscribe pending v2");
+
+  bool d1_joined = false, v1_rejected = false, v2_pending_joined = false;
+  for (int i = 0; i < 300 && (!d1_joined || !v1_rejected || !v2_pending_joined);
+       i++) {
+    qlinq_status_t svc = qlinq_service(ctx, 5);
+    CHECK(svc == QLINQ_STATUS_OK || svc == QLINQ_STATUS_STATE,
+          "service initial subs");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_SUBSCRIBER_JOINED && ev.endpoint == srv) {
+        if (ev.stream == srv_d1)
+          d1_joined = true;
+        if (strcmp(ev.stream_name, "media/v2") == 0)
+          v2_pending_joined = true;
+        CHECK(ev.stream != srv_v1, "video v1 must not admit subscriber");
+      } else if (ev.type == QLINQ_EVENT_ERROR && ev.stream == cli_v1) {
+        v1_rejected = true;
+      }
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(d1_joined && v1_rejected && v2_pending_joined && video_denied == 1U,
+        "v1 video denied immediately, d1 data allowed, v2 pending");
+
+  /* Now open video publisher for v2: pending subscriber must be rechecked and
+   * rejected */
+  qlinq_stream_t *srv_v2 = qlinq_publish(srv, &v2_cfg);
+  CHECK(srv_v2 != NULL, "open video publisher v2");
+  bool v2_rejected = false;
+  for (int i = 0; i < 300 && !v2_rejected; i++) {
+    qlinq_status_t svc = qlinq_service(ctx, 5);
+    CHECK(svc == QLINQ_STATUS_OK || svc == QLINQ_STATUS_STATE,
+          "service v2 recheck");
+    qlinq_event_t ev;
+    while (qlinq_next_event(ctx, &ev)) {
+      if (ev.type == QLINQ_EVENT_ERROR && ev.stream == cli_v2)
+        v2_rejected = true;
+      qlinq_event_release(&ev);
+    }
+  }
+  CHECK(v2_rejected && video_denied == 2U,
+        "pending subscriber rejected when video publisher opened");
+
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
 int main(void) {
   if (test_stream_reclamation() != 0)
     return 1;
@@ -704,7 +971,11 @@ int main(void) {
     return 1;
   if (test_v2_admission_revocation_and_peer_paths() != 0)
     return 1;
+  if (test_v2_single_publisher_failover_on_veto() != 0)
+    return 1;
   if (test_moq_lite_admission_and_announces() != 0)
+    return 1;
+  if (test_moq_lite_content_type_admission() != 0)
     return 1;
   printf("===PROTOCOL FIXES OK===\n");
   return 0;

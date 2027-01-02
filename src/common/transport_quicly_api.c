@@ -92,6 +92,37 @@ bool transport_subscribe(transport_t *t, moq_track_id_t track_id) {
   return !found || succeeded;
 }
 
+void transport_receive_subscription_cleanup(
+    transport_t *t, transport_conn_t *conn, uint64_t sub_id,
+    const moq_track_id_t *subscribed_track) {
+  if (!t || !conn || !subscribed_track)
+    return;
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->unsubscribe(t, conn, subscribed_track);
+  transport_object_gap_state_t *gap = transport_object_gap(conn, sub_id);
+  if (gap)
+    memset(gap, 0, sizeof(*gap));
+  for (size_t i = transport_next_assembler(conn, 0);
+       i < t->limits.max_active_receive_objects_per_peer;
+       i = transport_next_assembler(conn, i + 1))
+    if (conn->receive->assemblers[i].total_symbols &&
+        conn->receive->assemblers[i].track_id == sub_id)
+      transport_release_assembler(t, &conn->receive->assemblers[i]);
+  if (conn->receive) {
+    for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
+      if (conn->receive->subblock_frames[i].active &&
+          conn->receive->subblock_frames[i].sub_id == sub_id) {
+        transport_clear_subblock_frame(t, conn, i);
+      }
+    }
+  }
+  transport_subscriptions_retire(&conn->receive_subscriptions, sub_id);
+  transport_subscriptions_remove(&conn->receive_subscriptions,
+                                 subscribed_track->type,
+                                 subscribed_track->name);
+}
+
 static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
                                    const moq_track_id_t *track_id) {
   if (!conn)
@@ -115,28 +146,7 @@ static bool unsubscribe_connection(transport_t *t, transport_conn_t *conn,
                                           sub_id, &subscribed_track))
     return false;
 
-  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
-  if (fc)
-    fc->unsubscribe(t, conn, &subscribed_track);
-  memset(transport_object_gap(conn, sub_id), 0,
-         sizeof(*transport_object_gap(conn, sub_id)));
-  for (size_t i = transport_next_assembler(conn, 0);
-       i < t->limits.max_active_receive_objects_per_peer;
-       i = transport_next_assembler(conn, i + 1))
-    if (conn->receive->assemblers[i].total_symbols &&
-        conn->receive->assemblers[i].track_id == sub_id)
-      transport_release_assembler(t, &conn->receive->assemblers[i]);
-  if (conn->receive) {
-    for (size_t i = 0; i < QLINQ_MAX_ACTIVE_SUBBLOCK_FRAMES; i++) {
-      if (conn->receive->subblock_frames[i].active &&
-          conn->receive->subblock_frames[i].sub_id == sub_id) {
-        transport_clear_subblock_frame(t, conn, i);
-      }
-    }
-  }
-  transport_subscriptions_retire(&conn->receive_subscriptions, sub_id);
-  transport_subscriptions_remove(&conn->receive_subscriptions,
-                                 subscribed_track.type, subscribed_track.name);
+  transport_receive_subscription_cleanup(t, conn, sub_id, &subscribed_track);
   return true;
 }
 
