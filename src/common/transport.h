@@ -109,12 +109,15 @@ typedef struct {
     bool active;
     bool updated;
     bool lost;
+    bool minted;
     uint64_t announce_id;
     uint64_t epoch;
     uint64_t cost;
     uint8_t priority;
     const char *broadcast_path;
+    size_t broadcast_path_len;
     const char *identity;
+    size_t identity_len;
   } announce;                        /* valid for announce events */
   transport_disconnect_t disconnect; /* valid for disconnected events */
 } transport_event_t;

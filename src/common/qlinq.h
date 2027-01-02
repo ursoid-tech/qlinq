@@ -482,13 +482,17 @@ typedef struct {
   bool active;  /* true on announce start or update, false on end */
   bool updated; /* true on claim update for an active broadcast */
   bool lost;    /* true on end when peer reported source/route loss */
+  bool minted;  /* true when the peer minted this broadcast identity */
   uint64_t announce_id;
   uint64_t epoch;
   uint64_t cost;
   uint8_t priority;
-  /* Owned by the event and valid until qlinq_event_release(). */
+  /* Owned by the event and valid until qlinq_event_release(). Both buffers
+   * are NUL-terminated; explicit lengths preserve any embedded NUL bytes. */
   const char *broadcast_path;
+  size_t broadcast_path_len;
   const char *identity;
+  size_t identity_len;
 } qlinq_announce_t;
 
 typedef struct {

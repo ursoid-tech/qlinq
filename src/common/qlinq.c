@@ -369,7 +369,7 @@ static bool queue_event(qlinq_context_t *context, const qlinq_event_t *source,
   size_t announce_identity_size = 0;
   if (source->type == QLINQ_EVENT_ANNOUNCE) {
     if (source->announce.broadcast_path) {
-      size_t len = strlen(source->announce.broadcast_path);
+      size_t len = source->announce.broadcast_path_len;
       if (len == SIZE_MAX) {
         set_status(context, QLINQ_STATUS_INVALID);
         return false;
@@ -377,7 +377,7 @@ static bool queue_event(qlinq_context_t *context, const qlinq_event_t *source,
       announce_path_size = len + 1U;
     }
     if (source->announce.identity) {
-      size_t len = strlen(source->announce.identity);
+      size_t len = source->announce.identity_len;
       if (len == SIZE_MAX) {
         set_status(context, QLINQ_STATUS_INVALID);
         return false;
@@ -438,12 +438,17 @@ static bool queue_event(qlinq_context_t *context, const qlinq_event_t *source,
     cursor += message_size;
   }
   if (announce_path_size != 0) {
-    memcpy(cursor, source->announce.broadcast_path, announce_path_size);
+    if (source->announce.broadcast_path_len != 0)
+      memcpy(cursor, source->announce.broadcast_path,
+             source->announce.broadcast_path_len);
+    cursor[source->announce.broadcast_path_len] = '\0';
     node->event.announce.broadcast_path = (const char *)cursor;
     cursor += announce_path_size;
   }
   if (announce_identity_size != 0) {
-    memcpy(cursor, source->announce.identity, announce_identity_size);
+    if (source->announce.identity_len != 0)
+      memcpy(cursor, source->announce.identity, source->announce.identity_len);
+    cursor[source->announce.identity_len] = '\0';
     node->event.announce.identity = (const char *)cursor;
   }
 
@@ -1267,12 +1272,15 @@ static void on_transport_event(void *user_data,
         .announce = {.active = source->announce.active,
                      .updated = source->announce.updated,
                      .lost = source->announce.lost,
+                     .minted = source->announce.minted,
                      .announce_id = source->announce.announce_id,
                      .epoch = source->announce.epoch,
                      .cost = source->announce.cost,
                      .priority = source->announce.priority,
                      .broadcast_path = source->announce.broadcast_path,
-                     .identity = source->announce.identity},
+                     .broadcast_path_len = source->announce.broadcast_path_len,
+                     .identity = source->announce.identity,
+                     .identity_len = source->announce.identity_len},
         .status = QLINQ_STATUS_OK,
     };
     (void)queue_event(endpoint->context, &event, NULL, 0, NULL);

@@ -145,11 +145,13 @@ typedef struct {
   bool overflowed;
   bool unavailable;
   bool emitted_active;
+  bool minted;
   uint64_t announce_id;
   char *broadcast_path;
   size_t path_len;
   size_t segments;
   char *identity;
+  size_t identity_len;
   uint64_t epoch;
   uint64_t cost;
   uint8_t priority;
@@ -1719,6 +1721,28 @@ static bool has_any_retained_watch(const moq_lite_conn_t *lite) {
   return false;
 }
 
+static bool has_any_effective_watch(const moq_lite_conn_t *lite) {
+  for (size_t i = 0; i < MOQ_LITE_MAX_PREFIXES; i++) {
+    if (lite->local_watches[i].active && !lite->local_watches[i].pending_add)
+      return true;
+  }
+  return false;
+}
+
+static bool path_matches_effective_watches(const moq_lite_conn_t *lite,
+                                           const uint8_t *path, size_t len) {
+  /* section 6.1: effective watch set as of the last ANNOUNCE_OK includes
+   * removing prefixes (until acknowledged) and excludes pending additions */
+  for (size_t i = 0; i < MOQ_LITE_MAX_PREFIXES; i++) {
+    if (lite->local_watches[i].active && !lite->local_watches[i].pending_add &&
+        moq_lite_path_has_prefix(path, len,
+                                 (const uint8_t *)lite->local_watches[i].prefix,
+                                 lite->local_watches[i].prefix_len))
+      return true;
+  }
+  return false;
+}
+
 static void emit_peer_announce_event(transport_t *t, transport_conn_t *conn,
                                      const moq_lite_peer_announce_t *pa,
                                      bool active, bool updated, bool lost) {
@@ -1730,12 +1754,15 @@ static void emit_peer_announce_event(transport_t *t, transport_conn_t *conn,
       .announce = {.active = active,
                    .updated = updated,
                    .lost = lost,
+                   .minted = pa->minted,
                    .announce_id = pa->announce_id,
                    .epoch = pa->epoch,
                    .cost = pa->cost,
                    .priority = pa->priority,
                    .broadcast_path = pa->broadcast_path,
-                   .identity = pa->identity},
+                   .broadcast_path_len = pa->path_len,
+                   .identity = pa->identity,
+                   .identity_len = pa->identity_len},
   };
   transport_emit_event(t, &ev);
 }
@@ -1915,7 +1942,17 @@ build_announce_path(const moq_lite_conn_t *lite,
         break;
       }
     }
-    if (!base || base->overflowed || start->path_keep > base->segments)
+    if (!base)
+      return ANNOUNCE_PATH_PROTOCOL_ERROR;
+    /* section 6.2: on a non-routing session, referencing a live overflowed
+     * claim drops the derived claim, retains its ID, and skips Path Keep */
+    if (base->overflowed) {
+      *path_out = NULL;
+      *len_out = 0;
+      *segs_out = 0;
+      return ANNOUNCE_PATH_OVERFLOW;
+    }
+    if (start->path_keep > base->segments)
       return ANNOUNCE_PATH_PROTOCOL_ERROR;
     base_str = base->broadcast_path;
     if (start->path_keep > 0) {
@@ -2192,6 +2229,16 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
         return;
       }
       bool overflowed = (pr == ANNOUNCE_PATH_OVERFLOW);
+      /* section 6.1: enforce the receiver's effective watch prefixes as of the
+       * last ANNOUNCE_OK before admitting any resolved claim */
+      if (!has_any_effective_watch(lite) ||
+          (!overflowed && !path_matches_effective_watches(
+                              lite, (const uint8_t *)full_path, full_len))) {
+        free(full_path);
+        lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
+                           "unmatched ANNOUNCE_START path");
+        return;
+      }
       size_t active_count = 0;
       size_t slot = lite->peer_announce_count;
       for (size_t i = 0; i < lite->peer_announce_count; i++) {
@@ -2246,11 +2293,13 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
       pa->overflowed = overflowed;
       pa->unavailable = unavailable;
       pa->emitted_active = !overflowed && !unavailable;
+      pa->minted = start.minted != 0;
       pa->announce_id = lite->peer_next_announce_id++;
       pa->broadcast_path = full_path;
       pa->path_len = full_len;
       pa->segments = full_segs;
       pa->identity = ident_copy;
+      pa->identity_len = overflowed ? 0 : start.identity.len;
       pa->epoch = start.epoch;
       pa->cost = start.claim.cost;
       pa->priority = start.claim.priority;
@@ -2312,7 +2361,7 @@ static void handle_announce_rx(transport_t *t, transport_conn_t *conn,
           break;
         }
       }
-      if (!pa || upd.claim.above > pa->segments) {
+      if (!pa || (!pa->overflowed && upd.claim.above > pa->segments)) {
         lite_close_session(conn, MOQ_LITE_SESSION_PROTOCOL_VIOLATION,
                            "invalid announce ID in ANNOUNCE_UPDATE");
         return;
@@ -4913,6 +4962,19 @@ static bool lite_watch_announces(transport_t *t, const char *prefix,
       }
     }
     if (slot == MOQ_LITE_MAX_PREFIXES)
+      return false;
+    /* section 6.1: bound the complete watch set to MOQ_LITE_MAX_MESSAGE_BYTES
+     */
+    size_t set_count = t->lite_watch_prefix_count + 1U;
+    size_t encoded_bytes = 2U + moq_lite_varint_size(set_count) +
+                           moq_lite_varint_size(len) + len + 1U;
+    for (size_t i = 0; i < MOQ_LITE_MAX_PREFIXES; i++) {
+      if (!t->lite_watch_prefixes[i].active)
+        continue;
+      size_t plen = t->lite_watch_prefixes[i].prefix_len;
+      encoded_bytes += moq_lite_varint_size(plen) + plen + 1U;
+    }
+    if (encoded_bytes > MOQ_LITE_MAX_MESSAGE_BYTES)
       return false;
     char *copy = malloc(len + 1U);
     if (!copy)

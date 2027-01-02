@@ -21,8 +21,9 @@
 #include <string.h>
 
 static uint32_t local_capabilities(const transport_t *t) {
-  uint32_t capabilities =
-      QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION;
+  uint32_t capabilities = QLINQ_WIRE_CAP_MULTIPATH |
+                          QLINQ_WIRE_CAP_AUTHENTICATION |
+                          QLINQ_WIRE_CAP_SUBSCRIBE_REJECT;
   if (t->flexicast_enabled)
     capabilities |= QLINQ_WIRE_CAP_FLEXICAST;
   return capabilities;
@@ -152,6 +153,7 @@ static bool repair_request_allowed(transport_conn_t *conn) {
 static void send_subscribe_reject(transport_conn_t *conn, uint64_t sub_id,
                                   uint8_t reason) {
   if (!conn || !conn->stream ||
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_SUBSCRIBE_REJECT) == 0 ||
       !quicly_sendstate_is_open(&conn->stream->sendstate))
     return;
   uint8_t payload[QLINQ_WIRE_SUBSCRIBE_REJECT_MAX_SIZE];

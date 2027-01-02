@@ -18,8 +18,12 @@ typedef struct {
   bool last_active;
   bool last_updated;
   bool last_lost;
+  bool last_minted;
   uint64_t last_id;
   char last_path[128];
+  size_t last_path_len;
+  char last_identity[128];
+  size_t last_identity_len;
   size_t end_events;
 } announce_capture_t;
 
@@ -35,9 +39,26 @@ static void auth_event(void *data, const transport_event_t *ev) {
     cap->last_active = ev->announce.active;
     cap->last_updated = ev->announce.updated;
     cap->last_lost = ev->announce.lost;
+    cap->last_minted = ev->announce.minted;
     cap->last_id = ev->announce.announce_id;
-    snprintf(cap->last_path, sizeof(cap->last_path), "%s",
-             ev->announce.broadcast_path ? ev->announce.broadcast_path : "");
+    cap->last_path_len = ev->announce.broadcast_path_len;
+    if (ev->announce.broadcast_path &&
+        ev->announce.broadcast_path_len < sizeof(cap->last_path)) {
+      memcpy(cap->last_path, ev->announce.broadcast_path,
+             ev->announce.broadcast_path_len);
+      cap->last_path[ev->announce.broadcast_path_len] = '\0';
+    } else {
+      cap->last_path[0] = '\0';
+    }
+    cap->last_identity_len = ev->announce.identity_len;
+    if (ev->announce.identity &&
+        ev->announce.identity_len < sizeof(cap->last_identity)) {
+      memcpy(cap->last_identity, ev->announce.identity,
+             ev->announce.identity_len);
+      cap->last_identity[ev->announce.identity_len] = '\0';
+    } else {
+      cap->last_identity[0] = '\0';
+    }
     if (!ev->announce.active)
       cap->end_events++;
   }
@@ -255,10 +276,17 @@ int main(void) {
   CHECK(inspect(c, 37, 2, 5, 5));
 
   /* client-side announce path compression (relative Path Base), escaped '/',
-   * Unavailable suppression/transitions, in-flight unwatch, and overflow */
+   * Unavailable suppression/transitions, minted/embedded-NUL identity,
+   * in-flight unwatch, derived overflow, and unmatched prefix enforcement */
   {
     transport_conn_t *cconn = client->client_conn;
     CHECK(cconn != NULL);
+    char long_seg[2500];
+    memset(long_seg, 'p', sizeof(long_seg));
+    char long_pfx[sizeof(long_seg) + 1U];
+    memcpy(long_pfx, long_seg, sizeof(long_seg));
+    long_pfx[sizeof(long_seg)] = '\0';
+
     CHECK(transport_watch_announces(client, "a", true));
     quicly_stream_t *in_s = NULL;
     CHECK(quicly_get_or_open_stream(cconn->quic, 35, &in_s) == 0 && in_s);
@@ -269,6 +297,17 @@ int main(void) {
     CHECK(moq_lite_encode_announce_ok(msg + hdr, sizeof(msg) - hdr, &mlen) ==
           MOQ_LITE_OK);
     CHECK(receive_bytes(in_s, msg, hdr + mlen));
+
+    /* watch additional prefixes and acknowledge them before testing claims
+     * under those prefixes */
+    CHECK(transport_watch_announces(client, "x", true));
+    CHECK(transport_watch_announces(client, "hall\\/west", true));
+    CHECK(transport_watch_announces(client, "u", true));
+    CHECK(transport_watch_announces(client, long_pfx, true));
+    CHECK(moq_lite_encode_announce_ok(msg, sizeof(msg), &mlen) == MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(moq_lite_encode_announce_ok(msg, sizeof(msg), &mlen) == MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
 
     static const uint8_t id_bytes[] = "0123456789abcdef0123456789abcdef";
     /* ID 0: literal "a/b" */
@@ -284,15 +323,20 @@ int main(void) {
               MOQ_LITE_OK &&
           receive_bytes(in_s, msg, mlen));
     CHECK(cli_cap.announce_events == 1 && cli_cap.last_active &&
-          strcmp(cli_cap.last_path, "a/b") == 0);
+          !cli_cap.last_minted && strcmp(cli_cap.last_path, "a/b") == 0);
 
-    /* ID 1: literal "x/y" */
+    /* ID 1: literal "x/y" with minted=1 and embedded NUL in identity */
+    static const uint8_t nul_ident[] = {'i', 'd', '\0', 't', 'a', 'i', 'l'};
     moq_lite_announce_start_t st1 = st0;
     st1.suffix = (moq_lite_bytes_t){(const uint8_t *)"x/y", 3};
+    st1.identity = (moq_lite_bytes_t){nul_ident, sizeof(nul_ident)};
+    st1.minted = 1;
     CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st1, &mlen) ==
               MOQ_LITE_OK &&
           receive_bytes(in_s, msg, mlen));
-    CHECK(cli_cap.announce_events == 2 &&
+    CHECK(cli_cap.announce_events == 2 && cli_cap.last_minted &&
+          cli_cap.last_identity_len == sizeof(nul_ident) &&
+          memcmp(cli_cap.last_identity, nul_ident, sizeof(nul_ident)) == 0 &&
           strcmp(cli_cap.last_path, "x/y") == 0);
 
     /* ID 2: relative Path Base=1 refers to ID 1 ("x/y"), keep=1 -> "x/z" */
@@ -356,9 +400,8 @@ int main(void) {
     CHECK(cli_cap.announce_events == 7);
 
     /* ID 6 & 7: compressed path exceeding 4096 bytes drops claim while keeping
-     * ID (session stays open; UPDATE and END accepted silently) */
-    char long_seg[2500];
-    memset(long_seg, 'p', sizeof(long_seg));
+     * ID (session stays open; UPDATE and derived START referencing live
+     * overflowed ID 7 both stay open and drop silently) */
     moq_lite_announce_start_t st6 = st0;
     st6.suffix =
         (moq_lite_bytes_t){(const uint8_t *)long_seg, sizeof(long_seg)};
@@ -384,38 +427,54 @@ int main(void) {
     CHECK(quicly_get_state(cconn->quic) < QUICLY_STATE_CLOSING &&
           cli_cap.announce_events == 8);
 
+    /* ID 8: referencing live overflowed ID 7 skips Path Keep and drops derived
+     * claim without closing the session, retaining ID 8 for END */
+    moq_lite_announce_start_t st8_ov = st0;
+    st8_ov.path_base = 1;  /* 8 - 1 = ID 7 (live overflowed) */
+    st8_ov.path_keep = 99; /* skipped because base is overflowed */
+    st8_ov.suffix = (moq_lite_bytes_t){(const uint8_t *)"derived", 7};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st8_ov, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(quicly_get_state(cconn->quic) < QUICLY_STATE_CLOSING &&
+          cli_cap.announce_events == 8);
+    moq_lite_announce_end_t end8 = {.announce_id = 8, .lost = 0};
+    CHECK(moq_lite_encode_announce_end(msg, sizeof(msg), &end8, &mlen) ==
+              MOQ_LITE_OK &&
+          receive_bytes(in_s, msg, mlen));
+    CHECK(quicly_get_state(cconn->quic) < QUICLY_STATE_CLOSING &&
+          cli_cap.announce_events == 8);
+
     /* Unwatch "a": keep ID 0 ("a/b") usable as Path Base for in-flight START
-     * (ID 8) and retire both on ANNOUNCE_OK (also retires in-flight literal
-     * ID 9 under "a/d") */
+     * (ID 9) and retire all uncovered prefix-a claims on ANNOUNCE_OK (including
+     * in-flight literal ID 10 under "a/d") */
     size_t ends_before = cli_cap.end_events;
     CHECK(transport_watch_announces(client, "a", false));
     CHECK(cli_cap.end_events == ends_before);
-    moq_lite_announce_start_t st8 = st0;
-    st8.path_base = 8; /* 8 - 8 = ID 0 ("a/b") */
-    st8.path_keep = 1;
-    st8.suffix = (moq_lite_bytes_t){(const uint8_t *)"c", 1};
-    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st8, &mlen) ==
+    moq_lite_announce_start_t st9 = st0;
+    st9.path_base = 9; /* 9 - 9 = ID 0 ("a/b") */
+    st9.path_keep = 1;
+    st9.suffix = (moq_lite_bytes_t){(const uint8_t *)"c", 1};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st9, &mlen) ==
               MOQ_LITE_OK &&
           receive_bytes(in_s, msg, mlen));
     CHECK(quicly_get_state(cconn->quic) < QUICLY_STATE_CLOSING &&
           strcmp(cli_cap.last_path, "a/c") == 0);
-    moq_lite_announce_start_t st9 = st0;
-    st9.suffix = (moq_lite_bytes_t){(const uint8_t *)"a/d", 3};
-    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st9, &mlen) ==
+    moq_lite_announce_start_t st10 = st0;
+    st10.suffix = (moq_lite_bytes_t){(const uint8_t *)"a/d", 3};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st10, &mlen) ==
               MOQ_LITE_OK &&
           receive_bytes(in_s, msg, mlen));
     CHECK(moq_lite_encode_announce_ok(msg, sizeof(msg), &mlen) == MOQ_LITE_OK &&
           receive_bytes(in_s, msg, mlen));
     CHECK(quicly_get_state(cconn->quic) < QUICLY_STATE_CLOSING &&
-          cli_cap.end_events > ends_before);
+          cli_cap.end_events == ends_before + 3U);
 
-    /* Referencing an overflowed claim (ID 7) as Path Base triggers
-     * PROTOCOL_VIOLATION */
-    moq_lite_announce_start_t st10 = st0;
-    st10.path_base = 3; /* 10 - 3 = ID 7 (overflowed, still active) */
-    st10.path_keep = 1;
-    st10.suffix = (moq_lite_bytes_t){(const uint8_t *)"bad", 3};
-    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st10, &mlen) ==
+    /* After ANNOUNCE_OK retired "a", an announcement under "a/unmatched" must
+     * be rejected with PROTOCOL_VIOLATION */
+    moq_lite_announce_start_t st11 = st0;
+    st11.suffix = (moq_lite_bytes_t){(const uint8_t *)"a/unmatched", 11};
+    CHECK(moq_lite_encode_announce_start(msg, sizeof(msg), &st11, &mlen) ==
               MOQ_LITE_OK &&
           receive_bytes(in_s, msg, mlen));
     CHECK(quicly_get_state(cconn->quic) >= QUICLY_STATE_CLOSING);

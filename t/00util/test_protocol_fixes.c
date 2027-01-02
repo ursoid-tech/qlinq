@@ -960,6 +960,83 @@ static int test_moq_lite_content_type_admission(void) {
   CHECK(v2_rejected && video_denied == 2U,
         "pending subscriber rejected when video publisher opened");
 
+  /* 6. Bound total encoded watch set size to MOQ_LITE_MAX_MESSAGE_BYTES */
+  {
+    qlinq_endpoint_config_t wcfg =
+        qlinq_test_endpoint_config(true, 29417, "tok");
+    wcfg.protocol = QLINQ_PROTOCOL_MOQ_LITE_07;
+    qlinq_endpoint_t *wep = qlinq_listen(ctx, &wcfg);
+    CHECK(wep != NULL, "create watch-bound endpoint");
+    char big[4097];
+    memset(big, 'a', 4096);
+    big[4096] = '\0';
+    size_t added = 0;
+    for (unsigned i = 0; i < 18; i++) {
+      big[0] = (char)('a' + (i / 26));
+      big[1] = (char)('a' + (i % 26));
+      qlinq_status_t st = qlinq_endpoint_watch_announces(wep, big);
+      if (st == QLINQ_STATUS_OK)
+        added++;
+      else
+        break;
+    }
+    /* 15 * (2 + 4096 + 1) + 3 = 61488 <= 65535; 16th exceeds 65535 */
+    CHECK(added == 15U, "watch set rejects 16th 4096-byte prefix at 65535B");
+    qlinq_endpoint_close(wep);
+  }
+
+  qlinq_context_destroy(ctx);
+  return 0;
+}
+
+static bool toggle_admission_cb(void *user_data, qlinq_endpoint_t *endpoint,
+                                const qlinq_track_admission_info_t *info) {
+  (void)endpoint;
+  (void)info;
+  bool *allow = user_data;
+  return *allow;
+}
+
+/* 7. Flexicast policy change to ALLOW rechecks track admission */
+static int test_flexicast_policy_change_admission(void) {
+  qlinq_context_t *ctx = qlinq_context_create(NULL);
+  CHECK(ctx != NULL, "create context");
+
+  bool allow = true;
+  qlinq_endpoint_config_t scfg =
+      qlinq_test_fc_endpoint_config(true, 29418, "tok", "232.0.1.99", 29419);
+  scfg.group_policy.present = QLINQ_GROUP_MODE;
+  scfg.group_policy.mode = QLINQ_GROUP_MODE_UNICAST_ONLY;
+  scfg.track_admission_callback = toggle_admission_cb;
+  scfg.track_admission_user_data = &allow;
+
+  qlinq_endpoint_config_t ccfg =
+      qlinq_test_fc_endpoint_config(false, 29418, "tok", NULL, 0);
+
+  qlinq_endpoint_t *srv = qlinq_listen(ctx, &scfg);
+  qlinq_endpoint_t *cli = qlinq_connect(ctx, &ccfg);
+  CHECK(srv && cli, "create flexicast endpoints");
+
+  qlinq_stream_config_t fcfg = qlinq_test_stream_config(
+      QLINQ_CONTENT_VIDEO, QLINQ_DELIVERY_FIXEDRATE, "fc/guarded");
+  qlinq_stream_t *pub = qlinq_publish(srv, &fcfg);
+  qlinq_stream_t *sub = qlinq_subscribe(cli, &fcfg);
+  CHECK(pub && sub, "open flexicast streams");
+  CHECK(qlinq_test_wait_joined(ctx, pub, 500, 5), "subscriber joined unicast");
+
+  /* Flip admission to deny BEFORE enabling Flexicast on the stream */
+  allow = false;
+  qlinq_group_policy_t gp = {.present = QLINQ_GROUP_MODE,
+                             .mode = QLINQ_GROUP_MODE_ALLOW};
+  CHECK(qlinq_stream_set_group_policy(pub, &gp) == QLINQ_STATUS_OK,
+        "enable group mode ALLOW");
+  for (int i = 0; i < 40; i++)
+    CHECK(qlinq_test_service_drain(ctx, 5) == QLINQ_STATUS_OK,
+          "service after group policy flip");
+  qlinq_endpoint_stats_t st = {0};
+  CHECK(qlinq_endpoint_get_stats(srv, &st) && st.active_group_members == 0U,
+        "denied peer was not offered Flexicast membership on policy change");
+
   qlinq_context_destroy(ctx);
   return 0;
 }
@@ -976,6 +1053,8 @@ int main(void) {
   if (test_moq_lite_admission_and_announces() != 0)
     return 1;
   if (test_moq_lite_content_type_admission() != 0)
+    return 1;
+  if (test_flexicast_policy_change_admission() != 0)
     return 1;
   printf("===PROTOCOL FIXES OK===\n");
   return 0;

@@ -575,6 +575,21 @@ int main(void) {
   CHECK(qlinq_wire_encode_subscribe_reject(payload, sizeof(payload), &srej,
                                            &srej_len) == QLINQ_WIRE_INVALID,
         "subscribe reject sub_id 0 rejected");
+  qlinq_wire_hello_t h_cap = {.role = QLINQ_WIRE_ROLE_CLIENT,
+                              .max_paths = 2,
+                              .capabilities = QLINQ_WIRE_CAP_SUBSCRIBE_REJECT,
+                              .max_reliable_object_size = 4096,
+                              .max_fec_object_size = 4096,
+                              .max_subscriptions = 8,
+                              .max_datagram_size = 1200};
+  qlinq_wire_hello_t h_cap_out = {0};
+  size_t h_cap_len = 0;
+  CHECK(qlinq_wire_encode_hello(payload, sizeof(payload), &h_cap, &h_cap_len) ==
+                QLINQ_WIRE_OK &&
+            qlinq_wire_decode_hello(payload, h_cap_len, &h_cap_out) ==
+                QLINQ_WIRE_OK &&
+            (h_cap_out.capabilities & QLINQ_WIRE_CAP_SUBSCRIBE_REJECT) != 0,
+        "hello subscribe reject capability roundtrip");
   memcpy(corrupted, frame_buf, frame_len);
   corrupted[0] = 0xff;
   CHECK(qlinq_wire_decode_frame(corrupted, frame_len, sizeof(payload),
