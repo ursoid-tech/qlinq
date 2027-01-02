@@ -98,6 +98,11 @@
 #define MOQ_LITE_ANNOUNCE_DEAD 0x9U
 #define MOQ_LITE_ANNOUNCE_DRAIN 0xAU
 
+/* announce claim flags (section 6.4) */
+#define MOQ_LITE_CLAIM_FLAG_UNAVAILABLE 0x01U
+#define MOQ_LITE_CLAIM_FLAG_DRAINING 0x02U
+#define MOQ_LITE_CLAIM_FLAG_MARKED 0x04U
+
 /* tracks stream message types (section 8.6.4) */
 #define MOQ_LITE_TRACKS_ADD 0x0U
 #define MOQ_LITE_TRACKS_REMOVE 0x1U

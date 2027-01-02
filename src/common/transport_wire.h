@@ -27,6 +27,7 @@
 #define QLINQ_WIRE_TRACK_CHECKPOINT_ACK_MAX_SIZE 20U
 #define QLINQ_WIRE_OBJECT_RETIRE_MAX_SIZE 20U
 #define QLINQ_WIRE_BLOCK_FRONTIER_MAX_SIZE 36U
+#define QLINQ_WIRE_SUBSCRIBE_REJECT_MAX_SIZE 5U
 #define QLINQ_WIRE_NACK_HEADER_MAX_SIZE 23U
 
 #define QLINQ_WIRE_SYMBOL_FRAME_SIZE 9U
@@ -111,8 +112,12 @@ typedef enum {
   QLINQ_WIRE_TRACK_CHECKPOINT_ACK = 13,
   QLINQ_WIRE_OBJECT_RETIRE = 14,
   QLINQ_WIRE_OBJECT_RETIRE_ACK = 15,
-  QLINQ_WIRE_BLOCK_FRONTIER = 16
+  QLINQ_WIRE_BLOCK_FRONTIER = 16,
+  QLINQ_WIRE_SUBSCRIBE_REJECT = 18
 } qlinq_wire_frame_type_t;
+
+#define QLINQ_WIRE_REJECT_UNAUTHORIZED 0U
+#define QLINQ_WIRE_REJECT_REVOKED 1U
 
 #define QLINQ_WIRE_ROLE_CLIENT 0U
 #define QLINQ_WIRE_ROLE_SERVER 1U
@@ -129,9 +134,10 @@ typedef enum {
 #define QLINQ_WIRE_CAP_FLEXICAST 0x00000001U
 #define QLINQ_WIRE_CAP_MULTIPATH 0x00000002U
 #define QLINQ_WIRE_CAP_AUTHENTICATION 0x00000004U
+#define QLINQ_WIRE_CAP_SUBSCRIBE_REJECT 0x00000008U
 #define QLINQ_WIRE_CAP_KNOWN                                                   \
   (QLINQ_WIRE_CAP_FLEXICAST | QLINQ_WIRE_CAP_MULTIPATH |                       \
-   QLINQ_WIRE_CAP_AUTHENTICATION)
+   QLINQ_WIRE_CAP_AUTHENTICATION | QLINQ_WIRE_CAP_SUBSCRIBE_REJECT)
 
 typedef enum {
   QLINQ_WIRE_DATAGRAM_FEC = 1,
@@ -294,6 +300,11 @@ typedef struct {
 
 typedef struct {
   uint64_t sub_id;
+  uint8_t reason;
+} qlinq_wire_subscribe_reject_t;
+
+typedef struct {
+  uint64_t sub_id;
   uint64_t group_id;
   uint64_t object_id;
   uint16_t final_k;
@@ -441,5 +452,12 @@ qlinq_wire_encode_block_frontier(uint8_t *dst, size_t capacity,
 qlinq_wire_result_t
 qlinq_wire_decode_block_frontier(const uint8_t *src, size_t len,
                                  qlinq_wire_block_frontier_t *frontier);
+qlinq_wire_result_t
+qlinq_wire_encode_subscribe_reject(uint8_t *dst, size_t capacity,
+                                   const qlinq_wire_subscribe_reject_t *reject,
+                                   size_t *written);
+qlinq_wire_result_t
+qlinq_wire_decode_subscribe_reject(const uint8_t *src, size_t len,
+                                   qlinq_wire_subscribe_reject_t *reject);
 
 #endif

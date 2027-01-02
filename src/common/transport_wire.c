@@ -182,7 +182,8 @@ bool qlinq_wire_frame_type_is_known(uint8_t type) {
   return type == QLINQ_WIRE_SUBSCRIBE || type == QLINQ_WIRE_UNSUBSCRIBE ||
          (type >= QLINQ_WIRE_AUTH_REQUEST &&
           type <= QLINQ_WIRE_KEYFRAME_REQUEST) ||
-         (type >= QLINQ_WIRE_NACK && type <= QLINQ_WIRE_BLOCK_FRONTIER);
+         (type >= QLINQ_WIRE_NACK && type <= QLINQ_WIRE_BLOCK_FRONTIER) ||
+         type == QLINQ_WIRE_SUBSCRIBE_REJECT;
 }
 
 qlinq_wire_result_t
@@ -1346,5 +1347,37 @@ qlinq_wire_decode_block_frontier(const uint8_t *src, size_t len,
   frontier->group_end = (raw & QLINQ_WIRE_FRONTIER_GROUP_END) != 0;
   frontier->send_time_ns = read_u64(src + pos + 2U);
   frontier->remaining_budget_us = read_budget_u48(src + pos + 10U);
+  return QLINQ_WIRE_OK;
+}
+
+qlinq_wire_result_t
+qlinq_wire_encode_subscribe_reject(uint8_t *dst, size_t capacity,
+                                   const qlinq_wire_subscribe_reject_t *reject,
+                                   size_t *written) {
+  if (!dst || !reject || !written || reject->sub_id == 0 ||
+      reject->sub_id > QLINQ_WIRE_MAX_SUB_ID ||
+      reject->reason > QLINQ_WIRE_REJECT_REVOKED)
+    return QLINQ_WIRE_INVALID;
+  size_t needed = qlinq_wire_varint_size(reject->sub_id) + 1U;
+  if (capacity < needed)
+    return QLINQ_WIRE_TOO_LARGE;
+  size_t pos = write_varint(dst, reject->sub_id);
+  dst[pos] = reject->reason;
+  *written = pos + 1U;
+  return QLINQ_WIRE_OK;
+}
+
+qlinq_wire_result_t
+qlinq_wire_decode_subscribe_reject(const uint8_t *src, size_t len,
+                                   qlinq_wire_subscribe_reject_t *reject) {
+  if (!src || !reject)
+    return QLINQ_WIRE_INVALID;
+  size_t pos = 0;
+  uint64_t sub_id = 0;
+  if (read_sub_id(src, len, &pos, &sub_id, false) != QLINQ_WIRE_OK ||
+      len - pos != 1U || src[pos] > QLINQ_WIRE_REJECT_REVOKED)
+    return QLINQ_WIRE_INVALID;
+  reject->sub_id = sub_id;
+  reject->reason = src[pos];
   return QLINQ_WIRE_OK;
 }

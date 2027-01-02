@@ -429,6 +429,7 @@ API_TESTS = t/00util/test_qlinq_policy \
 	t/00util/test_qlinq_delivery \
 	t/00util/test_qlinq_event_ownership \
 	t/00util/test_qlinq_vpn_api \
+	t/00util/test_protocol_fixes \
 	t/00util/test_moq_lite_announce \
 	t/00util/test_moq_lite_bridge \
 	t/00util/test_moq_lite_receive \

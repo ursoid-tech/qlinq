@@ -445,6 +445,7 @@ static void handle_app_events(app_t *app) {
     case QLINQ_EVENT_RECORD:
     case QLINQ_EVENT_KEYFRAME_REQUESTED:
     case QLINQ_EVENT_STREAM_WRITABLE:
+    case QLINQ_EVENT_ANNOUNCE:
       break;
     }
     qlinq_event_release(&event);

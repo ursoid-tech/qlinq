@@ -7,10 +7,26 @@ bool transport_owner_ok(transport_t *t) {
     return false;
   if (pthread_equal(t->owner_thread, pthread_self()))
     return !t->log_callback_active && !t->interface_callback_active &&
-           !t->host_callback_active && !t->scheduler_callback_active;
+           !t->track_admission_callback_active && !t->host_callback_active &&
+           !t->scheduler_callback_active;
   atomic_fetch_add_explicit(&t->cross_thread_violations, 1,
                             memory_order_relaxed);
   return false;
+}
+
+bool transport_authorize_track_subscription(transport_t *t,
+                                            transport_conn_t *conn,
+                                            const moq_track_id_t *track_id) {
+  if (!t || !conn || !track_id)
+    return false;
+  if (!t->track_admission_callback)
+    return true;
+  bool prev = t->track_admission_callback_active;
+  t->track_admission_callback_active = true;
+  bool allowed =
+      t->track_admission_callback(t->track_admission_user_data, conn, track_id);
+  t->track_admission_callback_active = prev;
+  return allowed;
 }
 
 void transport_emit_event(transport_t *t, const transport_event_t *event) {
@@ -1040,6 +1056,8 @@ transport_t *transport_drive_create(const transport_config_t *config) {
   t->log_user_data = config->log_user_data;
   t->interface_callback = config->interface_callback;
   t->interface_user_data = config->interface_user_data;
+  t->track_admission_callback = config->track_admission_callback;
+  t->track_admission_user_data = config->track_admission_user_data;
   t->interface_generation = 1U;
 
   for (size_t i = 0; i < TRANSPORT_MAX_PATHS; i++) {
@@ -1341,6 +1359,13 @@ void transport_destroy(transport_t *t) {
     t->scheduler_ops.on_destroy(t->scheduler_user_data, t->scheduler_endpoint);
     tq_leave_scheduler_callback(t, prev);
   }
+
+  for (size_t i = 0; i < 32U; i++) {
+    free(t->lite_watch_prefixes[i].prefix);
+    t->lite_watch_prefixes[i].prefix = NULL;
+    t->lite_watch_prefixes[i].active = false;
+  }
+  t->lite_watch_prefix_count = 0;
 
   free(t->conns);
   if (t->host_dispose)

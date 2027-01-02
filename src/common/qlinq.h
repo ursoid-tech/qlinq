@@ -274,6 +274,21 @@ typedef struct {
   bool is_primary;
 } qlinq_socket_info_t;
 
+typedef struct {
+  uint32_t peer_id;
+  qlinq_content_type_t content_type;
+  qlinq_delivery_t delivery;
+  const char *stream_name;
+} qlinq_track_admission_info_t;
+
+/* synchronous owner-thread veto invoked before installing an incoming peer
+ * subscription or offering Flexicast membership. strings in info are borrowed
+ * for this call; callback must not call QLINQ. return true to allow, false to
+ * reject. */
+typedef bool (*qlinq_track_admission_callback_t)(
+    void *user_data, qlinq_endpoint_t *endpoint,
+    const qlinq_track_admission_info_t *info);
+
 /* synchronous owner-thread hook invoked after socket() and before bind().
  * return true to continue opening the path, or false to abort it.
  * if the callback already confined the socket to the target interface (e.g.
@@ -370,6 +385,10 @@ typedef struct {
   const char *moq_session_path;
   /* default group delivery policy for Flexicast streams on this endpoint */
   qlinq_group_policy_t group_policy;
+  /* optional veto invoked before installing an incoming peer subscription or
+   * offering Flexicast membership */
+  qlinq_track_admission_callback_t track_admission_callback;
+  void *track_admission_user_data;
 } qlinq_endpoint_config_t;
 
 typedef struct {
@@ -455,8 +474,26 @@ typedef enum {
   QLINQ_EVENT_KEYFRAME_REQUESTED,
   QLINQ_EVENT_STREAM_WRITABLE,
   QLINQ_EVENT_ERROR,
-  QLINQ_EVENT_RECORD_EXPIRED
+  QLINQ_EVENT_RECORD_EXPIRED,
+  QLINQ_EVENT_ANNOUNCE
 } qlinq_event_type_t;
+
+typedef struct {
+  bool active;  /* true on announce start or update, false on end */
+  bool updated; /* true on claim update for an active broadcast */
+  bool lost;    /* true on end when peer reported source/route loss */
+  bool minted;  /* true when the peer minted this broadcast identity */
+  uint64_t announce_id;
+  uint64_t epoch;
+  uint64_t cost;
+  uint8_t priority;
+  /* Owned by the event and valid until qlinq_event_release(). Both buffers
+   * are NUL-terminated; explicit lengths preserve any embedded NUL bytes. */
+  const char *broadcast_path;
+  size_t broadcast_path_len;
+  const char *identity;
+  size_t identity_len;
+} qlinq_announce_t;
 
 typedef struct {
   uint64_t error_code;
@@ -483,6 +520,7 @@ struct qlinq_event {
   char stream_name[QLINQ_STREAM_NAME_CAPACITY];
   qlinq_record_t record;
   qlinq_disconnect_t disconnect;
+  qlinq_announce_t announce;
   qlinq_status_t status;
   const char *message;
   /* Private ownership token used by qlinq_event_release(). */
@@ -779,6 +817,23 @@ typedef struct {
 
 bool qlinq_endpoint_get_path(qlinq_endpoint_t *endpoint, size_t path_index,
                              qlinq_path_info_t *info);
+/* Like qlinq_endpoint_get_path(), but populates connection-specific QUIC path
+ * metrics for the specified peer_id rather than defaulting to the first
+ * connected peer on a listener. */
+bool qlinq_endpoint_get_peer_path(qlinq_endpoint_t *endpoint, uint32_t peer_id,
+                                  size_t path_index, qlinq_path_info_t *info);
+/* Frees closed stream handles on this endpoint that have no queued events
+ * pending in the context. Callers must not dereference event.stream from
+ * previously popped events targeting those closed streams afterward. Returns
+ * the number of reclaimed stream handles. */
+size_t qlinq_endpoint_reclaim_closed_streams(qlinq_endpoint_t *endpoint);
+/* moq-lite-07 only: watch or unwatch peer broadcast announcements matching
+ * prefix (empty string "" watches all broadcasts). Rejects invalid or
+ * overlapping prefixes per draft-lcurley-moq-lite-07 section 8.5. */
+qlinq_status_t qlinq_endpoint_watch_announces(qlinq_endpoint_t *endpoint,
+                                              const char *prefix);
+qlinq_status_t qlinq_endpoint_unwatch_announces(qlinq_endpoint_t *endpoint,
+                                                const char *prefix);
 /* current common datagram/FEC symbol payload capacity across usable native
  * paths; returns 0 when no path can currently accept a datagram */
 size_t qlinq_endpoint_get_datagram_symbol_size(qlinq_endpoint_t *endpoint);
@@ -868,8 +923,26 @@ qlinq_stream_set_group_policy(qlinq_stream_t *stream,
 bool qlinq_stream_get_group_policy(qlinq_stream_t *stream,
                                    qlinq_group_policy_t *configured,
                                    qlinq_effective_group_policy_t *effective);
+typedef struct {
+  bool expired;   /* true when the cutoff elapsed or became unsendable */
+  bool retryable; /* true when a retry before cutoff_ns may succeed */
+} qlinq_send_disposition_t;
+
 qlinq_send_result_t qlinq_stream_send(qlinq_stream_t *stream,
                                       const qlinq_record_t *record);
+/* Send a datagram or FEC record with an absolute CLOCK_MONOTONIC nanosecond
+ * cutoff (matching record.playout_expires_ns and qlinq_monotonic_ns()).
+ * Rejects cutoff_ns == 0, QLINQ_DEADLINE_NONE, reliable streams, and
+ * moq-lite-07 endpoints with QLINQ_SEND_INVALID. */
+qlinq_send_result_t
+qlinq_stream_send_until(qlinq_stream_t *stream, const qlinq_record_t *record,
+                        uint64_t cutoff_ns,
+                        qlinq_send_disposition_t *disposition);
+/* Revoke peer_id's subscription on this publishing stream, removing unicast
+ * and Flexicast membership and resetting any MoQ Lite subscribe stream with
+ * UNAUTHORIZED. */
+qlinq_status_t qlinq_stream_revoke_peer(qlinq_stream_t *stream,
+                                        uint32_t peer_id);
 /* reliable records only; skips subscribers with full queues so PARTIAL means
  * some subscribers received the record. note: qlinq_stream_is_writable() and
  * QLINQ_EVENT_STREAM_WRITABLE still track all-subscriber readiness. */
@@ -922,6 +995,8 @@ bool qlinq_stream_get_stats(qlinq_stream_t *stream,
                             qlinq_stream_stats_t *stats);
 /* current CLOCK_MONOTONIC time in milliseconds */
 int64_t qlinq_monotonic_ms(void);
+/* current CLOCK_MONOTONIC time in nanoseconds (matches playout_expires_ns) */
+uint64_t qlinq_monotonic_ns(void);
 
 #ifdef __cplusplus
 }

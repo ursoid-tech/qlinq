@@ -2202,6 +2202,8 @@ void transport_flexicast_on_policy_updated(transport_t *t,
           find_source_cohort(t, &sub->track_id);
       if (existing && member_find(existing, conn))
         continue;
+      if (!transport_authorize_track_subscription(t, conn, &sub->track_id))
+        continue;
       (void)transport_flexicast_offer(t, conn, &sub->track_id, sub->sub_id);
     }
   }

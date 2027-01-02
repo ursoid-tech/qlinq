@@ -21,8 +21,9 @@
 #include <string.h>
 
 static uint32_t local_capabilities(const transport_t *t) {
-  uint32_t capabilities =
-      QLINQ_WIRE_CAP_MULTIPATH | QLINQ_WIRE_CAP_AUTHENTICATION;
+  uint32_t capabilities = QLINQ_WIRE_CAP_MULTIPATH |
+                          QLINQ_WIRE_CAP_AUTHENTICATION |
+                          QLINQ_WIRE_CAP_SUBSCRIBE_REJECT;
   if (t->flexicast_enabled)
     capabilities |= QLINQ_WIRE_CAP_FLEXICAST;
   return capabilities;
@@ -149,6 +150,21 @@ static bool repair_request_allowed(transport_conn_t *conn) {
   return true;
 }
 
+static void send_subscribe_reject(transport_conn_t *conn, uint64_t sub_id,
+                                  uint8_t reason) {
+  if (!conn || !conn->stream ||
+      (conn->peer_capabilities & QLINQ_WIRE_CAP_SUBSCRIBE_REJECT) == 0 ||
+      !quicly_sendstate_is_open(&conn->stream->sendstate))
+    return;
+  uint8_t payload[QLINQ_WIRE_SUBSCRIBE_REJECT_MAX_SIZE];
+  size_t len = 0;
+  qlinq_wire_subscribe_reject_t reject = {.sub_id = sub_id, .reason = reason};
+  if (qlinq_wire_encode_subscribe_reject(payload, sizeof(payload), &reject,
+                                         &len) == QLINQ_WIRE_OK)
+    (void)transport_stream_write_frame(
+        conn->stream, QLINQ_WIRE_SUBSCRIBE_REJECT, payload, len);
+}
+
 static bool receive_track_command(transport_t *t, transport_conn_t *conn,
                                   uint8_t type, ptls_iovec_t input) {
   qlinq_wire_track_t wire_track;
@@ -190,6 +206,30 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
     }
     const track_subscription_t *existing = transport_subscriptions_find_const(
         &conn->send_subscriptions, &parsed_track);
+    if (!transport_authorize_track_subscription(t, conn, &parsed_track)) {
+      if (existing && existing->active) {
+        moq_track_id_t prev_track = existing->track_id;
+        uint64_t existing_sub_id = existing->sub_id;
+        const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+        if (fc)
+          fc->remove_member(t, conn, &prev_track);
+        transport_subscriptions_retire(&conn->send_subscriptions,
+                                       existing_sub_id);
+        transport_subscriptions_remove(&conn->send_subscriptions,
+                                       prev_track.type, prev_track.name);
+        transport_publish_checkpoint_member_removed(t, conn, &prev_track,
+                                                    existing_sub_id);
+        transport_event_t ev = {.type = TRANSPORT_EVENT_UNSUBSCRIBE,
+                                .conn = conn,
+                                .track_id = prev_track};
+        transport_emit_event(t, &ev);
+        if (existing_sub_id != sub_id)
+          send_subscribe_reject(conn, existing_sub_id,
+                                QLINQ_WIRE_REJECT_REVOKED);
+      }
+      send_subscribe_reject(conn, sub_id, QLINQ_WIRE_REJECT_UNAUTHORIZED);
+      return true;
+    }
     bool already_same_id = existing && existing->active &&
                            existing->track_id.flags == flags &&
                            existing->sub_id == sub_id;
@@ -234,6 +274,9 @@ static bool receive_track_command(transport_t *t, transport_conn_t *conn,
                                    wire_track.name);
     transport_publish_checkpoint_member_removed(t, conn, &parsed_track,
                                                 existing_sub_id);
+  } else if (type == QLINQ_WIRE_KEYFRAME_REQUEST) {
+    if (!transport_authorize_track_subscription(t, conn, &parsed_track))
+      return true;
   }
 
   transport_event_type_t ev_type = TRANSPORT_EVENT_SUBSCRIBE;
@@ -1420,10 +1463,20 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     moq_track_id_t resolved_track;
     if (!conn->authenticated ||
         qlinq_wire_decode_track_checkpoint_ack(input.base, input.len, &ack) !=
-            QLINQ_WIRE_OK ||
-        transport_subscriptions_find_by_id(&conn->send_subscriptions,
-                                           ack.sub_id, &resolved_track) != 0 ||
-        !transport_get_track_profile(t, &resolved_track).checkpoint_recovery ||
+            QLINQ_WIRE_OK) {
+      return transport_protocol_close_error(
+          conn, "protocol error: invalid recovery checkpoint ACK");
+    }
+    if (transport_subscriptions_find_by_id(&conn->send_subscriptions,
+                                           ack.sub_id, &resolved_track) != 0) {
+      if (transport_subscriptions_is_retired(&conn->send_subscriptions,
+                                             ack.sub_id,
+                                             TRANSPORT_SUB_RETIRED_CHECKPOINT))
+        return true;
+      return transport_protocol_close_error(
+          conn, "protocol error: invalid recovery checkpoint ACK");
+    }
+    if (!transport_get_track_profile(t, &resolved_track).checkpoint_recovery ||
         !transport_publish_checkpoint_acked(t, conn, &ack, &resolved_track)) {
       return transport_protocol_close_error(
           conn, "protocol error: invalid recovery checkpoint ACK");
@@ -1445,9 +1498,10 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
                                                ? &conn->receive_subscriptions
                                                : &conn->send_subscriptions,
                                            retire.sub_id, &track) != 0) {
-      if (from_sender && transport_subscriptions_is_retired(
-                             &conn->receive_subscriptions, retire.sub_id,
-                             TRANSPORT_SUB_RETIRED_CHECKPOINT))
+      if (transport_subscriptions_is_retired(
+              from_sender ? &conn->receive_subscriptions
+                          : &conn->send_subscriptions,
+              retire.sub_id, TRANSPORT_SUB_RETIRED_CHECKPOINT))
         return true;
       return transport_protocol_close_error(
           conn, "protocol error: invalid retirement");
@@ -1515,6 +1569,35 @@ static bool receive_control_frame(transport_t *t, transport_conn_t *conn,
     return receive_nack(t, conn, input);
   case QLINQ_WIRE_BLOCK_FRONTIER:
     return transport_protocol_receive_block_frontier(t, conn, input);
+  case QLINQ_WIRE_SUBSCRIBE_REJECT: {
+    qlinq_wire_subscribe_reject_t reject;
+    if (!conn->authenticated ||
+        qlinq_wire_decode_subscribe_reject(input.base, input.len, &reject) !=
+            QLINQ_WIRE_OK)
+      return transport_protocol_close_error(
+          conn, "protocol error: invalid subscribe reject");
+    moq_track_id_t resolved_track;
+    if (transport_subscriptions_find_by_id(&conn->receive_subscriptions,
+                                           reject.sub_id,
+                                           &resolved_track) != 0) {
+      if (transport_subscriptions_is_retired(&conn->receive_subscriptions,
+                                             reject.sub_id,
+                                             TRANSPORT_SUB_RETIRED_RELIABLE) ||
+          transport_subscriptions_is_retired(&conn->receive_subscriptions,
+                                             reject.sub_id,
+                                             TRANSPORT_SUB_RETIRED_DATAGRAM))
+        return true;
+      return transport_protocol_close_error(
+          conn, "protocol error: unknown subscription in subscribe reject");
+    }
+    transport_receive_subscription_cleanup(t, conn, reject.sub_id,
+                                           &resolved_track);
+    transport_event_t ev = {.type = TRANSPORT_EVENT_SUBSCRIBE_FAILED,
+                            .conn = conn,
+                            .track_id = resolved_track};
+    transport_emit_event(t, &ev);
+    return true;
+  }
   case QLINQ_WIRE_FLEXICAST_BIND: {
     qlinq_wire_flexicast_bind_t bind;
     const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
@@ -1967,6 +2050,31 @@ static size_t v2_max_stream_frame_bytes(const transport_t *t) {
          QLINQ_WIRE_STREAM_PREFACE_MAX_SIZE;
 }
 
+static bool v2_revoke_subscriber(transport_t *t, transport_conn_t *conn,
+                                 const moq_track_id_t *track_id) {
+  const track_subscription_t *existing =
+      transport_subscriptions_find_const(&conn->send_subscriptions, track_id);
+  if (!existing || !existing->active ||
+      existing->track_id.flags != track_id->flags)
+    return false;
+  moq_track_id_t prev_track = existing->track_id;
+  uint64_t existing_sub_id = existing->sub_id;
+  const qlinq_fc_ops_t *fc = qlinq_fc_get_ops();
+  if (fc)
+    fc->remove_member(t, conn, &prev_track);
+  transport_subscriptions_retire(&conn->send_subscriptions, existing_sub_id);
+  transport_subscriptions_remove(&conn->send_subscriptions, prev_track.type,
+                                 prev_track.name);
+  transport_publish_checkpoint_member_removed(t, conn, &prev_track,
+                                              existing_sub_id);
+  transport_event_t ev = {.type = TRANSPORT_EVENT_UNSUBSCRIBE,
+                          .conn = conn,
+                          .track_id = prev_track};
+  transport_emit_event(t, &ev);
+  send_subscribe_reject(conn, existing_sub_id, QLINQ_WIRE_REJECT_REVOKED);
+  return true;
+}
+
 const transport_protocol_ops_t qlinq_protocol_v2_ops = {
     .protocol = QLINQ_PROTOCOL_V2,
     .alpn = TRANSPORT_ALPN,
@@ -1984,6 +2092,7 @@ const transport_protocol_ops_t qlinq_protocol_v2_ops = {
     .datagram_overhead = v2_datagram_overhead,
     .datagram_body_cap = v2_datagram_body_cap,
     .max_stream_frame_bytes = v2_max_stream_frame_bytes,
+    .revoke_subscriber = v2_revoke_subscriber,
 };
 
 const transport_protocol_ops_t *
