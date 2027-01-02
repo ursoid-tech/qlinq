@@ -58,7 +58,7 @@ payloads above the configured limit.
 | 14 | Object retire | `varint sub_id`, `varint group_id`, `varint object_id` |
 | 15 | Object retire ACK | `varint sub_id`, `varint group_id`, `varint object_id` |
 | 16 | Block frontier | `varint sub_id`, `varint group_id`, `varint object_id`, `u16 final_k_and_flags`, `u64 send_time_ns`, `u48 remaining_budget_us` |
-| 3, 7, 17–255 | Reserved | Rejected by `qlinq-2` |
+| 0, 3, 7, 17–255 | Reserved | Rejected by `qlinq-2` |
 
 After a Flexicast withdrawal, a publisher can re-offer the same flow ID with
 a newer ANNOUNCE and a higher BIND `key_epoch`. If the withdrawal reaches the
@@ -107,7 +107,13 @@ while unsolicited IDs remain protocol errors. Because IDs are never reused, no
 alias-fence handshake is needed.
 
 A **track descriptor** encodes `varint sub_id`, `u8 track_type`, `u8 flags`,
-`u8 name_len` (`0 .. 63`), and `name_len` name bytes.
+`u8 name_len` (`0 .. 63`), and `name_len` name bytes. `SUBSCRIBE` and
+`UNSUBSCRIBE` require `sub_id != 0`; `KEYFRAME_REQUEST` (type 6) permits
+`sub_id = 0` when the sender has no local subscription for the track. Valid
+`track_type` values are `0` (video), `1` (audio), `2` (input), `3` (text), `4`
+(data), and `6` (telemetry); `5` and values above `6` are invalid. Track
+`flags` bits are `0x01` (reliable), `0x02` (FEC enabled), and `0x04` (FEC
+rateless); upper bits must be zero.
 
 A **NACK descriptor** encodes `varint sub_id`, `u8 flags`, `varint group_id`,
 `varint object_id`, and `varint count` (at most 1,024). Flag `0x01` requests
@@ -218,9 +224,10 @@ Unicast datagrams with `sub_id = 0` are discarded.
 
 The scaled 32-bit elapsed field uses its low 30 bits for magnitude and high 2
 bits for scale: `00` microseconds, `01` milliseconds, `10` units of 100 ms;
-receivers reject the reserved scale `11`. A short finite budget (`0x40`)
-requires `elapsed_us + remaining_us < 65,535`. The sender preserves the
-selected time mode when restamping deadlines in place.
+receivers reject the reserved scale `11`. A short finite budget (`0x40`, values `1 .. 65,534`) requires
+`elapsed_us + remaining_us < 65,535`; the expired sentinel (`0xffff`) allows
+any `elapsed_us <= 65,535`. The sender preserves the selected time mode when
+restamping deadlines in place.
 
 In the 24-bit geometry word, bits 23–13 hold `symbol_size` (`1 .. 2,047`),
 bits 12–2 hold an 11-bit value, and bit 0 selects extended geometry. Bit 1
@@ -232,8 +239,9 @@ extended form. All counts are limited to 1,024. Unframed symbols always have
   and `data_symbols = total_symbols = 0`. The 11-bit value holds its
   transmitted row length (`wire_payload_size`).
 - **Basic closed block.** The block has `data_symbols = 1`, `total_symbols <=
-  32`, and `original_size = wire_payload_size = symbol_size`. The 11-bit value
-  holds `((total_symbols - 1) << 5) | symbol_index` (top bit zero).
+  32`, and `original_size = symbol_size` (`wire_payload_size = symbol_size` for
+  symbol-framed blocks, or `0` for unframed blocks). The 11-bit value holds
+  `((total_symbols - 1) << 5) | symbol_index` (top bit zero).
 - **Extended geometry.** Used only when neither basic form fits (including
   `prev_block_k > 1`). The 11-bit value holds `wire_payload_size` (`0` for
   unframed symbols). A 4-byte word follows with two reserved zero bits, then
@@ -257,7 +265,7 @@ control frames, parity, telemetry, and QUIC/UDP/IP overhead):
 | Source | Total datagram |
 | --- | ---: |
 | 80-byte unframed AUDIO object with a 40 ms budget | 101 bytes |
-| 120-byte qvpn voice packet plus 9-byte first open DATA row header, 40 ms budget | 150 bytes |
+| 120-byte voice packet plus 9-byte first open DATA row header, 40 ms budget | 150 bytes |
 
 For `group_id = 0`, the header grows to 22 bytes at `object_id = 64` and 24
 bytes at `object_id = 16,384`. A long budget adds 6 bytes; a non-zero

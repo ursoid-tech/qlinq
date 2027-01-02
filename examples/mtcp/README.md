@@ -1,27 +1,24 @@
 # Paced records: MPTCP/TLS and qlinq reliable
 
-Copy the **contents** of this directory into `qlinq/examples/mtcp/`. The examples
-are intended to ship with qlinq; readers then need only its GitHub checkout.
-`mtcp` is the requested directory name; the protocol is MPTCP.
-
 This compares the same paced 8 KiB records using native qlinq reliable delivery
 and a native Linux MPTCP socket protected with TLS 1.3. It does not use a TUN
 interface, iperf, Python, or a separately downloaded reproduction archive.
+(`mtcp` is the directory name; the protocol is MPTCP.)
 
 ## Build
 
 Use Linux with MPTCP enabled, sudo access and network namespace support. Install
-Git, a C compiler, Make, OpenSSL development headers, Bash, jq, iproute2 (`ip`,
-`tc`, `ss`), ethtool, iputils (`ping`), procps (`sysctl`), util-linux (`flock`,
-`lscpu`), coreutils and awk. Follow qlinq's build prerequisites for its library.
-A restricted container may not allow network namespaces.
+Git, a C compiler, Make, OpenSSL (`openssl` CLI and development headers), Bash,
+jq, iproute2 (`ip`, `tc`, `ss`), ethtool, iputils (`ping`), procps (`sysctl`),
+util-linux (`flock`, `lscpu`), coreutils, grep and awk. Follow qlinq's build
+prerequisites for its library. A restricted container may not allow network
+namespaces.
 
 From a fresh recursive clone of qlinq:
 
 ```sh
-git clone --recurse-submodules https://github.com/ursoid-tech/qlinq.git
-cd qlinq
-cd examples/mtcp
+git clone --recurse-submodules https://github.com/sleepybishop/qlinq.git
+cd qlinq/examples/mtcp
 ./build.sh
 ```
 Qlinq enables Quicly's native adaptive ACK requester (`ack_frequency = 128`)
@@ -31,10 +28,10 @@ activates; adaptive tolerance is capped at 10 packets. Handshake, immediate-ACK
 and multipath policy handling use the pinned native implementation. This does
 not configure a fixed ACK32/8 ms policy.
 
-To select CUBIC, pacing and Fusion, with bounded receive batching:
+To select CUBIC, pacing and Fusion:
 
 ```sh
-sudo env QLINQ_CRYPTO_BACKEND=fusion QLINQ_EXPERIMENT_RX_CADENCE_USEC=1000 \
+sudo env QLINQ_CRYPTO_BACKEND=fusion \
     QLINQ_BENCH_CC=cubic QLINQ_BENCH_PACING=on \
     ./run.sh records 100M 60
 ```
@@ -43,17 +40,12 @@ sudo env QLINQ_CRYPTO_BACKEND=fusion QLINQ_EXPERIMENT_RX_CADENCE_USEC=1000 \
 `QLINQ_BENCH_PACING` accepts `default`, `off`, or `on`. Both default to the
 library policy when unset. These controls are read only at startup; record
 scheduling, payload verification and CPU accounting are unchanged. Requested
-settings are retained in each run's `config.json` and endpoint logs.
+settings are retained in each run's `config.json`, and controller, pacing,
+initial window and UDP payload settings are logged to endpoint stderr (crypto
+backend selection is logged to stderr only if Fusion falls back to OpenSSL).
 
-Receive batching is Linux-only and opt-in. It delays UDP readability for up to
-1 ms after the previous service start, including unread encrypted control.
-Caller/native deadlines, pending output, known backlog, handshakes and multiple
-peers bypass or shorten the wait. Scheduling can exceed the requested delay.
-Hold other runtime options fixed when comparing a change; compiler flags and
-the record workload remain unchanged.
-
-Build without sudo. The default source root is `../..`; while this directory
-is staged outside qlinq, use `./build.sh /absolute/path/to/qlinq` instead.
+Build without sudo. The default source root is `../..` (pass an explicit
+checkout path to `./build.sh` to build against a different tree).
 The build uses that checkout's current source and committed dependency versions;
 it does not fetch or select a historical benchmark revision. Update the checkout
 and submodules yourself when desired, then rebuild. The build records HEAD,
@@ -188,8 +180,8 @@ and UDP headers within that MTU. For example:
 
 ```sh
 sudo env QLINQ_CRYPTO_BACKEND=fusion QLINQ_BENCH_CC=cubic \
-  QLINQ_BENCH_PACING=on QLINQ_EXPERIMENT_RX_CADENCE_USEC=1000 \
-  QLINQ_BENCH_UDP_PAYLOAD=1452 ./run.sh records 100M 60
+  QLINQ_BENCH_PACING=on QLINQ_BENCH_UDP_PAYLOAD=1452 \
+  ./run.sh records 100M 60
 ```
 
 The requested payload ceiling is recorded in `config.json` and endpoint stderr.

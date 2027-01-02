@@ -2,191 +2,115 @@
 
 [![CI](https://github.com/sleepybishop/qlinq/actions/workflows/ci.yml/badge.svg)](https://github.com/sleepybishop/qlinq/actions/workflows/ci.yml)
 
-`qlinq` ("clink") is a resilient data transport over QUIC with multipath scheduling and fixed-block or rateless forward error correction.
+*Resilient QUIC transport with flexible delivery policies, multipath and multicast.*
 
-## Features
+## Overview
 
-- **QUIC-native Tunneling**: Low-latency, connection-migrating packet tunnels.
-- **Multipath Link Aggregation**: Dynamic path discovery, performance scheduling, and failover across multiple interfaces (Wi-Fi, Ethernet, Satcom, Cellular).
-- **Forward Error Correction**: Recover lost packets on high-loss links without retransmission latency.
-- **mTLS Authentication**: Full mutual TLS authentication support using custom or system trusted root authorities.
+`qlinq` ("clink") is a QUIC-based transport library and toolset built for
+links that drop packets, change interfaces or span multiple networks.
+Instead of forcing every flow through one reliability model, you declare how
+each stream—and even each record—should trade off latency, reliability,
+bandwidth and uplinks.
 
-## Building
+## Delivery policies
 
-To compile all targets, run:
+Configure defaults on an **endpoint**, override them per **stream**
+(independently for send and receive), and refine timing or routing per
+**record**:
+
+- **Delivery mode** - Pick a baseline per stream: `reliable` (ordered,
+  lossless), `datagram` (raw low-latency), `fixedrate` (proactive FEC for
+  steady loss) or `rateless` (adaptive RaptorQ repair for bursty loss).
+- **Repair policy** - Set a proactive FEC confidence target, cap parity
+  overhead, toggle on-demand reactive repair and bound object age so expired
+  data retires instead of stalling fresh frames.
+- **Route and uplink policy** - Assign uplink priorities and bandwidth caps,
+  restrict streams or records to specific uplinks, or plug in a custom
+  scheduler.
+- **Group policy** - Control Flexicast multicast per stream (`allow` or
+  `unicast-only`), set pacing rate bounds and evict slow receivers so one
+  degraded link does not hold back a group.
+- **Deadlines and ordering** - Override lifetimes per record (with playout
+  deadlines exposed to receivers), choose ordered or unordered FEC delivery
+  and fan out independently so a blocked subscriber never stalls others.
+
+A single connection can mix policies freely across named streams:
+
+| Stream | Mode | Policy |
+| --- | --- | --- |
+| `control/cmd` | `reliable` | Ordered, lossless across all uplinks |
+| `video/main` | `fixedrate` | Proactive FEC, 150 ms deadline, Wi-Fi preferred |
+| `telemetry/gps` | `datagram` | Lowest latency, no repair, drop if late |
+| `logs/sync` | `rateless` | Adaptive RaptorQ repair, capped parity, Wi-Fi only |
+
+## Topologies
+
+Start with a **1:1 connection** between two endpoints. Add uplinks (Ethernet,
+Wi-Fi, cellular, satcom) with live interface discovery for **multipath**
+aggregation and failover, enable **Flexicast** to send shared datagrams once
+to a multicast group with MCBBR congestion control and unicast fallback, or
+run a **bridge** between `qlinq-2` and `moq-lite-07` relays (including timed
+Vultitap media exports).
+
+```text
+               +-- Wi-Fi ----+
+App / TUN ----+               +----> Peer (or Flexicast group)
+               +-- Cellular -+
+```
+
+Connections verify peer certificates by default using mutual TLS (system or
+private CAs), support application auth tokens and offer optional hybrid
+post-quantum key exchange.
+
+## What's included
+
+- **`libqlinq.a`** (`qlinq.h`) - Embeddable C/C++ transport library for
+  endpoints, named streams, delivery policies and owned events (plus
+  unicast-only `libqlinq_unicast.a`).
+- **`qlinq-app`** - CLI tool to send, receive and bridge streams across
+  unicast, multipath, FEC, Flexicast and MoQ Lite (`qlinq-app --help`).
+- **`qlinq-tun`** - Single-binary Linux multipath IPv4 tunnel with built-in
+  pairing, saved profiles, diagnostics, optional GSO/GRO offloads and
+  Prometheus metrics.
+
+## Quick start
+
+Build the libraries and tools (pass `CODEC_TARGET=portable` for binaries
+intended for other CPUs):
 
 ```bash
 git submodule update --init --recursive
 make
 ```
 
-The default build uses native CPU targeting for nanorq and its shared OBL
-kernels. Use `make CODEC_TARGET=portable` for binaries intended for other CPUs.
-Changes to compiler, flags, codec targeting or `WITH_FUSION` rebuild objects
-through a configuration stamp; `libqlinq.a` is recreated when its members change.
-
-The optional Fusion AES-GCM implementation is built when supported by the
-compiler (`WITH_FUSION=0` disables it). Select it at runtime with
-`QLINQ_CRYPTO_BACKEND=fusion`; unsupported CPUs or builds fall back to OpenSSL.
-OpenSSL remains the runtime default. `make check-reports` runs both benchmark
-report validators without creating network namespaces.
-This produces the following tools and an embeddable transport library:
-
-- `qlinq-app`: Direct file/stream sender and receiver supporting unicast,
-  multipath, FEC, and Flexicast group delivery.
-- `qlinq-tun`: Single native executable for Linux tunnel management and the
-  direct `qlinq.h` packet worker: local identities, pairing, saved profiles,
-  up/down, status, diagnostics, optional TX GSO / RX GRO offloads, and
-  Prometheus text metrics. No Python runtime or companion engine is required.
-  Existing `--peer ...` and `--listen ...` invocations remain supported.
-- `libqlinq.a` (and unicast-only `libqlinq_unicast.a`): The
-  [native application API](docs/application-api.md) in `qlinq.h` for named
-  streams, owned events, and endpoint management (used by `qlinq-app` and
-  `qlinq-tun`). `transport.h` is now internal to the engine.
-
-For example, send one 512-byte rateless-protected record:
+Send and receive a 512-byte rateless-protected payload locally (generate the
+self-signed test certificates first with `make gencerts`):
 
 ```bash
+make gencerts
+
 ./qlinq-app --listen 8888 --bind 127.0.0.1 \
   --cert t/assets/server.crt --key t/assets/server.key \
   --auth-token test --insecure-no-verify --input payload.bin \
   --message-size 512 --count 1 --wait-subscribers 1 --one-shot
-```
 
-Receive it with:
-
-```bash
 ./qlinq-app --peer 127.0.0.1:8888 --auth-token test \
   --insecure-no-verify --output received.bin --receive-count 1
 ```
 
-The app also supports reliable, plain datagram, fixedrate, and rateless modes,
-IPv6 bracketed peer endpoints, negotiated repair selection, congestion-control
-selection (`--cc reno|cubic|bbr`), TLS hybrid group policy (`--tls-group-policy`),
-an explicit QUIC idle timeout, machine-readable counter snapshots, and `--pv`
-for pv-style wire throughput per physical interface. Run `qlinq-app --help` for
-the complete interface.
+For production, omit `--insecure-no-verify` and supply `--ca` (or use the
+system trust store) alongside `QLINQ_AUTH_TOKEN` or `--auth-token`.
 
-For datagram-based modes, enable Flexicast group delivery with `--flexicast`
-(using the built-in MCBBR group congestion controller once receivers join).
+Run the test suite with `make check` and format C sources with `make indent`.
 
-Delivery mode names are shared by `qlinq-app` and `qlinq-tun`:
-`datagram`, `reliable`, `fixedrate` (also accepted as `fec`), and `rateless`.
-Each tool keeps its existing default mode.
+## Getting started
 
-## Export Vultitap presentation timestamps to MoQ Lite
-
-A single bridge can publish video and Opus audio as two tracks in one MoQ
-broadcast. It opens one watch session to Vultitap and one publisher connection
-to the relay. The host supplies a watch credential and TLS trust information.
-The upstream credential file contains the 32-byte Vultitap invite credential
-followed by a fresh 32-byte reconnect credential. Supply those 64 bytes in a
-private file. The same watch invitation authorizes both tracks.
-
-This example exports native H.264 and Opus to the tracks `video` and `audio`
-within `$BROADCAST`. It uses system TLS trust for the relay.
-
-```bash
-./qlinq-app --network-mode bridge --vultitap-export h264 \
-  --upstream-protocol qlinq-2 --upstream-peer "$HOST_ADDRESS" \
-  --upstream-tls-server-name "$HOST_TLS_NAME" --upstream-ca "$HOST_CA" \
-  --upstream-cert "$CLIENT_CERT" --upstream-key "$CLIENT_KEY" \
-  --upstream-auth-token-file "$WATCH_CREDENTIAL_FILE" \
-  --upstream-track video/h264 --upstream-mode fixedrate \
-  --downstream-protocol moq-lite-07 --downstream-peer "$RELAY_ADDRESS" \
-  --downstream-moq-path "$RELAY_PATH" --downstream-auth-token "$RELAY_TOKEN" \
-  --downstream-track "$BROADCAST/video" --downstream-mode reliable \
-  --vultitap-audio-track "$BROADCAST/audio"
-```
-
-The companion audio subscription reads native `audio/opus` using datagrams.
-Both downstream tracks use reliable MoQ groups. Select `hevc` with `video/hevc`
-for HEVC. For a video-only export, omit `--vultitap-audio-track`. For an
-audio-only export, select `opus` with `audio/opus` and `datagram`, or
-`audio/opus-fec` and `fixedrate`.
-
-Each MoQ frame carries the complete original VTS1 payload. Its track has a
-timescale of 1,000,000 ticks per second. Its timestamp is the unsigned VTS1
-presentation time at byte 32 divided by 1,000, including zero. The audio and
-video exports therefore share the source epoch and retain timestamp gaps. An
-application reading these tracks must understand VTS1.
-
-Video groups start at keyframes. The bridge waits for a keyframe after a
-sequence gap or resubscription. Audio groups start on the first packet, after
-a sequence gap or resubscription, and on the first packet at least 100 ms
-after the previous group start. Duplicate sequences and overrun control
-records are skipped. A new source generation, a changed binding, or a
-backwards PTS on a new sequence requires starting a new publication.
-
-## Managed packet tunnel
-
-See the [two-machine quickstart](docs/tun-tool.md) for installation, secure
-pairing, uplink selection, subnet routes and systemd operation. The pilot is a
-Linux point-to-point IPv4 tunnel with one reachable server; no cloud account is
-required. The core tunnel commands are:
-
-```bash
-sudo qlinq-tun up office
-sudo qlinq-tun status office
-sudo qlinq-tun diag office
-sudo qlinq-tun down office
-```
-
-## Direct packet tunnel (advanced)
-
-`qlinq-tun` maps each IP packet to one `QLINQ_CONTENT_DATA` record and
-publishes/subscribes to the same named stream in opposite directions. Both
-peers must choose the same `--track` and `--mode` (default `fixedrate`). The
-listener is limited to one peer; the connecting side reconnects automatically.
-For a real interface, configure the TUN as root and use `--run-as USER` to drop
-privileges before servicing peer traffic. TLS identities and sockets are
-initialized before the drop; private keys can remain root-owned. Create a
-dedicated unprivileged `qlinq` account. For example,
-with identities issued by a shared CA:
-
-```bash
-sudo ./qlinq-tun --listen 8888 --bind 0.0.0.0 --interface tun0 \
-  --ip 10.8.0.1/24 --track vpn/demo --mode fixedrate \
-  --cert server.crt --key server.key --ca mesh-ca.crt \
-  --auth-token 'replace-with-a-secret' --run-as qlinq
-
-sudo ./qlinq-tun --peer SERVER_IP:8888 --interface tun0 \
-  --ip 10.8.0.2/24 --track vpn/demo --mode fixedrate \
-  --cert client.crt --key client.key --ca mesh-ca.crt \
-  --auth-token 'replace-with-a-secret' --run-as qlinq
-```
-
-The helper defaults to MTU 1400 (`--mtu` overrides it), bounds its receive queue,
-and never retries a partially accepted record as a new packet. TUN readiness
-wakes the transport poller. Repeat `--bind` and `--uplink` to select paths;
-`--peer-ip` enables explicit point-to-point IPv4 addressing and `--route` adds
-subnet routes. `--tx-gso` and `--rx-gro` enable optional Linux `IFF_VNET_HDR`
-TCP segmentation/coalescing offloads, and `--stats-ms` emits JSON health
-snapshots. The managed workflow supplies these options from a saved profile.
-`--mock --run-ms N` exercises the direct stream without a privileged TUN.
-
-## Security
-
-`qlinq-app` and `qlinq-tun` verify peer certificates by default and support an
-application authentication token. Supply the token through `QLINQ_AUTH_TOKEN`
-or `--auth-token`, use `--ca` when peers are signed by a private CA, and use
-`--tls-group-policy` (`classical`, `prefer-hybrid`, or `require-hybrid`) to
-control hybrid post-quantum TLS key exchange. For local testing only,
-certificate verification can be disabled explicitly with `--insecure-no-verify`.
-
-```bash
-QLINQ_AUTH_TOKEN='replace-with-a-secret' \
-  ./qlinq-app --listen 8888 --bind 0.0.0.0 \
-  --cert peer.crt --key peer.key --ca mesh-ca.crt
-```
-
-## Testing
-
-To run the test suite:
-
-```bash
-make check
-```
-
-Run `make indent` to format first-party C sources and headers using the
-repository's `.clang-format` configuration.
+- **[Native application API](docs/application-api.md)** - Embed `libqlinq.a`
+  via `qlinq.h` for contexts, endpoints, streams and delivery policies.
+- **[Linux TUN quickstart](docs/tun-tool.md)** - Install `qlinq-tun`, pair
+  two Linux machines, manage profiles (`up`/`status`/`diag`/`down`) and
+  export Prometheus metrics.
+- **[Transport architecture](docs/transport-architecture.md)** - Internal
+  modules, multipath scheduling, FEC recovery and Flexicast design.
+- **[Wire protocol](docs/wire-protocol.md)** - `qlinq-2` ALPN, control
+  framing, HELLO negotiation and recovery checkpoints.

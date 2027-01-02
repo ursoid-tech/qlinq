@@ -11,15 +11,29 @@ scheduling, and bounded storage.
 | Module | Responsibility |
 | --- | --- |
 | `qlinq.c` | Application contexts, endpoints, named streams and owned event queues |
-| `transport_quicly.c` | Protocol engine, logical local paths, connection lifecycle, and control/query API |
+| `qlinq_bridge.c` | Stream bridging/relaying between upstream and downstream endpoints (`qlinq-2` and `moq-lite-07`) |
+| `qlinq_reorder.c` | Receiver-side ordered delivery buffer and merged loss-range tracking for subscribed FEC DATA streams |
+| `qlinq_fc_stub.c` | Null Flexicast ops stub linked into `ENGINE_OBJS` and unicast-only `libqlinq_unicast.a` |
+| `transport_quicly.c` | Protocol engine, logical local paths, connection lifecycle, and turn orchestration |
+| `transport_quicly_api.c` | Control/query, subscription, authentication, shutdown, credential reload, and stats APIs |
+| `transport_quicly_dgram.c` | Assembler indexing/pooling/window sizing, staged datagram queue, importance/EDF arbitration, and RACK inflight ring |
+| `transport_quicly_sched.c` | Quicly stream/path schedulers, active/standby path selection, hysteresis promotion, SBD, and path measurements |
 | `transport_poll_host.c` | Default socket host, UDP receive/GRO, interface watching and readiness integration |
+| `ifmon.c` | Cross-platform network interface enumeration and change watcher used by `transport_poll_host.c` |
 | `transport_drive.c` | Explicit host input, platform clock, and engine turn boundary |
 | `transport_internal.h` | Private shared transport and connection state |
 | `transport_fp.h` | Internal Q46.17 fixed-point arithmetic helpers |
 | `cli_parse.c` | Shared bounded numeric and endpoint parsing for CLI tools |
 | `transport_config.c` | Default resolution and validation of resource limits |
-| `transport_protocol.c` | HELLO negotiation, stream dispatch, datagram receive, and FEC decoding |
-| `transport_publish.c` | Reliable/datagram publication, FEC generation, and grouped data flushes |
+| `transport_protocol.c` | `transport_protocol_ops_t` dispatch, HELLO negotiation, control/reliable stream dispatch, and NACK/RACK repair dispatch |
+| `transport_protocol_rx.c` | Datagram receive, telemetry handling, FEC decoding, early systematic delivery, sub-block reassembly, and `BLOCK_FRONTIER` receive |
+| `transport_rx_history.c` | Receiver deduplication horizon, partial early-delivery bitmaps, and remembered block-frontier metadata |
+| `moq_lite_wire.c` | MoQ Lite (`moq-lite-07`) varint and wire message codec |
+| `transport_moq_lite.c` | MoQ Lite (`moq-lite-07`) protocol operations, session/track/group streams, datagrams, and announcements |
+| `transport_publish.c` | Reliable/datagram publication and FEC generation |
+| `transport_publish_plan.c` | Native path collection, deadline/horizon planning, parity credit accounting, and block pinning |
+| `transport_publish_checkpoint.c` | Rolling checkpoint emission, ACK tracking, retired/expired windows, and FEC track state |
+| `transport_publish_group.c` | Grouped DATA record packing/coalescing, open-block systematic emission, idle frontier flushing, and group flush retries |
 | `transport_recovery.c` | Receive gaps, checkpoint acknowledgements, recovery requests, and assembler expiration |
 | `transport_repair_policy.c` | Endpoint and per-track FEC repair policy configuration and evaluation |
 | `transport_policy_scheduler.c` | Unified multipath and proactive FEC allocation scheduler |
@@ -28,16 +42,18 @@ scheduling, and bounded storage.
 | `transport_wire.c` | Versioned, bounded byte-level encoding and decoding |
 | `transport_stream.c` | Bounded retained stream frames and QUIC acknowledgement accounting |
 | `transport_subscriptions.c` | Track/subscription-ID lookup, monotonic allocation, and stream binding |
-| `transport_memory.c` | Packet arena and pooled FEC assembler allocation ownership |
+| `transport_memory.c` | Packet arena, fixed-size datagram slab pool, and pooled FEC assembler allocation ownership |
 | `transport_fec_state.c` | Reusable FEC contexts and sent-object repair cache |
 | `fec.c` | Codec selection and Reed-Solomon/RaptorQ encode/decode operations |
 | `transport_paths.c` | QUIC-path mapping, EWMA smoothing, and physical-path selection |
 | `transport_probe.c` | Idle path probing and multipath liveness tracking |
 | `transport_repair.c` | Bounded NACK symbol reconstruction |
-| `transport_flexicast.c` | Flexicast group state, key rotation, pacing, and replicated-unicast fallback |
+| `transport_flexicast.c` | Flexicast group state, key rotation, and replicated-unicast fallback |
+| `transport_group_cc.c` | MCBBR multicast congestion controller for Flexicast |
+| `transport_group_policy.c` | Flexicast group-delivery policy validation, inheritance, and resolution |
 | `transport_flexicast_dispatch.c` | Flexicast control frames and packet dispatch |
 | `transport_flexicast_host.c` | Multicast socket binding, group membership, and send/receive integration |
-| `transport_tls.c` | Certificate loading and verifier initialization |
+| `transport_tls.c` | Crypto backend selection (OpenSSL/Fusion), cached CID encryptor, PEM identity/trust loading, SPKI pinning, and verifier initialization |
 | `transport_tls_groups.c` | Classical and hybrid PQ TLS key-exchange group policy selection |
 | `transport_tls_state.c` | Post-handshake TLS group inspection and policy enforcement |
 | `transport_egress.c` | Owned, bounded queues for packets awaiting host acceptance |
@@ -45,14 +61,18 @@ scheduling, and bounded storage.
 
 The protocol and publication engines operate on private state but do not own the
 socket event loop. `transport_poll_host.c` supplies native input and effects;
-`transport_quicly.c` coordinates protocol lifecycle while
-each module owns its invariants. The public header continues to expose opaque
-handles.
+`transport_quicly.c` coordinates protocol lifecycle and dispatches per-protocol
+hooks via `transport_protocol_ops_t` (supporting both `QLINQ_PROTOCOL_V2` and
+`QLINQ_PROTOCOL_MOQ_LITE_07`), while each module owns its invariants. The
+public header continues to expose opaque handles.
 
-The event loop services recovery, grouped publication, interface changes,
-received packets, path measurements, and connections in that order. Receive
-recovery transitions and expiration deadlines live together; protocol parsing
-validates wire records before applying those transitions. The control-stream
+Each event-loop turn runs in order: begin-turn (socket egress flush, client
+reconnect attempt, and grouped publication timer flush), interface changes,
+received packets, and end-turn (conditional grouped publication retry after
+cache releases, Flexicast tick, path measurements, deferred unsubscribe
+retries, receive recovery, and connection servicing). Receive recovery
+transitions and expiration deadlines live together; protocol parsing validates
+wire records before applying those transitions. The control-stream
 parser dispatches one complete frame at a time and consumes it only after its
 handler succeeds. Protocol-error closes share accounting; authentication and
 resource-limit failures retain their separate classifications. Publication routes
@@ -112,9 +132,10 @@ timeout.
 Qlinq enables multipath suspicion after two probe timeouts when a healthy
 alternative exists. Suspect paths are excluded from new application placement;
 Quicly retains retransmission ownership and recovery probes and requires fresh
-acknowledgment progress before normal reuse. Congestion control and pacing can
-be selected explicitly through the transport and application configuration.
-Zero-valued options retain the pinned Quicly defaults.
+acknowledgment progress before normal reuse. Congestion control and pacing can be selected explicitly through the transport
+and application configuration. Zero-valued options retain the pinned Quicly
+defaults, except that selecting `QLINQ_CC_BBR` or nonzero jumpstart packets
+enables pacing automatically when `pacing` is left at default.
 
 `transport_close_conn_with_error` accepts zero or a tagged
 `QUICLY_ERROR_FROM_APPLICATION_ERROR_CODE` value and an optional reason.
@@ -221,8 +242,8 @@ the scope ID.
   ahead of the incoming importance class plus
   `ceil(socket_egress_bytes / full_symbol_size)`. The socket backlog is
   shared across peers and is included once for each candidate path's completion
-  estimate. Publication also includes outstanding bytes in flight. Kernel and
-  network queues are excluded. With multiple eligible native paths, each path's
+  estimate. On multipath or multi-socket connections, publication also includes
+  outstanding bytes in flight. Kernel and network queues are excluded. With multiple eligible native paths, each path's
   admission budget normally permits 50 ms of work (8–64 symbols). One complete
   allocation may exceed that allowance after prior debt drains, within the
   64-frame path queue. With one eligible path, publication uses its available
@@ -241,33 +262,40 @@ the scope ID.
   describe scheduling decisions, including plans subsequently backpressured.
 - Incoming FEC assemblers share a 64 MiB transport-wide memory budget and retain
   recently released symbol arrays in a bounded pool to avoid per-object heap
-  churn. Reassembly metadata and the completed-object duplicate history are
-  allocated together, at their full fixed capacity, when the first validated
-  data datagram arrives for a live subscription. Idle, send-only, reliable-only,
-  and telemetry-only connections do not allocate this state. Allocation failure
-  drops the datagram and records a resource-limit error without advancing object
-  recovery or completion state, allowing later symbols or repairs to retry.
-  Metadata stays allocated until disconnect, including across unsubscribe, so
-  the existing duplicate-history capacity and subscription generations retain
-  their behavior. Each connection starts with a small receive window, with an
-  eight-object floor when the configured cap permits it, and grows according to
-  observed receive rate and RTT up to its configured cap (1,024 objects by
-  default). Growing symbol buffers must fit both the old buffers and their
-  replacements within that budget until copying completes.
+  churn. Connection-level reassembly metadata (assemblers, lookup buckets,
+  active bitmask, and multi-subblock frame dedup) is lazily allocated on the
+  first validated data datagram or `BLOCK_FRONTIER` frame for a live
+  subscription and stays allocated until disconnect. Idle, send-only,
+  reliable-only, and telemetry-only connections do not allocate this state.
+  Allocation failure drops the datagram and records a resource-limit error
+  without advancing object recovery or completion state, allowing later symbols
+  or repairs to retry. Per-subscription completed-object duplicate history
+  (`dedup`) and subscription `generation` live in
+  `transport_subscription_state_t`, allocated when a subscription is added and
+  freed on unsubscribe. Each connection starts with a small receive window,
+  with an eight-object floor when the configured cap permits it, and grows
+  according to observed receive rate and RTT up to its configured cap (1,024
+  objects by default). Growing symbol buffers must fit both the old buffers and
+  their replacements within that budget until copying completes.
   Rejected growth preserves partial data; reusing existing capacity requires
   no additional allocation allowance.
 - NACK handling sends at most 64 requested symbols per repair and accepts at
-  most 16 repair requests per connection per second. An exact NACK is coalesced
-  while its reliable frame remains retained, including partial ACKs and later
-  ACKed ranges behind a missing prefix. Once released, a lost repair response
-  can trigger another request. Queue pressure defers NACKs without spending
-  rate tokens or consuming essential-control reserves. Outbound requests also
-  share `max_aggregate_nack_requests_per_second` across all peers (default 16,
-  maximum 65535). This token bucket permits a one-second burst, then refills
-  continuously; zero configuration selects the default. Recovery rotates its
-  starting peer after an admitted or coalesced request, and pauses request
-  scans until the aggregate budget refills. Assembler expiration continues
-  during that pause. These limits are local policy, not wire negotiation.
+  least 16 repair requests per connection per second (default floor) and 256
+  incoming repair requests per second across all peers
+  (`max_aggregate_repair_requests_per_second`). Outbound requests also share
+  `max_aggregate_nack_requests_per_second` across all peers (default floor 16,
+  maximum 65535). When left at zero (default), these per-peer and aggregate
+  token buckets auto-scale with packet rate (`total_pps / 2`) up to 2,048 req/s
+  per-peer and 4,096 req/s aggregate; an explicit nonzero configuration fixes
+  the cap. An exact NACK is coalesced while its reliable frame remains
+  retained, including partial ACKs and later ACKed ranges behind a missing
+  prefix. Once released, a lost repair response can trigger another request.
+  Queue pressure defers NACKs without spending rate tokens or consuming
+  essential-control reserves. Each token bucket permits a one-second burst,
+  then refills continuously. Recovery rotates its starting peer after an
+  admitted or coalesced request, and pauses request scans until the aggregate
+  budget refills. Assembler expiration continues during that pause. These
+  limits are local policy, not wire negotiation.
 - Event payload pointers are borrowed and valid only during the callback.
 - The creating thread owns a transport. Callbacks run synchronously on that
   thread and may call non-driving APIs; recursive ticks, callback destruction,
@@ -300,10 +328,8 @@ limit by default.
 New datagram admission yields while the connection's control stream has unsent
 control bytes or control bytes pending retransmission. Already queued datagrams
 also yield to sendable control, so checkpoints and their acknowledgments can
-progress under continuous publishing. Admission resumes when control bytes
-have been emitted. Application payload on the control stream does not extend
-the control watermark. For mixed application traffic, each
-connection carries a byte deficit across service calls. A datagram write
+progress under continuous publishing. Admission resumes when control bytes have been emitted. For mixed application
+traffic, each connection carries a byte deficit across service calls. A datagram write
 consumes credit, packet abandonment returns it, and emitted STREAM bytes
 replenish it. When flow control prevents STREAM progress, the datagram lane
 can use the available packet budget.

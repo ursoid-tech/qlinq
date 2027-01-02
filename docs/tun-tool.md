@@ -92,7 +92,9 @@ the profile name. Existing interfaces are never commandeered.
 
 `up` means the local process started; `status` must say `connected` to confirm
 authentication. A local `diag` success alone does not prove the remote peer is
-reachable. `--mock` is a developer-only loopback mode, explicitly marked in status.
+reachable. `--mock` is a developer-only loopback mode, explicitly marked in
+`status --json`. Pass `--config-dir DIR` to store profiles outside
+`/etc/qlinq/tunnels`.
 
 ## Configuration and routes
 
@@ -112,8 +114,9 @@ Important fields:
 | `routes` | Explicit remote IPv4 subnets, e.g. `["192.168.50.0/24"]` |
 | `queue_ms` | Maximum age of packets in the helper's userspace queues, default 100 ms |
 | `media_detection` | Enable automatic delivery profiles for outgoing inner packets, default `false` |
-| `run_as` | Unprivileged transport user, default `qlinq` |
-| `tls_group_policy` | TLS key-exchange policy: `classical` (default), `prefer-hybrid`, or `require-hybrid` |
+| `run_as` | Unprivileged transport user, default `qlinq` (also settable via `init --run-as USER`) |
+| `tls_group_policy` | TLS key-exchange policy: `classical` (default), `prefer-hybrid`, or `require-hybrid` (also settable via `init --tls-group-policy`) |
+| `scheduler` | Transport scheduler profile, default `"default"` |
 
 The queue limit is **not an end-to-end delivery deadline**. FEC assembly,
 transport queues, the network and the application have separate timing behavior.
@@ -182,7 +185,8 @@ QUIC control packets.
 ### Detect media in tunnel traffic
 
 Set `"media_detection": true` in the sender's profile or pass
-`--media-detect` to `qlinq-tun`. Each end can enable detection independently.
+`--media-detect` to `qlinq-tun` (`init`, `up`, `run`, or direct mode). Each end
+can enable detection independently.
 The sender tracks packet sizes and arrival times in the existing bounded flow
 cache. It uses DSCP and evidence from unfragmented UDP flows to choose a
 delivery profile. An explicit forwarding rule keeps its configured priority.
@@ -281,37 +285,66 @@ No HTTP server or additional runtime dependency is added to qlinq; Prometheus
 scrapes Node Exporter's HTTP endpoint.
 
 Every sample has a `tunnel` label. Per-path samples also have `interface` and
-`address` labels, rather than unstable path slot numbers. Interface labels use
-`lo` for IPv4 loopback (`127.0.0.0/8`), IPv6 loopback (`::1`), and mapped IPv4
-loopback addresses. Other paths retain the device name known to the transport,
-so identical IPv6 link-local addresses on different uplinks remain distinct.
-When the device is unknown, addresses resolve against the local interface list;
-unassigned, invalid or ambiguous addresses, or lookup failures, use the literal
-label `fallback`. JSON status uses the same names. This lookup does not change
-which interfaces the transport discovers or uses.
+`address` labels, rather than unstable path slot numbers. Scheduler info adds a
+`scheduler` label, and per-class PBR metrics add a `class` label. Interface
+labels use `lo` for IPv4 loopback (`127.0.0.0/8`), IPv6 loopback (`::1`), and
+mapped IPv4 loopback addresses. Other paths retain the device name known to the
+transport, so identical IPv6 link-local addresses on different uplinks remain
+distinct. When the device is unknown, addresses resolve against the local
+interface list; unassigned, invalid or ambiguous addresses, or lookup failures,
+use the literal label `fallback`. JSON status uses the same names. This lookup
+does not change which interfaces the transport discovers or uses.
 
-The initial metrics are:
+The exported metrics are:
 
 | Metric | Meaning |
 | --- | --- |
+| **Health and state** | |
 | `qlinq_tun_running` | A supervisor answered the local control socket |
 | `qlinq_tun_connected` | A fresh snapshot reports an authenticated connection with an active path |
 | `qlinq_tun_snapshot_fresh` | A worker snapshot exists and is at most three seconds old |
 | `qlinq_tun_snapshot_age_seconds` | Cached snapshot age; absent when stopped |
 | `qlinq_tun_metrics_export_time_seconds` | Unix time of the last successful export |
 | `qlinq_tun_state{state="..."}` | Last reported state, with sample value 1 |
+| `qlinq_tun_scheduler_info{scheduler="..."}` | Configured scheduler profile, with sample value 1 |
+| **Traffic and FEC** | |
 | `qlinq_tun_tx_packets_total`, `qlinq_tun_tx_bytes_total` | Inner packets/bytes accepted for transport sending |
 | `qlinq_tun_rx_packets_total`, `qlinq_tun_rx_bytes_total` | Valid inner packets/bytes received before TUN writes |
 | `qlinq_tun_dropped_packets_total` | Combined transmit/receive TUN worker drops |
 | `qlinq_tun_fec_completed_objects_total` | Completed datagram objects, including those requiring no FEC decoding |
 | `qlinq_tun_fec_decoded_objects_total` | Completed objects that required FEC decoding |
 | `qlinq_tun_fec_lost_objects_total` | Datagram objects counted lost by the assembler |
+| `qlinq_tun_fec_pending_objects`, `qlinq_tun_fec_oldest_pending_age_seconds` | Partial objects awaiting completion and maximum age since first symbol |
+| `qlinq_tun_fec_assembly_seconds_total`, `qlinq_tun_fec_assembly_max_seconds` | Total and max first-symbol-to-completion time for completed objects |
 | `qlinq_tun_reconnect_attempts_total` | Worker reconnect attempts |
+| **Queues, repair and recovery** | |
 | `qlinq_tun_transport_queued_bytes` | Current datagram egress queue occupancy |
-| `qlinq_tun_path_active` | Path was active/validated in the last snapshot |
+| `qlinq_tun_publish_backpressure_total` | Publication attempts rejected with backpressure |
+| `qlinq_tun_datagram_admission_waits_total`, `qlinq_tun_datagram_admission_wait_max_seconds` | Positive finite admission delay evaluations and largest requested delay |
+| `qlinq_tun_stream_egress_bytes`, `qlinq_tun_stream_egress_blocked_total` | Reliable/control stream egress occupancy and blocked attempts |
+| `qlinq_tun_repair_requests_{sent,deferred,received}_total` | Outbound queued, deferred, and incoming repair requests |
+| `qlinq_tun_repair_{queue_failures,cache_misses,build_failures}_total` | Repair response queue failures, source cache misses, and build failures |
+| `qlinq_tun_recovery_cache_backpressure_total` | Publish attempts blocked by source recovery cache admission |
+| `qlinq_tun_recovery_checkpoints_pending`, `qlinq_tun_recovery_oldest_checkpoint_age_seconds` | Connection/track states awaiting checkpoint ACK progress and max stall age |
+| `qlinq_tun_udp_would_block_total`, `qlinq_tun_udp_send_errors_total` | Socket egress capacity blocks and send errors |
+| **Topology and PBR drops** | |
+| `qlinq_tun_topology_generation`, `qlinq_tun_route_policy_generation` | Current transport uplink topology and tunnel route-policy generations |
+| `qlinq_tun_configured_uplink_mask`, `qlinq_tun_active_uplink_mask` | Bitmasks of configured uplinks and uplinks with an open local path |
+| `qlinq_tun_policy_{malformed,fragment,rule,queue_age,no_allowed_path}_dropped_packets_total` | Outbound PBR drops by reason |
+| **Per-path (`interface`, `address`)** | |
+| `qlinq_tun_path_active`, `qlinq_tun_path_egress_confined` | Whether the physical path is active/validated and confined to its device |
+| `qlinq_tun_path_incarnation` | Monotonic incarnation token of the physical path |
 | `qlinq_tun_path_tx_bytes_total`, `qlinq_tun_path_rx_bytes_total` | Physical socket wire byte counters |
+| `qlinq_tun_path_congestion_window_bytes`, `qlinq_tun_path_bytes_in_flight` | Congestion window and unacknowledged bytes on the current QUIC path |
 | `qlinq_tun_path_packets_lost` | Current QUIC path connection loss count, exposed as a gauge |
 | `qlinq_tun_path_rtt_seconds` | RTT for active paths with a nonzero measurement |
+| **Per-class (`class`)** | |
+| `qlinq_tun_class_admitted_packets_total` | Packets classified into this routing class |
+| `qlinq_tun_class_tx_packets_total`, `qlinq_tun_class_tx_bytes_total` | Inner packets/bytes sent in this routing class |
+| `qlinq_tun_class_deferred_packets_total` | Packets retained while publication was blocked |
+| `qlinq_tun_class_dropped_packets_total` | Total packets dropped in this routing class |
+| `qlinq_tun_class_{no_allowed_path,queue_full,queue_age}_dropped_packets_total` | Per-class drops due to no active allowed uplink, full slot, or queue age |
+| `qlinq_tun_class_allowed_uplink_mask` | Bitmask of configured uplinks allowed for this routing class |
 
 Worker counters reset when the worker restarts. Wire byte counters reset when
 physical sockets are replaced. QUIC path loss counts reset on reconnect, which
@@ -364,7 +397,8 @@ validation.
 
 This release does not yet provide a browser dashboard, fleet management, NAT
 hole punching, DNS endpoint resolution, default-route VPN, IPv6 tunnel address
-setup, multi-peer routing, automatic credential renewal, or a transport-wide
-packet expiry deadline. It preserves the direct `--peer` / `--listen` transport
-flag interface, including optional `--tx-gso` and `--rx-gro` `IFF_VNET_HDR`
-offloads.
+setup, multi-peer routing, automatic credential renewal, or a configurable
+tunnel-wide packet expiry deadline for ordinary (non-media-detected) packets.
+Optional `--tx-gso` and `--rx-gro` `IFF_VNET_HDR` offloads are supported on
+managed `up`/`run` commands as well as the preserved direct `--peer` /
+`--listen` transport flag interface.

@@ -1,16 +1,18 @@
-# Application API port decisions
+# Application API port decisions (historical)
 
-The unicast core of `qtak`'s `qlinq.h` and `qlinq.c` is now available in
-`libqlinq.a`. See [Native application API](application-api.md) for usage,
-ownership, timing and compatibility rules.
+> **Archived note:** This records the original unicast port of `qtak`'s
+> `qlinq.h` and `qlinq.c`. See [Native application API](application-api.md)
+> for the current public API.
 
-The port retains contexts, endpoints, named publish/subscribe streams,
+The initial port brought contexts, endpoints, named publish/subscribe streams,
 delivery modes, bounded owned events, writable notifications, service polling,
-reconnect, credential reload, endpoint shutdown and statistics. It exposes the
-current transport's configurable cache and reliable-stream allocation limits.
+reconnect, credential reload, endpoint shutdown, and statistics into
+`libqlinq.a`.
 
-It omits multicast and listener-initiated mesh configuration and the excluded
-finite-transfer stream lifecycle. FEC DATA records use the existing transport
-format instead of the qtak wrapper's private metadata envelope, preserving
-interoperability with `transport.h` applications. The wrapper does not strip
-payload bytes that resemble that envelope.
+Since that initial port, `libqlinq.a` has added Flexicast multicast (with
+`libqlinq_unicast.a` retained for unicast-only builds), the finite-transfer
+stream lifecycle (`qlinq_stream_finish` and `qlinq_endpoint_flush`), delivery
+policies, and MoQ Lite 07 endpoints, while `transport.h` has become internal
+to the engine. Listener-initiated mesh configuration remains omitted, and FEC
+DATA records continue to use the transport's native grouped-record format
+without any private wrapper metadata envelope.
